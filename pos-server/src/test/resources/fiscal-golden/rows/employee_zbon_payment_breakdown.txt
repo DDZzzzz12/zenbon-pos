@@ -1,0 +1,9 @@
+id|employee_zbon_summary_id|payment_type_id|currency|amount
+1|1|1|EUR|23.0000
+2|2|2|EUR|22.0000
+3|3|5|CHF|20.0000
+4|3|6|CHF|9.2600
+5|4|7|EUR|10.0000
+6|4|8|EUR|15.0000
+7|5|1|EUR|72.1000
+8|6|11|EUR|24.5000

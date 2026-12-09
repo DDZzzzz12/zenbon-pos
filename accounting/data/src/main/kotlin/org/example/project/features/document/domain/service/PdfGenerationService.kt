@@ -19,15 +19,10 @@
  */
 package org.example.project.features.document.domain.service
 
-import org.example.project.core.domain.dto.document.DocumentDto
 import org.example.project.core.domain.dto.report.ZBonDto
-import org.example.project.features.document.domain.models.Document
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
+import org.example.project.features.document.domain.models.DocumentRecord
+import org.example.project.features.document.domain.models.GeneratedPdfFile
 import org.example.project.features.printer.domain.service.ReceiptPdfRenderer
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
-import org.example.project.features.salesinvoice.domain.models.SalesInvoiceLine
-import org.example.project.features.salesinvoice.domain.models.SalesInvoiceVatBreakdown
-import org.example.project.features.salesinvoice.domain.service.SalesInvoicePdfData
 import java.util.UUID
 
 /**
@@ -59,97 +54,40 @@ interface PdfGenerationService : ReceiptPdfRenderer {
      */
 
     /**
-     * Renders an outgoing invoice from its own snapshot and archives it as an `OUTGOING_INVOICE`
-     * document.
-     *
-     * Called once, at issue. Everything afterwards reads the stored file — a template or logo change
-     * must never alter what an already-issued invoice looks like.
+     * Renders an Eigenbeleg (self-issued receipt) PDF for a Kassenbuch entry, the half before its record: reads the
+     * shop header, renders the Eigenbeleg PDF (a Storno-Eigenbeleg titled "Storno-Eigenbeleg Nr. …", with "Storniert:"
+     * and "Grund:" rows, for a non-blank [correctsBelegNr]) and writes it to the document storage under
+     * `EIGENBELEGE/{YYYY-MM}/`. Writes **no** `documents` row; [recordGeneratedPdf] does. Opens no write transaction
+     * and holds none while it renders or writes the file; the shop read joins the caller's transaction or runs in a
+     * short read transaction of its own. A rendered file that is never recorded stays in the storage with no row.
      */
-    suspend fun generateAndStoreSalesInvoicePdf(
-        data: SalesInvoicePdfData,
-        employeeId: UUID,
-    ): Document
-
-    /**
-     * Validates an issued-shape invoice against EN 16931 before a ZUGFeRD e-invoice is written.
-     *
-     * Maps the invoice to the syntax-neutral e-invoice model and runs the structural (VAT/total
-     * consistency) and required-field checks. Returns `null` when the invoice is a valid EN 16931
-     * document, or the first problem message otherwise (e.g. a missing buyer address).
-     *
-     * Lives here — not in `pos-server`'s issue flow — because the `:accounting-einvoice` mapper/validators are
-     * only visible to `accounting-document`. Must run inside the caller's transaction: it reads the
-     * invoice's lazy `precedingSalesInvoice` reference.
-     */
-    suspend fun validateSalesInvoiceEInvoice(
-        invoice: SalesInvoice,
-        lines: List<SalesInvoiceLine>,
-        vatBreakdown: List<SalesInvoiceVatBreakdown>,
-    ): String?
-
-    /**
-     * Renders and archives a hybrid ZUGFeRD PDF/A-3 for an opted-in debtor.
-     *
-     * Maps the invoice to the e-invoice model, serializes the EN 16931 CII, embeds it in the same
-     * visible letter the plain path draws, and stores the result exactly like
-     * [generateAndStoreSalesInvoicePdf] (same `OUTGOING_INVOICE` type, same hashing/month-folder).
-     * The caller is expected to have run [validateSalesInvoiceEInvoice] first. Must run inside the
-     * caller's transaction.
-     */
-    suspend fun generateAndStoreSalesInvoiceZugferdPdf(
-        data: SalesInvoicePdfData,
-        invoice: SalesInvoice,
-        lines: List<SalesInvoiceLine>,
-        vatBreakdown: List<SalesInvoiceVatBreakdown>,
-        employeeId: UUID,
-    ): Document
-
-    /**
-     * Generates an Eigenbeleg (self-issued receipt) PDF for a Kassenbuch entry.
-     *
-     * Creates a simple A4 PDF document and persists it to disk with a database record.
-     * Used when no external invoice is attached to a Kassenbuch entry.
-     *
-     * When [correctsBelegNr] is non-blank the document is rendered as a
-     * Storno-Eigenbeleg: the title changes to "Storno-Eigenbeleg Nr. $belegNr"
-     * and two additional detail rows are added ("Storniert:" and "Grund:").
-     *
-     * @param belegNr Sequential booking number
-     * @param date Formatted German date string
-     * @param entryType German label for the entry type
-     * @param amount Formatted amount with currency
-     * @param description Belegtext/purpose
-     * @param employeeId Employee UUID who triggered the generation
-     * @param correctsBelegNr Beleg-Nr. of the original entry being reversed (null for ordinary Eigenbeleg)
-     * @param correctsDate Booking date of the original entry
-     * @param reason Mandatory correction reason rendered on the Storno-Eigenbeleg
-     * @return DocumentResponseDto for the persisted PDF
-     */
-    suspend fun generateEigenbelegPdf(
+    suspend fun renderEigenbelegPdf(
         belegNr: String,
         date: String,
         entryType: String,
         amount: String,
         description: String,
-        employeeId: java.util.UUID,
+        employeeId: UUID,
         correctsBelegNr: String? = null,
         correctsDate: String? = null,
         reason: String? = null,
-    ): DocumentDto.DocumentResponseDto
+    ): GeneratedPdfFile
 
     /**
-     * Generates a Z-Bon report PDF from the Z-Bon response data.
-     *
-     * Creates a full A4 PDF replicating the ESC/POS Z-Bon layout and persists
-     * it to disk with a database record. Linked to the Z-Bon's Kassenbuch entry.
-     *
-     * @param zBon Complete Z-Bon response DTO
-     * @param employeeId Employee UUID who triggered the generation
-     * @return DocumentResponseDto for the persisted PDF
+     * The record half: inserts the `documents` row of a generated [file] of [documentType] (`EIGENBELEG`,
+     * `ZBON_REPORT`), uploaded by [employeeId] at the file's `generatedAt`, as `application/pdf`. Runs in the
+     * **caller's** transaction and opens none, so it must be called inside one.
      */
-    suspend fun generateZBonReportPdf(
-        zBon: ZBonDto.ZBonResponseDto,
+    fun recordGeneratedPdf(
+        file: GeneratedPdfFile,
+        documentType: String,
         employeeId: UUID,
-        kassenbuchHeader: KassenbuchHeader? = null,
-    ): DocumentDto.DocumentResponseDto
+    ): DocumentRecord
+
+    /**
+     * Renders the Z-Bon report PDF (a full A4 PDF replicating the ESC/POS Z-Bon layout) and writes it to the document storage
+     * under `ZBON_REPORT/{YYYY-MM}/`. Writes **no** `documents` row ([recordGeneratedPdf] does) and opens no
+     * transaction. A rendered file that is never recorded stays in the storage with no row.
+     */
+    suspend fun renderZBonReportPdf(zBon: ZBonDto.ZBonResponseDto): GeneratedPdfFile
 }

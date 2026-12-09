@@ -1,148 +1,144 @@
 package org.example.project.features.allocation.data.repository
 
-import org.example.project.features.allocation.database.tables.PaymentAllocationTable
+import kotlinx.datetime.LocalDateTime
+import org.example.project.accounting.db.AccountingDatabases
+import org.example.project.accounting.db.Payment_allocation
+import org.example.project.db.DatabaseEngine
+import org.example.project.features.allocation.domain.models.AllocationTargetLabels
 import org.example.project.features.allocation.domain.models.NewAllocation
-import org.example.project.features.allocation.domain.models.PaymentAllocation
+import org.example.project.features.allocation.domain.models.PaymentAllocationRecord
 import org.example.project.features.allocation.domain.repository.AllocationRepository
-import org.example.project.features.bank.domain.models.BankAccount
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.contract.domain.models.ContractInstalment
-import org.example.project.features.document.domain.models.BankStatementTransaction
-import org.example.project.features.document.domain.models.Invoice
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.dao.entityCache
-import org.jetbrains.exposed.v1.jdbc.*
-import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
+import org.example.project.money.Decimal
 import java.math.BigDecimal
 
-/** Exposed implementation of [AllocationRepository]. Requires an ambient transaction. */
-class AllocationRepositoryImpl : AllocationRepository {
-    override fun create(allocation: NewAllocation): PaymentAllocation =
-        PaymentAllocation.new {
-            sourceKind = allocation.sourceKind.name
-            bankTransaction = allocation.bankTransactionId?.let { existingBankTransaction(it) }
-            kassenbuchHeader = allocation.kassenbuchHeaderId?.let { existingKassenbuchHeader(it) }
-            bill = allocation.billId?.let { existingBill(it) }
+/**
+ * [AllocationRepository] on any [DatabaseEngine] (SQLite or PostgreSQL). Never opens a transaction.
+ * `created_at` is stamped from [clock]; the insert reads the stored row back.
+ *
+ * Money crosses into the records as [BigDecimal] at the stored scale (the adapter decodes at scale 4) and is
+ * written as [Decimal], which the adapter rounds HALF_UP to the column scale. `IN` lists are chunked at
+ * [IN_LIST_CHUNK] ids. No existence check of the referenced rows: the service resolves every endpoint
+ * before it writes, and the foreign keys refuse a dangling one.
+ */
+class AllocationRepositoryImpl(
+    private val engine: DatabaseEngine,
+    private val clock: () -> LocalDateTime,
+) : AllocationRepository {
+    private val queries = AccountingDatabases.create(engine.driver).allocationQueries
 
-            targetKind = allocation.targetKind.name
-            invoice = allocation.invoiceId?.let { existingInvoice(it) }
-            salesInvoice = allocation.salesInvoiceId?.let { existingSalesInvoice(it) }
-            contractInstalment = allocation.contractInstalmentId?.let { existingContractInstalment(it) }
-            counterKassenbuchHeader = allocation.counterKassenbuchHeaderId?.let { existingKassenbuchHeader(it) }
-            counterBankAccount = allocation.counterBankAccountId?.let { existingBankAccount(it) }
-
-            amount = allocation.amount
-            accountNo = allocation.accountNo
-            bookingText = allocation.bookingText
-            matchedBy = allocation.matchedBy.name
-            matchedSignal = allocation.matchedSignal
-            ruleId = allocation.ruleId
-            confidence = allocation.confidence
-            note = allocation.note
-            createdBy = allocation.createdBy
-        }
-
-    override fun findById(id: Long): PaymentAllocation? = PaymentAllocation.findById(id)
-
-    override fun listForBankTransaction(transactionId: Long): List<PaymentAllocation> =
-        PaymentAllocation.find { PaymentAllocationTable.bankTransactionId eq transactionId }.toList()
-
-    override fun listForInvoice(invoiceId: Long): List<PaymentAllocation> = PaymentAllocation.find { PaymentAllocationTable.invoiceId eq invoiceId }.toList()
-
-    /**
-     * The entity cache is flushed first for the same reason [allocatedAmountsForBankTransaction]
-     * does it: the DSL does not see pending DAO writes, and a sweep running after an allocation was
-     * written in the same transaction would otherwise find nothing to void.
-     */
-    override fun allocationIdsForBankTransactions(transactionIds: List<Long>): List<Long> {
-        if (transactionIds.isEmpty()) return emptyList()
-        TransactionManager.current().entityCache.flush(listOf(PaymentAllocationTable))
-        return PaymentAllocationTable
-            .select(PaymentAllocationTable.id)
-            .where { PaymentAllocationTable.bankTransactionId inList transactionIds }
-            .map { it[PaymentAllocationTable.id].value }
+    override fun create(allocation: NewAllocation): PaymentAllocationRecord {
+        queries.insertAllocation(
+            sourceKind = allocation.sourceKind.name,
+            bankTransactionId = allocation.bankTransactionId,
+            kassenbuchHeaderId = allocation.kassenbuchHeaderId,
+            billId = allocation.billId,
+            targetKind = allocation.targetKind.name,
+            invoiceId = allocation.invoiceId,
+            salesInvoiceId = allocation.salesInvoiceId,
+            contractInstalmentId = allocation.contractInstalmentId,
+            counterKassenbuchHeaderId = allocation.counterKassenbuchHeaderId,
+            counterBankAccountId = allocation.counterBankAccountId,
+            amount = toMoney(allocation.amount),
+            accountNo = allocation.accountNo,
+            bookingText = allocation.bookingText,
+            matchedBy = allocation.matchedBy.name,
+            matchedSignal = allocation.matchedSignal,
+            ruleId = allocation.ruleId,
+            confidence = allocation.confidence?.let(::toMoney),
+            note = allocation.note,
+            createdAt = clock(),
+            createdBy = allocation.createdBy,
+        )
+        return checkNotNull(findById(engine.sql.lastInsertId())) { "Inserted allocation not found" }
     }
 
-    override fun countByMatchedBy(): Map<String, Long> = countGroupedBy(PaymentAllocationTable.matchedBy).named()
+    override fun findById(id: Long): PaymentAllocationRecord? = queries.selectById(id).executeAsOneOrNull()?.let(::toRecord)
 
-    /** The null group — every manual assignment — is dropped: it is the absence of a signal, not one. */
-    override fun countByMatchedSignal(): Map<String, Long> = countGroupedBy(PaymentAllocationTable.matchedSignal).named()
+    override fun byBankTransactions(transactionIds: Collection<Long>): Map<Long, List<PaymentAllocationRecord>> =
+        chunked(transactionIds)
+            .flatMap { chunk -> queries.selectByBankTransactions(chunk).executeAsList() }
+            .map(::toRecord)
+            .groupBy { checkNotNull(it.bankTransactionId) }
 
-    private fun Map<String?, Long>.named(): Map<String, Long> = mapNotNull { (key, count) -> key?.to(count) }.toMap()
+    override fun labelsFor(allocationIds: Collection<Long>): Map<Long, AllocationTargetLabels> =
+        chunked(allocationIds)
+            .flatMap { chunk ->
+                queries
+                    .selectLabels(chunk) { id, invoiceNumber, salesInvoiceNumber, contractName, dueDate ->
+                        id to AllocationTargetLabels(invoiceNumber, salesInvoiceNumber, contractName, dueDate)
+                    }.executeAsList()
+            }.toMap()
 
-    /**
-     * One `GROUP BY` per column, never a row-by-row tally: the count is over every allocation ever
-     * made, and reading them all back to group them in Kotlin would grow without limit.
-     *
-     * The entity cache is flushed for the same reason [amountsFor] does it — the DSL does not see
-     * DAO writes still pending in this transaction, and a caller asking for the counts right after
-     * writing an allocation would otherwise be told the previous state.
-     */
-    private fun countGroupedBy(column: Column<out String?>): Map<String?, Long> {
-        TransactionManager.current().entityCache.flush(listOf(PaymentAllocationTable))
-        val tally = PaymentAllocationTable.id.count()
-        return PaymentAllocationTable
-            .select(column, tally)
-            .groupBy(column)
-            .associate { it[column] to it[tally] }
-    }
+    override fun countByMatchedBy(): Map<String, Long> = queries.countByMatchedBy { matchedBy, count -> matchedBy to count }.executeAsList().toMap()
 
-    override fun delete(id: Long): Boolean {
-        val existing = PaymentAllocation.findById(id) ?: return false
-        existing.delete()
-        return true
-    }
+    override fun countByMatchedSignal(): Map<String, Long> =
+        queries
+            .countByMatchedSignal { signal, count -> signal to count }
+            .executeAsList()
+            .mapNotNull { (signal, count) -> signal?.let { it to count } }
+            .toMap()
+
+    override fun delete(id: Long): Boolean = queries.deleteById(id).value > 0L
 
     override fun allocatedAmountsForBankTransaction(transactionId: Long): List<BigDecimal> =
-        amountsFor(PaymentAllocationTable.bankTransactionId eq transactionId)
+        queries.selectAmountsForBankTransaction(transactionId).executeAsList().map(::toDecimal)
 
-    override fun allocatedAmountsForInvoice(invoiceId: Long): List<BigDecimal> = amountsFor(PaymentAllocationTable.invoiceId eq invoiceId)
+    override fun allocatedAmountsForInvoice(invoiceId: Long): List<BigDecimal> = queries.selectAmountsForInvoice(invoiceId).executeAsList().map(::toDecimal)
 
-    override fun allocatedAmountsForSalesInvoice(salesInvoiceId: Long): List<BigDecimal> = amountsFor(PaymentAllocationTable.salesInvoiceId eq salesInvoiceId)
+    override fun allocatedAmountsForSalesInvoice(salesInvoiceId: Long): List<BigDecimal> =
+        queries.selectAmountsForSalesInvoice(salesInvoiceId).executeAsList().map(::toDecimal)
 
-    override fun allocatedAmountsForInstalment(instalmentId: Long): List<BigDecimal> = amountsFor(PaymentAllocationTable.contractInstalmentId eq instalmentId)
+    override fun allocatedAmountsForInstalment(instalmentId: Long): List<BigDecimal> =
+        queries.selectAmountsForInstalment(instalmentId).executeAsList().map(::toDecimal)
 
-    /**
-     * One query for the whole page. Both columns come out of the result row, so no
-     * [PaymentAllocation] entity is materialised and no instalment reference is followed.
-     */
-    override fun allocatedAmountsForInstalments(instalmentIds: List<Long>): Map<Long, List<BigDecimal>> {
-        if (instalmentIds.isEmpty()) return emptyMap()
-        TransactionManager.current().entityCache.flush(listOf(PaymentAllocationTable))
-        return PaymentAllocationTable
-            .select(PaymentAllocationTable.contractInstalmentId, PaymentAllocationTable.amount)
-            .where { PaymentAllocationTable.contractInstalmentId inList instalmentIds }
-            .mapNotNull { row ->
-                row[PaymentAllocationTable.contractInstalmentId]?.value?.to(row[PaymentAllocationTable.amount])
-            }.groupBy({ it.first }, { it.second })
+    override fun bankTransactionCountsByDocuments(documentIds: Collection<Long>): Map<Long, Int> {
+        val counts = HashMap<Long, Int>()
+        chunked(documentIds).forEach { chunk ->
+            val incoming = queries.countBankTransactionsByInvoiceDocument(chunk) { documentId, transactions -> documentId to transactions }
+            val outgoing = queries.countBankTransactionsBySalesInvoiceDocument(chunk) { documentId, transactions -> documentId to transactions }
+            (incoming.executeAsList() + outgoing.executeAsList()).forEach { (documentId, transactions) ->
+                counts.merge(checkNotNull(documentId), transactions.toInt(), Int::plus)
+            }
+        }
+        return counts
     }
 
-    /**
-     * Reads the amounts with the DSL, which does not see pending DAO writes on its own — so the
-     * entity cache is flushed first. Without that, a residual recomputed straight after
-     * [create] or [delete] in the same transaction would be computed from the *previous* state.
-     */
-    private fun amountsFor(condition: Op<Boolean>): List<BigDecimal> {
-        TransactionManager.current().entityCache.flush(listOf(PaymentAllocationTable))
-        return PaymentAllocationTable
-            .select(PaymentAllocationTable.amount)
-            .where(condition)
-            .map { it[PaymentAllocationTable.amount] }
+    override fun billExists(id: Long): Boolean = queries.selectBillId(id).executeAsOneOrNull() != null
+
+    override fun kassenbuchEntryExists(id: Long): Boolean = queries.selectKassenbuchHeaderId(id).executeAsOneOrNull() != null
+
+    private fun chunked(ids: Collection<Long>): List<List<Long>> = ids.distinct().chunked(IN_LIST_CHUNK)
+
+    private fun toRecord(row: Payment_allocation): PaymentAllocationRecord =
+        PaymentAllocationRecord(
+            id = row.id,
+            sourceKind = row.source_kind,
+            bankTransactionId = row.bank_transaction_id,
+            kassenbuchHeaderId = row.kassenbuch_header_id,
+            billId = row.bill_id,
+            targetKind = row.target_kind,
+            invoiceId = row.invoice_id,
+            salesInvoiceId = row.sales_invoice_id,
+            contractInstalmentId = row.contract_instalment_id,
+            counterKassenbuchHeaderId = row.counter_kassenbuch_header_id,
+            counterBankAccountId = row.counter_bank_account_id,
+            amount = toDecimal(row.amount),
+            accountNo = row.account_no,
+            bookingText = row.booking_text,
+            matchedBy = row.matched_by,
+            matchedSignal = row.matched_signal,
+            ruleId = row.rule_id,
+            confidence = row.confidence?.let(::toDecimal),
+            note = row.note,
+            createdAt = row.created_at,
+            createdBy = row.created_by,
+        )
+
+    private fun toMoney(value: BigDecimal): Decimal = Decimal.parse(value.toPlainString())
+
+    private fun toDecimal(value: Decimal): BigDecimal = BigDecimal(value.toPlainString())
+
+    private companion object {
+        const val IN_LIST_CHUNK = 500
     }
-
-    private fun existingBankTransaction(id: Long) = requireNotNull(BankStatementTransaction.findById(id)) { "No bank transaction with id=$id" }
-
-    private fun existingKassenbuchHeader(id: Long) = requireNotNull(KassenbuchHeader.findById(id)) { "No cash-book entry with id=$id" }
-
-    private fun existingBill(id: Long) = requireNotNull(Bill.findById(id)) { "No bill with id=$id" }
-
-    private fun existingInvoice(id: Long) = requireNotNull(Invoice.findById(id)) { "No invoice with id=$id" }
-
-    private fun existingSalesInvoice(id: Long) = requireNotNull(SalesInvoice.findById(id)) { "No sales invoice with id=$id" }
-
-    private fun existingBankAccount(id: Long) = requireNotNull(BankAccount.findById(id)) { "No bank account with id=$id" }
-
-    private fun existingContractInstalment(id: Long) = requireNotNull(ContractInstalment.findById(id)) { "No contract instalment with id=$id" }
 }

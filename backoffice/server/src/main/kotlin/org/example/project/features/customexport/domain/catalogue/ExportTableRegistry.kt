@@ -1,30 +1,6 @@
 package org.example.project.features.customexport.domain.catalogue
 
-import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.enums.auth.Capability
-import org.example.project.features.bill.database.tables.BillTable
-import org.example.project.features.bill.database.tables.BillVatDetailTable
-import org.example.project.features.customer.database.tables.CustomerTable
-import org.example.project.features.debtor.database.tables.DebtorTable
-import org.example.project.features.document.database.tables.InvoiceBookingTable
-import org.example.project.features.document.database.tables.InvoiceTable
-import org.example.project.features.employee.database.tables.EmployeeInfoTable
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.kassenbuch.database.tables.CashBookTable
-import org.example.project.features.kassenbuch.database.tables.KassenbuchHeaderTable
-import org.example.project.features.kassenbuch.database.tables.KassenbuchLineItemTable
-import org.example.project.features.partner.database.tables.BusinessPartnerTable
-import org.example.project.features.product.database.tables.ProductCategoryTable
-import org.example.project.features.product.database.tables.ProductTable
-import org.example.project.features.salesinvoice.database.tables.SalesInvoiceBookingTable
-import org.example.project.features.salesinvoice.database.tables.SalesInvoiceLineTable
-import org.example.project.features.salesinvoice.database.tables.SalesInvoiceTable
-import org.example.project.features.salesinvoice.database.tables.SalesInvoiceVatBreakdownTable
-import org.example.project.features.supplier.database.tables.SupplierBankAccountTable
-import org.example.project.features.supplier.database.tables.SupplierTable
-import org.example.project.features.voucher.database.tables.VoucherTable
-import org.jetbrains.exposed.v1.core.Column
-import org.jetbrains.exposed.v1.core.Table
 
 /**
  * Every table an export may read.
@@ -38,57 +14,41 @@ import org.jetbrains.exposed.v1.core.Table
  * `ExportTableRegistryTest` fails if the two ever both claim the same table.
  */
 object ExportTableRegistry {
-    /**
-     * `invoice.issue_date` as a non-null column, for [ExportTable.periodColumn].
-     *
-     * The same cast [org.example.project.features.customexport.domain.catalogue.subjects.IncomingInvoiceSubject]
-     * makes, for the same reason and with the same consequence: the column is nullable, the property is
-     * typed non-null, the cast is erased at runtime, and the only thing ever built against it is a
-     * `>=` / `<=` pair. An invoice with no issue date therefore satisfies neither bound and falls out
-     * of a period-scoped aggregate — which is the honest answer, because there is no date on which to
-     * claim it falls inside the operator's Zeitraum.
-     *
-     * Declared **before** [entries]: an `object`'s properties initialise top to bottom, so a reference
-     * from [entries] to a val written below it would read null.
-     */
-    @Suppress("UNCHECKED_CAST")
-    private val invoiceIssueDate = InvoiceTable.issueDate as Column<LocalDateTime>
-
     val entries: List<ExportTable> =
         listOf(
             ExportTable(
-                table = BusinessPartnerTable,
+                table = "business_partner",
                 label = "Geschäftspartner",
                 capability = Capability.CREDITOR_READ,
                 columns =
                     listOf(
-                        ExportColumn(BusinessPartnerTable.name, "Name"),
-                        ExportColumn(BusinessPartnerTable.legalName, "Firmierung"),
-                        ExportColumn(BusinessPartnerTable.vatId, "USt-IdNr."),
-                        ExportColumn(BusinessPartnerTable.taxNumber, "Steuernummer"),
-                        ExportColumn(BusinessPartnerTable.street, "Straße"),
-                        ExportColumn(BusinessPartnerTable.zip, "PLZ"),
-                        ExportColumn(BusinessPartnerTable.city, "Ort"),
-                        ExportColumn(BusinessPartnerTable.country, "Land"),
-                        ExportColumn(BusinessPartnerTable.email, "E-Mail"),
-                        ExportColumn(BusinessPartnerTable.phone, "Telefon"),
-                        ExportColumn(BusinessPartnerTable.createdAt, "Angelegt am", ExportFieldType.DATE),
+                        ExportColumn("name", "Name"),
+                        ExportColumn("legal_name", "Firmierung"),
+                        ExportColumn("vat_id", "USt-IdNr."),
+                        ExportColumn("tax_number", "Steuernummer"),
+                        ExportColumn("street", "Straße"),
+                        ExportColumn("zip", "PLZ"),
+                        ExportColumn("city", "Ort"),
+                        ExportColumn("country", "Land"),
+                        ExportColumn("email", "E-Mail"),
+                        ExportColumn("phone", "Telefon"),
+                        ExportColumn("created_at", "Angelegt am", ExportFieldType.DATE),
                     ),
             ),
             ExportTable(
-                table = SupplierTable,
+                table = "supplier",
                 label = "Kreditor-Rolle",
                 capability = Capability.CREDITOR_READ,
                 columns =
                     listOf(
-                        ExportColumn(SupplierTable.creditorNo, "Kreditorennummer"),
-                        ExportColumn(SupplierTable.defaultAccountNo, "Sachkonto"),
-                        ExportColumn(SupplierTable.defaultBuCode, "BU-Schlüssel"),
-                        ExportColumn(SupplierTable.defaultCostCenter, "Kostenstelle"),
-                        ExportColumn(SupplierTable.paymentTermsDays, "Zahlungsziel (Tage)", ExportFieldType.NUMBER),
-                        ExportColumn(SupplierTable.sepaCreditorId, "SEPA-Gläubiger-ID"),
-                        ExportColumn(SupplierTable.isProvisional, "Provisorisch", ExportFieldType.BOOLEAN),
-                        ExportColumn(SupplierTable.isActive, "Aktiv", ExportFieldType.BOOLEAN),
+                        ExportColumn("creditor_no", "Kreditorennummer"),
+                        ExportColumn("default_account_no", "Sachkonto"),
+                        ExportColumn("default_bu_code", "BU-Schlüssel"),
+                        ExportColumn("default_cost_center", "Kostenstelle"),
+                        ExportColumn("payment_terms_days", "Zahlungsziel (Tage)", ExportFieldType.NUMBER),
+                        ExportColumn("sepa_creditor_id", "SEPA-Gläubiger-ID"),
+                        ExportColumn("is_provisional", "Provisorisch", ExportFieldType.BOOLEAN),
+                        ExportColumn("is_active", "Aktiv", ExportFieldType.BOOLEAN),
                     ),
             ),
             // The AR mirror of the creditor role, and the first entry carrying a capability other
@@ -99,17 +59,17 @@ object ExportTableRegistry {
             // that index to derive the relation as to-one. Before it, the Debitorennummer was
             // unreachable on a partner export for want of an index, not for want of a decision.
             ExportTable(
-                table = DebtorTable,
+                table = "debtor",
                 label = "Debitor-Rolle",
                 capability = Capability.DEBTOR_READ,
                 columns =
                     listOf(
-                        ExportColumn(DebtorTable.debtorNo, "Debitorennummer"),
-                        ExportColumn(DebtorTable.defaultRevenueAccountNo, "Erlöskonto"),
-                        ExportColumn(DebtorTable.defaultBuCode, "BU-Schlüssel"),
-                        ExportColumn(DebtorTable.paymentTermsDays, "Zahlungsziel (Tage)", ExportFieldType.NUMBER),
-                        ExportColumn(DebtorTable.einvoiceFormat, "E-Rechnungsformat"),
-                        ExportColumn(DebtorTable.isActive, "Aktiv", ExportFieldType.BOOLEAN),
+                        ExportColumn("debtor_no", "Debitorennummer"),
+                        ExportColumn("default_revenue_account_no", "Erlöskonto"),
+                        ExportColumn("default_bu_code", "BU-Schlüssel"),
+                        ExportColumn("payment_terms_days", "Zahlungsziel (Tage)", ExportFieldType.NUMBER),
+                        ExportColumn("einvoice_format", "E-Rechnungsformat"),
+                        ExportColumn("is_active", "Aktiv", ExportFieldType.BOOLEAN),
                     ),
             ),
             // Registered deliberately although nothing can be exported from it today.
@@ -123,14 +83,14 @@ object ExportTableRegistry {
             // a correlated subquery rather than a join — should find it already mapped instead of
             // having to rediscover it. The columns below are what that slice will aggregate.
             ExportTable(
-                table = SupplierBankAccountTable,
+                table = "supplier_bank_account",
                 label = "Bankverbindung",
                 capability = Capability.CREDITOR_READ,
                 columns =
                     listOf(
-                        ExportColumn(SupplierBankAccountTable.iban, "IBAN"),
-                        ExportColumn(SupplierBankAccountTable.bic, "BIC"),
-                        ExportColumn(SupplierBankAccountTable.verified, "Bestätigt", ExportFieldType.BOOLEAN),
+                        ExportColumn("iban", "IBAN"),
+                        ExportColumn("bic", "BIC"),
+                        ExportColumn("verified", "Bestätigt", ExportFieldType.BOOLEAN),
                     ),
                 // No period column: an IBAN is not an event. `first_seen_on_invoice_id` records where
                 // we noticed one, not when the company opened it, so scoping these to a Zeitraum would
@@ -140,10 +100,10 @@ object ExportTableRegistry {
                         ExportAggregate(
                             key = "list",
                             function = AggregateFunction.LIST,
-                            column = SupplierBankAccountTable.iban,
+                            column = "iban",
                             label = "IBANs",
                             type = ExportFieldType.TEXT,
-                            orderColumn = SupplierBankAccountTable.iban,
+                            orderColumn = "iban",
                         ),
                         ExportAggregate(
                             key = "count",
@@ -155,18 +115,18 @@ object ExportTableRegistry {
                     ),
             ),
             ExportTable(
-                table = InvoiceTable,
+                table = "invoice",
                 label = "Eingangsrechnung",
                 capability = Capability.CREDITOR_READ,
                 columns =
                     listOf(
-                        ExportColumn(InvoiceTable.invoiceNumber, "Rechnungsnummer"),
-                        ExportColumn(InvoiceTable.issueDate, "Rechnungsdatum", ExportFieldType.DATE),
-                        ExportColumn(InvoiceTable.dueDate, "Fälligkeit", ExportFieldType.DATE),
+                        ExportColumn("invoice_number", "Rechnungsnummer"),
+                        ExportColumn("issue_date", "Rechnungsdatum", ExportFieldType.DATE),
+                        ExportColumn("due_date", "Fälligkeit", ExportFieldType.DATE),
                         // The catalogue's first MONEY field, and `tax_inclusive_total` is a
                         // `decimal(19,4)` — which is the precondition, not a detail: MONEY skips the
                         // CSV formula guard and the renderer refuses anything but a `BigDecimal`.
-                        ExportColumn(InvoiceTable.taxInclusiveTotal, "Bruttobetrag", ExportFieldType.MONEY),
+                        ExportColumn("tax_inclusive_total", "Bruttobetrag", ExportFieldType.MONEY),
                     ),
                 // What a partner's invoices reduce to when the relation is aggregated rather than
                 // joined. `Rechnungssumme` is MONEY on the same precondition the Bruttobetrag column
@@ -184,39 +144,42 @@ object ExportTableRegistry {
                         ExportAggregate(
                             key = "sum",
                             function = AggregateFunction.SUM,
-                            column = InvoiceTable.taxInclusiveTotal,
+                            column = "tax_inclusive_total",
                             label = "Rechnungssumme",
                             type = ExportFieldType.MONEY,
                         ),
                         ExportAggregate(
                             key = "first",
                             function = AggregateFunction.MIN,
-                            column = InvoiceTable.issueDate,
+                            column = "issue_date",
                             label = "Erste Rechnung",
                             type = ExportFieldType.DATE,
                         ),
                         ExportAggregate(
                             key = "last",
                             function = AggregateFunction.MAX,
-                            column = InvoiceTable.issueDate,
+                            column = "issue_date",
                             label = "Letzte Rechnung",
                             type = ExportFieldType.DATE,
                         ),
                     ),
-                periodColumn = invoiceIssueDate,
+                // `invoice.issue_date` is nullable: an invoice with no issue date satisfies neither
+                // bound and falls out of a period-scoped aggregate, which is the honest answer, because
+                // there is no date on which to claim it falls inside the operator's Zeitraum.
+                periodColumn = "issue_date",
             ),
             ExportTable(
-                table = InvoiceBookingTable,
+                table = "invoice_booking",
                 label = "Buchung",
                 capability = Capability.CREDITOR_READ,
                 columns =
                     listOf(
-                        ExportColumn(InvoiceBookingTable.accountNo, "Gegenkonto"),
-                        ExportColumn(InvoiceBookingTable.bpAccountNo, "Kreditorenkonto"),
-                        ExportColumn(InvoiceBookingTable.buCode, "BU-Schlüssel"),
-                        ExportColumn(InvoiceBookingTable.bookingText, "Buchungstext"),
-                        ExportColumn(InvoiceBookingTable.costCategoryId, "Kostenstelle"),
-                        ExportColumn(InvoiceBookingTable.paidAt, "Bezahlt am", ExportFieldType.DATE),
+                        ExportColumn("account_no", "Gegenkonto"),
+                        ExportColumn("bp_account_no", "Kreditorenkonto"),
+                        ExportColumn("bu_code", "BU-Schlüssel"),
+                        ExportColumn("booking_text", "Buchungstext"),
+                        ExportColumn("cost_category_id", "Kostenstelle"),
+                        ExportColumn("paid_at", "Bezahlt am", ExportFieldType.DATE),
                     ),
             ),
             // --- Ausgangsrechnungen: the AR mirror of the four AP entries above. --------------------
@@ -239,30 +202,30 @@ object ExportTableRegistry {
             //    put a name in a revenue export is a staff-data hop nobody asked for. The columns are
             //    the FK ids, so registering them would publish opaque numbers anyway.
             ExportTable(
-                table = SalesInvoiceTable,
+                table = "sales_invoice",
                 label = "Ausgangsrechnung",
                 capability = Capability.INVOICE_READ,
                 columns =
                     listOf(
-                        ExportColumn(SalesInvoiceTable.invoiceNumber, "Rechnungsnummer"),
-                        ExportColumn(SalesInvoiceTable.issueDate, "Rechnungsdatum", ExportFieldType.DATE),
+                        ExportColumn("invoice_number", "Rechnungsnummer"),
+                        ExportColumn("issue_date", "Rechnungsdatum", ExportFieldType.DATE),
                         // Leistungszeitpunkt, §14 Abs. 4 Nr. 6 — the date the tax period follows,
                         // which is not always the date the invoice was written.
-                        ExportColumn(SalesInvoiceTable.serviceDate, "Leistungsdatum", ExportFieldType.DATE),
-                        ExportColumn(SalesInvoiceTable.dueDate, "Fälligkeit", ExportFieldType.DATE),
-                        ExportColumn(SalesInvoiceTable.buyerName, "Käufer"),
-                        ExportColumn(SalesInvoiceTable.buyerVatId, "USt-IdNr. des Käufers"),
-                        ExportColumn(SalesInvoiceTable.buyerCity, "Ort des Käufers"),
-                        ExportColumn(SalesInvoiceTable.status, "Status"),
-                        ExportColumn(SalesInvoiceTable.currency, "Währung"),
+                        ExportColumn("service_date", "Leistungsdatum", ExportFieldType.DATE),
+                        ExportColumn("due_date", "Fälligkeit", ExportFieldType.DATE),
+                        ExportColumn("buyer_name", "Käufer"),
+                        ExportColumn("buyer_vat_id", "USt-IdNr. des Käufers"),
+                        ExportColumn("buyer_city", "Ort des Käufers"),
+                        ExportColumn("status", "Status"),
+                        ExportColumn("currency", "Währung"),
                         // Four MONEY columns on the same precondition the Eingangsrechnung's
                         // Bruttobetrag states: each is a `decimal(19,4)`, so the value reaching the
                         // renderer is a `BigDecimal` — the only thing MONEY accepts, and the reason
                         // the type may not be inferred from a column merely being numeric.
-                        ExportColumn(SalesInvoiceTable.taxExclusiveTotal, "Nettobetrag", ExportFieldType.MONEY),
-                        ExportColumn(SalesInvoiceTable.taxTotal, "Steuerbetrag", ExportFieldType.MONEY),
-                        ExportColumn(SalesInvoiceTable.taxInclusiveTotal, "Bruttobetrag", ExportFieldType.MONEY),
-                        ExportColumn(SalesInvoiceTable.openAmount, "Offener Betrag", ExportFieldType.MONEY),
+                        ExportColumn("tax_exclusive_total", "Nettobetrag", ExportFieldType.MONEY),
+                        ExportColumn("tax_total", "Steuerbetrag", ExportFieldType.MONEY),
+                        ExportColumn("tax_inclusive_total", "Bruttobetrag", ExportFieldType.MONEY),
+                        ExportColumn("open_amount", "Offener Betrag", ExportFieldType.MONEY),
                     ),
                 aggregates =
                     listOf(
@@ -276,50 +239,46 @@ object ExportTableRegistry {
                         ExportAggregate(
                             key = "sum",
                             function = AggregateFunction.SUM,
-                            column = SalesInvoiceTable.taxInclusiveTotal,
+                            column = "tax_inclusive_total",
                             label = "Umsatz",
                             type = ExportFieldType.MONEY,
                         ),
                         ExportAggregate(
                             key = "first",
                             function = AggregateFunction.MIN,
-                            column = SalesInvoiceTable.issueDate,
+                            column = "issue_date",
                             label = "Erste Ausgangsrechnung",
                             type = ExportFieldType.DATE,
                         ),
                         ExportAggregate(
                             key = "last",
                             function = AggregateFunction.MAX,
-                            column = SalesInvoiceTable.issueDate,
+                            column = "issue_date",
                             label = "Letzte Ausgangsrechnung",
                             type = ExportFieldType.DATE,
                         ),
                     ),
-                // No cast, unlike `invoiceIssueDate` above: `sales_invoice.issue_date` is NOT NULL,
-                // so the property is already the non-null type `periodColumn` wants. The AP side's
-                // `@Suppress("UNCHECKED_CAST")` is a workaround for a nullable column and must not be
-                // copied where the schema does not need it.
-                periodColumn = SalesInvoiceTable.issueDate,
+                periodColumn = "issue_date",
             ),
             // Our posting decisions about an outgoing invoice, and the AR mirror of `invoice_booking`
             // in every respect that matters here: `uniqueIndex(salesInvoiceId)` is what makes the
             // graph derive the relation as to-one, so these columns are offered as columns.
             ExportTable(
-                table = SalesInvoiceBookingTable,
+                table = "sales_invoice_booking",
                 label = "Buchung (Ausgang)",
                 capability = Capability.INVOICE_READ,
                 columns =
                     listOf(
-                        ExportColumn(SalesInvoiceBookingTable.revenueAccountNo, "Erlöskonto"),
+                        ExportColumn("revenue_account_no", "Erlöskonto"),
                         // "Personenkonto", not "Debitorenkonto": the column holds the account actually
                         // used at posting time, which may be the shop's collective debtor rather than
                         // the party's own — a heading naming the debtor would assert more than the
                         // value carries.
-                        ExportColumn(SalesInvoiceBookingTable.bpAccountNo, "Personenkonto"),
-                        ExportColumn(SalesInvoiceBookingTable.buCode, "BU-Schlüssel"),
-                        ExportColumn(SalesInvoiceBookingTable.costCenter, "Kostenstelle"),
-                        ExportColumn(SalesInvoiceBookingTable.bookingText, "Buchungstext"),
-                        ExportColumn(SalesInvoiceBookingTable.postedAt, "Gebucht am", ExportFieldType.DATE),
+                        ExportColumn("bp_account_no", "Personenkonto"),
+                        ExportColumn("bu_code", "BU-Schlüssel"),
+                        ExportColumn("cost_center", "Kostenstelle"),
+                        ExportColumn("booking_text", "Buchungstext"),
+                        ExportColumn("posted_at", "Gebucht am", ExportFieldType.DATE),
                     ),
             ),
             // Both of the following are to-many — an invoice has many lines and many VAT rates — so
@@ -331,21 +290,21 @@ object ExportTableRegistry {
             // one hop up, and scoping a line count to a Zeitraum by a column it does not have would
             // answer a question nobody asked.
             ExportTable(
-                table = SalesInvoiceLineTable,
+                table = "sales_invoice_line",
                 label = "Rechnungsposition (Ausgang)",
                 capability = Capability.INVOICE_READ,
                 columns =
                     listOf(
-                        ExportColumn(SalesInvoiceLineTable.lineNo, "Positionsnummer", ExportFieldType.NUMBER),
-                        ExportColumn(SalesInvoiceLineTable.itemName, "Bezeichnung"),
+                        ExportColumn("line_no", "Positionsnummer", ExportFieldType.NUMBER),
+                        ExportColumn("item_name", "Bezeichnung"),
                         // NUMBER, not MONEY: a quantity and an amount have the same SQL type and
                         // different rules, and this is exactly the pair `ExportColumn.type` warns about.
-                        ExportColumn(SalesInvoiceLineTable.quantity, "Menge", ExportFieldType.NUMBER),
-                        ExportColumn(SalesInvoiceLineTable.netUnitPrice, "Einzelpreis netto", ExportFieldType.MONEY),
-                        ExportColumn(SalesInvoiceLineTable.lineNetAmount, "Nettobetrag", ExportFieldType.MONEY),
-                        ExportColumn(SalesInvoiceLineTable.vatRate, "Steuersatz", ExportFieldType.NUMBER),
-                        ExportColumn(SalesInvoiceLineTable.vatAmount, "Steuerbetrag", ExportFieldType.MONEY),
-                        ExportColumn(SalesInvoiceLineTable.lineGrossAmount, "Bruttobetrag", ExportFieldType.MONEY),
+                        ExportColumn("quantity", "Menge", ExportFieldType.NUMBER),
+                        ExportColumn("net_unit_price", "Einzelpreis netto", ExportFieldType.MONEY),
+                        ExportColumn("line_net_amount", "Nettobetrag", ExportFieldType.MONEY),
+                        ExportColumn("vat_rate", "Steuersatz", ExportFieldType.NUMBER),
+                        ExportColumn("vat_amount", "Steuerbetrag", ExportFieldType.MONEY),
+                        ExportColumn("line_gross_amount", "Bruttobetrag", ExportFieldType.MONEY),
                     ),
                 aggregates =
                     listOf(
@@ -359,16 +318,16 @@ object ExportTableRegistry {
                     ),
             ),
             ExportTable(
-                table = SalesInvoiceVatBreakdownTable,
+                table = "sales_invoice_vat_breakdown",
                 label = "Steueraufteilung (Ausgang)",
                 capability = Capability.INVOICE_READ,
                 columns =
                     listOf(
-                        ExportColumn(SalesInvoiceVatBreakdownTable.vatCategoryCode, "Steuerkategorie"),
-                        ExportColumn(SalesInvoiceVatBreakdownTable.vatRate, "Steuersatz", ExportFieldType.NUMBER),
-                        ExportColumn(SalesInvoiceVatBreakdownTable.taxableAmount, "Nettobetrag", ExportFieldType.MONEY),
-                        ExportColumn(SalesInvoiceVatBreakdownTable.vatAmount, "Steuerbetrag", ExportFieldType.MONEY),
-                        ExportColumn(SalesInvoiceVatBreakdownTable.exemptionReasonText, "Steuerbefreiungsgrund"),
+                        ExportColumn("vat_category_code", "Steuerkategorie"),
+                        ExportColumn("vat_rate", "Steuersatz", ExportFieldType.NUMBER),
+                        ExportColumn("taxable_amount", "Nettobetrag", ExportFieldType.MONEY),
+                        ExportColumn("vat_amount", "Steuerbetrag", ExportFieldType.MONEY),
+                        ExportColumn("exemption_reason_text", "Steuerbefreiungsgrund"),
                     ),
                 aggregates =
                     listOf(
@@ -402,23 +361,23 @@ object ExportTableRegistry {
             // the two foreign-key ids `category_id`/`pfand_type_id` — a bare integer tells an
             // operator nothing, and the category arrives by name through its own group below.
             ExportTable(
-                table = ProductTable,
+                table = "product",
                 label = "Produkt",
                 capability = Capability.CATALOG_READ,
                 columns =
                     listOf(
-                        ExportColumn(ProductTable.productNumber, "Artikelnummer"),
-                        ExportColumn(ProductTable.name, "Name"),
-                        ExportColumn(ProductTable.code, "Produktcode"),
+                        ExportColumn("product_number", "Artikelnummer"),
+                        ExportColumn("name", "Name"),
+                        ExportColumn("product_code", "Produktcode"),
                         // MONEY on the precondition the type demands, checked and not assumed:
                         // `product.price` is a `decimal(19,4)`, so the value reaching the renderer is
                         // a `BigDecimal` — the only thing MONEY accepts, and never a `Double`.
-                        ExportColumn(ProductTable.price, "Preis", ExportFieldType.MONEY),
-                        ExportColumn(ProductTable.productType, "Produktart"),
-                        ExportColumn(ProductTable.isActive, "Aktiv", ExportFieldType.BOOLEAN),
+                        ExportColumn("price", "Preis", ExportFieldType.MONEY),
+                        ExportColumn("product_type", "Produktart"),
+                        ExportColumn("is_active", "Aktiv", ExportFieldType.BOOLEAN),
                         // Not "Angelegt am": this column moves on every edit. Labelling it as a
                         // creation date would put a wrong answer in a column an advisor sorts by.
-                        ExportColumn(ProductTable.updatedAt, "Zuletzt geändert am", ExportFieldType.DATE),
+                        ExportColumn("updated_at", "Zuletzt geändert am", ExportFieldType.DATE),
                     ),
             ),
             // Registered so a product export can carry its category by **name** rather than by the
@@ -429,13 +388,13 @@ object ExportTableRegistry {
             // Only two columns: `sort_position` and `visibility` configure how the till renders the
             // menu, and `description`/`en_name`/`ch_name` are not data about the category either.
             ExportTable(
-                table = ProductCategoryTable,
+                table = "product_category",
                 label = "Warengruppe",
                 capability = Capability.CATALOG_READ,
                 columns =
                     listOf(
-                        ExportColumn(ProductCategoryTable.name, "Name"),
-                        ExportColumn(ProductCategoryTable.isActive, "Aktiv", ExportFieldType.BOOLEAN),
+                        ExportColumn("name", "Name"),
+                        ExportColumn("is_active", "Aktiv", ExportFieldType.BOOLEAN),
                     ),
             ),
             // Gated by CUSTOMER_LIST, **not** CUSTOMER_READ. The two are split precisely along the
@@ -454,24 +413,25 @@ object ExportTableRegistry {
             // `data_processing_consent`, which is the internal GDPR bookkeeping flag rather than
             // something a recipient of this file acts on.
             ExportTable(
-                table = CustomerTable,
+                table = "customers",
+                idColumn = "customer_id",
                 label = "Kunde",
                 capability = Capability.CUSTOMER_LIST,
                 columns =
                     listOf(
-                        ExportColumn(CustomerTable.customerNumber, "Kundennummer"),
-                        ExportColumn(CustomerTable.firstName, "Vorname"),
-                        ExportColumn(CustomerTable.lastName, "Nachname"),
-                        ExportColumn(CustomerTable.email, "E-Mail"),
-                        ExportColumn(CustomerTable.phone, "Telefon"),
+                        ExportColumn("customer_number", "Kundennummer"),
+                        ExportColumn("first_name", "Vorname"),
+                        ExportColumn("last_name", "Nachname"),
+                        ExportColumn("email", "E-Mail"),
+                        ExportColumn("phone", "Telefon"),
                         // Registered on purpose, next to the e-mail address rather than left out as
                         // "a flag": a list of addresses without it invites a mailing to people who
                         // never consented to one. The column is what lets the operator take only
                         // those who did.
-                        ExportColumn(CustomerTable.marketingConsent, "Werbe-Einwilligung", ExportFieldType.BOOLEAN),
-                        ExportColumn(CustomerTable.lastPurchaseAt, "Letzter Einkauf", ExportFieldType.DATE),
-                        ExportColumn(CustomerTable.isActive, "Aktiv", ExportFieldType.BOOLEAN),
-                        ExportColumn(CustomerTable.createdAt, "Angelegt am", ExportFieldType.DATE),
+                        ExportColumn("marketing_consent", "Werbe-Einwilligung", ExportFieldType.BOOLEAN),
+                        ExportColumn("last_purchase_at", "Letzter Einkauf", ExportFieldType.DATE),
+                        ExportColumn("is_active", "Aktiv", ExportFieldType.BOOLEAN),
+                        ExportColumn("created_at", "Angelegt am", ExportFieldType.DATE),
                     ),
             ),
             // Gated by VOUCHER_REPORT, **not** VOUCHER_READ — the same reasoning as the customer
@@ -484,21 +444,21 @@ object ExportTableRegistry {
             // `invalidation_reason` is free text and is left out; `invalidation_source` says which
             // subsystem invalidated the row, which is our plumbing rather than the operator's data.
             ExportTable(
-                table = VoucherTable,
+                table = "voucher",
                 label = "Gutschein",
                 capability = Capability.VOUCHER_REPORT,
                 columns =
                     listOf(
-                        ExportColumn(VoucherTable.voucherNumber, "Gutscheinnummer"),
-                        ExportColumn(VoucherTable.status, "Status"),
+                        ExportColumn("voucher_number", "Gutscheinnummer"),
+                        ExportColumn("status", "Status"),
                         // Both MONEY, and both confirmed rather than assumed: `original_value` and
                         // `remaining_value` are `decimal(10,2)`, so each reaches the renderer as a
                         // `BigDecimal`. A voucher value never passes through a `Double`.
-                        ExportColumn(VoucherTable.originalValue, "Ausgabewert", ExportFieldType.MONEY),
-                        ExportColumn(VoucherTable.remainingValue, "Restwert", ExportFieldType.MONEY),
-                        ExportColumn(VoucherTable.createdAt, "Ausgegeben am", ExportFieldType.DATE),
-                        ExportColumn(VoucherTable.fullyRedeemedAt, "Vollständig eingelöst am", ExportFieldType.DATE),
-                        ExportColumn(VoucherTable.invalidatedAt, "Storniert am", ExportFieldType.DATE),
+                        ExportColumn("original_value", "Ausgabewert", ExportFieldType.MONEY),
+                        ExportColumn("remaining_value", "Restwert", ExportFieldType.MONEY),
+                        ExportColumn("created_at", "Ausgegeben am", ExportFieldType.DATE),
+                        ExportColumn("fully_redeemed_at", "Vollständig eingelöst am", ExportFieldType.DATE),
+                        ExportColumn("invalidated_at", "Storniert am", ExportFieldType.DATE),
                     ),
                 // The figure an advisor actually asks for: what the shop still owes in vouchers it
                 // has already been paid for. `sum` reduces the **remaining** value, not the issued
@@ -519,21 +479,21 @@ object ExportTableRegistry {
                         ExportAggregate(
                             key = "sum",
                             function = AggregateFunction.SUM,
-                            column = VoucherTable.remainingValue,
+                            column = "remaining_value",
                             label = "Offener Gutscheinwert",
                             type = ExportFieldType.MONEY,
                         ),
                         ExportAggregate(
                             key = "first",
                             function = AggregateFunction.MIN,
-                            column = VoucherTable.createdAt,
+                            column = "created_at",
                             label = "Erster Gutschein",
                             type = ExportFieldType.DATE,
                         ),
                         ExportAggregate(
                             key = "last",
                             function = AggregateFunction.MAX,
-                            column = VoucherTable.createdAt,
+                            column = "created_at",
                             label = "Letzter Gutschein",
                             type = ExportFieldType.DATE,
                         ),
@@ -543,9 +503,7 @@ object ExportTableRegistry {
                 // happens to the row, so scoping by either would silently drop every voucher still
                 // in circulation, which is exactly the population an outstanding-liability figure is
                 // about. "In diesem Zeitraum" over vouchers means the ones issued then.
-                //
-                // No cast, unlike `invoiceIssueDate` above: `voucher.created_at` is NOT NULL.
-                periodColumn = VoucherTable.createdAt,
+                periodColumn = "created_at",
             ),
             // --- Kassenbelege und Kassenbuch: the two fiscal look-alikes. -----------------------------
             //
@@ -564,33 +522,33 @@ object ExportTableRegistry {
             // `bill` is the largest table in this schema by row count, so the 100k row cap will
             // genuinely bite. That is a reason to keep the column set narrow, not a reason to widen it.
             ExportTable(
-                table = BillTable,
+                table = "bill",
                 label = "Kassenbeleg",
                 capability = Capability.BILL_READ,
                 columns =
                     listOf(
-                        ExportColumn(BillTable.billNumber, "Belegnummer"),
+                        ExportColumn("bill_number", "Belegnummer"),
                         // `end_time` is when the bill was closed — the moment of the sale. `start_time`
                         // is when the table sat down, which is a service-duration figure and not what
                         // an operator sorting a sales list means by "the date".
-                        ExportColumn(BillTable.endTime, "Belegdatum", ExportFieldType.DATE),
+                        ExportColumn("end_time", "Belegdatum", ExportFieldType.DATE),
                         // Five MONEY columns, and the precondition is checked rather than assumed:
                         // every one is a `decimal(19,4)`, so each reaches the renderer as a
                         // `BigDecimal`. A bill total never passes through a `Double`.
-                        ExportColumn(BillTable.billAmount, "Bruttobetrag", ExportFieldType.MONEY),
-                        ExportColumn(BillTable.discountAmount, "Rabatt", ExportFieldType.MONEY),
-                        ExportColumn(BillTable.promotionAmount, "Aktionsabzug", ExportFieldType.MONEY),
+                        ExportColumn("bill_amount", "Bruttobetrag", ExportFieldType.MONEY),
+                        ExportColumn("discount_amount", "Rabatt", ExportFieldType.MONEY),
+                        ExportColumn("promotion_amount", "Aktionsabzug", ExportFieldType.MONEY),
                         // The payment state, and the only form this schema has one in: there is no
                         // status column on a bill, so "paid in full" is `paid_amount == bill_amount`
                         // and the operator reads it by putting the two columns side by side.
-                        ExportColumn(BillTable.paidAmount, "Gezahlt", ExportFieldType.MONEY),
-                        ExportColumn(BillTable.tips, "Trinkgeld", ExportFieldType.MONEY),
-                        ExportColumn(BillTable.tipRecipient, "Trinkgeldempfänger"),
+                        ExportColumn("paid_amount", "Gezahlt", ExportFieldType.MONEY),
+                        ExportColumn("tips", "Trinkgeld", ExportFieldType.MONEY),
+                        ExportColumn("tip_recipient", "Trinkgeldempfänger"),
                         // Registered on purpose rather than filtered away silently: a training bill is
                         // not a sale, and an operator summing a column of Bruttobeträge that quietly
                         // includes them gets a total nobody can reconcile. The subject also offers a
                         // toggle; the column is what makes the toggle's effect visible in the file.
-                        ExportColumn(BillTable.isTraining, "Schulungsbeleg", ExportFieldType.BOOLEAN),
+                        ExportColumn("is_training", "Schulungsbeleg", ExportFieldType.BOOLEAN),
                     ),
                 // No aggregates. The only to-many route into `bill` is `sales_invoice → bill:by:
                 // clears_sales_invoice_id`, the receivable clearings booked against one outgoing
@@ -615,14 +573,14 @@ object ExportTableRegistry {
             //
             // No period column: a VAT line has no date of its own. Its date is the bill's, one hop up.
             ExportTable(
-                table = BillVatDetailTable,
+                table = "bill_vat_detail",
                 label = "Steueraufteilung (Kassenbeleg)",
                 capability = Capability.BILL_READ,
                 columns =
                     listOf(
-                        ExportColumn(BillVatDetailTable.netAmount, "Nettobetrag", ExportFieldType.MONEY),
-                        ExportColumn(BillVatDetailTable.vatAmount, "Steuerbetrag", ExportFieldType.MONEY),
-                        ExportColumn(BillVatDetailTable.totalAmount, "Bruttobetrag", ExportFieldType.MONEY),
+                        ExportColumn("net_amount", "Nettobetrag", ExportFieldType.MONEY),
+                        ExportColumn("vat_amount", "Steuerbetrag", ExportFieldType.MONEY),
+                        ExportColumn("total_amount", "Bruttobetrag", ExportFieldType.MONEY),
                     ),
                 aggregates =
                     listOf(
@@ -636,7 +594,7 @@ object ExportTableRegistry {
                         ExportAggregate(
                             key = "sum",
                             function = AggregateFunction.SUM,
-                            column = BillVatDetailTable.vatAmount,
+                            column = "vat_amount",
                             label = "Steuerbetrag",
                             type = ExportFieldType.MONEY,
                         ),
@@ -660,15 +618,15 @@ object ExportTableRegistry {
             // what was actually booked. `close_interval` is a hint never enforced, `sort_order`
             // configures the screen, and `shop_id` is a bare id.
             ExportTable(
-                table = CashBookTable,
+                table = "cash_book",
                 label = "Kasse",
                 capability = Capability.CASHBOOK_READ,
                 columns =
                     listOf(
-                        ExportColumn(CashBookTable.name, "Name"),
-                        ExportColumn(CashBookTable.isFiscal, "Fiskalkasse", ExportFieldType.BOOLEAN),
-                        ExportColumn(CashBookTable.datevAccount, "Sachkonto"),
-                        ExportColumn(CashBookTable.isActive, "Aktiv", ExportFieldType.BOOLEAN),
+                        ExportColumn("name", "Name"),
+                        ExportColumn("is_fiscal", "Fiskalkasse", ExportFieldType.BOOLEAN),
+                        ExportColumn("datev_account", "Sachkonto"),
+                        ExportColumn("is_active", "Aktiv", ExportFieldType.BOOLEAN),
                     ),
             ),
             // One logical receipt in the cash book. The header, not the line items, is the record an
@@ -686,46 +644,46 @@ object ExportTableRegistry {
             // No aggregates and no period column: nothing to-many reaches the header. `cash_book →
             // kassenbuch_header` walks back into the subject's own root and the graph refuses it.
             ExportTable(
-                table = KassenbuchHeaderTable,
+                table = "kassenbuch_header",
                 label = "Kassenbuch-Eintrag",
                 capability = Capability.CASHBOOK_READ,
                 columns =
                     listOf(
-                        ExportColumn(KassenbuchHeaderTable.belegNr, "Belegnummer"),
+                        ExportColumn("beleg_nr", "Belegnummer"),
                         // TEXT, not DATE, and the type is the point: `beleg_datum` is a `varchar(10)`
                         // holding "01.02.2026". Declaring it DATE would send a German date string
                         // through the ISO renderer, which is a lie about what the column holds even
                         // where the output happens to match.
-                        ExportColumn(KassenbuchHeaderTable.belegDatum, "Belegdatum"),
-                        ExportColumn(KassenbuchHeaderTable.entryType, "Buchungsart"),
-                        ExportColumn(KassenbuchHeaderTable.belegtext, "Belegtext"),
+                        ExportColumn("beleg_datum", "Belegdatum"),
+                        ExportColumn("entry_type", "Buchungsart"),
+                        ExportColumn("belegtext", "Belegtext"),
                         // Both `decimal(19,4)`, so both reach the renderer as a `BigDecimal`.
-                        ExportColumn(KassenbuchHeaderTable.totalAmount, "Betrag", ExportFieldType.MONEY),
-                        ExportColumn(KassenbuchHeaderTable.currentBalance, "Saldo", ExportFieldType.MONEY),
+                        ExportColumn("total_amount", "Betrag", ExportFieldType.MONEY),
+                        ExportColumn("current_balance", "Saldo", ExportFieldType.MONEY),
                         // Null on an ordinary entry, REVERSAL or RE_ENTRY on the two rows a correction
                         // produces. Without it the pair reads as a duplicate booking.
-                        ExportColumn(KassenbuchHeaderTable.correctionRole, "Korrekturart"),
-                        ExportColumn(KassenbuchHeaderTable.isLocked, "Abgeschlossen", ExportFieldType.BOOLEAN),
-                        ExportColumn(KassenbuchHeaderTable.createdAt, "Erfasst am", ExportFieldType.DATE),
+                        ExportColumn("correction_role", "Korrekturart"),
+                        ExportColumn("is_locked", "Abgeschlossen", ExportFieldType.BOOLEAN),
+                        ExportColumn("created_at", "Erfasst am", ExportFieldType.DATE),
                     ),
             ),
             // To-many from the header — one row per VAT rate within one receipt — so aggregates only,
             // exactly as `bill_vat_detail` and `sales_invoice_line`. A line has no date of its own, so
             // no period column.
             ExportTable(
-                table = KassenbuchLineItemTable,
+                table = "kassenbuch_line_item",
                 label = "Kassenbuch-Position",
                 capability = Capability.CASHBOOK_READ,
                 columns =
                     listOf(
-                        ExportColumn(KassenbuchLineItemTable.lineNumber, "Positionsnummer", ExportFieldType.NUMBER),
+                        ExportColumn("line_number", "Positionsnummer", ExportFieldType.NUMBER),
                         // `decimal(12,2)`, signed: negative is an outflow. MONEY, and the sign reaches
                         // the file unguarded — which is the whole reason MONEY skips the formula guard.
-                        ExportColumn(KassenbuchLineItemTable.vorzBetrag, "Betrag", ExportFieldType.MONEY),
+                        ExportColumn("vorz_betrag", "Betrag", ExportFieldType.MONEY),
                         // TEXT: `ust_satz` is a `varchar(5)` holding "19" or "19,00", not a number.
-                        ExportColumn(KassenbuchLineItemTable.ustSatz, "Steuersatz"),
-                        ExportColumn(KassenbuchLineItemTable.belegtext, "Belegtext"),
-                        ExportColumn(KassenbuchLineItemTable.kind, "Positionsart"),
+                        ExportColumn("ust_satz", "Steuersatz"),
+                        ExportColumn("belegtext", "Belegtext"),
+                        ExportColumn("kind", "Positionsart"),
                     ),
                 aggregates =
                     listOf(
@@ -739,7 +697,7 @@ object ExportTableRegistry {
                         ExportAggregate(
                             key = "sum",
                             function = AggregateFunction.SUM,
-                            column = KassenbuchLineItemTable.vorzBetrag,
+                            column = "vorz_betrag",
                             label = "Positionssumme",
                             type = ExportFieldType.MONEY,
                         ),
@@ -776,19 +734,20 @@ object ExportTableRegistry {
             //  - `info_id`, `default_cost_center_id` — bare foreign-key ids. The personnel record
             //    arrives by name through its own group below.
             ExportTable(
-                table = EmployeeTable,
+                table = "employees",
+                idColumn = "employee_id",
                 label = "Personal",
                 capability = Capability.EMPLOYEE_READ,
                 columns =
                     listOf(
-                        ExportColumn(EmployeeTable.employeeNumber, "Personalnummer"),
-                        ExportColumn(EmployeeTable.role, "Rolle"),
-                        ExportColumn(EmployeeTable.employmentStatus, "Beschäftigungsstatus"),
+                        ExportColumn("employee_number", "Personalnummer"),
+                        ExportColumn("role", "Rolle"),
+                        ExportColumn("employment_status", "Beschäftigungsstatus"),
                         // The record's creation, and labelled as that. The date somebody actually
                         // started work is `employee_info.hire_date`, one hop away and labelled
                         // "Eintrittsdatum"; calling this one that would put a wrong answer in the
                         // column an operator sorts a staff list by.
-                        ExportColumn(EmployeeTable.createdAt, "Angelegt am", ExportFieldType.DATE),
+                        ExportColumn("created_at", "Angelegt am", ExportFieldType.DATE),
                     ),
                 // No aggregates *of* this table. `bill`, `kassenbuch_header` and `sales_invoice` all
                 // reference `employees`, so a per-employee count or sum would be derivable — and
@@ -818,23 +777,24 @@ object ExportTableRegistry {
             //    and never needed to answer this subject's question.
             //  - `created_at`, `updated_at`, `employee_id` — record plumbing and a bare id.
             ExportTable(
-                table = EmployeeInfoTable,
+                table = "employee_info",
+                idColumn = "employee_info_id",
                 label = "Personaldaten",
                 capability = Capability.EMPLOYEE_READ,
                 columns =
                     listOf(
-                        ExportColumn(EmployeeInfoTable.firstName, "Vorname"),
-                        ExportColumn(EmployeeInfoTable.lastName, "Nachname"),
-                        ExportColumn(EmployeeInfoTable.jobTitle, "Position"),
+                        ExportColumn("first_name", "Vorname"),
+                        ExportColumn("last_name", "Nachname"),
+                        ExportColumn("job_title", "Position"),
                         // A `date`, not a `datetime` — the renderer takes both, and this is the one
                         // column that answers "since when".
-                        ExportColumn(EmployeeInfoTable.hireDate, "Eintrittsdatum", ExportFieldType.DATE),
+                        ExportColumn("hire_date", "Eintrittsdatum", ExportFieldType.DATE),
                     ),
             ),
         )
 
-    private val byTable: Map<Table, ExportTable> = entries.associateBy { it.table }
+    private val byTable: Map<String, ExportTable> = entries.associateBy { it.table }
 
     /** The entry for [table], or null when it is not registered — which means not exportable at all. */
-    fun entryFor(table: Table): ExportTable? = byTable[table]
+    fun entryFor(table: String): ExportTable? = byTable[table]
 }

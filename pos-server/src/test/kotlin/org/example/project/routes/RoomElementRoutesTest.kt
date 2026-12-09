@@ -8,16 +8,17 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
 import org.example.project.testutils.assertStatus
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
+@Tag("testdb")
 @DisplayName("Room Element Routes")
 class RoomElementRoutesTest {
     @Nested
@@ -25,12 +26,12 @@ class RoomElementRoutesTest {
     inner class GetAllElements {
         @Test
         fun `returns 200 with empty list`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/room-elements") {
@@ -44,12 +45,12 @@ class RoomElementRoutesTest {
 
         @Test
         fun `returns 400 for invalid type filter`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/room-elements?type=INVALID") {
@@ -60,12 +61,12 @@ class RoomElementRoutesTest {
 
         @Test
         fun `returns 400 for invalid locationTypeId`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/room-elements?locationTypeId=abc") {
@@ -76,7 +77,7 @@ class RoomElementRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/room-elements")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -87,12 +88,12 @@ class RoomElementRoutesTest {
     inner class CreateElement {
         @Test
         fun `returns 201 when creating element`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val requestBody = """{"elementType":"WALL","positionX":10.0,"positionY":20.0,"width":100.0,"height":50.0,"locationTypeId":1}"""
                 val response =
@@ -107,12 +108,12 @@ class RoomElementRoutesTest {
 
         @Test
         fun `returns 400 for invalid element type`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val requestBody = """{"elementType":"INVALID","positionX":10.0,"positionY":20.0,"width":100.0,"height":50.0,"locationTypeId":1}"""
                 assertStatus(HttpStatusCode.BadRequest) {
@@ -125,7 +126,7 @@ class RoomElementRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/room-elements") {
                         setBody(
@@ -144,12 +145,12 @@ class RoomElementRoutesTest {
     inner class GetElementById {
         @Test
         fun `returns 404 for non-existent element`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/room-elements/99999") {
@@ -160,12 +161,12 @@ class RoomElementRoutesTest {
 
         @Test
         fun `returns 400 for invalid id`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/room-elements/invalid") {
@@ -176,7 +177,7 @@ class RoomElementRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/room-elements/1")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -187,12 +188,12 @@ class RoomElementRoutesTest {
     inner class UpdateElement {
         @Test
         fun `returns 400 for invalid id`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val requestBody = """{"elementType":"DOOR"}"""
                 val response =
@@ -205,7 +206,7 @@ class RoomElementRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.put("/api/room-elements/1") {
                         setBody(TextContent("""{"elementType":"DOOR"}""", ContentType.Application.Json))
@@ -219,12 +220,12 @@ class RoomElementRoutesTest {
     inner class DeleteElement {
         @Test
         fun `returns 400 for invalid id`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.delete("/api/room-elements/invalid") {
@@ -235,7 +236,7 @@ class RoomElementRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.delete("/api/room-elements/1")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -246,12 +247,12 @@ class RoomElementRoutesTest {
     inner class ElementLifecycle {
         @Test
         fun `create, get, update, delete lifecycle`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
 
                 // Create
@@ -302,12 +303,12 @@ class RoomElementRoutesTest {
     inner class GetByType {
         @Test
         fun `returns 200 for valid type`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/room-elements/by-type/WALL") {
@@ -318,12 +319,12 @@ class RoomElementRoutesTest {
 
         @Test
         fun `returns 400 for invalid type`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/room-elements/by-type/INVALID") {
@@ -334,7 +335,7 @@ class RoomElementRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/room-elements/by-type/WALL")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -345,12 +346,12 @@ class RoomElementRoutesTest {
     inner class GetByLocation {
         @Test
         fun `returns 200 for valid locationTypeId`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/room-elements/by-location/1") {
@@ -361,12 +362,12 @@ class RoomElementRoutesTest {
 
         @Test
         fun `returns 400 for invalid locationTypeId`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/room-elements/by-location/invalid") {
@@ -377,7 +378,7 @@ class RoomElementRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/room-elements/by-location/1")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }

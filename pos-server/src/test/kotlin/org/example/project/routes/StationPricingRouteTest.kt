@@ -18,24 +18,22 @@ import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.error.ProblemDetail
 import org.example.project.features.auth.data.TemporarySessionStore
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.order.database.tables.OrderItemTable
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.product.domain.models.Product
 import org.example.project.features.terminal.data.service.PairAttemptLimiter
-import org.example.project.features.terminal.domain.TerminalEmployee
 import org.example.project.features.tse.domain.session.TseAdminSession
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.fiscalTerminal
+import org.example.project.testutils.seed.platform.terminalDeviceEmployee
+import org.example.project.testutils.seed.sales.updateProduct
+import org.example.project.testutils.seed.setTseMode
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.example.project.utils.formatter.currentInstant
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -58,6 +56,7 @@ import kotlin.time.Duration.Companion.minutes
  * station JWT from `POST /api/v1/terminals/session` or the bare `X-Device-Token`.
  */
 @DisplayName("A line may not be priced under the station account")
+@Tag("testdb")
 class StationPricingRouteTest {
     private val stationDevice = "station-pricing-device"
     private val tillDevice = "till-pricing-device"
@@ -74,14 +73,14 @@ class StationPricingRouteTest {
         TemporarySessionStore.removeSession(stepUpSessionId)
     }
 
-    private fun setup() {
-        TestData.createAdmin()
-        TestData.createManager()
-        TestData.createCashier()
-        TestData.createTerminalDeviceEmployee()
-        TestData.createDefaultVatRates()
-        TestData.setTseMode(TseMode.SIMULATION)
-        TestData.createFiscalRegisteredTerminal(deviceId = tillDevice, clientId = "TER-TILL-PRICING")
+    private fun setup(db: TestDbScope) {
+        db.seed.admin()
+        db.seed.manager()
+        db.seed.cashier()
+        db.seed.terminalDeviceEmployee()
+        db.seed.defaultVatRates()
+        db.seed.setTseMode(TseMode.SIMULATION)
+        db.seed.fiscalTerminal(deviceId = tillDevice, clientId = "TER-TILL-PRICING")
     }
 
     /** Pairs an ORDER_STATION to [stationDevice]; returns its device token. */
@@ -133,18 +132,35 @@ class StationPricingRouteTest {
             )
         }
 
-    private fun product(): Long {
-        val category = TestData.createCategory(name = "SPR_Cat")
-        return TestData
+    private fun product(db: TestDbScope): Long {
+        val category = db.seed.category(name = "SPR_Cat")
+        return db.seed
             .createProduct(
-                categoryId = category.id.value,
+                categoryId = category.id,
                 productName = "Tagesmenue",
                 productNumber = "SPR_P",
                 price = BigDecimal("16.90"),
-            ).id.value
+            ).id
     }
 
-    private fun itemsOn(sessionId: Long): List<OrderItem> = transaction { OrderItem.find { OrderItemTable.sessionId eq sessionId }.toList() }
+    /** A booked line as the assertions read it: its final price and its order. */
+    private data class BookedLine(
+        val finalPrice: BigDecimal,
+        val orderId: Long?,
+    )
+
+    private fun itemsOn(
+        db: TestDbScope,
+        sessionId: Long,
+    ): List<BookedLine> =
+        db.sql
+            .rows("SELECT final_price, orders_id FROM t_order_item WHERE table_session_id = ? ORDER BY id", sessionId)
+            .map { BookedLine(it["final_price"] as BigDecimal, it["orders_id"] as Long?) }
+
+    private fun allowCustomPrice(
+        db: TestDbScope,
+        productId: Long,
+    ) = db.seed.updateProduct(productId) { it.copy(allowCustomPrice = true) }
 
     private suspend fun assertRefused(
         response: HttpResponse,
@@ -157,33 +173,33 @@ class StationPricingRouteTest {
 
     @Test
     fun `a station JWT is refused a 10 percent discount and may still order without one`() =
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { db -> setup(db) }) { client, db ->
             val station = stationJwt(client, pairStation(client))
-            val productId = product()
+            val productId = product(db)
             val sessionId =
-                TestData
-                    .createTableWithSession(tableNumber = "SPR_T1")
-                    .session.id.value
+                db.seed
+                    .tableWithSession(tableNumber = "SPR_T1")
+                    .sessionId
 
             val discounted = client.orderLine(sessionId, productId, """, "discount": 0.90""") { bearerAuth(station) }
             assertRefused(discounted, PosErrorCode.DISCOUNT_NOT_ALLOWED)
-            assertTrue(itemsOn(sessionId).isEmpty(), "a refused order must book nothing")
+            assertTrue(itemsOn(db, sessionId).isEmpty(), "a refused order must book nothing")
 
             val plain = client.orderLine(sessionId, productId) { bearerAuth(station) }
             assertEquals(HttpStatusCode.Created, plain.status, plain.bodyAsText())
-            val booked = itemsOn(sessionId).single()
+            val booked = itemsOn(db, sessionId).single()
             assertEquals(0, BigDecimal("16.90").compareTo(booked.finalPrice), "the line is booked at list price")
         }
 
     @Test
     fun `a station on its bare device token is refused a discount too`() =
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { db -> setup(db) }) { client, db ->
             val deviceToken = pairStation(client)
-            val productId = product()
+            val productId = product(db)
             val sessionId =
-                TestData
-                    .createTableWithSession(tableNumber = "SPR_T2")
-                    .session.id.value
+                db.seed
+                    .tableWithSession(tableNumber = "SPR_T2")
+                    .sessionId
 
             val discounted =
                 client.orderLine(sessionId, productId, """, "discount": 0.90""") { header("X-Device-Token", deviceToken) }
@@ -195,67 +211,62 @@ class StationPricingRouteTest {
 
     @Test
     fun `a station is refused a custom price even on a product that allows one`() =
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { db -> setup(db) }) { client, db ->
             val station = stationJwt(client, pairStation(client))
-            val productId = product()
-            transaction {
-                Product.findById(productId)!!.allowCustomPrice = true
-            }
+            val productId = product(db)
+            allowCustomPrice(db, productId)
             val sessionId =
-                TestData
-                    .createTableWithSession(tableNumber = "SPR_T3")
-                    .session.id.value
+                db.seed
+                    .tableWithSession(tableNumber = "SPR_T3")
+                    .sessionId
 
             val custom = client.orderLine(sessionId, productId, """, "customPrice": true""") { bearerAuth(station) }
             assertRefused(custom, PosErrorCode.CUSTOM_PRICE_NOT_ALLOWED)
-            assertTrue(itemsOn(sessionId).isEmpty())
+            assertTrue(itemsOn(db, sessionId).isEmpty())
         }
 
     @Test
     fun `a manager step-up lent to the station account does not unlock pricing under it`() =
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { db -> setup(db) }) { client, db ->
             val station = stationJwt(client, pairStation(client))
-            val productId = product()
+            val productId = product(db)
             val sessionId =
-                TestData
-                    .createTableWithSession(tableNumber = "SPR_T4")
-                    .session.id.value
-            stepUpAtStation()
+                db.seed
+                    .tableWithSession(tableNumber = "SPR_T4")
+                    .sessionId
+            stepUpAtStation(db)
             val discounted = client.orderLine(sessionId, productId, """, "discount": 0.90""") { bearerAuth(station) }
             assertRefused(discounted, PosErrorCode.DISCOUNT_NOT_ALLOWED)
 
-            transaction { Product.findById(productId)!!.allowCustomPrice = true }
+            allowCustomPrice(db, productId)
             val custom = client.orderLine(sessionId, productId, """, "customPrice": true""") { bearerAuth(station) }
             assertRefused(custom, PosErrorCode.CUSTOM_PRICE_NOT_ALLOWED)
-            assertTrue(itemsOn(sessionId).isEmpty(), "a refused order must book nothing")
+            assertTrue(itemsOn(db, sessionId).isEmpty(), "a refused order must book nothing")
         }
 
     @Test
     fun `a station on its bare device token is refused a custom price too`() =
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { db -> setup(db) }) { client, db ->
             val deviceToken = pairStation(client)
-            val productId = customPriceProduct()
+            val productId = customPriceProduct(db)
             val sessionId =
-                TestData
-                    .createTableWithSession(tableNumber = "SPR_T10")
-                    .session.id.value
+                db.seed
+                    .tableWithSession(tableNumber = "SPR_T10")
+                    .sessionId
 
             val custom =
                 client.orderLine(sessionId, productId, """, "customPrice": true""") { header("X-Device-Token", deviceToken) }
             assertRefused(custom, PosErrorCode.CUSTOM_PRICE_NOT_ALLOWED)
-            assertTrue(itemsOn(sessionId).isEmpty())
+            assertTrue(itemsOn(db, sessionId).isEmpty())
         }
 
     /** A manager step-up lent to the station account on the station device: both price authorities. */
-    private fun stepUpAtStation() {
+    private fun stepUpAtStation(db: TestDbScope) {
         val managerId =
-            transaction {
-                Employee
-                    .find { EmployeeTable.username eq "manager" }
-                    .first()
-                    .id.value
-                    .toString()
-            }
+            db.seed
+                .employeeByUsername("manager")
+                .id
+                .toString()
         TemporarySessionStore.addSession(
             TemporarySessionStore.SessionInfo(
                 sessionId = stepUpSessionId,
@@ -264,12 +275,10 @@ class StationPricingRouteTest {
                 managerRole = EmployeeRole.MANAGER,
                 deviceId = stationDevice,
                 requestingEmployeeId =
-                    transaction {
-                        TerminalEmployee
-                            .requireRow()
-                            .id.value
-                            .toString()
-                    },
+                    db.seed
+                        .terminalDeviceEmployee()
+                        .id
+                        .toString(),
                 grantedCapabilities = setOf(Capability.DISCOUNT_GRANT, Capability.PRICE_OVERRIDE),
                 createdAt = currentInstant(),
                 expiresAt = currentInstant().plus(5.minutes),
@@ -279,17 +288,17 @@ class StationPricingRouteTest {
 
     @Test
     fun `the till cashier keeps the unprivileged 10 percent discount`() =
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { db -> setup(db) }) { client, db ->
             val cashier = TestAuthHelper.loginAs(client, "cashier", deviceId = tillDevice)
-            val productId = product()
+            val productId = product(db)
             val sessionId =
-                TestData
-                    .createTableWithSession(tableNumber = "SPR_T5")
-                    .session.id.value
+                db.seed
+                    .tableWithSession(tableNumber = "SPR_T5")
+                    .sessionId
 
             val discounted = client.orderLine(sessionId, productId, """, "discount": 0.90""") { bearerAuth(cashier) }
             assertEquals(HttpStatusCode.Created, discounted.status, discounted.bodyAsText())
-            val booked = itemsOn(sessionId).single()
+            val booked = itemsOn(db, sessionId).single()
             assertEquals(0, BigDecimal("15.21").compareTo(booked.finalPrice), "16,90 € at 10 % off")
         }
 
@@ -300,22 +309,22 @@ class StationPricingRouteTest {
     // terminal as the one it is signed under. (OBS-2 had classified it by the device and refused it.)
 
     /** A product that allows a custom price, so only the station rule can refuse one. */
-    private fun customPriceProduct(): Long {
-        val productId = product()
-        transaction { Product.findById(productId)!!.allowCustomPrice = true }
+    private fun customPriceProduct(db: TestDbScope): Long {
+        val productId = product(db)
+        allowCustomPrice(db, productId)
         return productId
     }
 
     @Test
     fun `a manager's own login at the order station device may give a 10 percent discount`() =
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { db -> setup(db) }) { client, db ->
             pairStation(client)
             val manager = TestAuthHelper.loginAs(client, "manager", deviceId = stationDevice)
-            val productId = product()
+            val productId = product(db)
             val sessionId =
-                TestData
-                    .createTableWithSession(tableNumber = "SPR_T6")
-                    .session.id.value
+                db.seed
+                    .tableWithSession(tableNumber = "SPR_T6")
+                    .sessionId
 
             val discounted =
                 client.orderLine(sessionId, productId, """, "discount": 0.90""") {
@@ -323,27 +332,31 @@ class StationPricingRouteTest {
                     header("X-Device-ID", stationDevice)
                 }
             assertEquals(HttpStatusCode.Created, discounted.status, discounted.bodyAsText())
-            val booked = itemsOn(sessionId).single()
+            val booked = itemsOn(db, sessionId).single()
             assertEquals(0, BigDecimal("15.21").compareTo(booked.finalPrice), "16,90 € at 10 % off")
-            val (employee, terminalDevice) =
-                transaction {
-                    val order = booked.order!!
-                    order.employee.username to order.terminal?.deviceId
-                }
+            val order =
+                db.sql
+                    .rows(
+                        "SELECT e.username, t.device_id FROM t_order o JOIN employees e ON e.employee_id = o.employee_id " +
+                            "LEFT JOIN terminals t ON t.id = o.terminal_id WHERE o.id = ?",
+                        booked.orderId!!,
+                    ).single()
+            val employee = order["username"] as String
+            val terminalDevice = order["device_id"] as String?
             assertEquals("manager", employee, "the order is registered under the manager")
             assertEquals(stationDevice, terminalDevice, "and signed under the station's terminal")
         }
 
     @Test
     fun `a manager's own login at the order station device may set a custom price`() =
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { db -> setup(db) }) { client, db ->
             pairStation(client)
             val manager = TestAuthHelper.loginAs(client, "manager", deviceId = stationDevice)
-            val productId = customPriceProduct()
+            val productId = customPriceProduct(db)
             val sessionId =
-                TestData
-                    .createTableWithSession(tableNumber = "SPR_T7")
-                    .session.id.value
+                db.seed
+                    .tableWithSession(tableNumber = "SPR_T7")
+                    .sessionId
 
             val custom =
                 client.orderLine(sessionId, productId, """, "customPrice": true""") {
@@ -351,19 +364,19 @@ class StationPricingRouteTest {
                     header("X-Device-ID", stationDevice)
                 }
             assertEquals(HttpStatusCode.Created, custom.status, custom.bodyAsText())
-            assertEquals(1, itemsOn(sessionId).size)
+            assertEquals(1, itemsOn(db, sessionId).size)
         }
 
     @Test
     fun `the same manager on the till terminal keeps the discount and the custom price`() =
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { db -> setup(db) }) { client, db ->
             pairStation(client)
             val manager = TestAuthHelper.loginAs(client, "manager", deviceId = tillDevice)
-            val productId = customPriceProduct()
+            val productId = customPriceProduct(db)
             val sessionId =
-                TestData
-                    .createTableWithSession(tableNumber = "SPR_T8")
-                    .session.id.value
+                db.seed
+                    .tableWithSession(tableNumber = "SPR_T8")
+                    .sessionId
 
             val discounted =
                 client.orderLine(sessionId, productId, """, "discount": 0.90""") {
@@ -378,7 +391,7 @@ class StationPricingRouteTest {
                     header("X-Device-ID", tillDevice)
                 }
             assertEquals(HttpStatusCode.Created, custom.status, custom.bodyAsText())
-            assertEquals(2, itemsOn(sessionId).size)
+            assertEquals(2, itemsOn(db, sessionId).size)
         }
 
     /**
@@ -388,13 +401,13 @@ class StationPricingRouteTest {
      */
     @Test
     fun `the same manager from the back office meets the terminal ceiling, not the pricing rule`() =
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { db -> setup(db) }) { client, db ->
             val manager = TestAuthHelper.loginAs(client, "manager", deviceId = "admin-web-spr")
-            val productId = product()
+            val productId = product(db)
             val sessionId =
-                TestData
-                    .createTableWithSession(tableNumber = "SPR_T9")
-                    .session.id.value
+                db.seed
+                    .tableWithSession(tableNumber = "SPR_T9")
+                    .sessionId
 
             val discounted =
                 client.orderLine(sessionId, productId, """, "discount": 0.90""") {

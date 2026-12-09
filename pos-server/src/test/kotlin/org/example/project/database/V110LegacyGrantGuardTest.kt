@@ -111,7 +111,7 @@ class V110LegacyGrantGuardTest {
         return carriers.single().second
     }
 
-    /** The pre-guard shape: `employees` from the chain, the two legacy tables from Exposed. */
+    /** The pre-guard shape: `employees` from the chain, the two legacy tables created outside the chain. */
     private fun seedSchema(c: Connection) {
         c.createStatement().use { s ->
             s.execute("DROP TABLE IF EXISTS employee_permissions")

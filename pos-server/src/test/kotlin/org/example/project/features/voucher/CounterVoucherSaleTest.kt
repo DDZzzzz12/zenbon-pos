@@ -1,27 +1,23 @@
 package org.example.project.features.voucher
 
 import kotlinx.coroutines.runBlocking
-import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.constants.WellKnownLocationTypes
 import org.example.project.core.domain.dto.voucher.VoucherDto
 import org.example.project.core.domain.enums.product.ProductType
 import org.example.project.core.domain.enums.tse.ProcessType
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.domain.models.Vat
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.database.tables.ConfigKey
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.voucher.data.service.VoucherProvisioning
 import org.example.project.features.voucher.domain.service.VoucherService
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.utils.dbQuery
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.bool
+import org.example.project.testutils.seed.decimal
+import org.example.project.testutils.seed.long
+import org.example.project.testutils.seed.longOrNull
+import org.example.project.testutils.seed.terminal
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
@@ -51,108 +47,69 @@ import kotlin.test.assertTrue
  *    p. 116 violation in the WORM record.
  * 3. **The virtual VOUCHER session does not leak.** It is completed by the bill, so the next
  *    counter sale opens a fresh one instead of inheriting an OPEN item.
+ *
+ * On TestDb (step 5 S4c): rows through the repositories, reads through `TestSql`.
  */
+@Tag("testdb")
 @DisplayName("Counter voucher sale (post quick-sale removal)")
 class CounterVoucherSaleTest {
     private val deviceId = "counter-voucher-device"
-    private val configRepository = ConfigurationRepository(listOf(VoucherProvisioning()))
-
-    /**
-     * The counter sale needs `VOUCHER_CONFIG.enabled == true`, and this test must say so itself.
-     *
-     * [ShopConfigurationManager] is a process-wide singleton whose cache lives 30 minutes and is
-     * NOT reset between tests: `TestDatabase.setup()` mints a fresh H2 database per test, but
-     * `loadConfigurationFromDatabase()` returns null when the new database holds no shop yet, and
-     * `initialize()` then leaves the PREVIOUS test's cached settings in place. A neighbour that
-     * stores `enabled = false` (`VoucherFeatureGateTest`) therefore made this test fail with
-     * `VOUCHER_FEATURE_DISABLED` in a full-suite run while passing in isolation.
-     *
-     * Seeding a shop, writing the setting and forcing a refresh makes the precondition explicit
-     * instead of inherited, so the test no longer depends on execution order.
-     */
-    private fun enableVoucherFeature() {
-        val shop = TestData.createShopInfo()
-        runBlocking {
-            dbQuery {
-                configRepository.setSetting(
-                    shop.id.value,
-                    ConfigKey.VOUCHER_CONFIG,
-                    """{"enabled":true,"sources":[{"type":"INTERNAL","name":"Internal System Vouchers",""" +
-                        """"enabled":true,"description":"POS vouchers"}]}""",
-                )
-            }
-            ShopConfigurationManager.refreshConfiguration()
-        }
-    }
 
     @AfterEach
     fun resetBillNumberTracker() = BillNumberTracker.clearAll()
-
-    private fun createTerminal() =
-        transaction {
-            val now = currentTimeStamp()
-            Terminal.new {
-                this.deviceId = this@CounterVoucherSaleTest.deviceId
-                this.clientId = "TERM-COUNTER-VOUCHER"
-                this.registeredAt = now
-                this.lastSeenAt = now
-            }
-        }
 
     private data class CounterFixture(
         val employeeId: String,
         val cashPaymentTypeId: Long,
     )
 
-    /** Admin, VAT rates incl. the 0 % class "C", a cash tender, the VOUCHER table + article, feature on. */
-    private fun seedCounterFixture(): CounterFixture {
-        val admin = TestData.createAdmin(employeeNumber = "CV_ADM", username = "cv_adm")
-        TestData.createDefaultVatRates() // A = 19 %, B = 7 %
+    /**
+     * Admin, VAT rates incl. the 0 % class "C", a cash tender, the VOUCHER table + article, feature on.
+     *
+     * The counter sale needs `VOUCHER_CONFIG.enabled == true`, and this test says so itself: `ShopConfigurationManager`
+     * is a process-wide singleton whose cache is not reset between tests, so a neighbour that stored `enabled = false`
+     * (`VoucherFeatureGateTest`) would otherwise decide it. Seeding a shop, writing the setting and forcing a refresh
+     * makes the precondition explicit instead of inherited.
+     */
+    private fun TestSeed.seedCounterFixture(): CounterFixture {
+        val admin = admin(employeeNumber = "CV_ADM", username = "cv_adm")
+        defaultVatRates() // A = 19 %, B = 7 %
         // ProductType.VOUCHER maps to VAT class "C" (0 %) — a Mehrzweckgutschein is taxed at
         // redemption, not at issue (DSFinV-K Anhang C / §3 Abs. 15 UStG).
-        transaction {
-            if (Vat.findById("C") == null) {
-                Vat.new("C") {
-                    this.vatClass = "Zero"
-                    this.vatRate = BigDecimal("0.0000")
-                }
-            }
-        }
-        val cash = TestData.createPaymentType("Cash_CV", isCash = true)
-        // Named "VOUCHER" on purpose: `enableVoucherFeature()` below provisions the backing
+        vat("C", "Zero", "0.0000")
+        val cash = paymentType("Cash_CV", isCash = true)
+        // Named "VOUCHER" on purpose: enabling the feature below provisions the backing
         // article through `ConfigurationRepository.setSetting`, which looks the product up by
         // (category "VOUCHER", type VOUCHER, number "VOU"). A differently named category would
         // make it create a SECOND "VOU" product and the service lookup would then be ambiguous.
-        val category = TestData.createCategory("VOUCHER")
-        createTerminal()
+        val category = category("VOUCHER")
+        terminal(deviceId, "TERM-COUNTER-VOUCHER")
 
         // The virtual VOUCHER table the counter sale opens its session on.
-        TestData.createTable(
-            tableNumber = "VOUCHER",
-            seats = 0,
-            locationTypeId = WellKnownLocationTypes.VOUCHER,
-        )
+        table("VOUCHER", seats = 0, locationTypeId = WellKnownLocationTypes.VOUCHER)
 
         // VoucherServiceImpl resolves the backing article by productNumber "VOU".
-        TestData.createProduct(
-            categoryId = category.id.value,
-            productName = "Gutschein",
-            productNumber = "VOU",
-            price = BigDecimal("0.0000"),
-            productType = ProductType.VOUCHER,
-        )
+        product(category.id, name = "Gutschein", productNumber = "VOU", price = "0.0000", productType = ProductType.VOUCHER)
 
         // Switch the feature on only now: the provisioning `setSetting` performs is
         // idempotent against the fixtures seeded above.
-        enableVoucherFeature()
-        return CounterFixture(admin.id.value.toString(), cash.id.value)
+        VoucherSaleFixture.enableVoucherFeature(this)
+        return CounterFixture(admin.id.toString(), cash.id)
     }
+
+    /** The counter line of voucher [number]: id, session, order and final price. */
+    private fun TestDbScope.counterLine(number: String): Map<String, Any?> =
+        sql.rows("SELECT id, table_session_id, orders_id, final_price FROM t_order_item WHERE side_notes = ?", "VOUCHER: $number").single()
+
+    /** The one bill of session [sessionId]. */
+    private fun TestDbScope.billOf(sessionId: Long): Map<String, Any?> =
+        sql.rows("SELECT id, bill_amount, tips, paid_amount, tse_transaction_id FROM bill WHERE table_session = ?", sessionId).single()
 
     @Test
     fun `counter voucher signs exactly one Kassenbeleg and leaves no open session`() =
-        testApp(
-            setupData = {
-                val fixture = seedCounterFixture()
+        testDbApp(
+            setupData = { db ->
+                val fixture = db.seed.seedCounterFixture()
                 val voucherService = GlobalContext.get().get<VoucherService>()
 
                 // A value with a sub-cent tail: 25.4950 must be charged as 25.49/25.50, never stored raw.
@@ -171,62 +128,66 @@ class CounterVoucherSaleTest {
                         )
                     }
 
-                transaction {
-                    val orderItem =
-                        OrderItem
-                            .all()
-                            .single { it.sideNotes == "VOUCHER: ${response.voucherNumber}" }
+                val orderItem = db.counterLine(response.voucherNumber)
 
-                    // (1) No parent Order -> no AVBestellung Vorgang for a counter voucher.
-                    assertNull(
-                        orderItem.order,
-                        "the counter voucher line must hang off the session directly; a parent Order " +
-                            "would emit a second Bestellung-V1 TSE transaction per voucher",
-                    )
+                // (1) No parent Order -> no AVBestellung Vorgang for a counter voucher.
+                assertNull(
+                    orderItem["orders_id"],
+                    "the counter voucher line must hang off the session directly; a parent Order " +
+                        "would emit a second Bestellung-V1 TSE transaction per voucher",
+                )
 
-                    // (2) finalPrice is rounded at SOURCE (C3). The column is decimal(19,4), so the
-                    // read-back always has scale 4 — the invariant is that the VALUE is cent-exact,
-                    // i.e. no significant digit below the cent. 25.4950 -> 25.50 passes; an unrounded
-                    // 25.4950 would strip to scale 3 and fail.
-                    assertTrue(
-                        orderItem.finalPrice.stripTrailingZeros().scale() <= 2,
-                        "finalPrice must leave the price computation cent-exact; got ${orderItem.finalPrice}",
-                    )
+                // (2) finalPrice is rounded at SOURCE (C3). The column is decimal(19,4), so the
+                // read-back always has scale 4 — the invariant is that the VALUE is cent-exact,
+                // i.e. no significant digit below the cent. 25.4950 -> 25.50 passes; an unrounded
+                // 25.4950 would strip to scale 3 and fail.
+                val finalPrice = orderItem.decimal("final_price")
+                assertTrue(
+                    finalPrice.stripTrailingZeros().scale() <= 2,
+                    "finalPrice must leave the price computation cent-exact; got $finalPrice",
+                )
 
-                    val session = TableSession.findById(orderItem.session!!.id)!!
-                    val bill = session.bills.single()
+                val sessionId = orderItem.long("table_session_id")
+                val bill = db.billOf(sessionId)
+                val billId = bill.long("id")
 
-                    // (F38) The response names the bill, so the till can print the customer's receipt.
-                    assertEquals(bill.id.value, response.billId, "the counter sale must return the bill it was settled on")
+                // (F38) The response names the bill, so the till can print the customer's receipt.
+                assertEquals(billId, response.billId, "the counter sale must return the bill it was settled on")
 
-                    // Every signed VAT bucket must be cent-exact for the same reason: ZBonServiceImpl
-                    // converts each group independently and would round up against an exact-cent
-                    // payment, permanently unbalancing the WORM record (Anhang I p. 116).
-                    bill.vatDetails.forEach {
-                        assertTrue(
-                            it.totalAmount.stripTrailingZeros().scale() <= 2,
-                            "no VAT bucket may carry a sub-cent residue; got ${it.totalAmount}",
-                        )
-                    }
+                // Every signed VAT bucket must be cent-exact for the same reason: ZBonServiceImpl
+                // converts each group independently and would round up against an exact-cent
+                // payment, permanently unbalancing the WORM record (Anhang I p. 116).
+                db.sql.rows("SELECT total_amount FROM bill_vat_detail WHERE bill_id = ?", billId).forEach {
+                    val total = it.decimal("total_amount")
+                    assertTrue(total.stripTrailingZeros().scale() <= 2, "no VAT bucket may carry a sub-cent residue; got $total")
+                }
 
-                    // (3) The bill signs as a Kassenbeleg, and the session is closed behind it.
-                    val tseTx = bill.tseTransaction
-                    if (tseTx != null) {
-                        assertEquals(
-                            ProcessType.KASSENBELEG_V1.value,
-                            tseTx.processType,
-                            "a counter voucher is a Kassenbeleg, never a Bestellung",
-                        )
-                    }
-
-                    assertTrue(
-                        session.completed,
-                        "the virtual VOUCHER session must be completed by the bill, otherwise the next " +
-                            "counter sale inherits this sale's OPEN item",
+                // (3) The bill signs as a Kassenbeleg, and the session is closed behind it.
+                val tseTx = bill.longOrNull("tse_transaction_id")
+                if (tseTx != null) {
+                    assertEquals(
+                        ProcessType.KASSENBELEG_V1.value,
+                        db.sql.string("SELECT process_type FROM tse_transaction WHERE id = ?", tseTx),
+                        "a counter voucher is a Kassenbeleg, never a Bestellung",
                     )
                 }
+
+                val session =
+                    db.sql
+                        .rows(
+                            "SELECT s.completed, s.session_type, l.name AS location FROM table_session s " +
+                                "JOIN r_table t ON t.table_id = s.table_id JOIN location_types l ON l.id = t.location_type_id " +
+                                "WHERE s.table_session_id = ?",
+                            sessionId,
+                        ).single()
+                assertTrue(
+                    session.bool("completed"),
+                    "the virtual VOUCHER session must be completed by the bill, otherwise the next " +
+                        "counter sale inherits this sale's OPEN item",
+                )
+                assertEquals(session["location"], session["session_type"], "the counter session is typed after the VOUCHER table's location type")
             },
-        ) { }
+        ) { _, _ -> }
 
     /**
      * T5-3: the till's voucher dialog shows *Gesamtbetrag = value + tip* and sends `tipAmount`, and the
@@ -236,9 +197,9 @@ class CounterVoucherSaleTest {
      */
     @Test
     fun `counter voucher with a tip records the tip on the bill and collects value plus tip`() =
-        testApp(
-            setupData = {
-                val fixture = seedCounterFixture()
+        testDbApp(
+            setupData = { db ->
+                val fixture = db.seed.seedCounterFixture()
                 val voucherService = GlobalContext.get().get<VoucherService>()
 
                 val response =
@@ -259,16 +220,21 @@ class CounterVoucherSaleTest {
 
                 assertEquals(0, BigDecimal("50.00").compareTo(BigDecimal(response.originalValue)), "the voucher is worth its value, not value + tip")
 
-                transaction {
-                    val orderItem = OrderItem.all().single { it.sideNotes == "VOUCHER: ${response.voucherNumber}" }
-                    val bill = TableSession.findById(orderItem.session!!.id)!!.bills.single()
+                val orderItem = db.counterLine(response.voucherNumber)
+                val bill = db.billOf(orderItem.long("table_session_id"))
+                val billAmount = bill.decimal("bill_amount")
+                val tips = bill.decimal("tips")
+                val paid = bill.decimal("paid_amount")
 
-                    assertEquals(0, BigDecimal("50.00").compareTo(bill.billAmount), "billAmount = the voucher value; got ${bill.billAmount}")
-                    assertEquals(0, BigDecimal("5.00").compareTo(bill.tips), "the tip must be recorded on the bill; got ${bill.tips}")
-                    assertEquals(0, BigDecimal("55.00").compareTo(bill.paidAmount), "paid = value + tip; got ${bill.paidAmount}")
-                    val payment = bill.payments.single()
-                    assertEquals(0, BigDecimal("55.00").compareTo(payment.amount), "the one cash payment covers value + tip; got ${payment.amount}")
-                }
+                assertEquals(0, BigDecimal("50.00").compareTo(billAmount), "billAmount = the voucher value; got $billAmount")
+                assertEquals(0, BigDecimal("5.00").compareTo(tips), "the tip must be recorded on the bill; got $tips")
+                assertEquals(0, BigDecimal("55.00").compareTo(paid), "paid = value + tip; got $paid")
+                val payment =
+                    db.sql
+                        .rows("SELECT amount FROM payment WHERE bill_id = ?", bill["id"])
+                        .single()
+                        .decimal("amount")
+                assertEquals(0, BigDecimal("55.00").compareTo(payment), "the one cash payment covers value + tip; got $payment")
             },
-        ) { }
+        ) { _, _ -> }
 }

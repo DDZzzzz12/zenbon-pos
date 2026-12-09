@@ -1,12 +1,12 @@
 package org.example.project.features.changelog.mapper
 
 import org.example.project.core.domain.dto.changelog.ChangelogDto
-import org.example.project.features.changelog.domain.models.ChangelogRelease
+import org.example.project.features.changelog.domain.models.ChangelogReleaseRecord
 
-/** Maps a ChangelogRelease entity to the wire DTO. Timestamps are ISO-8601 strings. */
-fun ChangelogRelease.toResponse(): ChangelogDto.ResponseDto =
+/** Maps a ChangelogReleaseRecord to the wire DTO. Timestamps are ISO-8601 strings. */
+fun ChangelogReleaseRecord.toResponse(): ChangelogDto.ResponseDto =
     ChangelogDto.ResponseDto(
-        releaseVersion = id.value,
+        releaseVersion = releaseVersion,
         releaseDate = releaseDate.toString(),
         appliedAt = appliedAt.toString(),
         titleEn = titleEn,

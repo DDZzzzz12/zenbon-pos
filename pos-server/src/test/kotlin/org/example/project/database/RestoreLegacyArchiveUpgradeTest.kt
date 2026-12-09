@@ -7,17 +7,20 @@ import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.dto.setup.ShopConfigurationDto
 import org.example.project.core.domain.enums.setting.RestoredPathSetting
+import org.example.project.db.DatabaseEngine
 import org.example.project.features.backup.data.service.BackupRestoreServiceImpl
 import org.example.project.features.backup.data.service.RestoreStaging
-import org.example.project.features.setup.data.repository.ConfigurationRepository
+import org.example.project.features.setup.data.repository.ConfigurationRepositoryImpl
 import org.example.project.features.setup.database.tables.ConfigKey
+import org.example.project.features.terminal.data.repository.TerminalRepositoryImpl
+import org.example.project.features.zBon.data.repository.ZBonRecordRepositoryImpl
 import org.example.project.features.zBon.domain.KassenStammdatenSnapshot
-import org.example.project.features.zBon.domain.models.ZBon
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.infrastructure.plugins.initDB
 import org.example.project.testutils.PostgresTestDatabase
-import org.example.project.utils.dbQuery
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.testConfigurationRepository
+import org.example.project.testutils.testTransactor
+import org.example.project.utils.formatter.currentTimeStamp
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.DisplayName
@@ -71,23 +74,32 @@ class RestoreLegacyArchiveUpgradeTest {
 
     private val service by lazy {
         BackupRestoreServiceImpl(
-            ConfigurationRepository(),
+            testConfigurationRepository(),
+            testTransactor(),
             configManager,
-            org.example.project.database
-                .LiveDataSourceProvider {
-                    org.example.project.database.DatabaseFactory
-                        .getDataSource()
-                },
+            org.example.project.features.backup.data.service.PostgresBackupEngine(
+                org.example.project.database
+                    .LiveDataSourceProvider {
+                        org.example.project.database.DatabaseFactory
+                            .getDataSource()
+                    },
+            ),
             { thisInstall.absolutePath },
             postRestoreHooks =
                 listOf(
                     org.example.project.features.zBon.domain
-                        .KassenSwVersionPostRestoreHook(ConfigurationRepository()),
+                        .KassenSwVersionPostRestoreHook(
+                            org.example.project.testutils
+                                .testKassenSwVersionSync(),
+                        ),
                 ),
         ) {
             error("BuiltInJobsSeeder is never used by the restore path")
         }
     }
+
+    /** The booted server's engine: the repositories the closing opening uses run on it. */
+    private val engine: DatabaseEngine get() = DatabaseFactory.engine()
 
     @BeforeAll
     fun start() {
@@ -150,7 +162,7 @@ class RestoreLegacyArchiveUpgradeTest {
         runBlocking { service.restoreBackup(archive) }
 
         val config =
-            runBlocking { dbQuery { ConfigurationRepository().getSettingAsString(1L, ConfigKey.KASSEN_MELDUNG_CONFIG.key) } }!!
+            runBlocking { engine.transactor.run { ConfigurationRepositoryImpl(engine).getSettingAsString(1L, ConfigKey.KASSEN_MELDUNG_CONFIG.key) } }!!
                 .let { Json.decodeFromString<ShopConfigurationDto.KassenMeldungConfigDto>(it) }
         assertEquals(BuildConfig.APP_VERSION, config.kasseSwVersion, "the live Kassenmeldung names the running build")
         assertEquals("SN-1", config.kasseSeriennr, "the rest of the Kassenmeldung is the archive's")
@@ -170,8 +182,8 @@ class RestoreLegacyArchiveUpgradeTest {
                 """.trimIndent(),
             )
         }
-        // What ZBonRepositoryImpl.createReport does for the first closing after the restore.
-        transaction(DatabaseFactory.getDatabase()) { KassenStammdatenSnapshot.applyTo(ZBon[8L], 1L) }
+        // What the closing's opening (ZBonOpening) snapshots for the first closing after the restore.
+        runBlocking { engine.transactor.run(write = true) { snapshotKassenStammdaten(8L, 1L) } }
 
         live { conn ->
             assertEquals(
@@ -334,4 +346,17 @@ class RestoreLegacyArchiveUpgradeTest {
             check(rs.next())
             rs.getString(1)
         }
+
+    /**
+     * What `ZBonOpening.open` writes for a new closing: shop [shopId]'s Kassenmeldung and every live terminal, onto
+     * closing [zBonId], through the real repositories on [engine]. Runs inside the caller's engine transaction.
+     */
+    private fun snapshotKassenStammdaten(
+        zBonId: Long,
+        shopId: Long,
+    ) {
+        val zBons = ZBonRecordRepositoryImpl(engine)
+        zBons.fillKassenStammdaten(listOf(zBonId), KassenStammdatenSnapshot.kassenFor(shopId, ConfigurationRepositoryImpl(engine), currentTimeStamp()))
+        zBons.insertStammTerminals(zBonId, KassenStammdatenSnapshot.terminalRows(TerminalRepositoryImpl(engine)))
+    }
 }

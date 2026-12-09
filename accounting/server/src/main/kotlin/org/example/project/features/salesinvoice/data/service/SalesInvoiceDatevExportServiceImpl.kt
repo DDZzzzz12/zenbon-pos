@@ -1,6 +1,8 @@
 package org.example.project.features.salesinvoice.data.service
 
 import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.LocalTime
@@ -11,32 +13,19 @@ import org.example.project.core.domain.dto.datev.CellRef
 import org.example.project.core.domain.dto.datev.DatevAccountMappingDto
 import org.example.project.core.domain.dto.datev.UnassignedSummary
 import org.example.project.core.domain.dto.datevxml.DatevArExportDto
-import org.example.project.core.domain.enums.salesinvoice.RevenueOrigin
-import org.example.project.core.domain.enums.salesinvoice.SalesInvoiceStatus
 import org.example.project.core.domain.enums.setting.DatevExportSource
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
 import org.example.project.export.datevxml.DatevXmlFieldValidator
 import org.example.project.export.datevxml.PdfAttachment
 import org.example.project.export.datevxml.ar.DatevArExportBuilder
 import org.example.project.features.datevexportlog.domain.models.DatevExportType
 import org.example.project.features.datevexportlog.domain.service.DatevExportLogService
-import org.example.project.features.document.domain.models.Document
-import org.example.project.features.salesinvoice.database.tables.SalesInvoiceTable
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
-import org.example.project.features.salesinvoice.domain.models.SalesInvoiceVatBreakdown
+import org.example.project.features.salesinvoice.domain.models.SalesInvoiceAggregate
 import org.example.project.features.salesinvoice.domain.service.SalesInvoiceDatevExportService
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.setup.domain.repository.ShopInfoRepository
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.pdf.util.FileStorageHelper
-import org.example.project.utils.dbQuery
 import org.example.project.utils.formatter.formatDecimal
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.core.greaterEq
-import org.jetbrains.exposed.v1.core.inList
-import org.jetbrains.exposed.v1.core.lessEq
 import org.slf4j.LoggerFactory
 import java.io.File
 import java.math.BigDecimal
@@ -52,11 +41,18 @@ import java.util.UUID
  * side. The deliberate difference is the preflight gate: AP silently *skips* an invoice DATEV would
  * reject, but AR *blocks the whole export* — an omitted outgoing §14 UStG document is a missing entry
  * in the accountant's books, so the operator must fix the account and retry rather than ship a partial.
+ *
+ * A generation runs in three phases: (1) the configuration reads; (2) **database work** — one read
+ * transaction in which [ArExportSource.snapshot] loads the shop name and the in-scope invoices with their
+ * aggregates and archived document rows as an immutable [ArExportSnapshot], and commits; (3) **after commit**
+ * — the preflight gate, the pure mapping to ledger entries, then the PDF reads and the ZIP build on
+ * `Dispatchers.IO`. No file is read and no ZIP is built inside the transaction.
  */
 class SalesInvoiceDatevExportServiceImpl(
+    private val source: ArExportSource,
     private val configManager: IShopConfigurationManager,
     private val exportLogService: DatevExportLogService,
-    private val shopInfoRepository: ShopInfoRepository,
+    private val tx: Transactor,
 ) : SalesInvoiceDatevExportService {
     private val logger = LoggerFactory.getLogger(SalesInvoiceDatevExportServiceImpl::class.java)
 
@@ -70,25 +66,24 @@ class SalesInvoiceDatevExportServiceImpl(
     override suspend fun statistics(
         startDate: String,
         endDate: String,
-    ): DatevArExportDto.ArExportStatisticsDto =
-        dbQuery {
-            val mapping = configManager.getDatevAccountMapping()
-            val sammel = configManager.getDatevArSammeldebitor()
-            val invoices = selectStandalone(startDate, endDate)
+    ): DatevArExportDto.ArExportStatisticsDto {
+        val mapping = configManager.getDatevAccountMapping()
+        val sammel = configManager.getDatevArSammeldebitor()
+        val invoices = tx.run { source.invoices(startDate, endDate) }.map { it.aggregate }
 
-            val totalAmount =
-                invoices.fold(BigDecimal.ZERO) { acc, invoice ->
-                    acc.add(invoice.taxInclusiveTotal ?: BigDecimal.ZERO)
-                }
+        val totalAmount =
+            invoices.fold(BigDecimal.ZERO) { acc, invoice ->
+                acc.add(invoice.header.totals.taxInclusiveTotal ?: BigDecimal.ZERO)
+            }
 
-            DatevArExportDto.ArExportStatisticsDto(
-                totalInvoices = invoices.size,
-                totalAmount = formatDecimal(totalAmount),
-                dateRange = "$startDate – $endDate",
-                unresolved = invoices.mapNotNull { unresolvedReason(it, mapping, sammel) },
-                unassignedContra = UnassignedSummary.of(invoices.flatMap { unassignedCells(it, mapping) }),
-            )
-        }
+        return DatevArExportDto.ArExportStatisticsDto(
+            totalInvoices = invoices.size,
+            totalAmount = formatDecimal(totalAmount),
+            dateRange = "$startDate – $endDate",
+            unresolved = invoices.mapNotNull { unresolvedReason(it, mapping, sammel) },
+            unassignedContra = UnassignedSummary.of(invoices.flatMap { unassignedCells(it, mapping) }),
+        )
+    }
 
     override suspend fun export(
         startDate: String,
@@ -114,70 +109,67 @@ class SalesInvoiceDatevExportServiceImpl(
     }
 
     /**
-     * Runs the full AR pipeline (select → preflight → build) and returns the ZIP bytes plus counts.
-     * Throws [PosErrorCode.SALES_INVOICE_EXPORT_BLOCKED] if any invoice's accounts do not resolve.
+     * Runs the full AR pipeline (config → snapshot → commit → preflight → build) and returns the ZIP bytes plus
+     * counts. Throws [PosErrorCode.SALES_INVOICE_EXPORT_BLOCKED] if any invoice's accounts do not resolve.
      */
     private suspend fun generate(
         startDate: String,
         endDate: String,
-    ): ArExportData =
-        dbQuery {
-            val mapping = configManager.getDatevAccountMapping()
-            val sammel = configManager.getDatevArSammeldebitor()
-            val invoices = selectStandalone(startDate, endDate)
+    ): ArExportData {
+        val mapping = configManager.getDatevAccountMapping()
+        val sammel = configManager.getDatevArSammeldebitor()
+        val consultantNumber = configManager.getDatevXmlConsultantNumber()
+        val clientNumber = configManager.getDatevXmlClientNumber()
+        val documentStoragePath = configManager.getDocumentStoragePath()
 
-            val unresolved = invoices.mapNotNull { unresolvedReason(it, mapping, sammel) }
-            if (unresolved.isNotEmpty()) {
-                val numbers = unresolved.joinToString(", ") { it.invoiceNumber }
-                throw PosException(
-                    PosErrorCode.SALES_INVOICE_EXPORT_BLOCKED,
-                    HttpStatusCode.Conflict,
-                    "DATEV AR export blocked: ${unresolved.size} invoice(s) have unresolvable accounts: $numbers. " +
-                        "Assign a Personenkonto/Sammeldebitor and a revenue account, then retry.",
-                )
-            }
+        // Database work: the 404 "Default shop not found" is raised inside.
+        val snapshot = tx.run { source.snapshot(startDate, endDate) }
+        // The transaction has committed: everything below is pure mapping and file IO.
+        val invoices = snapshot.invoices
 
-            val entries = invoices.flatMap { buildArEntries(it, mapping, sammel) }
-
-            val documentStoragePath = configManager.getDocumentStoragePath()
-            val pdfByInvoiceId = buildInvoiceIdToPdfMap(invoices, documentStoragePath)
-
-            val zipData =
-                DatevArExportBuilder.buildExportPackage(
-                    entries = entries,
-                    config = arConfig(),
-                    startDate = startDate,
-                    endDate = endDate,
-                    pdfByInvoiceId = pdfByInvoiceId,
-                )
-
-            logger.info(
-                "SalesInvoiceDatevExportServiceImpl.generate: DATEV AR export complete: {} invoices, {} entries, " +
-                    "{} PDFs, {} bytes",
-                invoices.size,
-                entries.size,
-                pdfByInvoiceId.size,
-                zipData.size,
+        val unresolved = invoices.mapNotNull { unresolvedReason(it.aggregate, mapping, sammel) }
+        if (unresolved.isNotEmpty()) {
+            val numbers = unresolved.joinToString(", ") { it.invoiceNumber }
+            throw PosException(
+                PosErrorCode.SALES_INVOICE_EXPORT_BLOCKED,
+                HttpStatusCode.Conflict,
+                "DATEV AR export blocked: ${unresolved.size} invoice(s) have unresolvable accounts: $numbers. " +
+                    "Assign a Personenkonto/Sammeldebitor and a revenue account, then retry.",
             )
-
-            ArExportData(zipData = zipData, invoiceCount = invoices.size, entryCount = entries.size)
         }
 
-    /** STANDALONE invoices, ISSUED or CANCELLED, issued within [startDate, endDate], ordered by number. */
-    private fun selectStandalone(
-        startDate: String,
-        endDate: String,
-    ): List<SalesInvoice> {
-        val start = LocalDateTime(LocalDate.parse(startDate), LocalTime(0, 0))
-        val end = LocalDateTime(LocalDate.parse(endDate), LocalTime(23, 59, 59))
-        return SalesInvoice
-            .find {
-                (SalesInvoiceTable.revenueOrigin eq RevenueOrigin.STANDALONE) and
-                    (SalesInvoiceTable.status inList listOf(SalesInvoiceStatus.ISSUED, SalesInvoiceStatus.CANCELLED)) and
-                    (SalesInvoiceTable.issueDate greaterEq start) and
-                    (SalesInvoiceTable.issueDate lessEq end)
-            }.orderBy(SalesInvoiceTable.invoiceNumber to SortOrder.ASC)
-            .toList()
+        val entries = invoices.flatMap { buildArEntries(it.aggregate, mapping, sammel) }
+        val config =
+            DatevArExportDto.ArExportConfigDto(
+                clientName = DatevXmlFieldValidator.clientName(snapshot.shopName, logger),
+                consultantNumber = consultantNumber,
+                clientNumber = clientNumber,
+            )
+
+        // The file reads and the ZIP build block: off the caller's dispatcher (a Netty event loop for a route).
+        val (pdfCount, zipData) =
+            withContext(Dispatchers.IO) {
+                val pdfByInvoiceId = buildInvoiceIdToPdfMap(invoices, documentStoragePath)
+                pdfByInvoiceId.size to
+                    DatevArExportBuilder.buildExportPackage(
+                        entries = entries,
+                        config = config,
+                        startDate = startDate,
+                        endDate = endDate,
+                        pdfByInvoiceId = pdfByInvoiceId,
+                    )
+            }
+
+        logger.info(
+            "SalesInvoiceDatevExportServiceImpl.generate: DATEV AR export complete: {} invoices, {} entries, " +
+                "{} PDFs, {} bytes",
+            invoices.size,
+            entries.size,
+            pdfCount,
+            zipData.size,
+        )
+
+        return ArExportData(zipData = zipData, invoiceCount = invoices.size, entryCount = entries.size)
     }
 
     /**
@@ -185,12 +177,13 @@ class SalesInvoiceDatevExportServiceImpl(
      * VAT rate's Erlöskonto does not resolve; else null. Pure over the passed-in config.
      */
     private fun unresolvedReason(
-        invoice: SalesInvoice,
+        invoice: SalesInvoiceAggregate,
         mapping: DatevAccountMappingDto.MappingDto?,
         sammel: String?,
     ): DatevArExportDto.UnresolvedInvoiceDto? {
-        val booking = invoice.booking.firstOrNull()
-        val invoiceNumber = invoice.invoiceNumber ?: "id:${invoice.id.value}"
+        val booking = invoice.booking
+        val header = invoice.header
+        val invoiceNumber = header.invoiceNumber ?: "id:${header.id}"
 
         val personenkonto =
             SalesInvoiceDatevAccountResolver.personenkonto(
@@ -201,13 +194,12 @@ class SalesInvoiceDatevExportServiceImpl(
         if (personenkonto == null) {
             return DatevArExportDto.UnresolvedInvoiceDto(
                 invoiceNumber = invoiceNumber,
-                buyerName = invoice.buyerName,
+                buyerName = header.buyer.name,
                 reason = "no Personenkonto and no Sammeldebitor",
             )
         }
 
-        val vatRows = orderedVatRows(invoice)
-        for (row in vatRows) {
+        for (row in invoice.vatBreakdown) {
             val rate = row.vatRate.setScale(2, RoundingMode.HALF_UP).toPlainString()
             val erloeskonto =
                 SalesInvoiceDatevAccountResolver.erloeskonto(
@@ -222,7 +214,7 @@ class SalesInvoiceDatevExportServiceImpl(
             if (erloeskonto == null && !leftToDatev) {
                 return DatevArExportDto.UnresolvedInvoiceDto(
                     invoiceNumber = invoiceNumber,
-                    buyerName = invoice.buyerName,
+                    buyerName = header.buyer.name,
                     reason = "VAT rate $rate unmapped (no revenue account)",
                 )
             }
@@ -232,27 +224,31 @@ class SalesInvoiceDatevExportServiceImpl(
 
     /** The switched-off revenue cells [invoice]'s VAT splits book through, one per split. */
     private fun unassignedCells(
-        invoice: SalesInvoice,
+        invoice: SalesInvoiceAggregate,
         mapping: DatevAccountMappingDto.MappingDto?,
     ): List<CellRef> {
-        val booking = invoice.booking.firstOrNull()
-        return orderedVatRows(invoice).mapNotNull { row ->
+        val booking = invoice.booking
+        return invoice.vatBreakdown.mapNotNull { row ->
             val rate = row.vatRate.setScale(2, RoundingMode.HALF_UP).toPlainString()
             SalesInvoiceDatevAccountResolver.unassignedCell(booking?.revenueAccountNo, rate, mapping)
         }
     }
 
-    /** One [DatevArExportDto.ArLedgerEntryDto] per VAT-rate split; caller has verified resolvability. */
+    /**
+     * One [DatevArExportDto.ArLedgerEntryDto] per VAT-rate split, in VAT-row id order (the aggregate's order);
+     * caller has verified resolvability.
+     */
     private fun buildArEntries(
-        invoice: SalesInvoice,
+        invoice: SalesInvoiceAggregate,
         mapping: DatevAccountMappingDto.MappingDto?,
         sammel: String?,
     ): List<DatevArExportDto.ArLedgerEntryDto> {
-        val booking = invoice.booking.firstOrNull()
-        val invoiceNumber = invoice.invoiceNumber ?: "id:${invoice.id.value}"
-        val isoDate = invoice.issueDate.toIsoDate()
-        val dueDate = invoice.dueDate?.toIsoDate()
-        val deliveryDate = invoice.serviceDate.toIsoDate()
+        val booking = invoice.booking
+        val header = invoice.header
+        val invoiceNumber = header.invoiceNumber ?: "id:${header.id}"
+        val isoDate = header.issueDate.toIsoDate()
+        val dueDate = header.dueDate?.toIsoDate()
+        val deliveryDate = header.serviceDate.toIsoDate()
 
         val bpAccountNo =
             SalesInvoiceDatevAccountResolver.personenkonto(
@@ -261,7 +257,7 @@ class SalesInvoiceDatevExportServiceImpl(
                 sammeldebitor = sammel,
             )
 
-        return orderedVatRows(invoice).map { row ->
+        return invoice.vatBreakdown.map { row ->
             val rate = row.vatRate.setScale(2, RoundingMode.HALF_UP).toPlainString()
             val gross = row.taxableAmount.add(row.vatAmount)
             DatevArExportDto.ArLedgerEntryDto(
@@ -282,13 +278,13 @@ class SalesInvoiceDatevExportServiceImpl(
                         mapping = mapping,
                     ),
                 tax = rate,
-                currencyCode = invoice.currency,
+                currencyCode = header.currency,
                 invoiceId = invoiceNumber,
                 bookingText = booking?.bookingText,
-                information = invoice.paymentReference,
-                buyerName = invoice.buyerName,
-                buyerCity = invoice.buyerCity,
-                vatId = invoice.buyerVatId,
+                information = header.paymentReference,
+                buyerName = header.buyer.name,
+                buyerCity = header.buyer.city,
+                vatId = header.buyer.vatId,
                 dueDate = dueDate,
                 deliveryDate = deliveryDate,
             )
@@ -296,55 +292,32 @@ class SalesInvoiceDatevExportServiceImpl(
     }
 
     /**
-     * The invoice's VAT rows, oldest first. Sorted in memory rather than via `.orderBy` on the
-     * referrer: the collection is loaded more than once per invoice (preflight then build), and
-     * Exposed's `LazySizedCollection.orderBy` throws "Can't order already loaded data" on the second
-     * call once the referrer has been materialized.
-     */
-    private fun orderedVatRows(invoice: SalesInvoice): List<SalesInvoiceVatBreakdown> = invoice.vatBreakdown.toList().sortedBy { it.id.value }
-
-    /**
-     * The export header. `clientName` is the shop's name, as on the Kassenbuch and AP exports — not the
-     * DATEV-XML Kassen-Name, which names one register and defaults to "Kasse". Runs inside
-     * [generate]'s transaction, which the repository lookup needs.
-     */
-    private suspend fun arConfig(): DatevArExportDto.ArExportConfigDto =
-        DatevArExportDto.ArExportConfigDto(
-            clientName = DatevXmlFieldValidator.clientName(defaultShop().shopName, logger),
-            consultantNumber = configManager.getDatevXmlConsultantNumber(),
-            clientNumber = configManager.getDatevXmlClientNumber(),
-        )
-
-    private fun defaultShop(): ShopInfo =
-        shopInfoRepository.findById(1L)
-            ?: throw PosException(PosErrorCode.RESOURCE_NOT_FOUND, HttpStatusCode.NotFound, "Default shop not found")
-
-    /**
-     * Builds the invoiceId→PDF map from each invoice's archived document. A missing or unreadable file
-     * is logged and skipped — a PDF-less ledger still exports, exactly as the AP side does.
+     * Builds the invoiceId→PDF map from each invoice's archived document row, read with the snapshot. A missing
+     * row, or a missing or unreadable file, is logged (file) or skipped (row) — a PDF-less ledger still exports,
+     * exactly as the AP side does.
      */
     private fun buildInvoiceIdToPdfMap(
-        invoices: List<SalesInvoice>,
+        invoices: List<ArExportInvoice>,
         documentStoragePath: String,
     ): Map<String, PdfAttachment> {
         val result = mutableMapOf<String, PdfAttachment>()
         for (invoice in invoices) {
-            val invoiceNumber = invoice.invoiceNumber ?: continue
-            val documentId = invoice.documentId?.value ?: continue
-            val doc = Document.findById(documentId) ?: continue
+            val header = invoice.aggregate.header
+            val invoiceNumber = header.invoiceNumber ?: continue
+            val doc = invoice.sourceDocument ?: continue
             val resolvedPath = FileStorageHelper.resolveStoredPath(doc.filePath, documentStoragePath)
             val pdfFile = File(resolvedPath)
             if (!pdfFile.exists() || !pdfFile.isFile) {
                 logger.warn(
                     "SalesInvoiceDatevExportServiceImpl.buildInvoiceIdToPdfMap: invoice PDF not found on disk: {} (document {})",
                     doc.filePath,
-                    documentId,
+                    doc.id,
                 )
                 continue
             }
             try {
                 result[invoiceNumber] =
-                    PdfAttachment(date = invoice.issueDate.toIsoDate(), fileName = doc.filename, data = pdfFile.readBytes())
+                    PdfAttachment(date = header.issueDate.toIsoDate(), fileName = doc.filename, data = pdfFile.readBytes())
             } catch (e: Exception) {
                 logger.warn(
                     "SalesInvoiceDatevExportServiceImpl.buildInvoiceIdToPdfMap: failed to read invoice PDF {}: {}",

@@ -1,58 +1,53 @@
 package org.example.project.features.bank
 
-import org.example.project.features.bank.data.repository.BankAccountRepositoryImpl
 import org.example.project.features.bank.data.service.BankAccountSeeder
-import org.example.project.features.bank.domain.models.BankAccount
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.accounting.AccountingScopeTest
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 
-class BankAccountSeederTest {
-    private val repo = BankAccountRepositoryImpl()
+@Tag("testdb")
+class BankAccountSeederTest : AccountingScopeTest() {
+    private fun seeder() = BankAccountSeeder(repository(), repository())
 
-    private fun seeder() = BankAccountSeeder(repo)
+    /** The shop's legacy inline bank columns, which only a historic shop row carries (no repository writes them). */
+    private fun shopBank(
+        iban: String?,
+        name: String? = null,
+        bic: String? = null,
+    ) {
+        seed.rows.update(
+            "shop_info",
+            set = mapOf("shop_bank_iban" to iban, "shop_bank_name" to name, "shop_bank_bic" to bic),
+            where = mapOf("shop_id" to shopId),
+        )
+    }
+
+    private fun accountCount(): Long = db.sql.long("SELECT COUNT(*) FROM bank_account")
 
     @Test
     fun `the shop's inline IBAN becomes the first account`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            transaction {
-                val shop = ShopInfo.all().first()
-                shop.shopBankIBAN = "DE89 3704 0044 0532 0130 00"
-                shop.shopBankName = "Commerzbank"
-                shop.shopBankBic = "COBADEFFXXX"
+        shopBank("DE89 3704 0044 0532 0130 00", name = "Commerzbank", bic = "COBADEFFXXX")
 
-                assertEquals(1, seeder().run())
+        assertEquals(1, tx { seeder().run() })
 
-                val account = BankAccount.all().first()
-                assertEquals("DE89370400440532013000", account.iban)
-                assertEquals("Commerzbank", account.bankName)
-            }
-        }
+        val account = db.sql.rows("SELECT iban, bank_name FROM bank_account ORDER BY id").first()
+        assertEquals("DE89370400440532013000", account["iban"])
+        assertEquals("Commerzbank", account["bank_name"])
     }
 
     @Test
     fun `running twice creates nothing new`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            transaction {
-                ShopInfo.all().first().shopBankIBAN = "DE89370400440532013000"
-                seeder().run()
-                assertEquals(0, seeder().run())
-                assertEquals(1, BankAccount.all().count())
-            }
-        }
+        shopBank("DE89370400440532013000")
+        tx { seeder().run() }
+        assertEquals(0, tx { seeder().run() })
+        assertEquals(1L, accountCount())
     }
 
     @Test
     fun `a shop with no IBAN seeds nothing and is not an error`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            transaction {
-                ShopInfo.all().first().shopBankIBAN = null
-                assertEquals(0, seeder().run())
-                assertEquals(0, BankAccount.all().count())
-            }
-        }
+        shopBank(null)
+        assertEquals(0, tx { seeder().run() })
+        assertEquals(0L, accountCount())
     }
 }

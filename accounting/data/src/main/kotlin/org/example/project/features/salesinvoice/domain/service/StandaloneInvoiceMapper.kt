@@ -15,7 +15,7 @@ import java.math.RoundingMode
  * way that cannot break the `VatSplit` invariant — `net = gross ÷ (1 + rate)` rounded HALF_UP at
  * scale 2, `vat = gross − net` by subtraction — and the BG-23 breakdown is summed per rate.
  *
- * Pure: line inputs in, derived content out. The service calls this inside its own `dbQuery`.
+ * Pure: line inputs in, derived content out. The service calls this inside its own `tx.run`.
  */
 object StandaloneInvoiceMapper {
     private const val NET_SCALE = 2

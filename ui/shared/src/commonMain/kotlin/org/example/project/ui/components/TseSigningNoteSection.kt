@@ -37,6 +37,7 @@ fun TseSigningNoteSection(
         when {
             note.signedAt != null -> str(TseDetailKeys.lateSigningDone, display(note.signedAt!!))
             note.abandoned -> str(TseDetailKeys.lateSigningAbandoned)
+            note.failed -> str(TseDetailKeys.lateSigningFailed)
             else -> str(TseDetailKeys.lateSigningPending)
         }
     Column(modifier = modifier.padding(top = 16.dp)) {

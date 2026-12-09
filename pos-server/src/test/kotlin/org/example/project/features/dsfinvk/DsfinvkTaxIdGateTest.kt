@@ -3,26 +3,22 @@ package org.example.project.features.dsfinvk
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.zBon.data.repository.ZBonRepositoryImpl
-import org.example.project.features.zBon.domain.models.ZBon
+import org.example.project.features.setup.domain.models.ShopInfoRecord
+import org.example.project.features.setup.domain.repository.ShopInfoRepository
+import org.example.project.features.zBon.data.service.BoundInstant
+import org.example.project.features.zBon.data.service.ZBonOpening
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.adminOrNew
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShop
+import org.example.project.testutils.seed.tableSession
+import org.example.project.testutils.seed.zBonOpening
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -38,68 +34,69 @@ import kotlin.test.assertTrue
  * validation must surface it (validateExportData reports an error), while EITHER field present
  * lets the export proceed.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K generateExport / validateExportData — Steuernummer or USt-IdNr gate (KABS-6)")
 class DsfinvkTaxIdGateTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     /** Seeds a minimal exportable closing (one ZBon + one paid Bill) against the given shop. */
-    private fun seedClosing(shop: ShopInfo) {
-        transaction {
-            val admin = TestData.createAdmin()
-            val tws = TestData.createTableWithSession("TAXID1")
-            val now = currentTimeStamp()
+    private fun seedClosing(shop: ShopInfoRecord) {
+        val admin = db.seed.admin()
+        val tws = db.seed.tableSession("TAXID1")
+        val now = currentTimeStamp()
 
-            val zBon =
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = 1L
-                }
-            val session = TableSession.findById(tws.session.id)!!
-            Bill.new {
-                this.employeeId = admin
-                this.tableSession = session
-                this.billNumber = "TAXID-1"
-                this.billAmount = BigDecimal("10.00")
-                this.paidAmount = BigDecimal("10.00")
-                this.tips = BigDecimal.ZERO
-                this.startTime = now
-                this.endTime = now
-                this.zBon = zBon
-            }
-        }
+        val zBon =
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = now,
+                endTime = now,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = now,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = 1L,
+            )
+        val session = tws.sessionId
+        db.fiscal.bill(
+            employeeId = admin.id,
+            tableSessionId = session,
+            billNumber = "TAXID-1",
+            billAmount = BigDecimal("10.00"),
+            paidAmount = BigDecimal("10.00"),
+            tips = BigDecimal.ZERO,
+            startTime = now,
+            endTime = now,
+            zBonId = zBon,
+        )
     }
 
     private val request = DsfinvkExportDto.ExportRequestDto(startDate = "2000-01-01", endDate = "2100-01-01")
 
     @Test
     fun `both Steuernummer and USt-IdNr empty - generateExport throws 422`() {
-        val shop = transaction { TestData.createShopInfo(shopTaxNumber = null, ustIdNr = null) }
+        val shop = run { db.seed.shop(shopTaxNumber = null, ustIdNr = null) }
         seedClosing(shop)
 
         val ex =
@@ -115,7 +112,7 @@ class DsfinvkTaxIdGateTest {
 
     @Test
     fun `only Steuernummer set - generateExport succeeds`() {
-        val shop = transaction { TestData.createShopInfo(shopTaxNumber = "12345/67890", ustIdNr = null) }
+        val shop = run { db.seed.shop(shopTaxNumber = "12345/67890", ustIdNr = null) }
         seedClosing(shop)
 
         val zip = runBlocking { service.generateExport(request) }
@@ -124,7 +121,7 @@ class DsfinvkTaxIdGateTest {
 
     @Test
     fun `only USt-IdNr set - generateExport succeeds`() {
-        val shop = transaction { TestData.createShopInfo(shopTaxNumber = null, ustIdNr = "DE123456789") }
+        val shop = run { db.seed.shop(shopTaxNumber = null, ustIdNr = "DE123456789") }
         seedClosing(shop)
 
         val zip = runBlocking { service.generateExport(request) }
@@ -133,7 +130,7 @@ class DsfinvkTaxIdGateTest {
 
     @Test
     fun `both empty - validateExportData reports the tax-id error`() {
-        val shop = transaction { TestData.createShopInfo(shopTaxNumber = null, ustIdNr = null) }
+        val shop = run { db.seed.shop(shopTaxNumber = null, ustIdNr = null) }
         seedClosing(shop)
 
         val result = runBlocking { service.validateExportData(request.startDate, request.endDate) }
@@ -146,7 +143,7 @@ class DsfinvkTaxIdGateTest {
 
     @Test
     fun `Steuernummer set - validateExportData has no tax-id error`() {
-        val shop = transaction { TestData.createShopInfo(shopTaxNumber = "12345/67890", ustIdNr = null) }
+        val shop = run { db.seed.shop(shopTaxNumber = "12345/67890", ustIdNr = null) }
         seedClosing(shop)
 
         val result = runBlocking { service.validateExportData(request.startDate, request.endDate) }
@@ -168,18 +165,21 @@ class DsfinvkTaxIdGateTest {
     // resolution the emitter uses.
 
     /**
-     * Seeds a closing through the REAL producer ([ZBonRepositoryImpl.createReport]), so the
+     * Seeds a closing through the REAL producer ([ZBonOpening.open]), so the
      * Stammdaten snapshot — including `stammStnr` / `stammUstId` — is written by production code.
      */
-    private fun seedClosingViaProducer(shop: ShopInfo) {
-        transaction {
-            val admin =
-                Employee.find { EmployeeTable.username eq "admin" }.firstOrNull()
-                    ?: TestData.createAdmin()
-            // createReport derives its window start from the first TableSession when no prior
-            // closing exists — without one it throws "No session found".
-            TestData.createTableWithSession("C4")
-            ZBonRepositoryImpl().createReport(employee = admin, shopInfo = shop)
+    private fun seedClosingViaProducer(shop: ShopInfoRecord) {
+        val admin =
+            db.seed.adminOrNew()
+        // createReport derives its window start from the first TableSession when no prior
+        // closing exists — without one it throws "No session found".
+        db.seed.tableSession("C4")
+        val shopRecord = checkNotNull(db.seed.read { db.seed.repository<ShopInfoRepository>().findById(shop.shopId) })
+        db.seed.write {
+            db.seed
+                .zBonOpening()
+                .open(admin.id, shopRecord, BoundInstant.unbound(currentTimeStamp()))
+                .stored
         }
     }
 
@@ -187,11 +187,7 @@ class DsfinvkTaxIdGateTest {
     private fun setLiveTaxIds(
         stNr: String?,
         ustId: String?,
-    ) = transaction {
-        val shop = ShopInfo.all().first()
-        shop.shopTaxNumber = stNr
-        shop.ustIdNr = ustId
-    }
+    ) = db.fiscal.update("shop_info", "shop_id", db.seed.firstShop().shopId, arrayOf("shop_tax_number" to stNr, "ust_id_nr" to ustId))
 
     @Test
     fun `snapshot has NEITHER tax id while the live row has one - generateExport is rejected`() {
@@ -199,10 +195,10 @@ class DsfinvkTaxIdGateTest {
         // configured a Steuernummer afterwards. The live row now looks fine, but
         // cashpointclosing.csv still emits the snapshot: STNR and USTID both empty — a formally
         // invalid row under Anhang E p. 68. The gate must reject THIS package.
-        val shop = transaction { TestData.createShopInfo(shopTaxNumber = null, ustIdNr = null) }
+        val shop = run { db.seed.shop(shopTaxNumber = null, ustIdNr = null) }
         seedClosingViaProducer(shop)
         assertNull(
-            transaction { ZBon.all().first().stammStnr },
+            db.sql.string("SELECT stamm_stnr FROM zbon ORDER BY zbon_id LIMIT 1"),
             "fixture must genuinely have an empty snapshot STNR, else this test proves nothing",
         )
         setLiveTaxIds(stNr = "12345/67890", ustId = null)
@@ -224,7 +220,7 @@ class DsfinvkTaxIdGateTest {
 
     @Test
     fun `snapshot has NEITHER tax id while the live row has one - validateExportData reports it`() {
-        val shop = transaction { TestData.createShopInfo(shopTaxNumber = null, ustIdNr = null) }
+        val shop = run { db.seed.shop(shopTaxNumber = null, ustIdNr = null) }
         seedClosingViaProducer(shop)
         setLiveTaxIds(stNr = "12345/67890", ustId = null)
 
@@ -241,7 +237,7 @@ class DsfinvkTaxIdGateTest {
         // The opposite direction, guarding against over-tightening: the closing was taken while a
         // USt-IdNr was configured and its snapshot carries it, so the shipped row is valid no
         // matter what the live row says today.
-        val shop = transaction { TestData.createShopInfo(shopTaxNumber = null, ustIdNr = "DE123456789") }
+        val shop = run { db.seed.shop(shopTaxNumber = null, ustIdNr = "DE123456789") }
         seedClosingViaProducer(shop)
         setLiveTaxIds(stNr = null, ustId = null)
 
@@ -251,7 +247,7 @@ class DsfinvkTaxIdGateTest {
 
     @Test
     fun `snapshot HAS a tax id while the live row has none - validateExportData reports no error`() {
-        val shop = transaction { TestData.createShopInfo(shopTaxNumber = null, ustIdNr = "DE123456789") }
+        val shop = run { db.seed.shop(shopTaxNumber = null, ustIdNr = "DE123456789") }
         seedClosingViaProducer(shop)
         setLiveTaxIds(stNr = null, ustId = null)
 
@@ -268,11 +264,11 @@ class DsfinvkTaxIdGateTest {
         // load-bearing (pre-V95 closings + 30+ fixtures). Routing the gate through `stammdatenFor`
         // must not disturb it: live row has a Steuernummer, snapshot is absent, export proceeds
         // exactly as it did before this change.
-        val shop = transaction { TestData.createShopInfo(shopTaxNumber = "12345/67890", ustIdNr = null) }
+        val shop = run { db.seed.shop(shopTaxNumber = "12345/67890", ustIdNr = null) }
         seedClosing(shop) // ZBon.new {} directly — no snapshot columns at all
 
         assertNull(
-            transaction { ZBon.all().first().stammName },
+            db.sql.string("SELECT stamm_name FROM zbon ORDER BY zbon_id LIMIT 1"),
             "fixture must genuinely have no snapshot, else this test proves nothing",
         )
         val zip = runBlocking { service.generateExport(request) }
@@ -287,7 +283,7 @@ class DsfinvkTaxIdGateTest {
 
     @Test
     fun `a PRE-SNAPSHOT closing whose live row has no tax id is still rejected`() {
-        val shop = transaction { TestData.createShopInfo(shopTaxNumber = null, ustIdNr = null) }
+        val shop = run { db.seed.shop(shopTaxNumber = null, ustIdNr = null) }
         seedClosing(shop)
 
         val ex =
@@ -308,7 +304,7 @@ class DsfinvkTaxIdGateTest {
         // a taxless shop (a hard error). The old `errors.isEmpty() || warnings.isNotEmpty()`
         // reported canExport = true here, so the client enabled the export button and let an
         // operator ship a formally invalid package on the strength of an unrelated warning.
-        val shop = transaction { TestData.createShopInfo(shopTaxNumber = null, ustIdNr = null) }
+        val shop = run { db.seed.shop(shopTaxNumber = null, ustIdNr = null) }
         seedClosing(shop)
 
         val result = runBlocking { service.validateExportData(request.startDate, request.endDate) }
@@ -336,7 +332,7 @@ class DsfinvkTaxIdGateTest {
     fun `an empty range returns 404 noDataInRange, not the 422 tax-id error (D2)`() {
         // Taxless shop on purpose: under the OLD ordering this would 422 on the missing tax id even
         // with no closing for it to attach to. No closing is seeded, so the range is empty.
-        transaction { TestData.createShopInfo(shopTaxNumber = null, ustIdNr = null) }
+        db.seed.shop(shopTaxNumber = null, ustIdNr = null)
 
         val ex =
             assertFailsWith<PosException> {
@@ -368,18 +364,16 @@ class DsfinvkTaxIdGateTest {
         // (StammdatenSnapshot.applyTo). Pin the invariant so the gate may trust
         // „stammName != null ⇒ the tax id was snapshotted too", rather than merely defending against
         // the partial state in a fixture.
-        val shop = transaction { TestData.createShopInfo(shopTaxNumber = "143/815/09876", ustIdNr = null) }
+        val shop = run { db.seed.shop(shopTaxNumber = "143/815/09876", ustIdNr = null) }
         seedClosingViaProducer(shop)
 
-        transaction {
-            val z = ZBon.all().first()
-            assertNotNull(z.stammName, "createReport must snapshot the name")
-            assertEquals(
-                "143/815/09876",
-                z.stammStnr,
-                "the Steuernummer must be snapshotted TOGETHER with the name — a stammName-set / " +
-                    "stammStnr-null partial snapshot cannot arise from createReport (D3)",
-            )
-        }
+        val z = db.sql.rows("SELECT stamm_name, stamm_stnr FROM zbon ORDER BY zbon_id LIMIT 1").single()
+        assertNotNull(z["stamm_name"], "createReport must snapshot the name")
+        assertEquals(
+            "143/815/09876",
+            z["stamm_stnr"],
+            "the Steuernummer must be snapshotted TOGETHER with the name — a stammName-set / " +
+                "stammStnr-null partial snapshot cannot arise from createReport (D3)",
+        )
     }
 }

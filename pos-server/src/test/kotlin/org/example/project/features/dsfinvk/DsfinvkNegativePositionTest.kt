@@ -4,21 +4,15 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.tse.TseSigningStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.order.domain.models.Cancellation
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -30,67 +24,68 @@ import kotlin.test.assertEquals
  * ändert sich" — MENGE carries the sign, STK_BR stays the (Grund)Preis. String-prefix
  * negation of an already-negative deposit-return amount produced the unparseable `--0,25`.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K negative positions: MENGE carries the sign (BPOS-5, H13a)")
 class DsfinvkNegativePositionTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
     fun `storno line negates MENGE and keeps STK_BR positive`() {
         var reverseBonId = ""
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            val zBon = TestData.createZBonFullDay(shop, admin, nummer = 1L)
-            val tws = TestData.createTableWithSession("NEG1")
-            val session = TableSession.findById(tws.session.id)!!
-            val now = currentTimeStamp()
-            val original =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "8001"
-                    this.billAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
-            OrderItem.new {
-                this.session = session
-                this.product = TestData.createProduct(TestData.createCategory("Neg Cat").id.value, "Cola", "COLA")
-                this.unitPrice = BigDecimal("10.00")
-                this.finalPrice = BigDecimal("10.00")
-                this.vat = TestData.createDefaultVatRates()[0]
-                this.itemStatus = ItemStatus.PAID
-                this.takeAway = false
-                this.bill = original
-            }
-            val reverse =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "8002"
-                    this.billAmount = BigDecimal("-10.00")
-                    this.paidAmount = BigDecimal("-10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.deletedBill = original
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
-            reverseBonId = "B-${reverse.id.value}"
-        }
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val zBon = db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
+        val tws = db.seed.tableSession("NEG1")
+        val session = tws.sessionId
+        val now = currentTimeStamp()
+        val original =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "8001",
+                billAmount = BigDecimal("10.00"),
+                paidAmount = BigDecimal("10.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
+        db.fiscal.orderItem(
+            sessionId = session,
+            productId = db.seed.createProduct(db.seed.category("Neg Cat").id, "Cola", "COLA").id,
+            unitPrice = BigDecimal("10.00"),
+            finalPrice = BigDecimal("10.00"),
+            vatId = db.seed.defaultVatRates()[0],
+            itemStatus = ItemStatus.PAID,
+            takeAway = false,
+            billId = original,
+        )
+        val reverse =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "8002",
+                billAmount = BigDecimal("-10.00"),
+                paidAmount = BigDecimal("-10.00"),
+                tips = BigDecimal.ZERO,
+                deletedBillId = original,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
+        reverseBonId = "B-$reverse"
 
         val lines = readRows(export(), "lines.csv").filter { it["BON_ID"] == reverseBonId }
         val line = lines.single()
@@ -101,36 +96,34 @@ class DsfinvkNegativePositionTest {
     @Test
     fun `cancelled deposit-return line renders parseable values with MENGE sign`() {
         var cancellationBonId = ""
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            val zBon = TestData.createZBonFullDay(shop, admin, nummer = 1L)
-            val tws = TestData.createTableWithSession("NEG2")
-            val session = TableSession.findById(tws.session.id)!!
-            val now = currentTimeStamp()
-            // Deposit-return line: negative value by data contract (ZBonPfandAggregator).
-            val item =
-                OrderItem.new {
-                    this.session = session
-                    this.product = TestData.createProduct(TestData.createCategory("Pfand Cat").id.value, "Flasche Rückgabe", "PFR")
-                    this.unitPrice = BigDecimal("-0.25")
-                    this.finalPrice = BigDecimal("-0.25")
-                    this.vat = TestData.createDefaultVatRates()[0]
-                    this.itemStatus = ItemStatus.CANCELLED
-                    this.takeAway = false
-                }
-            val cancellation =
-                Cancellation.new {
-                    this.orderItem = item
-                    this.reason = "falsch erfasst"
-                    this.employeeId = admin
-                    this.createdAt = now
-                    this.zBon = zBon
-                    this.tseSigningStatus = TseSigningStatus.PENDING
-                    this.isTraining = false
-                }
-            cancellationBonId = "C-${cancellation.id.value}"
-        }
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val zBon = db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
+        val tws = db.seed.tableSession("NEG2")
+        val session = tws.sessionId
+        val now = currentTimeStamp()
+        // Deposit-return line: negative value by data contract (ZBonPfandAggregator).
+        val item =
+            db.fiscal.orderItem(
+                sessionId = session,
+                productId = db.seed.createProduct(db.seed.category("Pfand Cat").id, "Flasche Rückgabe", "PFR").id,
+                unitPrice = BigDecimal("-0.25"),
+                finalPrice = BigDecimal("-0.25"),
+                vatId = db.seed.defaultVatRates()[0],
+                itemStatus = ItemStatus.CANCELLED,
+                takeAway = false,
+            )
+        val cancellation =
+            db.fiscal.cancellation(
+                orderItemId = item,
+                reason = "falsch erfasst",
+                employeeId = admin.id,
+                createdAt = now,
+                zBonId = zBon,
+                tseSigningStatus = TseSigningStatus.PENDING,
+                isTraining = false,
+            )
+        cancellationBonId = "C-$cancellation"
 
         val zip = export()
         val kopf = readRows(zip, "transactions.csv").single { it["BON_ID"] == cancellationBonId }
@@ -152,40 +145,38 @@ class DsfinvkNegativePositionTest {
     @Test
     fun `legacy scale-4 finalPrice keeps discount Bonpos self-consistent with the header`() {
         var bonId = ""
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            val zBon = TestData.createZBonFullDay(shop, admin, nummer = 1L)
-            val tws = TestData.createTableWithSession("DISC1")
-            val session = TableSession.findById(tws.session.id)!!
-            val now = currentTimeStamp()
-            val bill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "9101"
-                    // UMS_BRUTTO anchor = round2(finalPrice) = 5.00.
-                    this.billAmount = BigDecimal("5.00")
-                    this.paidAmount = BigDecimal("5.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
-            // LEGACY scale-4 finalPrice: 9.99 * 0.5 = 4.9950 (the pre-TSER-5 stored value).
-            OrderItem.new {
-                this.session = session
-                this.product = TestData.createProduct(TestData.createCategory("Disc Cat").id.value, "Latte", "LAT")
-                this.unitPrice = BigDecimal("9.99")
-                this.finalPrice = BigDecimal("4.9950")
-                this.discount = BigDecimal("0.50")
-                this.vat = TestData.createDefaultVatRates()[0]
-                this.itemStatus = ItemStatus.PAID
-                this.takeAway = false
-                this.bill = bill
-            }
-            bonId = "B-${bill.id.value}"
-        }
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val zBon = db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
+        val tws = db.seed.tableSession("DISC1")
+        val session = tws.sessionId
+        val now = currentTimeStamp()
+        val bill =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "9101",
+                // UMS_BRUTTO anchor = round2(finalPrice) = 5.00.
+                billAmount = BigDecimal("5.00"),
+                paidAmount = BigDecimal("5.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
+        // LEGACY scale-4 finalPrice: 9.99 * 0.5 = 4.9950 (the pre-TSER-5 stored value).
+        db.fiscal.orderItem(
+            sessionId = session,
+            productId = db.seed.createProduct(db.seed.category("Disc Cat").id, "Latte", "LAT").id,
+            unitPrice = BigDecimal("9.99"),
+            finalPrice = BigDecimal("4.9950"),
+            discount = BigDecimal("0.50"),
+            vatId = db.seed.defaultVatRates()[0],
+            itemStatus = ItemStatus.PAID,
+            takeAway = false,
+            billId = bill,
+        )
+        bonId = "B-$bill"
 
         val zip = export()
         val header = readRows(zip, "transactions.csv").single { it["BON_ID"] == bonId }

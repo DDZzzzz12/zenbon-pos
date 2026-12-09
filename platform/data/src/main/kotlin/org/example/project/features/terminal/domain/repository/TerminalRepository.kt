@@ -1,42 +1,40 @@
-/**
- * Repository interface for Terminal entity operations.
- *
- * Defines the contract for terminal data access operations.
- * Returns plain entities; services wrap calls in dbQuery with Result.
- *
- * @since 1.0.0
- * @author Generated with Claude Code
- */
 package org.example.project.features.terminal.domain.repository
 
-import kotlinx.datetime.LocalDateTime
-import org.example.project.core.domain.enums.terminal.ClientKind
-import org.example.project.features.terminal.domain.models.Terminal
+import org.example.project.features.terminal.domain.models.TerminalBinding
+import org.example.project.features.terminal.domain.models.TerminalRecord
 
 /**
- * Interface defining terminal repository operations.
- *
- * Defines the contract for terminal data access operations including
- * registration, lookup, and management of client devices.
+ * The `terminals` table: registration, lookup and management of client devices. Returns plain
+ * [TerminalRecord]s and takes ids; never opens a transaction (the caller's must be ambient). Lists are
+ * ordered by id.
  */
 interface TerminalRepository {
-    /**
-     * Finds a terminal by its device ID.
-     *
-     * @param deviceId Unique device identifier from client
-     * @return Terminal entity or null if not found
-     */
-    fun findByDeviceId(deviceId: String): Terminal?
+    /** The terminal bound to [deviceId], or null. */
+    fun findByDeviceId(deviceId: String): TerminalRecord?
+
+    fun findById(id: Long): TerminalRecord?
+
+    /** The bound terminal whose stored device-token hash is [deviceTokenHash] (device-principal auth), or null. */
+    fun findByDeviceTokenHash(deviceTokenHash: String): TerminalRecord?
+
+    fun getAll(): List<TerminalRecord>
+
+    fun getActive(): List<TerminalRecord>
+
+    /** Terminals bound to a device whose client kind is BROWSER. */
+    fun findBoundBrowserTerminals(): List<TerminalRecord>
 
     /**
-     * Creates a new terminal registration.
-     *
-     * @param deviceId Unique device identifier from client
-     * @param model Device model information
-     * @param brand Device brand/platform
-     * @param serialNr Device serial number
-     * @param swVersion Software version
-     * @return Created Terminal entity
+     * `deviceId → terminal_id` for those of [deviceIds] bound to a terminal; unknown ids are absent. An
+     * empty list is an empty map and runs no query.
+     */
+    fun findClientIdsByDeviceIds(deviceIds: List<String>): Map<String, String>
+
+    /**
+     * Registers a device-bound terminal under the next free `TER-NNN` client id: software brand
+     * `POS-KMP`, active, registered and last seen now, role/fiscal/client kind at their column defaults,
+     * belonging to the lowest shop id (none while no shop exists). A device id already bound is a
+     * unique violation.
      */
     fun create(
         deviceId: String,
@@ -44,112 +42,72 @@ interface TerminalRepository {
         brand: String?,
         serialNr: String?,
         swVersion: String?,
-    ): Terminal
+    ): TerminalRecord
 
-    /**
-     * Updates a terminal's information.
-     *
-     * @param terminal Terminal entity to update
-     * @param model New model information
-     * @param brand New brand information
-     * @param serialNr New serial number
-     * @param swVersion New software version
-     * @return Updated Terminal entity or null if not found
-     */
-    fun update(
-        terminal: Terminal,
-        model: String?,
-        brand: String?,
-        serialNr: String?,
-        swVersion: String?,
-    ): Terminal?
-
-    /**
-     * Updates the last seen timestamp for a terminal.
-     *
-     * @param deviceId Device ID of the terminal
-     */
-    fun updateLastSeen(deviceId: String)
-
-    /**
-     * Retrieves all registered terminals.
-     *
-     * @return List of all Terminal entities
-     */
-    fun getAll(): List<Terminal>
-
-    /**
-     * Retrieves all active terminals.
-     *
-     * @return List of active Terminal entities
-     */
-    fun getActive(): List<Terminal>
-
-    /**
-     * Deactivates a terminal by ID.
-     * Throws if not found.
-     *
-     * @param terminalId Database ID of the terminal
-     */
-    fun deactivate(terminalId: Long)
-
-    /**
-     * Reactivates a terminal by ID (sets isActive = true).
-     * Throws if not found.
-     *
-     * @param terminalId Database ID of the terminal
-     */
-    fun reactivate(terminalId: Long)
-
-    /**
-     * Gets the next terminal ID sequence number.
-     *
-     * @return The next available terminal number (e.g., 3 for "T003")
-     */
-    fun getNextTerminalNumber(): Int
-
-    /** Provision a new unbound terminal (no device). Generates the next TER-XXX clientId. */
+    /** Provisions a terminal with no device under the next free `TER-NNN` id; [name] defaults to that id. */
     fun createUnbound(
         name: String?,
         role: String,
         fiscal: Boolean,
-    ): Terminal
-
-    fun findById(id: Long): Terminal?
+    ): TerminalRecord
 
     /**
-     * Edits the operator-facing details of a terminal. A null argument leaves that field unchanged.
-     *
-     * Separate from [update], which exists for a device re-announcing its hardware on registration.
-     * This one is the back office renaming a till or changing what it is for, and deliberately
-     * cannot touch `fiscal` — see `UpdateTerminalRequestDto` for why.
+     * A device re-announcing its hardware: changes only the non-null fields, always bumps `last_seen_at`.
+     * Null for an unknown id.
+     */
+    fun update(
+        id: Long,
+        model: String?,
+        brand: String?,
+        serialNr: String?,
+        swVersion: String?,
+    ): TerminalRecord?
+
+    /** Bumps `last_seen_at` of the terminal bound to [deviceId]; [NoSuchElementException] when there is none. */
+    fun updateLastSeen(deviceId: String)
+
+    /**
+     * Sets `is_active = FALSE`; [NoSuchElementException] for an unknown id. Leaves `last_seen_at` alone: it
+     * records device contact, not administration (real-TSE QA rt14).
+     */
+    fun deactivate(terminalId: Long)
+
+    /** Sets `is_active = TRUE`; [NoSuchElementException] for an unknown id. Leaves `last_seen_at` alone. */
+    fun reactivate(terminalId: Long)
+
+    /** One more than the highest `TER-NNN` client id (non-`TER-` and non-numeric ids ignored); 1 when none. */
+    fun getNextTerminalNumber(): Int
+
+    /**
+     * The back office editing a terminal's operator-facing details. Null leaves a field unchanged; a
+     * blank [name] or [location] clears it (stored NULL after trimming); [role] is written as given.
+     * Separate from [update] and deliberately unable to touch `fiscal` — see `UpdateTerminalRequestDto`.
      */
     fun updateDetails(
-        terminal: Terminal,
+        id: Long,
         name: String?,
         location: String?,
         role: String?,
     )
 
-    /** Bind (or rebind) a device to a terminal, overwriting any prior binding. */
+    /**
+     * Binds (or rebinds) a device, overwriting any prior binding: device id, token hash and expiry,
+     * `bound_at = last_seen_at = now`, active, client kind; hardware fields only when non-null.
+     * [NoSuchElementException] for an unknown id.
+     */
     fun bindDevice(
-        terminal: Terminal,
-        deviceId: String,
-        model: String?,
-        brand: String?,
-        serialNr: String?,
-        swVersion: String?,
-        deviceTokenHash: String,
-        tokenExpiresAt: LocalDateTime,
-        clientKind: ClientKind,
-    ): Terminal
+        id: Long,
+        binding: TerminalBinding,
+    ): TerminalRecord
 
-    /** Terminals currently bound to a device whose client kind is BROWSER. */
-    fun findBoundBrowserTerminals(): List<Terminal>
+    /** Revokes the binding: clears device id, token hash, token expiry and `bound_at` (the device needs pairing). */
+    fun clearBinding(id: Long)
 
-    /** Resolve a bound terminal by its stored device-token hash (device-principal auth, A4). */
-    fun findByDeviceTokenHash(deviceTokenHash: String): Terminal?
+    fun setTseClientRegistered(
+        id: Long,
+        registered: Boolean,
+    )
 
-    /** Remove the binding (revoke): clears deviceId + token hash so the device drops to needs-pairing. */
-    fun clearBinding(terminal: Terminal)
+    /** Clears every terminal's TSE-registered flag (a factory reset); returns how many changed. */
+    fun clearAllTseClientRegistered(): Int
 }

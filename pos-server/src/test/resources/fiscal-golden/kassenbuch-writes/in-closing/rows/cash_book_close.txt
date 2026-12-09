@@ -1,0 +1,1 @@
+id|cash_book_id|period_start|period_end|book_balance|counted_balance|difference|difference_header_id|closed_by|closed_at|notes

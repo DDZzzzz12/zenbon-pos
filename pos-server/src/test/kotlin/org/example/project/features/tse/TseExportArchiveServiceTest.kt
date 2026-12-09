@@ -1,24 +1,30 @@
 package org.example.project.features.tse
 
 import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.job
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.yield
 import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.domain.dto.tse.TseDto
 import org.example.project.core.domain.enums.tse.TseExportArchiveOrigin
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.audit.domain.models.TransactionAuditLog
 import org.example.project.features.tse.data.repository.TseExportArchiveRepositoryImpl
 import org.example.project.features.tse.data.service.TseExportArchiveService
 import org.example.project.features.tse.domain.provider.TseAdminProvider
 import org.example.project.features.tse.verification.TseExportDirectory
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
 import org.example.project.testutils.TseTarFixture
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscal.fiscal
+import org.example.project.testutils.seed.fiscal.transactionAuditRows
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
@@ -35,18 +41,23 @@ import kotlin.test.assertTrue
  * entries. It is entered in the archive register with what it holds and its SHA-256, and an archive
  * written before the register existed can be registered by its file name.
  */
+@Tag("testdb")
 @DisplayName("TSE archive register — export-and-delete archives and hand registration")
 class TseExportArchiveServiceTest {
+    private lateinit var db: TestDbScope
+
     @TempDir
     lateinit var dir: File
 
     private val serialHex = "AB".repeat(32)
 
     @BeforeEach
-    fun setup() = TestDatabase.setup()
+    fun setup() {
+        db = TestDbScope.open()
+    }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
     private fun exportDir(): TseExportDirectory {
         val config =
@@ -63,8 +74,14 @@ class TseExportArchiveServiceTest {
         return TseExportDirectory(config)
     }
 
-    /** A device whose export-and-delete writes [archive] into the folder it is given. */
-    private fun deviceWriting(archive: ByteArray): TseAdminProvider =
+    /**
+     * A device whose export-and-delete writes [archive] into the folder it is given, then runs
+     * [afterErase] before it returns.
+     */
+    private fun deviceWriting(
+        archive: ByteArray,
+        afterErase: () -> Unit = {},
+    ): TseAdminProvider =
         Proxy.newProxyInstance(
             TseAdminProvider::class.java.classLoader,
             arrayOf(TseAdminProvider::class.java),
@@ -72,6 +89,7 @@ class TseExportArchiveServiceTest {
             when (method.name) {
                 "deleteExportedData" -> {
                     val file = File(args!![0] as String, "tse_export_before_delete_20260506_172401_874.tar").apply { writeBytes(archive) }
+                    afterErase()
                     TseDto.ExportAndDeleteResultDto(
                         success = true,
                         archiveFileName = file.name,
@@ -102,24 +120,26 @@ class TseExportArchiveServiceTest {
 
     private fun sha256(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
 
-    private fun stored() = transaction { TseExportArchiveRepositoryImpl().findBySerial(serialHex) }
+    private val repository by lazy { TseExportArchiveRepositoryImpl(db.engine) }
 
-    private fun auditRows() = transaction { TransactionAuditLog.all().filter { it.operation == "REGISTER_TSE_ARCHIVE" }.toList() }
+    private fun service(device: TseAdminProvider) = TseExportArchiveService(device, exportDir(), repository, db.engine.transactor, db.fiscal.operationAuditor())
+
+    private fun stored() = db.seed.write { repository.findBySerial(serialHex) }
+
+    private fun auditRows() = db.transactionAuditRows().filter { it.operation == "REGISTER_TSE_ARCHIVE" }
 
     private fun actor(): String =
-        transaction {
-            TestData
-                .createAdmin()
-                .id.value
-                .toString()
-        }
+        db.seed
+            .admin()
+            .id
+            .toString()
 
     @Test
     fun `a registration is audited as REGISTER_TSE_ARCHIVE naming the register entry and the file`() {
         File(runBlocking { exportDir().resolve() }, "a.tar").writeBytes(archive())
         val actor = actor()
 
-        val dto = runBlocking { TseExportArchiveService(noDevice, exportDir()).register("a.tar", actor) }
+        val dto = runBlocking { service(noDevice).register("a.tar", actor) }
 
         val row = auditRows().single()
         assertEquals("TSE_ARCHIVE", row.entityType)
@@ -133,7 +153,7 @@ class TseExportArchiveServiceTest {
     fun `a refused registration writes a FAILED row naming the file`() {
         File(runBlocking { exportDir().resolve() }, "notes.tar").writeBytes("not a tar".toByteArray())
 
-        runCatching { runBlocking { TseExportArchiveService(noDevice, exportDir()).register("notes.tar", actor()) } }
+        runCatching { runBlocking { service(noDevice).register("notes.tar", actor()) } }
 
         val row = auditRows().single()
         assertEquals("notes.tar", row.entityId)
@@ -145,7 +165,7 @@ class TseExportArchiveServiceTest {
         val bytes = archive()
         File(exportDir().let { runBlocking { it.resolve() } }, "tse_export_before_delete_old.tar").writeBytes(bytes)
 
-        val dto = runBlocking { TseExportArchiveService(noDevice, exportDir()).register("tse_export_before_delete_old.tar", "emp-1") }
+        val dto = runBlocking { service(noDevice).register("tse_export_before_delete_old.tar", "emp-1") }
 
         assertEquals(serialHex, dto.tseSerialHex)
         assertEquals(0L, dto.tanrFrom)
@@ -167,7 +187,7 @@ class TseExportArchiveServiceTest {
         val folder = runBlocking { exportDir().resolve() }
         File(folder, "a.tar").writeBytes(archive())
         File(folder, "copy-of-a.tar").writeBytes(archive())
-        val service = TseExportArchiveService(noDevice, exportDir())
+        val service = service(noDevice)
         runBlocking { service.register("a.tar", null) }
 
         val e = assertFailsWith<PosException> { runBlocking { service.register("copy-of-a.tar", null) } }
@@ -181,7 +201,7 @@ class TseExportArchiveServiceTest {
     fun `a file holding no TSE log message is refused with 422 and nothing is stored`() {
         File(runBlocking { exportDir().resolve() }, "notes.tar").writeBytes("not a tar".toByteArray())
 
-        val e = assertFailsWith<PosException> { runBlocking { TseExportArchiveService(noDevice, exportDir()).register("notes.tar", null) } }
+        val e = assertFailsWith<PosException> { runBlocking { service(noDevice).register("notes.tar", null) } }
 
         assertEquals(HttpStatusCode.UnprocessableEntity, e.httpStatus)
         assertTrue(stored().isEmpty())
@@ -189,7 +209,7 @@ class TseExportArchiveServiceTest {
 
     @Test
     fun `a name outside the export folder is refused`() {
-        val e = assertFailsWith<PosException> { runBlocking { TseExportArchiveService(noDevice, exportDir()).register("../secret.tar", null) } }
+        val e = assertFailsWith<PosException> { runBlocking { service(noDevice).register("../secret.tar", null) } }
 
         assertEquals(HttpStatusCode.BadRequest, e.httpStatus)
     }
@@ -198,7 +218,7 @@ class TseExportArchiveServiceTest {
     fun `export-and-delete registers the archive it wrote`() {
         val bytes = archive()
 
-        val result = runBlocking { TseExportArchiveService(deviceWriting(bytes), exportDir()).exportAndDelete("emp-2") }
+        val result = runBlocking { service(deviceWriting(bytes)).exportAndDelete("emp-2") }
         assertTrue(
             auditRows()
                 .single()
@@ -217,7 +237,7 @@ class TseExportArchiveServiceTest {
     @Test
     fun `an archive that cannot be registered still answers the erase, flagged unregistered`() {
         // The device erased itself but the file it wrote holds no log message.
-        val result = runBlocking { TseExportArchiveService(deviceWriting(ByteArray(2048)), exportDir()).exportAndDelete(null) }
+        val result = runBlocking { service(deviceWriting(ByteArray(2048))).exportAndDelete(null) }
 
         assertTrue(result.success)
         assertFalse(result.archiveRegistered)
@@ -227,5 +247,109 @@ class TseExportArchiveServiceTest {
         val row = auditRows().single()
         assertEquals("tse_export_before_delete_20260506_172401_874.tar", row.entityId)
         assertTrue(row.changesSummary.orEmpty().startsWith("FAILED"), row.changesSummary)
+    }
+
+    @Test
+    fun `a request cancelled after the erase still registers the archive and ends cancelled`() {
+        val bytes = archive()
+        lateinit var call: Job
+        var returned = false
+
+        runBlocking {
+            // The browser drops the connection once the device has erased itself.
+            val deferred =
+                async {
+                    service(deviceWriting(bytes) { call.cancel() }).exportAndDelete("emp-3")
+                    returned = true
+                }
+            call = deferred
+            assertFailsWith<CancellationException> { deferred.await() }
+        }
+
+        // The cancelled job alone would make await() throw: the call itself must surface the cancellation
+        // (the ensureActive() after the registration), never return a reply for a dropped request.
+        assertFalse(returned, "exportAndDelete returned normally for a cancelled request")
+
+        val row = assertNotNull(stored().singleOrNull())
+        assertEquals(TseExportArchiveOrigin.EXPORT_AND_DELETE, row.origin)
+        assertEquals(sha256(bytes), row.sha256)
+        assertTrue(
+            auditRows()
+                .single()
+                .changesSummary
+                .orEmpty()
+                .startsWith("SUCCESS"),
+        )
+    }
+
+    /**
+     * A device whose export-and-delete suspends while it works, as a device call that yields its thread
+     * would: [whileWorking] runs first, then the call suspends, then the archive is written and erased.
+     */
+    private fun suspendingDevice(
+        archive: ByteArray,
+        whileWorking: () -> Unit,
+    ): TseAdminProvider {
+        val base = deviceWriting(archive)
+        return object : TseAdminProvider by base {
+            override suspend fun deleteExportedData(outputPath: String): TseDto.ExportAndDeleteResultDto {
+                whileWorking()
+                yield()
+                return base.deleteExportedData(outputPath)
+            }
+        }
+    }
+
+    @Test
+    fun `a request cancelled while the device exports and erases still registers the archive and ends cancelled`() {
+        val bytes = archive()
+        lateinit var call: Job
+        var returned = false
+
+        runBlocking {
+            // The browser drops the connection while the device is still exporting and erasing (scenario B).
+            val deferred =
+                async {
+                    service(suspendingDevice(bytes) { call.cancel() }).exportAndDelete("emp-3")
+                    returned = true
+                }
+            call = deferred
+            assertFailsWith<CancellationException> { deferred.await() }
+        }
+
+        // The cancelled job alone would make await() throw: the call itself must surface the cancellation
+        // (the ensureActive() after the registration), never return a reply for a dropped request.
+        assertFalse(returned, "exportAndDelete returned normally for a cancelled request")
+
+        val row = assertNotNull(stored().singleOrNull())
+        assertEquals(TseExportArchiveOrigin.EXPORT_AND_DELETE, row.origin)
+        assertEquals(sha256(bytes), row.sha256)
+        assertTrue(
+            auditRows()
+                .single()
+                .changesSummary
+                .orEmpty()
+                .startsWith("SUCCESS"),
+        )
+    }
+
+    @Test
+    fun `a request cancelled before the device call never reaches the device`() {
+        var deviceCalls = 0
+        val device = suspendingDevice(archive()) { deviceCalls++ }
+
+        runBlocking {
+            // Cancelled already when exportAndDelete runs: it must stop before the device is asked.
+            val deferred =
+                async {
+                    currentCoroutineContext().job.cancel()
+                    service(device).exportAndDelete("emp-3")
+                }
+            assertFailsWith<CancellationException> { deferred.await() }
+        }
+
+        assertEquals(0, deviceCalls)
+        assertTrue(stored().isEmpty())
+        assertTrue(auditRows().isEmpty())
     }
 }

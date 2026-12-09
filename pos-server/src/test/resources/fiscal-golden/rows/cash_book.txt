@@ -1,0 +1,3 @@
+id|shop_id|name|is_fiscal|datev_account|kost1|kost2|close_interval|is_active|sort_order|signing_terminal_id|created_at
+1|1|Tresor|FALSE|1010|∅|∅|MANUAL|TRUE|0|∅|2026-03-02 08:00:00
+2|1|Ladenkasse|TRUE|1000|∅|∅|MANUAL|TRUE|0|∅|2026-03-02 09:00:00

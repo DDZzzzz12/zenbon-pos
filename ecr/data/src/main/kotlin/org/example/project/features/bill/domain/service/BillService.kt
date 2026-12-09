@@ -25,25 +25,8 @@ interface BillService {
 
     suspend fun getBillByTseTransactionNumber(transactionNumber: Long): BillDto.BillResponseDto
 
-    suspend fun getBillsByEmployeeId(
-        employeeId: String,
-        includeDeleted: Boolean = false,
-    ): List<BillDto.BillResponseDto>
-
     suspend fun getBillsByTableSessionId(
         tableSessionId: Long,
-        includeDeleted: Boolean = false,
-    ): List<BillDto.BillResponseDto>
-
-    suspend fun getBillsByDateRange(
-        startDate: LocalDateTime,
-        endDate: LocalDateTime,
-        includeDeleted: Boolean = false,
-    ): List<BillDto.BillResponseDto>
-
-    suspend fun getBillsByAmountRange(
-        minAmount: BigDecimal,
-        maxAmount: BigDecimal,
         includeDeleted: Boolean = false,
     ): List<BillDto.BillResponseDto>
 
@@ -113,6 +96,4 @@ interface BillService {
         employeeId: String,
         bewirtungsbeleg: Boolean = false,
     )
-
-    suspend fun getTseQrCodeData(billId: String): BillDto.TseQrCodeDataDto?
 }

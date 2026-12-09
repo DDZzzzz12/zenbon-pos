@@ -9,21 +9,15 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
-import org.example.project.features.product.database.tables.ChoiceGroupOptionTable
-import org.example.project.features.product.database.tables.ChoiceGroupTable
-import org.example.project.features.product.database.tables.ProductExtrasTable
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.insertAndGetId
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.bool
+import org.example.project.testutils.seed.choiceGroup
+import org.example.project.testutils.seed.extra
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import java.math.BigDecimal
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -36,75 +30,55 @@ import kotlin.test.assertTrue
  * group CAN spare leaves the group's option list.
  */
 @DisplayName("Extra delete/deactivate vs. required choice groups")
+@Tag("testdb")
 class ExtraRequiredChoiceGroupGuardTest {
     private var groupId = 0
     private var onlyOption = 0
     private var spareOption = 0
 
-    private fun extra(
-        name: String,
-        active: Boolean = true,
-    ): Int =
-        ProductExtrasTable
-            .insertAndGetId {
-                it[ProductExtrasTable.name] = name
-                it[price] = BigDecimal("1.5000")
-                it[isActive] = active
-                it[updatedAt] = currentTimeStamp()
-            }.value
-
-    private fun place(optionId: Int) =
-        ChoiceGroupOptionTable.insert {
-            it[ChoiceGroupOptionTable.groupId] = this@ExtraRequiredChoiceGroupGuardTest.groupId
-            it[ChoiceGroupOptionTable.optionId] = optionId
-            it[priceDelta] = BigDecimal("1.5000")
-        }
-
     /** A required group (min 1) whose ONLY offered option is [onlyOption]; [withSpare] adds a second one. */
     private fun seed(
+        db: TestDbScope,
         withSpare: Boolean,
         groupActive: Boolean = true,
     ) {
-        TestData.createManager()
-        transaction {
-            groupId =
-                ChoiceGroupTable
-                    .insertAndGetId {
-                        it[name] = "Größe"
-                        it[minSelections] = 1
-                        it[maxSelections] = 1
-                        it[isActive] = groupActive
-                        it[updatedAt] = currentTimeStamp()
-                    }.value
-            onlyOption = extra("Klein")
-            place(onlyOption)
-            // An inactive extra in the group does not count as an offered option.
-            place(extra("Alt", active = false))
-            if (withSpare) {
-                spareOption = extra("Groß")
-                place(spareOption)
-            }
+        db.seed.manager()
+        onlyOption = db.seed.extra("Klein", price = "1.5000")
+        // An inactive extra in the group does not count as an offered option.
+        val retired = db.seed.extra("Alt", price = "1.5000", isActive = false)
+        val options = mutableListOf(onlyOption to "1.5000", retired to "1.5000")
+        if (withSpare) {
+            spareOption = db.seed.extra("Groß", price = "1.5000")
+            options += spareOption to "1.5000"
         }
+        groupId = db.seed.choiceGroup("Größe", minSelections = 1, maxSelections = 1, options = options)
+        if (!groupActive) db.seed.rows.update("choice_group", mapOf("is_active" to false), mapOf("id" to groupId))
     }
 
-    private fun extraActive(id: Int): Boolean =
-        transaction { ProductExtrasTable.selectAll().where { ProductExtrasTable.id eq id }.single()[ProductExtrasTable.isActive] }
+    private fun extraActive(
+        db: TestDbScope,
+        id: Int,
+    ): Boolean =
+        db.sql
+            .rows("SELECT is_active FROM product_extras WHERE id = ?", id)
+            .single()
+            .bool("is_active")
 
     @Test
     fun `deleting the only option of a required group answers 409 and keeps the extra`() =
-        testApp(setupData = { seed(withSpare = false) }) { client ->
+        testDbApp(setupData = { db -> seed(db, withSpare = false) }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val response = client.delete("/api/product-extras/$onlyOption") { bearerAuth(token) }
             val body = response.bodyAsText()
             assertEquals(HttpStatusCode.Conflict, response.status, body)
             assertTrue("CHOICE_GROUP_OPTION_REQUIRED" in body, body)
             assertTrue("Größe" in body, "the refusal names the group: $body")
-            assertTrue(extraActive(onlyOption), "the extra must still be offered")
+            assertTrue(extraActive(db, onlyOption), "the extra must still be offered")
         }
 
     @Test
     fun `deactivating the only option of a required group answers 409`() =
-        testApp(setupData = { seed(withSpare = false) }) { client ->
+        testDbApp(setupData = { db -> seed(db, withSpare = false) }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val response =
                 client.put("/api/product-extras/$onlyOption") {
@@ -112,16 +86,16 @@ class ExtraRequiredChoiceGroupGuardTest {
                     setBody(TextContent("""{"name":"Klein","price":"1.50","isActive":false}""", ContentType.Application.Json))
                 }
             assertEquals(HttpStatusCode.Conflict, response.status, response.bodyAsText())
-            assertTrue(extraActive(onlyOption))
+            assertTrue(extraActive(db, onlyOption))
         }
 
     @Test
     fun `an extra the group can spare is deleted and leaves the group's option list`() =
-        testApp(setupData = { seed(withSpare = true) }) { client ->
+        testDbApp(setupData = { db -> seed(db, withSpare = true) }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val response = client.delete("/api/product-extras/$onlyOption") { bearerAuth(token) }
             assertEquals(HttpStatusCode.NoContent, response.status, response.bodyAsText())
-            assertFalse(extraActive(onlyOption))
+            assertFalse(extraActive(db, onlyOption))
 
             val group = client.get("/api/choice-groups/$groupId") { bearerAuth(token) }.bodyAsText()
             assertTrue("\"optionId\":$spareOption" in group, group)
@@ -131,10 +105,10 @@ class ExtraRequiredChoiceGroupGuardTest {
 
     @Test
     fun `an inactive group does not hold its options hostage`() =
-        testApp(setupData = { seed(withSpare = false, groupActive = false) }) { client ->
+        testDbApp(setupData = { db -> seed(db, withSpare = false, groupActive = false) }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val response = client.delete("/api/product-extras/$onlyOption") { bearerAuth(token) }
             assertEquals(HttpStatusCode.NoContent, response.status, response.bodyAsText())
-            assertFalse(extraActive(onlyOption))
+            assertFalse(extraActive(db, onlyOption))
         }
 }

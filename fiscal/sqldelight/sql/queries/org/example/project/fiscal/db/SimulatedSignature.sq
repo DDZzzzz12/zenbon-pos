@@ -1,0 +1,38 @@
+-- The month close's simulated-signature count: Vorgänge marked SIGNED whose TSE transaction carries the simulator's
+-- serial. A fiscal-only aggregate over a join with ecr tables (Decision 2/4): bill, t_order and cancellation are stubs
+-- in FiscalSchema.sq with exactly the columns read here. Shared queries: valid on SQLite, PostgreSQL and H2
+-- (PostgreSQL mode); COUNT(*) only. tse_signing_status is bare TEXT holding the enum name; the window column is
+-- compared as the adapter's fixed-width text on SQLite. :serials is the fixed three-element SIMULATED_SERIALS list,
+-- matched against both serial columns (V82). Each window is half-open: start inclusive, end exclusive.
+
+countBills:
+SELECT COUNT(*)
+FROM bill
+JOIN tse_transaction ON tse_transaction.id = bill.tse_transaction_id
+WHERE bill.end_time >= :start AND bill.end_time < :end
+  AND bill.tse_signing_status = 'SIGNED'
+  AND (tse_transaction.tse_serial_number IN :serials OR tse_transaction.tse_serial_hex IN :serials);
+
+countKassenbuchEntries:
+SELECT COUNT(*)
+FROM kassenbuch_header
+JOIN tse_transaction ON tse_transaction.id = kassenbuch_header.tse_transaction_id
+WHERE kassenbuch_header.created_at >= :start AND kassenbuch_header.created_at < :end
+  AND kassenbuch_header.tse_signing_status = 'SIGNED'
+  AND (tse_transaction.tse_serial_number IN :serials OR tse_transaction.tse_serial_hex IN :serials);
+
+countOrders:
+SELECT COUNT(*)
+FROM t_order
+JOIN tse_transaction ON tse_transaction.id = t_order.tse_transaction_id
+WHERE t_order.order_time >= :start AND t_order.order_time < :end
+  AND t_order.tse_signing_status = 'SIGNED'
+  AND (tse_transaction.tse_serial_number IN :serials OR tse_transaction.tse_serial_hex IN :serials);
+
+countCancellations:
+SELECT COUNT(*)
+FROM cancellation
+JOIN tse_transaction ON tse_transaction.id = cancellation.tse_transaction_id
+WHERE cancellation.created_at >= :start AND cancellation.created_at < :end
+  AND cancellation.tse_signing_status = 'SIGNED'
+  AND (tse_transaction.tse_serial_number IN :serials OR tse_transaction.tse_serial_hex IN :serials);

@@ -4,23 +4,15 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.order.ItemStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.bill.domain.models.BillVatDetail
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.payment.domain.models.Vat
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -58,18 +50,21 @@ import kotlin.test.assertEquals
  * spare cent onto the Rabatt row (−0,61 / −0,12) and Σ POS_NETTO came out 3,51 against BON_NETTO
  * 3,50.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K lines_vat group residual — mixed-scale gross sum drifts a cent from transactions_vat (C6)")
 class DsfinvkLineVatResidualScaleTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     private fun export(): ByteArray =
@@ -79,68 +74,63 @@ class DsfinvkLineVatResidualScaleTest {
 
     @Test
     fun `sub-cent unit price with a discount keeps the lines_vat sum on the Bonkopf target`() {
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            val cash = TestData.createPaymentType("Cash", isCash = true)
-            val tws = TestData.createTableWithSession("C6TBL")
-            val category = TestData.createCategory("C6 Cat")
-            val product = TestData.createProduct(category.id.value, "C6 Product", "C6P001")
-            val zBon = TestData.createZBonFullDay(shop, admin)
-            val session = TableSession.findById(tws.session.id)!!
-            val now = currentTimeStamp()
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val cash = db.seed.paymentType("Cash", isCash = true)
+        val tws = db.seed.tableSession("C6TBL")
+        val category = db.seed.category("C6 Cat")
+        val product = db.seed.createProduct(category.id, "C6 Product", "C6P001")
+        val zBon = db.fiscal.zBonFullDay(shop.shopId, admin.id)
+        val session = tws.sessionId
+        val now = currentTimeStamp()
 
-            val vat19 =
-                Vat.findById("A") ?: Vat.new("A") {
-                    this.vatClass = "Normal"
-                    this.vatRate = BigDecimal("0.1900")
-                }
+        val vat19 =
+            db.seed.vat("A", "Normal", "0.1900")
 
-            val bill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "C6-BILL"
-                    this.billAmount = BigDecimal("4.17")
-                    this.paidAmount = BigDecimal("4.17")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
+        val bill =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "C6-BILL",
+                billAmount = BigDecimal("4.17"),
+                paidAmount = BigDecimal("4.17"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
 
-            // transactions_vat is sourced from BillVatDetail — this is exactly what
-            // BillServiceImpl.createBillVat stores for a 4,17 gross at 19 %: a SINGLE netting.
-            BillVatDetail.new {
-                this.bill = bill
-                this.vat = vat19
-                this.netAmount = BigDecimal("4.17").divide(BigDecimal("1.19"), 2, java.math.RoundingMode.HALF_UP)
-                this.vatAmount = BigDecimal("4.17") - BigDecimal("4.17").divide(BigDecimal("1.19"), 2, java.math.RoundingMode.HALF_UP)
-                this.totalAmount = BigDecimal("4.17")
-            }
+        // transactions_vat is sourced from BillVatDetail — this is exactly what
+        // BillServiceImpl.createBillVat stores for a 4,17 gross at 19 %: a SINGLE netting.
+        db.fiscal.billVatDetail(
+            billId = bill,
+            vatId = vat19,
+            netAmount = BigDecimal("4.17").divide(BigDecimal("1.19"), 2, java.math.RoundingMode.HALF_UP),
+            vatAmount = BigDecimal("4.17") - BigDecimal("4.17").divide(BigDecimal("1.19"), 2, java.math.RoundingMode.HALF_UP),
+            totalAmount = BigDecimal("4.17"),
+        )
 
-            OrderItem.new {
-                this.session = session
-                this.bill = bill
-                this.product = product
-                // decimal(19,4): a sub-cent price survives the round trip untouched.
-                this.unitPrice = BigDecimal("4.9010")
-                this.finalPrice = BigDecimal("4.17") // OrderServiceImpl rounds finalPrice to 2dp
-                this.discount = BigDecimal("0.85")
-                this.vat = vat19
-                this.itemStatus = ItemStatus.PAID
-                this.takeAway = false
-            }
+        db.fiscal.orderItem(
+            sessionId = session,
+            billId = bill,
+            productId = product.id,
+            // decimal(19,4): a sub-cent price survives the round trip untouched.
+            unitPrice = BigDecimal("4.9010"),
+            finalPrice = BigDecimal("4.17"), // OrderServiceImpl rounds finalPrice to 2dp
+            discount = BigDecimal("0.85"),
+            vatId = vat19,
+            itemStatus = ItemStatus.PAID,
+            takeAway = false,
+        )
 
-            Payment.new {
-                this.bill = bill
-                this.paymentType = cash
-                this.amount = BigDecimal("4.17")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
-        }
+        db.fiscal.payment(
+            billId = bill,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("4.17"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
         val zip = export()
 

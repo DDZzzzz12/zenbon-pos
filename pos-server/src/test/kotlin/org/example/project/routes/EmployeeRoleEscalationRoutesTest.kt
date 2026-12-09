@@ -11,14 +11,12 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
 import org.example.project.core.domain.enums.employee.EmployeeRole
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.employeeOrNull
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -31,16 +29,17 @@ import kotlin.test.assertNull
  * cashiers and managers; only an administrator may create, promote to or demote from ADMIN.
  */
 @DisplayName("Employee role escalation")
+@Tag("testdb")
 class EmployeeRoleEscalationRoutesTest {
-    private fun idOf(username: String) =
-        transaction {
-            Employee
-                .find { EmployeeTable.username eq username }
-                .first()
-                .id.value
-        }
+    private fun idOf(
+        db: TestDbScope,
+        username: String,
+    ) = db.seed.employeeByUsername(username).id
 
-    private fun roleOf(username: String) = transaction { Employee.find { EmployeeTable.username eq username }.first().role }
+    private fun roleOf(
+        db: TestDbScope,
+        username: String,
+    ) = db.seed.employeeByUsername(username).role
 
     private suspend fun HttpClient.create(
         token: String,
@@ -58,11 +57,12 @@ class EmployeeRoleEscalationRoutesTest {
         }
 
     private suspend fun HttpClient.changeRole(
+        db: TestDbScope,
         token: String,
         username: String,
         role: String,
     ): HttpResponse =
-        put("/api/employees/${idOf(username)}") {
+        put("/api/employees/${idOf(db, username)}") {
             bearerAuth(token)
             setBody(TextContent("""{"role":"$role"}""", ContentType.Application.Json))
         }
@@ -74,18 +74,18 @@ class EmployeeRoleEscalationRoutesTest {
 
     @Test
     fun `a manager cannot create an administrator`() =
-        testApp(setupData = {
-            TestData.createAdmin()
-            TestData.createManager()
-        }) { client ->
+        testDbApp(setupData = { db ->
+            db.seed.admin()
+            db.seed.manager()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             assertStatus(HttpStatusCode.Forbidden, client.create(token, "sneaky", "ADMIN"))
-            assertNull(transaction { Employee.find { EmployeeTable.username eq "sneaky" }.firstOrNull() })
+            assertNull(db.seed.employeeOrNull("sneaky"))
         }
 
     @Test
     fun `a manager can create cashiers and managers`() =
-        testApp(setupData = { TestData.createManager() }) { client ->
+        testDbApp(setupData = { db -> db.seed.manager() }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             assertStatus(HttpStatusCode.Created, client.create(token, "newcashier", "CASHIER"))
             assertStatus(HttpStatusCode.Created, client.create(token, "newmanager", "MANAGER"))
@@ -93,54 +93,54 @@ class EmployeeRoleEscalationRoutesTest {
 
     @Test
     fun `an administrator can create an administrator`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             assertStatus(HttpStatusCode.Created, client.create(token, "secondadmin", "ADMIN"))
         }
 
     @Test
     fun `a manager cannot promote a cashier to administrator`() =
-        testApp(setupData = {
-            TestData.createAdmin()
-            TestData.createManager()
-            TestData.createCashier()
-        }) { client ->
+        testDbApp(setupData = { db ->
+            db.seed.admin()
+            db.seed.manager()
+            db.seed.cashier()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
-            assertStatus(HttpStatusCode.Forbidden, client.changeRole(token, "cashier", "ADMIN"))
-            assertEquals(EmployeeRole.CASHIER, roleOf("cashier"))
+            assertStatus(HttpStatusCode.Forbidden, client.changeRole(db, token, "cashier", "ADMIN"))
+            assertEquals(EmployeeRole.CASHIER, roleOf(db, "cashier"))
         }
 
     @Test
     fun `a manager can promote a cashier to manager`() =
-        testApp(setupData = {
-            TestData.createManager()
-            TestData.createCashier()
-        }) { client ->
+        testDbApp(setupData = { db ->
+            db.seed.manager()
+            db.seed.cashier()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
-            assertStatus(HttpStatusCode.OK, client.changeRole(token, "cashier", "MANAGER"))
-            assertEquals(EmployeeRole.MANAGER, roleOf("cashier"))
+            assertStatus(HttpStatusCode.OK, client.changeRole(db, token, "cashier", "MANAGER"))
+            assertEquals(EmployeeRole.MANAGER, roleOf(db, "cashier"))
         }
 
     @Test
     fun `a manager cannot demote an administrator even when another admin exists`() =
-        testApp(setupData = {
-            TestData.createAdmin()
-            TestData.createAdmin(employeeNumber = "ADM002", username = "admin2")
-            TestData.createManager()
-        }) { client ->
+        testDbApp(setupData = { db ->
+            db.seed.admin()
+            db.seed.admin(employeeNumber = "ADM002", username = "admin2")
+            db.seed.manager()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
-            assertStatus(HttpStatusCode.Forbidden, client.changeRole(token, "admin2", "CASHIER"))
-            assertEquals(EmployeeRole.ADMIN, roleOf("admin2"))
+            assertStatus(HttpStatusCode.Forbidden, client.changeRole(db, token, "admin2", "CASHIER"))
+            assertEquals(EmployeeRole.ADMIN, roleOf(db, "admin2"))
         }
 
     @Test
     fun `an administrator can promote a manager to administrator`() =
-        testApp(setupData = {
-            TestData.createAdmin()
-            TestData.createManager()
-        }) { client ->
+        testDbApp(setupData = { db ->
+            db.seed.admin()
+            db.seed.manager()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
-            assertStatus(HttpStatusCode.OK, client.changeRole(token, "manager", "ADMIN"))
-            assertEquals(EmployeeRole.ADMIN, roleOf("manager"))
+            assertStatus(HttpStatusCode.OK, client.changeRole(db, token, "manager", "ADMIN"))
+            assertEquals(EmployeeRole.ADMIN, roleOf(db, "manager"))
         }
 }

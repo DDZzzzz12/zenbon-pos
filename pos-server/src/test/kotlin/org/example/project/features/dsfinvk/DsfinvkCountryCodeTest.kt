@@ -2,22 +2,16 @@ package org.example.project.features.dsfinvk
 
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.zBon.domain.models.ZBon
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShopOrNull
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -31,60 +25,63 @@ import kotlin.test.assertTrue
  * Common German-language country names are recognized; an unrecognizable value FAILS the
  * export loudly instead of silently masquerading as DEU (which corrupts the master data).
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K country-code mapping (round-3 STAM-6)")
 class DsfinvkCountryCodeTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     private fun seed(country: String) =
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo(shopCountry = country)
-            shop.shopCountry = country
+        run {
+            val admin = db.seed.admin()
+            val shop = db.seed.firstShopOrNull() ?: db.seed.shop(shopCountry = country)
+            db.fiscal.update("shop_info", "shop_id", shop.shopId, arrayOf("shop_country" to country))
             val now = currentTimeStamp()
             val zBon =
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = 1L
-                }
-            val tws = TestData.createTableWithSession("CC1")
-            val session = TableSession.findById(tws.session.id)!!
-            Bill.new {
-                this.employeeId = admin
-                this.tableSession = session
-                this.billNumber = "CC-1"
-                this.billAmount = BigDecimal("10.00")
-                this.paidAmount = BigDecimal("10.00")
-                this.tips = BigDecimal.ZERO
-                this.startTime = now
-                this.endTime = now
-                this.zBon = zBon
-            }
+                db.fiscal.zBon(
+                    shopId = shop.shopId,
+                    employeeId = admin.id,
+                    startTime = now,
+                    endTime = now,
+                    cancelledAmount = BigDecimal.ZERO,
+                    totalDiscounts = BigDecimal.ZERO,
+                    totalPosRevenue = BigDecimal.ZERO,
+                    adminTip = BigDecimal.ZERO,
+                    openingBalance = BigDecimal.ZERO,
+                    expenses = BigDecimal.ZERO,
+                    cashRevenue = BigDecimal.ZERO,
+                    closingBalance = BigDecimal.ZERO,
+                    createdAt = now,
+                    trainingRevenue = BigDecimal.ZERO,
+                    trainingBillCount = 0,
+                    refundAmount = BigDecimal.ZERO,
+                    stornoBillCount = 0,
+                    zbonNummer = 1L,
+                )
+            val tws = db.seed.tableSession("CC1")
+            val session = tws.sessionId
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "CC-1",
+                billAmount = BigDecimal("10.00"),
+                paidAmount = BigDecimal("10.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
         }
 
     private fun export(): ByteArray =

@@ -15,29 +15,30 @@ package org.example.project.features.tse.data.service
 
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.datetime.DateTimeUnit
-import kotlinx.datetime.TimeZone
+import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.minus
 import kotlinx.datetime.plus
+import kotlinx.datetime.toInstant
 import kotlinx.datetime.toLocalDateTime
 import org.example.project.core.domain.dto.tse.TseSigningQueueDto
 import org.example.project.core.domain.enums.tse.TseEntityType
 import org.example.project.core.domain.enums.tse.TseLateSigningReason
 import org.example.project.core.domain.enums.tse.TseSigningStatus
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
+import org.example.project.features.audit.data.service.TransactionAuditEntry
+import org.example.project.features.audit.data.service.TransactionAuditRows
+import org.example.project.features.audit.domain.repository.AuditWriteRepository
 import org.example.project.features.audit.domain.service.TransactionAuditService
-import org.example.project.features.bill.database.tables.BillTable
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.kassenbuch.database.tables.KassenbuchHeaderTable
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.order.database.tables.CancellationTable
-import org.example.project.features.order.database.tables.OrdersTable
-import org.example.project.features.order.domain.models.Cancellation
-import org.example.project.features.order.domain.models.Orders
-import org.example.project.features.tse.data.repository.TseLateSigningRepositoryImpl
+import org.example.project.features.kassenbuch.domain.repository.KassenbuchRecordRepository
 import org.example.project.features.tse.domain.dto.toQueueEntryResponseDto
-import org.example.project.features.tse.domain.models.TseSigningQueue
-import org.example.project.features.tse.domain.models.TseTransaction
+import org.example.project.features.tse.domain.models.NewTseSigningQueueEntry
+import org.example.project.features.tse.domain.models.TseEnqueueRequest
+import org.example.project.features.tse.domain.models.TseSigningQueueRecord
+import org.example.project.features.tse.domain.models.TseTransactionRecord
 import org.example.project.features.tse.domain.provider.TseSignProvider
 import org.example.project.features.tse.domain.repository.TseLateSigningRepository
 import org.example.project.features.tse.domain.repository.TseSigningQueueRepository
@@ -45,24 +46,34 @@ import org.example.project.features.tse.domain.repository.TseTransactionReposito
 import org.example.project.features.tse.domain.service.TseSigningQueueService
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.infrastructure.plugins.TRACE_ID_MDC_KEY
-import org.example.project.utils.dbQuery
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.jdbc.update
+import org.example.project.utils.formatter.getTimeZone
 import org.slf4j.LoggerFactory
 import org.slf4j.MDC
-import kotlin.time.Clock
 import kotlin.time.ExperimentalTime
 import org.example.project.features.tse.domain.dto.TseSigningQueueDto as ServerQueueDto
 
+/**
+ * Every database step runs in its own `tx.run` and no device call, health check or [TransactionAuditService] call runs
+ * inside one. The bookkeeping that follows a device answer (the signature, or the failure) runs under
+ * [NonCancellable], so a cancelled worker cannot lose it. The `TSE_QUEUE_SIGNED` and `TSE_POSSIBLE_DOUBLE_SIGN` audit
+ * rows are written after their bookkeeping commits, best effort; the `TSE_QUEUE_CANCELLED` row is written inside the
+ * cancel's own transaction through [auditRows], because the abandonment and its record are one act.
+ */
+@Suppress("LongParameterList") // collaborators, each needed
 @OptIn(ExperimentalTime::class)
 class TseSigningQueueServiceImpl(
     private val queueRepository: TseSigningQueueRepository,
     private val tseTransactionRepository: TseTransactionRepository,
     private val tseSignClient: TseSignProvider,
     private val transactionAuditService: TransactionAuditService,
-    private val lateSigningRepository: TseLateSigningRepository = TseLateSigningRepositoryImpl(),
-    private val signer: TseVorgangSigner = TseVorgangSigner(tseSignClient, tseTransactionRepository, transactionAuditService),
+    private val statusWriter: TseVorgangStatusWriter,
+    private val tx: Transactor,
+    private val kassenbuch: KassenbuchRecordRepository,
+    private val lateSigningRepository: TseLateSigningRepository,
+    private val signer: TseVorgangSigner,
+    private val auditRows: AuditWriteRepository,
+    private val openTanrExplainer: TseOpenTanrExplainer,
 ) : TseSigningQueueService {
     private val logger = LoggerFactory.getLogger(TseSigningQueueServiceImpl::class.java)
 
@@ -80,16 +91,31 @@ class TseSigningQueueServiceImpl(
         /** M8: audit operation recorded when an operator abandons a Vorgang's Nachsignierung. */
         const val TSE_QUEUE_CANCELLED = "TSE_QUEUE_CANCELLED"
 
-        /** An error meaning the device itself is unavailable: signing the rest of the batch would fail too, and overtake. */
-        private val BATCH_STOP_CODES =
+        /** A Nachsignierung that ended FAILED after its last retry (follow-up 6(b)). */
+        const val TSE_QUEUE_FAILED = "TSE_QUEUE_FAILED"
+
+        /**
+         * An error meaning the device was never reached: the attempt does not count against the entry's retries
+         * (B6(a)). The entry stays QUEUED, its retry count unchanged, and is tried again in
+         * [UNREACHED_RETRY_DELAY_SECONDS], so an outage of any length never turns an entry FAILED.
+         * `TSE_COMMUNICATION_TIMEOUT` is not one of them: the request reached the device and may have been signed.
+         */
+        private val DEVICE_NOT_REACHED_CODES =
             setOf(
                 PosErrorCode.TSE_CONNECTION_FAILED.name,
-                PosErrorCode.TSE_COMMUNICATION_TIMEOUT.name,
                 PosErrorCode.TSE_UNREACHABLE.name,
                 PosErrorCode.TSE_HARDWARE_NOT_FOUND.name,
                 PosErrorCode.TSE_INVALID_MOUNT_POINT.name,
                 PosErrorCode.TSE_NOT_OPERATIONAL.name,
             )
+
+        /** The wait after an attempt that never reached the device: the longest back-off step of a counted one. */
+        private const val UNREACHED_RETRY_DELAY_SECONDS = 300L
+
+        private const val SECONDS_PER_MINUTE = 60L
+
+        /** An error meaning the device itself is unavailable: signing the rest of the batch would fail too, and overtake. */
+        private val BATCH_STOP_CODES = DEVICE_NOT_REACHED_CODES + PosErrorCode.TSE_COMMUNICATION_TIMEOUT.name
     }
 
     /*
@@ -97,7 +123,7 @@ class TseSigningQueueServiceImpl(
      *
      *  - [retryEntry] and [cancelEntry] are REQUEST-BACKED — their only callers are
      *    `TseSigningQueueRoutes`, driven by the operator's queue screen — so each captures
-     *    `MDC.get(TRACE_ID_MDC_KEY)` at its own top, before any dbQuery, and threads it down.
+     *    `MDC.get(TRACE_ID_MDC_KEY)` at its own top, before any transaction, and threads it down.
      *    That is the ONLY place MDC is read in this file.
      *  - [processBatch], the sweeper, passes an explicit null.
      *  - [processEntry]'s public one-arg form also passes an explicit null. It has no caller in
@@ -116,49 +142,58 @@ class TseSigningQueueServiceImpl(
         reason: TseLateSigningReason,
         reasonText: String,
         openTseTransactionNumber: Long?,
-    ): TseSigningQueueDto.QueueEntryResponseDto =
-        dbQuery {
-            logger.info("Enqueueing $entityType $referenceId for TSE signing")
+    ): TseSigningQueueDto.QueueEntryResponseDto {
+        val request = TseEnqueueRequest(referenceId, entityType, processType, processData, clientId, reason, reasonText, openTseTransactionNumber)
+        return tx.run(write = true) { enqueueInTransaction(request) }
+    }
 
-            // Single unbypassable point: no future caller can queue safe cash for signing by
-            // writing its own query. Reads is_fiscal directly from the cash book — the source
-            // of truth — not the stored NOT_APPLICABLE status, which is a consequence of it.
-            if (entityType == TseEntityType.KASSENBUCH) {
-                val header = referenceId.toLongOrNull()?.let { KassenbuchHeader.findById(it) }
-                require(header == null || header.cashBook.isFiscal) {
-                    "Refusing to enqueue kassenbuch entry $referenceId: cash book " +
-                        "'${header?.cashBook?.name}' is non-fiscal"
-                }
-            }
+    override fun enqueueInTransaction(request: TseEnqueueRequest): TseSigningQueueDto.QueueEntryResponseDto {
+        logger.info("Enqueueing ${request.entityType} ${request.referenceId} for TSE signing")
+        requireFiscalKassenbuch(request)
 
-            // The Vorgang's permanent Nachsignierung record: why and since when. First queueing wins,
-            // so a retry or the pending sweeper never overwrites the original cause.
-            lateSigningRepository.recordQueued(entityType, referenceId, currentTimeStamp(), reason, reasonText)
+        // The Vorgang's permanent Nachsignierung record: why and since when. First queueing wins,
+        // so a retry or the pending sweeper never overwrites the original cause.
+        lateSigningRepository.recordQueued(request.entityType, request.referenceId, currentTimeStamp(), request.reason, request.reasonText)
 
-            // Check if already queued
-            val existing = queueRepository.findByReference(referenceId, entityType)
-            if (existing != null && !existing.signingStatus.isTerminal()) {
-                logger.warn("$entityType $referenceId already queued (ID=${existing.id.value})")
-                return@dbQuery existing.toQueueEntryResponseDto()
-            }
-
-            val priority = entityType.getSigningPriority()
-            val entry =
-                queueRepository.create(
-                    referenceId = referenceId,
-                    entityType = entityType,
-                    processType = processType,
-                    processData = processData,
-                    clientId = clientId,
-                    openTseTransactionNumber = openTseTransactionNumber,
-                    priority = priority,
-                )
-            logger.info("Queue entry created: ID=${entry.id.value}, $entityType $referenceId")
-
-            updateEntitySigningStatus(referenceId, entityType, TseSigningStatus.PENDING)
-
-            entry.toQueueEntryResponseDto()
+        // The entry still being worked on, not the newest open one: a newer FAILED entry must not hide an older
+        // QUEUED one and open a second entry for the same Vorgang.
+        val existing = queueRepository.findActiveByReference(request.referenceId, request.entityType)
+        if (existing != null) {
+            logger.warn("${request.entityType} ${request.referenceId} already queued (ID=${existing.id})")
+            return existing.toQueueEntryResponseDto()
         }
+
+        val entry =
+            queueRepository.create(
+                NewTseSigningQueueEntry(
+                    referenceId = request.referenceId,
+                    entityType = request.entityType,
+                    processType = request.processType,
+                    processData = request.processData,
+                    clientId = request.clientId,
+                    priority = request.entityType.getSigningPriority(),
+                    openTseTransactionNumber = request.openTseTransactionNumber,
+                ),
+            )
+        logger.info("Queue entry created: ID=${entry.id}, ${request.entityType} ${request.referenceId}")
+
+        statusWriter.write(request.referenceId, request.entityType, TseSigningStatus.PENDING)
+        return entry.toQueueEntryResponseDto()
+    }
+
+    /**
+     * Single unbypassable point: no future caller can queue safe cash for signing by writing its own query. Reads
+     * is_fiscal directly from the cash book — the source of truth — not the stored NOT_APPLICABLE status, which is a
+     * consequence of it.
+     */
+    private fun requireFiscalKassenbuch(request: TseEnqueueRequest) {
+        if (request.entityType != TseEntityType.KASSENBUCH) return
+        val book = request.referenceId.toLongOrNull()?.let { kassenbuch.bookOf(it) }
+        require(book == null || book.isFiscal) {
+            "Refusing to enqueue kassenbuch entry ${request.referenceId}: cash book " +
+                "'${book?.name}' is non-fiscal"
+        }
+    }
 
     /** No request is assumed behind this form; see the entry-point note above. */
     override suspend fun processEntry(queueEntryId: Long): TseSigningQueueDto.QueueEntryResponseDto = processEntry(queueEntryId, traceId = null)
@@ -168,17 +203,17 @@ class TseSigningQueueServiceImpl(
         traceId: String?,
     ): TseSigningQueueDto.QueueEntryResponseDto {
         logger.debug("Processing queue entry: $queueEntryId")
-        val entry = dbQuery { queueRepository.findById(queueEntryId) } ?: throw queueEntryNotFound(queueEntryId)
+        val entry = tx.run { queueRepository.findById(queueEntryId) } ?: throw queueEntryNotFound(queueEntryId)
         if (!canAttempt(entry)) {
             logger.warn(
                 "Queue entry $queueEntryId cannot be retried " +
                     "(status=${entry.signingStatus}, retries=${entry.retryCount}/${entry.maxRetries})",
             )
-            return dbQuery { (queueRepository.findById(queueEntryId) ?: throw queueEntryNotFound(queueEntryId)).toQueueEntryResponseDto() }
+            return tx.run { (queueRepository.findById(queueEntryId) ?: throw queueEntryNotFound(queueEntryId)).toQueueEntryResponseDto() }
         }
-        dbQuery {
+        tx.run(write = true) {
             queueRepository.markAsProcessing(queueEntryId) ?: throw queueEntryNotFound(queueEntryId)
-            updateEntitySigningStatus(entry.referenceId, entry.entityType, TseSigningStatus.PROCESSING)
+            statusWriter.write(entry.referenceId, entry.entityType, TseSigningStatus.PROCESSING)
         }
 
         // E2E R2-7: the device is called with NO database transaction open. The signer commits the
@@ -189,16 +224,16 @@ class TseSigningQueueServiceImpl(
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                return dbQuery { recordFailure(queueEntryId, entry, e, traceId) }
+                return recordFailure(entry, e, traceId)
             }
 
         return try {
-            dbQuery { recordSuccess(queueEntryId, entry, tseTransaction, traceId) }
+            recordSuccess(entry, tseTransaction, traceId)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             // The signature is committed; the next attempt adopts it without calling the device.
-            dbQuery { recordFailure(queueEntryId, entry, e, traceId) }
+            recordFailure(entry, e, traceId)
         }
     }
 
@@ -212,28 +247,62 @@ class TseSigningQueueServiceImpl(
      * the shared enum, because PROCESSING genuinely is not retryable while a worker holds it; only
      * an EXPIRED claim is. Resuming is safe: the signer adopts the STARTED row and finishes the
      * same transaction number instead of signing the payload again.
+     *
+     * The expiry is read from the shop clock ([currentTimeStamp], in the shop's zone), the clock that stamps
+     * `last_attempt_at` and that the ready query's lease filter reads, so the two can never disagree (follow-up 5).
      */
-    private fun canAttempt(entry: TseSigningQueue): Boolean {
+    private fun canAttempt(entry: TseSigningQueueRecord): Boolean {
         if (entry.canRetry()) return true
         if (entry.signingStatus != TseSigningStatus.PROCESSING) return false
         if (entry.isMaxRetriesExceeded()) return false
-        val lastAttempt = entry.lastAttemptAt ?: return true
-        val expiry =
-            Clock.System
-                .now()
-                .minus(TseSigningQueueRepository.PROCESSING_LEASE_MINUTES, DateTimeUnit.MINUTE)
-                .toLocalDateTime(TimeZone.currentSystemDefault())
-        return lastAttempt < expiry
+        return processingLeaseExpired(entry)
     }
 
-    /** Audit, markAsSigned, link, SIGNED, late-signing record. Requires an ambient transaction. */
+    /** Whether a PROCESSING [entry]'s claim is older than the lease, by the shop clock. */
+    private fun processingLeaseExpired(entry: TseSigningQueueRecord): Boolean {
+        val lastAttempt = entry.lastAttemptAt ?: return true
+        return lastAttempt < shopNowPlusSeconds(-TseSigningQueueRepository.PROCESSING_LEASE_MINUTES * SECONDS_PER_MINUTE)
+    }
+
+    /** The shop clock ([currentTimeStamp]) moved by [seconds], counted in the shop's time zone. */
+    private fun shopNowPlusSeconds(seconds: Long): LocalDateTime {
+        val zone = getTimeZone()
+        return currentTimeStamp()
+            .toInstant(zone)
+            .plus(seconds, DateTimeUnit.SECOND)
+            .toLocalDateTime(zone)
+    }
+
+    /**
+     * markAsSigned, the Vorgang's SIGNED status and link, the late-signing stamp: one transaction under
+     * [NonCancellable], because the signature is already on the device. Then the `TSE_QUEUE_SIGNED` audit row, after
+     * the commit and best effort: a failed audit insert must not roll the signed bookkeeping back.
+     */
     private suspend fun recordSuccess(
-        queueEntryId: Long,
-        entry: TseSigningQueue,
-        tseTransaction: TseTransaction,
+        entry: TseSigningQueueRecord,
+        tseTransaction: TseTransactionRecord,
         traceId: String?,
-    ): TseSigningQueueDto.QueueEntryResponseDto {
-        // Audit log for successful queued TSE signing (Nachsignieren)
+    ): TseSigningQueueDto.QueueEntryResponseDto =
+        withContext(NonCancellable) {
+            val signed =
+                tx.run(write = true) {
+                    val signed = queueRepository.markAsSigned(entry.id, tseTransaction.id) ?: throw queueEntryNotFound(entry.id)
+                    statusWriter.write(entry.referenceId, entry.entityType, TseSigningStatus.SIGNED, tseTransaction.id)
+                    // Keeps the Vorgang distinguishable from one signed on time once its status is SIGNED.
+                    lateSigningRepository.markSigned(entry.entityType, entry.referenceId, currentTimeStamp(), tseTransaction.id)
+                    signed
+                }
+            logger.info("Queue entry ${entry.id} signed successfully, tseTransactionId=${tseTransaction.id}")
+            auditSigned(entry, tseTransaction, traceId)
+            signed.toQueueEntryResponseDto()
+        }
+
+    /** Audit log for successful queued TSE signing (Nachsignieren). Best effort: a failure is logged, never thrown. */
+    private suspend fun auditSigned(
+        entry: TseSigningQueueRecord,
+        tseTransaction: TseTransactionRecord,
+        traceId: String?,
+    ) {
         try {
             transactionAuditService.logTransaction(
                 employeeId = "SYSTEM",
@@ -245,111 +314,160 @@ class TseSigningQueueServiceImpl(
                 entityId = entry.referenceId,
                 entityName = "Nachsignieren ${entry.entityType} ${entry.referenceId}",
                 deviceId = entry.clientId,
-                fiscalRecordId = tseTransaction.id.value.toString(),
+                fiscalRecordId = tseTransaction.id.toString(),
                 metadata =
                     mapOf(
-                        "queueEntryId" to entry.id.value.toString(),
+                        "queueEntryId" to entry.id.toString(),
                         "retryCount" to entry.retryCount.toString(),
                         "processType" to entry.processType,
                     ),
                 traceId = traceId,
             )
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             logger.error(
                 "Audit log FAILED for TSE_QUEUE_SIGNED ${entry.entityType} ${entry.referenceId} — Nachsignieren not recorded",
                 e,
             )
         }
-
-        val signed =
-            queueRepository.markAsSigned(queueEntryId, tseTransaction)
-                ?: throw queueEntryNotFound(queueEntryId)
-
-        updateEntityWithTseTransaction(entry.referenceId, entry.entityType, tseTransaction)
-        updateEntitySigningStatus(entry.referenceId, entry.entityType, TseSigningStatus.SIGNED)
-        // Keeps the Vorgang distinguishable from one signed on time once its status is SIGNED.
-        lateSigningRepository.markSigned(entry.entityType, entry.referenceId, currentTimeStamp(), tseTransaction.id.value)
-
-        logger.info("Queue entry $queueEntryId signed successfully, tseTransactionId=${tseTransaction.id.value}")
-        return signed.toQueueEntryResponseDto()
     }
 
-    /** M7 timeout audit, then retry or FAILED bookkeeping. Requires an ambient transaction. */
+    /**
+     * Retry or FAILED bookkeeping in one transaction under [NonCancellable], then the M7 timeout audit after the
+     * commit, best effort.
+     */
     private suspend fun recordFailure(
-        queueEntryId: Long,
-        entry: TseSigningQueue,
+        entry: TseSigningQueueRecord,
         e: Exception,
         traceId: String?,
-    ): TseSigningQueueDto.QueueEntryResponseDto {
-        // B1: this caught only PosException, so a NON-PosException raised while PERSISTING the
-        // signature (the ExposedSQLException the over-long process_data_hash produced) escaped
-        // the OUTER dbQuery and rolled back markAsProcessing AND the retry bookkeeping with
-        // it. retryCount never incremented, the entry stayed PENDING, and the worker re-signed
-        // the SAME payload on the TSE every RETRY_INTERVAL_SECONDS forever — burning the
-        // device's finite signature budget with no alarm, because the entry could never reach
-        // FAILED. Every failure must now be counted, whatever its type.
-        val errorMessage = e.message ?: (e as? PosException)?.code?.name ?: e::class.simpleName ?: "unknown error"
-        val errorCode = (e as? PosException)?.code?.name ?: e::class.simpleName ?: "UNKNOWN_ERROR"
-
-        // M7: TSE_COMMUNICATION_TIMEOUT means the request REACHED the device and no response
-        // came back — the TSE may already hold a signature for this payload, and nothing was
-        // persisted locally, so the outcome is unknowable from here. We still retry (a Vorgang
-        // must not stay unsigned), but the resulting duplicate has to be EXPLAINABLE to an
-        // auditor rather than silently present in the WORM. TSE_CONNECTION_FAILED is different:
-        // the device never processed it, so a retry carries no duplicate risk.
-        if ((e as? PosException)?.code == PosErrorCode.TSE_COMMUNICATION_TIMEOUT) {
-            try {
-                transactionAuditService.logTransaction(
-                    employeeId = "SYSTEM",
-                    employeeNumber = "SYSTEM",
-                    authorizationType = "AUTOMATIC",
-                    authorizingManagerId = "SYSTEM",
-                    operation = TSE_POSSIBLE_DOUBLE_SIGN,
-                    entityType = entry.entityType.name,
-                    entityId = entry.referenceId,
-                    entityName = "Nachsignieren ${entry.entityType} ${entry.referenceId}",
-                    deviceId = entry.clientId,
-                    reason =
-                        "TSE response lost after the request was sent; a retry may produce " +
-                            "a second signature for the same Vorgang",
-                    metadata =
-                        mapOf(
-                            "queueEntryId" to entry.id.value.toString(),
-                            "processType" to entry.processType,
-                            "retryCount" to entry.retryCount.toString(),
-                        ),
-                    traceId = traceId,
-                )
-            } catch (audit: Exception) {
-                logger.error(
-                    "Audit log FAILED for $TSE_POSSIBLE_DOUBLE_SIGN ${entry.entityType} " +
-                        "${entry.referenceId} — the duplicate risk is now UNRECORDED",
-                    audit,
-                )
-            }
+    ): TseSigningQueueDto.QueueEntryResponseDto =
+        withContext(NonCancellable) {
+            // B1: every failure must be counted, whatever its type. Counting only PosException let a
+            // NON-PosException raised while PERSISTING the signature roll back markAsProcessing AND the
+            // retry bookkeeping, so the worker re-signed the SAME payload on the TSE every
+            // RETRY_INTERVAL_SECONDS forever — burning the device's finite signature budget with no alarm.
+            val errorMessage = e.message ?: (e as? PosException)?.code?.name ?: e::class.simpleName ?: "unknown error"
+            val errorCode = (e as? PosException)?.code?.name ?: e::class.simpleName ?: "UNKNOWN_ERROR"
+            val result = tx.run(write = true) { recordAttemptFailed(entry, errorMessage, errorCode) }
+            // M7: TSE_COMMUNICATION_TIMEOUT means the request REACHED the device and no response came back — the
+            // TSE may already hold a signature for this payload, and nothing was persisted locally. We still retry (a
+            // Vorgang must not stay unsigned), but the resulting duplicate has to be EXPLAINABLE to an auditor rather
+            // than silently present in the WORM. TSE_CONNECTION_FAILED is different: the device never processed it,
+            // so a retry carries no duplicate risk.
+            if ((e as? PosException)?.code == PosErrorCode.TSE_COMMUNICATION_TIMEOUT) auditPossibleDoubleSign(entry, traceId)
+            if (result.signingStatus == TseSigningStatus.FAILED) auditFailed(entry, errorMessage, errorCode, traceId)
+            result.toQueueEntryResponseDto()
         }
 
-        return if (entry.retryCount + 1 >= entry.maxRetries) {
-            logger.error("Queue entry $queueEntryId failed after max retries: $errorMessage")
-            val failed =
-                queueRepository.markAsFailed(queueEntryId, errorMessage, errorCode)
-                    ?: throw queueEntryNotFound(queueEntryId)
-            updateEntitySigningStatus(entry.referenceId, entry.entityType, TseSigningStatus.FAILED)
-            failed.toQueueEntryResponseDto()
-        } else {
-            val nextRetryDelay = entry.calculateNextRetryDelay()
-            val nextRetryAt =
-                Clock.System
-                    .now()
-                    .plus(nextRetryDelay, DateTimeUnit.SECOND)
-                    .toLocalDateTime(TimeZone.currentSystemDefault())
+    /**
+     * The queue entry and its Vorgang after a failed attempt: QUEUED and not counted when the device was never reached,
+     * FAILED at the last counted retry (that attempt counted too), else QUEUED with a back-off and one more retry.
+     */
+    private fun recordAttemptFailed(
+        entry: TseSigningQueueRecord,
+        errorMessage: String,
+        errorCode: String,
+    ): TseSigningQueueRecord {
+        if (errorCode in DEVICE_NOT_REACHED_CODES) {
+            logger.warn("Queue entry ${entry.id}: TSE not reached ($errorCode), retry in ${UNREACHED_RETRY_DELAY_SECONDS}s, not counted: $errorMessage")
+            val nextRetryAt = shopNowPlusSeconds(UNREACHED_RETRY_DELAY_SECONDS)
+            val deferred =
+                queueRepository.markForRetryUncounted(entry.id, errorMessage, errorCode, nextRetryAt) ?: throw queueEntryNotFound(entry.id)
+            statusWriter.write(entry.referenceId, entry.entityType, TseSigningStatus.QUEUED)
+            return deferred
+        }
+        if (entry.retryCount + 1 >= entry.maxRetries) {
+            logger.error("Queue entry ${entry.id} failed after max retries: $errorMessage")
+            val failed = queueRepository.markAsFailed(entry.id, errorMessage, errorCode) ?: throw queueEntryNotFound(entry.id)
+            statusWriter.write(entry.referenceId, entry.entityType, TseSigningStatus.FAILED)
+            // The record no longer reads as pending, and the TANR left open gets its explanation (follow-up 6(b)).
+            val now = currentTimeStamp()
+            lateSigningRepository.markFailed(entry.entityType, entry.referenceId, now)
+            openTanrExplainer.explainFailed(entry.entityType, entry.referenceId, now, entry.retryCount + 1, errorCode)
+            return failed
+        }
+        val nextRetryDelay = entry.calculateNextRetryDelay()
+        val nextRetryAt = shopNowPlusSeconds(nextRetryDelay)
+        logger.warn("Queue entry ${entry.id} signing failed, queued for retry in ${nextRetryDelay}s: $errorMessage")
+        val retried = queueRepository.markForRetry(entry.id, errorMessage, errorCode, nextRetryAt) ?: throw queueEntryNotFound(entry.id)
+        statusWriter.write(entry.referenceId, entry.entityType, TseSigningStatus.QUEUED)
+        return retried
+    }
 
-            logger.warn("Queue entry $queueEntryId signing failed, queued for retry in ${nextRetryDelay}s: $errorMessage")
-            val retried =
-                queueRepository.markForRetry(queueEntryId, errorMessage, errorCode, nextRetryAt)
-                    ?: throw queueEntryNotFound(queueEntryId)
-            updateEntitySigningStatus(entry.referenceId, entry.entityType, TseSigningStatus.QUEUED)
-            retried.toQueueEntryResponseDto()
+    /**
+     * The `TSE_QUEUE_FAILED` row: a Vorgang's Nachsignierung ended FAILED after its last retry. Best effort, after the
+     * FAILED bookkeeping committed, like the M7 row: a failure is logged, never thrown, so the failure is still counted.
+     */
+    private suspend fun auditFailed(
+        entry: TseSigningQueueRecord,
+        errorMessage: String,
+        errorCode: String,
+        traceId: String?,
+    ) {
+        try {
+            transactionAuditService.logTransaction(
+                employeeId = "SYSTEM",
+                employeeNumber = "SYSTEM",
+                authorizationType = "AUTOMATIC",
+                authorizingManagerId = "SYSTEM",
+                operation = TSE_QUEUE_FAILED,
+                entityType = entry.entityType.name,
+                entityId = entry.referenceId,
+                entityName = "Nachsignieren fehlgeschlagen ${entry.entityType} ${entry.referenceId}",
+                deviceId = entry.clientId,
+                reason = errorMessage,
+                metadata =
+                    mapOf(
+                        "queueEntryId" to entry.id.toString(),
+                        "processType" to entry.processType,
+                        "attempts" to (entry.retryCount + 1).toString(),
+                        "errorCode" to errorCode,
+                    ),
+                traceId = traceId,
+            )
+        } catch (audit: CancellationException) {
+            throw audit
+        } catch (audit: Exception) {
+            logger.error("Audit log FAILED for $TSE_QUEUE_FAILED ${entry.entityType} ${entry.referenceId}", audit)
+        }
+    }
+
+    /** M7 audit row. Best effort: a failure is logged, never thrown. */
+    private suspend fun auditPossibleDoubleSign(
+        entry: TseSigningQueueRecord,
+        traceId: String?,
+    ) {
+        try {
+            transactionAuditService.logTransaction(
+                employeeId = "SYSTEM",
+                employeeNumber = "SYSTEM",
+                authorizationType = "AUTOMATIC",
+                authorizingManagerId = "SYSTEM",
+                operation = TSE_POSSIBLE_DOUBLE_SIGN,
+                entityType = entry.entityType.name,
+                entityId = entry.referenceId,
+                entityName = "Nachsignieren ${entry.entityType} ${entry.referenceId}",
+                deviceId = entry.clientId,
+                reason =
+                    "TSE response lost after the request was sent; a retry may produce " +
+                        "a second signature for the same Vorgang",
+                metadata =
+                    mapOf(
+                        "queueEntryId" to entry.id.toString(),
+                        "processType" to entry.processType,
+                        "retryCount" to entry.retryCount.toString(),
+                    ),
+                traceId = traceId,
+            )
+        } catch (audit: CancellationException) {
+            throw audit
+        } catch (audit: Exception) {
+            logger.error(
+                "Audit log FAILED for $TSE_POSSIBLE_DOUBLE_SIGN ${entry.entityType} " +
+                    "${entry.referenceId} — the duplicate risk is now UNRECORDED",
+                audit,
+            )
         }
     }
 
@@ -381,14 +499,15 @@ class TseSigningQueueServiceImpl(
             )
         }
 
+        // The catch is outside the transaction: a failed read rolls back (it wrote nothing) and the batch is empty.
         val entries =
-            dbQuery {
-                try {
-                    queueRepository.findReadyForProcessing(batchSize, ignoreBackoff)
-                } catch (e: Exception) {
-                    logger.error("Failed to get queue entries: ${e.message}", e)
-                    emptyList()
-                }
+            try {
+                tx.run { queueRepository.findReadyForProcessing(batchSize, ignoreBackoff) }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.error("Failed to get queue entries: ${e.message}", e)
+                emptyList()
             }
 
         logger.info("Found ${entries.size} entries ready for processing")
@@ -400,7 +519,7 @@ class TseSigningQueueServiceImpl(
                 // on a pooled dispatcher — reading it here could pick up a trace id left behind by
                 // whichever request last used this thread, and a WRONG trace id on a fiscal row is
                 // worse than none.
-                val updatedEntry = processEntry(entry.id.value, traceId = null)
+                val updatedEntry = processEntry(entry.id, traceId = null)
                 when (updatedEntry.signingStatus) {
                     TseSigningStatus.SIGNED -> successCount++
                     TseSigningStatus.QUEUED -> queuedForRetryCount++
@@ -428,7 +547,7 @@ class TseSigningQueueServiceImpl(
                 failureCount++
                 errors.add(
                     ServerQueueDto.ProcessingErrorDto(
-                        queueEntryId = entry.id.value,
+                        queueEntryId = entry.id,
                         referenceId = entry.referenceId,
                         entityType = entry.entityType,
                         errorCode = "PROCESSING_ERROR",
@@ -455,21 +574,13 @@ class TseSigningQueueServiceImpl(
         )
     }
 
-    override suspend fun getQueueStatus(): TseSigningQueueDto.QueueStatusDto =
-        dbQuery {
-            logger.debug("Getting queue status")
-
+    override suspend fun getQueueStatus(): TseSigningQueueDto.QueueStatusDto {
+        logger.debug("Getting queue status")
+        // The device is asked before, never inside, the read transaction.
+        val tseAvailable = tseSignClient.checkHealth()?.healthy == true
+        return tx.run {
             val statusCounts = queueRepository.getStatusCounts()
-
             val totalEntries = statusCounts.values.sum()
-            val pendingCount = statusCounts[TseSigningStatus.PENDING] ?: 0
-            val processingCount = statusCounts[TseSigningStatus.PROCESSING] ?: 0
-            val queuedCount = statusCounts[TseSigningStatus.QUEUED] ?: 0
-            val signedCount = statusCounts[TseSigningStatus.SIGNED] ?: 0
-            val failedCount = statusCounts[TseSigningStatus.FAILED] ?: 0
-            val cancelledCount = statusCounts[TseSigningStatus.CANCELLED] ?: 0
-
-            val tseAvailable = tseSignClient.checkHealth()?.healthy == true
 
             // The OLDEST waiting entry, PENDING or QUEUED. This read PENDING only, newest first, so it
             // named the most recent entry and nothing once every entry had been tried (E2E round 4,
@@ -483,32 +594,29 @@ class TseSigningQueueServiceImpl(
             val averageRetryCount =
                 if (totalEntries > 0) {
                     val failedEntries = queueRepository.findByStatus(TseSigningStatus.FAILED, limit = 100)
-                    if (failedEntries.isNotEmpty()) {
-                        failedEntries.map { it.retryCount }.average()
-                    } else {
-                        0.0
-                    }
+                    if (failedEntries.isNotEmpty()) failedEntries.map { it.retryCount }.average() else 0.0
                 } else {
                     0.0
                 }
 
             TseSigningQueueDto.QueueStatusDto(
                 totalEntries = totalEntries,
-                pendingCount = pendingCount,
-                processingCount = processingCount,
-                queuedCount = queuedCount,
-                signedCount = signedCount,
-                failedCount = failedCount,
-                cancelledCount = cancelledCount,
+                pendingCount = statusCounts[TseSigningStatus.PENDING] ?: 0,
+                processingCount = statusCounts[TseSigningStatus.PROCESSING] ?: 0,
+                queuedCount = statusCounts[TseSigningStatus.QUEUED] ?: 0,
+                signedCount = statusCounts[TseSigningStatus.SIGNED] ?: 0,
+                failedCount = statusCounts[TseSigningStatus.FAILED] ?: 0,
+                cancelledCount = statusCounts[TseSigningStatus.CANCELLED] ?: 0,
                 tseAvailable = tseAvailable,
                 retryServiceRunning = TseSigningRetryService.isRunning(),
                 oldestPendingAge = oldestPendingAge,
                 averageRetryCount = averageRetryCount,
             )
         }
+    }
 
     override suspend fun getEntry(queueEntryId: Long): TseSigningQueueDto.QueueEntryResponseDto =
-        dbQuery {
+        tx.run {
             val entry =
                 queueRepository.findById(queueEntryId)
                     ?: throw queueEntryNotFound(queueEntryId)
@@ -521,7 +629,7 @@ class TseSigningQueueServiceImpl(
         limit: Int,
         offset: Int,
     ): List<TseSigningQueueDto.QueueEntryResponseDto> =
-        dbQuery {
+        tx.run {
             val entries =
                 when {
                     status != null -> queueRepository.findByStatus(status, limit, offset)
@@ -533,20 +641,64 @@ class TseSigningQueueServiceImpl(
 
     override suspend fun retryEntry(queueEntryId: Long): TseSigningQueueDto.QueueEntryResponseDto {
         // A manual retry is request-backed: its only caller is TseSigningQueueRoutes, driven by an
-        // operator. Captured HERE, before the dbQuery below, because MDC is thread-local and the
+        // operator. Captured HERE, before the transaction below, because MDC is thread-local and the
         // audit write happens inside processEntry — past two suspension points from this line.
         val traceId = MDC.get(TRACE_ID_MDC_KEY)
         logger.info("Manual retry requested for queue entry: $queueEntryId")
 
-        dbQuery {
-            queueRepository.findById(queueEntryId)
-                ?: throw queueEntryNotFound(queueEntryId)
+        tx.run {
+            val entry = queueRepository.findById(queueEntryId) ?: throw queueEntryNotFound(queueEntryId)
+            requireManuallyRetryable(entry)
+        }
+        requireTseReachable(queueEntryId)
+
+        tx.run(write = true) {
+            val entry =
+                queueRepository.findById(queueEntryId)
+                    ?: throw queueEntryNotFound(queueEntryId)
+            requireManuallyRetryable(entry)
             queueRepository.updateStatus(queueEntryId, TseSigningStatus.PENDING)
                 ?: throw queueEntryNotFound(queueEntryId)
+            // A FAILED entry counted its last attempt (B6 6(d)), so its count is at the maximum: the operator's retry
+            // allows one more counted attempt. Before, the uncounted last attempt left exactly that one free.
+            if (queueRepository.allowOneMoreAttempt(queueEntryId)) {
+                logger.info("Queue entry $queueEntryId: attempts used up, the manual retry allows one more")
+            }
+            // A FAILED Nachsignierung is open again (follow-up 6(b)).
+            lateSigningRepository.clearFailed(entry.entityType, entry.referenceId)
         }
 
-        // Trigger immediate processing (own dbQuery).
+        // Trigger immediate processing (own transactions).
         return processEntry(queueEntryId, traceId)
+    }
+
+    /**
+     * rt77: with no TSE answering, a manual retry used to answer 200 and quietly re-queue the entry, so the operator
+     * who pressed "retry" saw a success. It now refuses before anything is written; the entry stays as it was and the
+     * automatic retry picks it up once the TSE is back.
+     */
+    private suspend fun requireTseReachable(queueEntryId: Long) {
+        if (isTseAvailable()) return
+        throw PosException(
+            code = PosErrorCode.TSE_UNREACHABLE,
+            httpStatus = HttpStatusCode.ServiceUnavailable,
+            message = "No TSE is reachable, so queue entry $queueEntryId cannot be signed now; it stays queued",
+        )
+    }
+
+    /**
+     * The server half of the queue screen's rule, which offers the retry only where `canRetry()` holds. A SIGNED entry
+     * would be signed a second time, a CANCELLED one was abandoned on purpose and recorded as such, and a PROCESSING one
+     * is held by a worker until its lease expires.
+     */
+    private fun requireManuallyRetryable(entry: TseSigningQueueRecord) {
+        val leaseExpired = entry.signingStatus == TseSigningStatus.PROCESSING && processingLeaseExpired(entry)
+        if (entry.signingStatus.canRetry() || leaseExpired) return
+        throw PosException(
+            code = PosErrorCode.TSE_OPERATION_REJECTED,
+            httpStatus = HttpStatusCode.Conflict,
+            message = "TSE signing queue entry ${entry.id} is ${entry.signingStatus} and cannot be retried",
+        )
     }
 
     override suspend fun cancelEntry(
@@ -554,25 +706,25 @@ class TseSigningQueueServiceImpl(
         employeeId: String,
         reason: String,
     ): TseSigningQueueDto.QueueEntryResponseDto {
-        // Captured BEFORE the dbQuery. Abandoning a signature is request-backed — its only caller is
+        // Captured BEFORE the transaction. Abandoning a signature is request-backed — its only caller is
         // TseSigningQueueRoutes, taking the employee and the mandatory reason from an operator's
         // request — and the row it writes is the one an auditor most needs to tie back to that
         // request. MDC is thread-local, so reading it inside the transaction below can find nothing.
         val traceId = MDC.get(TRACE_ID_MDC_KEY)
-        return dbQuery {
-            logger.info("Cancelling queue entry: $queueEntryId (by=$employeeId)")
+        logger.info("Cancelling queue entry: $queueEntryId (by=$employeeId)")
 
-            // M8: the outcome is a permanently unsigned Beleg, so it may not be unexplained.
-            if (reason.isBlank()) {
-                throw PosException(
-                    code = PosErrorCode.VALIDATION_FAILED,
-                    httpStatus = HttpStatusCode.BadRequest,
-                    message =
-                        "A reason is required to abandon TSE signing — the Vorgang stays " +
-                            "permanently unsigned (§146a AO).",
-                )
-            }
+        // M8: the outcome is a permanently unsigned Beleg, so it may not be unexplained.
+        if (reason.isBlank()) {
+            throw PosException(
+                code = PosErrorCode.VALIDATION_FAILED,
+                httpStatus = HttpStatusCode.BadRequest,
+                message =
+                    "A reason is required to abandon TSE signing — the Vorgang stays " +
+                        "permanently unsigned (§146a AO).",
+            )
+        }
 
+        return tx.run(write = true) {
             val entry =
                 queueRepository.findById(queueEntryId)
                     ?: throw queueEntryNotFound(queueEntryId)
@@ -581,42 +733,53 @@ class TseSigningQueueServiceImpl(
                 queueRepository.cancel(queueEntryId)
                     ?: throw queueEntryNotFound(queueEntryId)
 
-            updateEntitySigningStatus(entry.referenceId, entry.entityType, TseSigningStatus.CANCELLED)
-            lateSigningRepository.markAbandoned(entry.entityType, entry.referenceId, currentTimeStamp())
+            statusWriter.write(entry.referenceId, entry.entityType, TseSigningStatus.CANCELLED)
+            val now = currentTimeStamp()
+            lateSigningRepository.markAbandoned(entry.entityType, entry.referenceId, now)
+            // The TANR the Vorgang leaves open gets its explanation, in this transaction (follow-up 6(b)).
+            openTanrExplainer.explainAbandoned(entry.entityType, entry.referenceId, now, reason)
 
             // Mirrors the TSE_QUEUE_SIGNED entry the success path writes. Abandoning a signature is
             // the more consequential of the two and previously left no trace whatsoever.
             //
-            // NOT caught. The abandonment and its record are one act: a cancel whose audit row could
-            // not be written must fail, so the entry stays queued and the operator sees the error.
-            // Catching it here was worse than an unrecorded abandonment on Postgres, where the failed
-            // INSERT aborts this transaction and pgjdbc turns the COMMIT into a silent ROLLBACK — the
-            // operator was told the cancel worked while nothing, not even the cancel, was written.
-            // A savepoint would keep the transaction usable, but would commit exactly the unrecorded
-            // abandonment M8 exists to prevent.
-            transactionAuditService.logTransaction(
-                employeeId = employeeId,
-                employeeNumber = employeeId,
-                authorizationType = "MANUAL",
-                authorizingManagerId = employeeId,
-                operation = TSE_QUEUE_CANCELLED,
-                entityType = entry.entityType.name,
-                entityId = entry.referenceId,
-                entityName = "Nachsignieren abgebrochen ${entry.entityType} ${entry.referenceId}",
-                deviceId = entry.clientId,
-                reason = reason,
-                metadata =
-                    mapOf(
-                        "queueEntryId" to entry.id.value.toString(),
-                        "processType" to entry.processType,
-                        "retryCount" to entry.retryCount.toString(),
-                    ),
-                traceId = traceId,
-            )
+            // NOT caught, and written in THIS transaction. The abandonment and its record are one act:
+            // a cancel whose audit row could not be written must fail, so the entry stays queued and the
+            // operator sees the error. Catching it here was worse than an unrecorded abandonment on
+            // Postgres, where the failed INSERT aborts this transaction and pgjdbc turns the COMMIT into
+            // a silent ROLLBACK — the operator was told the cancel worked while nothing, not even the
+            // cancel, was written. A savepoint would keep the transaction usable, but would commit
+            // exactly the unrecorded abandonment M8 exists to prevent.
+            auditRows.insertTransactionAudit(TransactionAuditRows.build(cancelAudit(entry, employeeId, reason, traceId)))
 
             cancelled.toQueueEntryResponseDto()
         }
     }
+
+    /** The M8 `TSE_QUEUE_CANCELLED` row: who abandoned which Vorgang's signature, and why. */
+    private fun cancelAudit(
+        entry: TseSigningQueueRecord,
+        employeeId: String,
+        reason: String,
+        traceId: String?,
+    ) = TransactionAuditEntry(
+        employeeId = employeeId,
+        employeeNumber = employeeId,
+        authorizationType = "MANUAL",
+        authorizingManagerId = employeeId,
+        operation = TSE_QUEUE_CANCELLED,
+        entityType = entry.entityType.name,
+        entityId = entry.referenceId,
+        entityName = "Nachsignieren abgebrochen ${entry.entityType} ${entry.referenceId}",
+        deviceId = entry.clientId,
+        reason = reason,
+        metadata =
+            mapOf(
+                "queueEntryId" to entry.id.toString(),
+                "processType" to entry.processType,
+                "retryCount" to entry.retryCount.toString(),
+            ),
+        traceId = traceId,
+    )
 
     override suspend fun isTseAvailable(): Boolean =
         try {
@@ -626,24 +789,21 @@ class TseSigningQueueServiceImpl(
             false
         }
 
-    override suspend fun cleanupOldEntries(olderThanDays: Int): Int =
-        dbQuery {
-            logger.info("Cleaning up queue entries older than $olderThanDays days")
+    override suspend fun cleanupOldEntries(olderThanDays: Int): Int {
+        logger.info("Cleaning up queue entries older than $olderThanDays days")
 
-            val cutoffDate =
-                Clock.System
-                    .now()
-                    .minus(olderThanDays.toLong(), DateTimeUnit.DAY, TimeZone.currentSystemDefault())
-                    .toLocalDateTime(TimeZone.currentSystemDefault())
+        // The shop clock in the shop's zone, the clock that stamps created_at (follow-up 5).
+        val zone = getTimeZone()
+        val cutoffDate =
+            currentTimeStamp()
+                .toInstant(zone)
+                .minus(olderThanDays.toLong(), DateTimeUnit.DAY, zone)
+                .toLocalDateTime(zone)
 
-            val deleted = queueRepository.deleteOldEntries(cutoffDate)
-            logger.info("Deleted $deleted old queue entries")
-            deleted
-        }
-
-    // ================================================================================
-    // Private Helper Methods
-    // ================================================================================
+        val deleted = tx.run(write = true) { queueRepository.deleteOldEntries(cutoffDate) }
+        logger.info("Deleted $deleted old queue entries")
+        return deleted
+    }
 
     private fun queueEntryNotFound(id: Long): PosException =
         PosException(
@@ -651,117 +811,4 @@ class TseSigningQueueServiceImpl(
             httpStatus = HttpStatusCode.NotFound,
             message = "TSE signing queue entry $id not found",
         )
-
-    /** Updates the signing status on the original entity. */
-    private fun updateEntitySigningStatus(
-        referenceId: String,
-        entityType: TseEntityType,
-        status: TseSigningStatus,
-    ) {
-        try {
-            when (entityType) {
-                TseEntityType.BILL -> {
-                    val billId = referenceId.toLong()
-                    BillTable.update({ BillTable.id eq billId }) {
-                        it[tseSigningStatus] = status
-                    }
-                }
-                TseEntityType.CANCELLATION -> {
-                    cancellationsInBatch(referenceId).forEach { it.tseSigningStatus = status }
-                }
-                TseEntityType.ORDER -> {
-                    val orderId = referenceId.toLong()
-                    OrdersTable.update({ OrdersTable.id eq orderId }) {
-                        it[tseSigningStatus] = status
-                    }
-                }
-                TseEntityType.KASSENBUCH -> {
-                    val kassenbuchId = referenceId.toLong()
-                    KassenbuchHeaderTable.update({ KassenbuchHeaderTable.id eq kassenbuchId }) {
-                        it[tseSigningStatus] = status
-                    }
-                }
-                TseEntityType.VOUCHER -> {
-                    logger.debug("Skipping signing status update for VOUCHER $referenceId")
-                }
-            }
-        } catch (e: NumberFormatException) {
-            // A malformed referenceId means the signature can NEVER be linked to its entity —
-            // swallowing left the Vorgang permanently „ausstehend" while the queue reported
-            // success (audit H9). Fail the entry loudly instead.
-            throw IllegalStateException(
-                "referenceId '$referenceId' for $entityType is not a numeric entity id — signature cannot be linked",
-                e,
-            )
-        } catch (e: Exception) {
-            logger.error("Failed to update signing status for $entityType $referenceId", e)
-        }
-    }
-
-    /**
-     * The `Cancellation` rows one cancel action created, by the batch id its producer queued.
-     *
-     * `OrderItemServiceImpl.cancelOrderItems` enqueues `referenceId = batchId` (a UUID) because the
-     * former `items.joinToString(";")` overflowed [TseSigningQueueTable.referenceId] (varchar(100))
-     * at ~12 items. This consumer used to parse that reference back into OrderItem ids, so a UUID
-     * threw `NumberFormatException` inside [enqueue]'s own transaction and rolled the queue row
-     * back — the Storno committed unsigned with neither a queue row nor a `tse_late_signing` row,
-     * and nothing re-drives it (`TsePendingSweeper` is Bill-only). Resolving by batch id makes the
-     * two sides agree.
-     */
-    private fun cancellationsInBatch(referenceId: String): List<Cancellation> {
-        val byBatch = Cancellation.find { CancellationTable.batchId eq referenceId }.toList()
-        if (byBatch.isNotEmpty()) return byBatch
-
-        // Rows queued before the producer switched to the batch id still carry
-        // `items.joinToString(";")`. Resolving them by batch id alone finds nothing and this arm
-        // would then succeed having linked nothing — the silent no-op H9 exists to prevent. The
-        // legacy shape stays readable; a reference that is neither still throws below.
-        val legacyItemIds = referenceId.split(";").map { it.trim().toLong() }
-        return legacyItemIds.mapNotNull { itemId ->
-            Cancellation.find { CancellationTable.orderItemId eq itemId }.firstOrNull()
-        }
-    }
-
-    /** Updates the original entity with the TSE transaction reference. */
-    private fun updateEntityWithTseTransaction(
-        referenceId: String,
-        entityType: TseEntityType,
-        tseTransaction: TseTransaction,
-    ) {
-        try {
-            when (entityType) {
-                TseEntityType.BILL -> {
-                    val billId = referenceId.toLong()
-                    val bill = Bill.findById(billId)
-                    bill?.tseTransaction = tseTransaction
-                }
-                TseEntityType.CANCELLATION -> {
-                    cancellationsInBatch(referenceId).forEach { it.tseTransaction = tseTransaction }
-                }
-                TseEntityType.ORDER -> {
-                    val orderId = referenceId.toLong()
-                    val order = Orders.findById(orderId)
-                    order?.tseTransaction = tseTransaction
-                }
-                TseEntityType.KASSENBUCH -> {
-                    val kassenbuchId = referenceId.toLong()
-                    val kassenbuchHeader = KassenbuchHeader.findById(kassenbuchId)
-                    kassenbuchHeader?.tseTransaction = tseTransaction
-                }
-                TseEntityType.VOUCHER -> {
-                    logger.debug("Skipping TSE transaction update for VOUCHER $referenceId")
-                }
-            }
-            logger.debug("Updated $entityType $referenceId with tseTransactionId=${tseTransaction.id.value}")
-        } catch (e: NumberFormatException) {
-            // See updateSigningStatus: an unlinkable signature must fail loudly (audit H9).
-            throw IllegalStateException(
-                "referenceId '$referenceId' for $entityType is not a numeric entity id — signature cannot be linked",
-                e,
-            )
-        } catch (e: Exception) {
-            logger.error("Failed to update $entityType $referenceId with TSE transaction", e)
-        }
-    }
 }

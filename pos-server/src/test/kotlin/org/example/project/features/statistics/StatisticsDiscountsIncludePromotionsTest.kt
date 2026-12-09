@@ -5,15 +5,14 @@ import kotlinx.datetime.atTime
 import kotlinx.datetime.minus
 import kotlinx.datetime.plus
 import org.example.project.core.domain.enums.bill.StornoReason
-import org.example.project.features.bill.data.service.MapperBillSummaries
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.statistics.data.repository.StatisticsRepositoryImpl
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.billRow
+import org.example.project.testutils.seed.platform.statisticsRepository
+import org.example.project.testutils.seed.platform.tableWithSessionRef
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -24,9 +23,12 @@ import kotlin.test.assertEquals
  * `bill.promotionAmount`, which carries every bill-wide and item promotion. The Z-Bon has always
  * summed both over its active bills; statistics now does the same.
  */
+@Tag("testdb")
 @DisplayName("Statistics — Rabatte include promotions, over active bills only")
 class StatisticsDiscountsIncludePromotionsTest {
-    private val repo = StatisticsRepositoryImpl(MapperBillSummaries(SalesInvoiceBillInvoiceLink()))
+    private lateinit var db: TestDbScope
+
+    private val repo by lazy { db.statisticsRepository() }
 
     private val today = currentTimeStamp().date
     private val rangeStart = today.minus(1, DateTimeUnit.DAY).atTime(0, 0, 0)
@@ -34,13 +36,15 @@ class StatisticsDiscountsIncludePromotionsTest {
 
     @Test
     fun `totalDiscounts sums line discounts and promotions of active bills, a Zahlartwechsel once`() {
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                val tws = TestData.createTableWithSession("DISC1")
+        testDbApp(
+            setupData = { scope ->
+                db = scope
+
+                db.seed.admin()
+                val tws = db.seed.tableWithSessionRef("DISC1")
                 val billTime = today.atTime(12, 0, 0)
 
-                transaction {
+                run {
                     val session = tws.session
                     val employee = session.employeeId
 
@@ -49,18 +53,18 @@ class StatisticsDiscountsIncludePromotionsTest {
                         amount: String,
                         discount: String = "0",
                         promotion: String = "0",
-                    ) = Bill.new {
-                        this.employeeId = employee
-                        this.tableSession = session
-                        this.billNumber = number
-                        this.billAmount = BigDecimal(amount)
-                        this.paidAmount = BigDecimal(amount) - BigDecimal(promotion)
-                        this.discountAmount = BigDecimal(discount)
-                        this.promotionAmount = BigDecimal(promotion)
-                        this.startTime = billTime
-                        this.endTime = billTime
-                        this.isTraining = false
-                    }
+                    ) = db.seed.billRow(
+                        "employee_id" to employee,
+                        "table_session" to session.id,
+                        "bill_number" to number,
+                        "bill_amount" to BigDecimal(amount),
+                        "paid_amount" to BigDecimal(amount) - BigDecimal(promotion),
+                        "discount_amount" to BigDecimal(discount),
+                        "promotion_amount" to BigDecimal(promotion),
+                        "start_time" to billTime,
+                        "end_time" to billTime,
+                        "is_training" to false,
+                    )
 
                     // A manual line discount (2.00) and a bill-wide % promotion (3.00) on one bill.
                     bill("DISC-A", "30.0000", discount = "2.0000", promotion = "3.0000")
@@ -82,7 +86,7 @@ class StatisticsDiscountsIncludePromotionsTest {
                     bill("DISC-D-NEU", "25.0000", promotion = "5.0000")
                 }
 
-                transaction {
+                db.seed.read {
                     val overview = repo.getSalesOverviewSummary(rangeStart, rangeEnd, "EUR", null, false)
 
                     assertEquals(
@@ -95,6 +99,6 @@ class StatisticsDiscountsIncludePromotionsTest {
                     assertEquals("79.00", overview.totalRevenue)
                 }
             },
-        ) { _ -> }
+        ) { _, _ -> }
     }
 }

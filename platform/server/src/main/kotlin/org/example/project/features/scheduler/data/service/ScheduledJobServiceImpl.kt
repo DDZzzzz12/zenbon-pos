@@ -4,6 +4,7 @@ import io.ktor.http.HttpStatusCode
 import org.example.project.core.domain.dto.scheduler.SchedulerDto
 import org.example.project.core.domain.enums.scheduler.ScheduledJobType
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
 import org.example.project.features.scheduler.domain.models.JobExecution
 import org.example.project.features.scheduler.domain.models.ScheduledJob
 import org.example.project.features.scheduler.domain.repository.JobExecutionRepository
@@ -11,7 +12,6 @@ import org.example.project.features.scheduler.domain.repository.ScheduledJobRepo
 import org.example.project.features.scheduler.domain.service.ScheduledJobExecutor
 import org.example.project.features.scheduler.domain.service.ScheduledJobService
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 import java.time.Instant
 import java.time.ZoneId
 import java.util.UUID
@@ -21,24 +21,25 @@ class ScheduledJobServiceImpl(
     private val execRepo: JobExecutionRepository,
     private val executors: List<ScheduledJobExecutor>,
     private val engine: SchedulerEngine,
+    private val tx: Transactor,
     private val nextRun: NextRunCalculator = NextRunCalculator(),
 ) : ScheduledJobService {
     private val recentExecutionsLimit = 20
 
     override suspend fun list(): List<SchedulerDto.ScheduledJobResponseDto> =
-        dbQuery {
+        tx.run {
             jobRepo.findAll().map { it.toDto() }
         }
 
     override suspend fun getDetail(id: UUID): SchedulerDto.ScheduledJobDetailDto =
-        dbQuery {
+        tx.run {
             val job = jobRepo.findById(id) ?: throw jobNotFound(id)
             val recent = execRepo.recentForJob(id, recentExecutionsLimit).map { it.toDto() }
             SchedulerDto.ScheduledJobDetailDto(job.toDto(), recent)
         }
 
     override suspend fun triggerManualRun(id: UUID): SchedulerDto.JobExecutionResponseDto {
-        val job = dbQuery { jobRepo.findById(id) } ?: throw jobNotFound(id)
+        val job = tx.run { jobRepo.findById(id) } ?: throw jobNotFound(id)
         val execution = engine.runNow(job)
         return execution.toDto()
     }
@@ -47,10 +48,10 @@ class ScheduledJobServiceImpl(
         id: UUID,
         enabled: Boolean,
     ): SchedulerDto.ScheduledJobResponseDto =
-        dbQuery {
+        tx.run(write = true) {
             val job = jobRepo.findById(id) ?: throw jobNotFound(id)
             if (job.type in BuiltInJobsSeeder.CONFIG_MANAGED_TYPES) throw configManagedJob(job.type)
-            if (job.enabled == enabled) return@dbQuery job.toDto()
+            if (job.enabled == enabled) return@run job.toDto()
             val now = Instant.now()
             // Re-anchor the schedule when enabling so a long-dormant job doesn't fire
             // immediately off a stale next_run_at in the past.
@@ -69,7 +70,8 @@ class ScheduledJobServiceImpl(
         limit: Int,
         offset: Int,
     ): SchedulerDto.JobExecutionPageDto =
-        dbQuery {
+        tx.run {
+            jobRepo.findById(id) ?: throw jobNotFound(id)
             val safeLimit = limit.coerceIn(1, 200)
             val safeOffset = offset.coerceAtLeast(0)
             val items = execRepo.pageForJob(id, safeLimit, safeOffset).map { it.toDto() }

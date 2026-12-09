@@ -1,14 +1,14 @@
 package org.example.project.features.terminal.domain.mapper
 
 import org.example.project.core.domain.dto.terminal.TerminalDto
-import org.example.project.features.terminal.domain.models.Terminal
+import org.example.project.features.terminal.domain.models.TerminalRecord
 
 /**
- * Extension function to convert Terminal entity to TerminalResponseDto.
+ * Extension function to convert a terminal record to TerminalResponseDto.
  */
-fun Terminal.toResponseDto(pairingCodeExpiresAt: String? = null): TerminalDto.TerminalResponseDto =
+fun TerminalRecord.toResponseDto(pairingCodeExpiresAt: String? = null): TerminalDto.TerminalResponseDto =
     TerminalDto.TerminalResponseDto(
-        id = this.id.value,
+        id = this.id,
         deviceId = this.deviceId ?: "",
         terminalId = this.clientId,
         terminalBrand = this.terminalBrand,
@@ -29,11 +29,11 @@ fun Terminal.toResponseDto(pairingCodeExpiresAt: String? = null): TerminalDto.Te
     )
 
 /**
- * Extension function to convert Terminal entity to TerminalSummaryDto.
+ * Extension function to convert a terminal record to TerminalSummaryDto.
  */
-fun Terminal.toSummaryDto(pairingCodeExpiresAt: String? = null): TerminalDto.TerminalSummaryDto =
+fun TerminalRecord.toSummaryDto(pairingCodeExpiresAt: String? = null): TerminalDto.TerminalSummaryDto =
     TerminalDto.TerminalSummaryDto(
-        id = this.id.value,
+        id = this.id,
         terminalId = this.clientId,
         terminalBrand = this.terminalBrand,
         terminalModel = this.terminalModel,

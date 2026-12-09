@@ -385,6 +385,7 @@ class BookManagementViewModel(
                                     candidates = candidates,
                                     selectedId = book.signingTerminalId ?: candidates.singleOrNull()?.terminalId,
                                     savedId = book.signingTerminalId,
+                                    savedName = book.signingTerminalName,
                                     isProposal = proposal,
                                 ),
                             signingBookId = book.id,
@@ -423,6 +424,7 @@ class BookManagementViewModel(
                                     isProposal = false,
                                     selectedId = updated.signingTerminalId,
                                     savedId = updated.signingTerminalId,
+                                    savedName = updated.signingTerminalName,
                                 ),
                             successMessage = AdminStringKeys.CashBookSigningTerminalSaved,
                         )

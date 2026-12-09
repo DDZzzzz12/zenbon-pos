@@ -4,22 +4,20 @@ import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.http.content.*
-import kotlinx.coroutines.runBlocking
 import org.example.project.core.config.RestoredPathPolicy
 import org.example.project.core.domain.enums.setting.RestoredPathSetting
-import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.features.setup.database.tables.ConfigKey
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.utils.dbQuery
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
+@Tag("testdb")
 @DisplayName("Backup Restore Routes")
 class BackupRestoreRoutesTest {
     @Nested
@@ -27,7 +25,7 @@ class BackupRestoreRoutesTest {
     inner class CreateBackup {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.post("/api/v1/backup/create")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -38,7 +36,7 @@ class BackupRestoreRoutesTest {
     inner class RestoreBackup {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.post("/api/v1/backup/restore")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -49,7 +47,7 @@ class BackupRestoreRoutesTest {
     inner class GetBackupConfig {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/v1/backup/config")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -60,7 +58,7 @@ class BackupRestoreRoutesTest {
     inner class UpdateBackupConfig {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.put("/api/v1/backup/config") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -70,9 +68,9 @@ class BackupRestoreRoutesTest {
 
         @Test
         fun `returns 400 for invalid request body`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.put("/api/v1/backup/config") {
@@ -99,12 +97,12 @@ class BackupRestoreRoutesTest {
          */
         @Test
         fun `a second save keeps a never-run lastBackupAt null, not the string null`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 // The default cap: ShopConfigurationManager's cache outlives this test's database.
                 val body = TextContent("""{"autoEnabled":false,"maxUploadBytes":2147483648}""", ContentType.Application.Json)
@@ -129,12 +127,12 @@ class BackupRestoreRoutesTest {
         /** An older client never sends copyTo; its save must not erase a configured target, while an explicit null still clears it. */
         @Test
         fun `a save without the copy fields keeps the copy target and copyTo null with a retention clears it`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
 
                 suspend fun save(json: String) =
@@ -158,7 +156,7 @@ class BackupRestoreRoutesTest {
         /** SET-05b: a relative path was stored as-is, to resolve under whatever the working directory is. */
         @Test
         fun `refuses a relative backup path with 400 and stores nothing`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val relative = "set05-relative-${System.nanoTime()}/backups"
 
@@ -178,7 +176,7 @@ class BackupRestoreRoutesTest {
         /** SET-05b: a path naming an existing file was accepted. */
         @Test
         fun `refuses a backup path that names a file with 400`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val file =
                     java.io.File
@@ -197,13 +195,13 @@ class BackupRestoreRoutesTest {
 
         @Test
         fun `an admin stores an absolute directory, a manager is refused`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createManager()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.manager()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val dir =
                     kotlin.io.path
                         .createTempDirectory("backup-set05")
@@ -232,7 +230,7 @@ class BackupRestoreRoutesTest {
     inner class CreateBackupToServer {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/v1/backup/create-to-server") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -242,9 +240,9 @@ class BackupRestoreRoutesTest {
 
         @Test
         fun `returns 400 for invalid request body`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/v1/backup/create-to-server") {
@@ -264,7 +262,7 @@ class BackupRestoreRoutesTest {
     inner class RestoreFromServer {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/v1/backup/restore-from-server") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -274,9 +272,9 @@ class BackupRestoreRoutesTest {
 
         @Test
         fun `returns 400 for invalid request body`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/v1/backup/restore-from-server") {
@@ -296,7 +294,7 @@ class BackupRestoreRoutesTest {
     inner class ListDirectories {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/v1/backup/directories")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -307,7 +305,7 @@ class BackupRestoreRoutesTest {
     inner class ListBackups {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/v1/backup/list")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -320,13 +318,13 @@ class BackupRestoreRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 assertEquals(HttpStatusCode.Unauthorized, client.get("/api/v1/backup/restored-paths").status)
             }
 
         @Test
         fun `a manager is refused both reading and resolving the review`() =
-            testApp(setupData = { TestData.createManager() }) { client ->
+            testDbApp(setupData = { db -> db.seed.manager() }) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val read = client.get("/api/v1/backup/restored-paths") { bearerAuth(token) }
                 val resolve =
@@ -340,7 +338,7 @@ class BackupRestoreRoutesTest {
 
         @Test
         fun `an admin reads an empty review on an installation that was never restored`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/backup/restored-paths") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -349,7 +347,7 @@ class BackupRestoreRoutesTest {
 
         @Test
         fun `an admin's decision on a setting that is not pending is accepted and changes nothing`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/v1/backup/restored-paths") {
@@ -367,26 +365,22 @@ class BackupRestoreRoutesTest {
          */
         @Test
         fun `storing a local path through the backup and DATEV config routes resolves their review entries`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    val shopId = TestData.createShopInfo().id.value
-                    runBlocking {
-                        dbQuery {
-                            ConfigurationRepository().setSetting(
-                                shopId,
-                                ConfigKey.RESTORED_PATHS_REVIEW,
-                                RestoredPathPolicy.encodeReview(
-                                    mapOf(
-                                        RestoredPathSetting.DATEV_EXPORT_PATH to "/home/pos/Zenbon POS/exports",
-                                        RestoredPathSetting.BACKUP_PATH to "/home/pos/Zenbon POS/backups",
-                                    ),
-                                ),
-                            )
-                        }
-                    }
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    val shopId = db.seed.shop().shopId
+                    db.seed.setting(
+                        shopId,
+                        ConfigKey.RESTORED_PATHS_REVIEW,
+                        RestoredPathPolicy.encodeReview(
+                            mapOf(
+                                RestoredPathSetting.DATEV_EXPORT_PATH to "/home/pos/Zenbon POS/exports",
+                                RestoredPathSetting.BACKUP_PATH to "/home/pos/Zenbon POS/backups",
+                            ),
+                        ),
+                    )
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
 
                 val backupPut =

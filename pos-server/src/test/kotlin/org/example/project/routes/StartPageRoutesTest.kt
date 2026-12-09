@@ -6,16 +6,25 @@ import io.ktor.client.request.forms.submitForm
 import io.ktor.client.request.get
 import io.ktor.client.request.head
 import io.ktor.client.request.header
+import io.ktor.client.request.post
+import io.ktor.client.request.setBody
 import io.ktor.client.statement.bodyAsText
+import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentType
 import io.ktor.http.parameters
 import io.ktor.server.testing.ApplicationTestBuilder
 import org.example.project.core.domain.enums.setup.StartPageTarget
 import org.example.project.core.domain.enums.terminal.TerminalRole
 import org.example.project.features.startpage.WebEntryRegistry
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.setBrowserStationRoles
+import org.example.project.testutils.seed.routes.clearWebAccessSettings
+import org.example.project.testutils.seed.routesrest.setApiDocsEnabled
+import org.example.project.testutils.seed.routesrest.setStartPageDefault
+import org.example.project.testutils.seed.testDbApp
+import org.junit.jupiter.api.Tag
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -26,29 +35,30 @@ import kotlin.test.assertTrue
  * `GET /`, `HEAD /` and `POST /start-page`. The web-access and browser-station settings live in the
  * process-wide ShopConfigurationManager cache, so every test resets them before and after.
  */
+@Tag("testdb")
 class StartPageRoutesTest {
     /**
      * An initialised server (InitialSetupServiceImpl: admin user + shop info + at least one setting).
      * The setting is written by [reset], which every initialised test runs before its first request.
      */
-    private fun seed() {
-        TestData.createAdmin()
-        TestData.createShopInfo()
+    private fun seed(db: TestDbScope) {
+        db.seed.admin()
+        db.seed.shop()
     }
 
-    private suspend fun reset() {
-        TestData.clearWebAccessSettings()
-        TestData.setBrowserStationRoles(emptySet())
+    private fun reset(db: TestDbScope) {
+        db.seed.clearWebAccessSettings()
+        db.seed.setBrowserStationRoles(emptySet())
     }
 
     /** Runs [block] on a seeded, reset server and resets the shared settings afterwards. */
-    private fun seededApp(block: suspend ApplicationTestBuilder.(HttpClient) -> Unit) =
-        testApp(setupData = { seed() }) { client ->
-            reset()
+    private fun seededApp(block: suspend ApplicationTestBuilder.(HttpClient, TestDbScope) -> Unit) =
+        testDbApp(setupData = { db -> seed(db) }) { client, db ->
+            reset(db)
             try {
-                block(client)
+                block(client, db)
             } finally {
-                reset()
+                reset(db)
             }
         }
 
@@ -61,13 +71,13 @@ class StartPageRoutesTest {
 
     @Test
     fun `the seeded server reports itself initialised`() =
-        seededApp { client ->
+        seededApp { client, db ->
             assertTrue("\"isInitialized\":true" in client.get("/api/setup/status").bodyAsText().replace(" ", ""))
         }
 
     @Test
     fun `shows the page with admin and manual, no pos, no api docs`() =
-        seededApp { client ->
+        seededApp { client, db ->
             val response = client.get("/") { header(HttpHeaders.AcceptLanguage, "de") }
             assertEquals(HttpStatusCode.OK, response.status)
             val html = response.bodyAsText()
@@ -84,13 +94,13 @@ class StartPageRoutesTest {
 
     @Test
     fun `pos and api docs appear when enabled, without a restart`() =
-        seededApp { client ->
-            TestData.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
-            TestData.setApiDocsEnabled(true)
+        seededApp { client, db ->
+            db.seed.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
+            db.seed.setApiDocsEnabled(true)
             val html = client.get("/").bodyAsText()
             assertTrue("href=\"/pos/\"" in html)
             assertTrue("href=\"/swagger\"" in html)
-            reset()
+            reset(db)
             val after = client.get("/").bodyAsText()
             assertFalse("href=\"/pos/\"" in after)
             assertFalse("href=\"/swagger\"" in after)
@@ -98,14 +108,14 @@ class StartPageRoutesTest {
 
     @Test
     fun `chinese when asked`() =
-        seededApp { client ->
+        seededApp { client, db ->
             val html = client.get("/") { header(HttpHeaders.AcceptLanguage, "zh-CN,zh;q=0.9") }.bodyAsText()
             assertTrue("网页管理后台" in html)
         }
 
     @Test
     fun `setting a browser default redirects there, start shows the page, reset clears it`() =
-        seededApp {
+        seededApp { _, db ->
             val c = noRedirectClient(cookies = true)
             val set = c.submitForm("/start-page", parameters { append("target", "admin") })
             assertEquals(HttpStatusCode.SeeOther, set.status)
@@ -114,6 +124,7 @@ class StartPageRoutesTest {
             val cookie = setCookies.single { it.startsWith("pos_start=") }
             assertTrue("HttpOnly" in cookie, cookie)
             assertTrue("SameSite=Lax" in cookie, cookie)
+            assertFalse("\$x-enc" in cookie, "no stray encoding attribute: $cookie")
 
             val root = c.get("/")
             assertEquals(HttpStatusCode.Found, root.status)
@@ -128,9 +139,9 @@ class StartPageRoutesTest {
 
     @Test
     fun `server default applies, browser cookie overrides it`() =
-        seededApp {
-            TestData.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
-            TestData.setStartPageDefault(StartPageTarget.POS)
+        seededApp { _, db ->
+            db.seed.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
+            db.seed.setStartPageDefault(StartPageTarget.POS)
             val c = noRedirectClient(cookies = true)
             assertEquals("/pos/", c.get("/").headers[HttpHeaders.Location])
             c.submitForm("/start-page", parameters { append("target", "admin") })
@@ -139,8 +150,8 @@ class StartPageRoutesTest {
 
     @Test
     fun `an unavailable server default shows the page with its label`() =
-        seededApp { client ->
-            TestData.setStartPageDefault(StartPageTarget.POS)
+        seededApp { client, db ->
+            db.seed.setStartPageDefault(StartPageTarget.POS)
             val response = client.get("/") { header(HttpHeaders.AcceptLanguage, "en") }
             assertEquals(HttpStatusCode.OK, response.status)
             val html = response.bodyAsText()
@@ -149,7 +160,7 @@ class StartPageRoutesTest {
 
     @Test
     fun `forged target and forged cookie never redirect off the registry`() =
-        seededApp {
+        seededApp { _, db ->
             val c = noRedirectClient()
             val forged = c.submitForm("/start-page", parameters { append("target", "https://evil.example") })
             assertEquals(HttpStatusCode.BadRequest, forged.status)
@@ -161,21 +172,58 @@ class StartPageRoutesTest {
         }
 
     @Test
+    fun `pos as a browser default is refused with BROWSER_STATIONS_OFF while stations are off`() =
+        seededApp { _, db ->
+            val c = noRedirectClient()
+            val off = c.submitForm("/start-page", parameters { append("target", "pos") })
+            assertEquals(HttpStatusCode.BadRequest, off.status)
+            assertTrue("BROWSER_STATIONS_OFF" in off.bodyAsText())
+            assertTrue(off.headers.getAll(HttpHeaders.SetCookie).isNullOrEmpty(), "a refused target sets no cookie")
+
+            db.seed.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
+            val on = c.submitForm("/start-page", parameters { append("target", "pos") })
+            assertEquals(HttpStatusCode.SeeOther, on.status)
+            assertEquals("/pos/", on.headers[HttpHeaders.Location])
+        }
+
+    @Test
+    fun `a post without a form body is a 400, never a 500`() =
+        seededApp { _, _ ->
+            val c = noRedirectClient()
+            val none = c.post("/start-page")
+            assertEquals(HttpStatusCode.BadRequest, none.status, "no content type, no body")
+            val wrong =
+                listOf(
+                    ContentType.Application.Json to "{\"target\":\"admin\"}",
+                    ContentType.Text.Plain to "target=admin",
+                )
+            wrong.forEach { (type, body) ->
+                val r =
+                    c.post("/start-page") {
+                        contentType(type)
+                        setBody(body)
+                    }
+                assertEquals(HttpStatusCode.BadRequest, r.status, "content type $type")
+                assertTrue(r.headers.getAll(HttpHeaders.SetCookie).isNullOrEmpty(), "a refused post sets no cookie")
+            }
+        }
+
+    @Test
     fun `an uninitialised server sends everyone to the admin`() =
-        testApp {
+        testDbApp { _, db ->
             try {
-                reset()
+                reset(db)
                 val c = noRedirectClient()
                 assertEquals("/admin/", c.get("/").headers[HttpHeaders.Location])
                 assertEquals("/admin/", c.get("/?start").headers[HttpHeaders.Location])
             } finally {
-                reset()
+                reset(db)
             }
         }
 
     @Test
     fun `HEAD answers like GET without a body`() =
-        seededApp { client ->
+        seededApp { client, db ->
             val r = client.head("/")
             assertEquals(HttpStatusCode.OK, r.status)
             assertEquals("no-cache", r.headers[HttpHeaders.CacheControl])
@@ -184,8 +232,8 @@ class StartPageRoutesTest {
 
     @Test
     fun `HEAD forwards like GET`() =
-        seededApp {
-            TestData.setStartPageDefault(StartPageTarget.ADMIN)
+        seededApp { _, db ->
+            db.seed.setStartPageDefault(StartPageTarget.ADMIN)
             val r = noRedirectClient().head("/")
             assertEquals(HttpStatusCode.Found, r.status)
             assertEquals("/admin/", r.headers[HttpHeaders.Location])
@@ -193,9 +241,9 @@ class StartPageRoutesTest {
 
     @Test
     fun `every registry path is routed`() =
-        seededApp { client ->
-            TestData.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
-            TestData.setApiDocsEnabled(true)
+        seededApp { client, db ->
+            db.seed.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
+            db.seed.setApiDocsEnabled(true)
             WebEntryRegistry.all.forEach { entry ->
                 assertNotEquals(HttpStatusCode.NotFound, client.get(entry.path).status, entry.path)
             }

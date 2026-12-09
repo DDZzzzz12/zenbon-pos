@@ -7,23 +7,18 @@ import kotlinx.datetime.toLocalDateTime
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.domain.enums.tse.TseSigningStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.tse.domain.models.TseTransaction
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.adminOrNew
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShopOrNull
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.TimeProvider
 import org.example.project.utils.formatter.currentTimeStamp
 import org.example.project.utils.formatter.registerTimeProvider
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -38,15 +33,18 @@ import kotlin.time.Clock
  * UTC offset (+1/+2h for Europe/Berlin) while still stamping the value with a `Z` designator. The
  * fallback must convert with the write zone (getTimeZone()) so the exported `Z` instant is truthful.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K TSE log-time fallback converts with the write zone (STAM-2/TSER-10)")
 class DsfinvkTseLogTimeFallbackTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     private val berlin = TimeZone.of("Europe/Berlin")
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
         // Shop timezone = Europe/Berlin. startTime/endTime are written in this zone via
         // currentTimeStamp(); the export fallback must read them back in the same zone.
         registerTimeProvider(
@@ -61,44 +59,37 @@ class DsfinvkTseLogTimeFallbackTest {
     @AfterEach
     fun teardown() {
         registerTimeProvider(TimeProvider.SYSTEM_DEFAULT)
-        TestDatabase.teardown()
+        db.close()
     }
 
     private fun seedBill(
         number: String,
-        tse: TseTransaction,
+        tse: Long,
     ): Long =
-        transaction {
+        run {
             val admin =
-                org.example.project.features.employee.domain.models.Employee
-                    .find { org.example.project.features.employee.database.tables.EmployeeTable.username eq "admin" }
-                    .firstOrNull() ?: TestData.createAdmin()
+                db.seed.adminOrNew()
             val shop =
-                org.example.project.features.setup.domain.models.ShopInfo
-                    .all()
-                    .firstOrNull() ?: TestData.createShopInfo()
+                db.seed.firstShopOrNull() ?: db.seed.shop()
             val zBon =
-                org.example.project.features.zBon.domain.models.ZBon
-                    .all()
-                    .firstOrNull()
-                    ?: TestData.createZBonFullDay(shop, admin, nummer = 1L)
-            val tws = TestData.createTableWithSession("FBK-$number")
-            val session = TableSession.findById(tws.session.id)!!
+                db.sql.longs("SELECT zbon_id FROM zbon ORDER BY zbon_id LIMIT 1").firstOrNull()
+                    ?: db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
+            val tws = db.seed.tableSession("FBK-$number")
+            val session = tws.sessionId
             val now = currentTimeStamp()
-            Bill
-                .new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = number
-                    this.billAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                    this.tseTransaction = tse
-                    this.tseSigningStatus = TseSigningStatus.SIGNED
-                }.id.value
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = number,
+                billAmount = BigDecimal("10.00"),
+                paidAmount = BigDecimal("10.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+                tseTransactionId = tse,
+                tseSigningStatus = TseSigningStatus.SIGNED,
+            )
         }
 
     /**
@@ -106,24 +97,24 @@ class DsfinvkTseLogTimeFallbackTest {
      * forcing both TSE_TA_START and TSE_TA_ENDE onto the server-clock fallback. startTime/endTime
      * are shop-local wall times (14:00 / 15:00 CEST).
      */
-    private fun seedTseNoDeviceLogTimes(): TseTransaction =
-        transaction {
-            TseTransaction.new {
-                this.transactionNumber = 42L
-                this.signatureCounter = 7L
-                this.signature = "c2ln"
-                this.signatureAlgorithm = "ecdsa-plain-SHA256"
-                this.publicKey = "cHVibGljLWtleQ=="
-                this.tseSerialNumber = "AB0912CD".repeat(8)
-                this.clientId = "POS-1"
-                this.processType = "Kassenbeleg-V1"
-                this.processDataHash = "hash"
-                this.startTime = LocalDateTime(2026, 7, 15, 14, 0, 0)
-                this.endTime = LocalDateTime(2026, 7, 15, 15, 0, 0)
-                this.tseStartTimestamp = null
-                this.tseTimestamp = null
-                this.tseMode = TseMode.NORMAL
-            }
+    private fun seedTseNoDeviceLogTimes(): Long =
+        run {
+            db.fiscal.tseTransaction(
+                transactionNumber = 42L,
+                signatureCounter = 7L,
+                signature = "c2ln",
+                signatureAlgorithm = "ecdsa-plain-SHA256",
+                publicKey = "cHVibGljLWtleQ==",
+                tseSerialNumber = "AB0912CD".repeat(8),
+                clientId = "POS-1",
+                processType = "Kassenbeleg-V1",
+                processDataHash = "hash",
+                startTime = LocalDateTime(2026, 7, 15, 14, 0, 0),
+                endTime = LocalDateTime(2026, 7, 15, 15, 0, 0),
+                tseStartTimestamp = null,
+                tseTimestamp = null,
+                tseMode = TseMode.NORMAL,
+            )
         }
 
     private fun export(): ByteArray =

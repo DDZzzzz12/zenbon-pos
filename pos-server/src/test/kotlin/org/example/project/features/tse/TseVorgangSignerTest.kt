@@ -1,45 +1,51 @@
 package org.example.project.features.tse
 
 import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import org.example.project.core.domain.dto.audit.TransactionAuditDto
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.domain.enums.tse.TseEntityType
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.audit.data.repository.TransactionAuditRepositoryImpl
-import org.example.project.features.audit.data.service.TransactionAuditServiceImpl
 import org.example.project.features.tse.data.repository.TseTransactionRepositoryImpl
 import org.example.project.features.tse.data.service.TseDeviceInfoCache
 import org.example.project.features.tse.data.service.TseSignRequest
 import org.example.project.features.tse.data.service.TseVorgangSigner
-import org.example.project.features.tse.database.tables.TseExplanationTable
-import org.example.project.features.tse.domain.models.TseTransaction
+import org.example.project.features.tse.domain.models.TseTransactionRecord
 import org.example.project.features.tse.domain.models.TseTransactionState
 import org.example.project.features.tse.domain.repository.TseTransactionRepository
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscal.count
+import org.example.project.testutils.seed.fiscal.fiscal
+import org.example.project.testutils.seed.fiscal.tseTransactionRow
+import org.example.project.testutils.seed.fiscal.tseTransactions
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 
 /**
  * The signer records the TANR before the device signs, so a failed write can no longer throw a
  * signature away (E2E R2-7; design 2026-09-22 §4.1).
  */
+@Tag("testdb")
 class TseVorgangSignerTest {
+    private lateinit var db: TestDbScope
+
     private lateinit var device: ScriptedTseSignProvider
-    private val audit by lazy { TransactionAuditServiceImpl(TransactionAuditRepositoryImpl(), Json) }
+    private val audit by lazy { db.fiscal.auditService(Json) }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
         device = ScriptedTseSignProvider()
         // The device cache is process-wide; a serial left by another test would decide this one's
         // device-swap check.
@@ -47,9 +53,9 @@ class TseVorgangSignerTest {
     }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
-    private fun signer(repository: TseTransactionRepository = TseTransactionRepositoryImpl()) = TseVorgangSigner(device, repository, audit)
+    private fun signer(repository: TseTransactionRepository = TseTransactionRepositoryImpl(db.engine)) = db.fiscal.vorgangSigner(device, repository, audit)
 
     private val receipt =
         TseSignRequest(
@@ -60,7 +66,7 @@ class TseVorgangSignerTest {
             clientId = "TER-008",
         )
 
-    private fun rows(): List<TseTransaction> = transaction { TseTransaction.all().sortedBy { it.id.value }.toList() }
+    private fun rows(): List<TseTransactionRecord> = db.tseTransactions()
 
     private fun signOrFail(
         s: TseVorgangSigner = signer(),
@@ -73,7 +79,7 @@ class TseVorgangSignerTest {
 
         assertEquals(listOf("start", "finish:100:Kassenbeleg-V1"), device.calls)
         val row = rows().single()
-        assertEquals(tx.id.value, row.id.value)
+        assertEquals(tx.id, row.id)
         assertEquals(TseTransactionState.FINISHED, row.state)
         assertEquals(100L, row.transactionNumber)
         assertEquals("79", row.referenceId)
@@ -129,7 +135,7 @@ class TseVorgangSignerTest {
         val (old, new) = rows()
         assertEquals(100L, old.transactionNumber)
         assertEquals(TseTransactionState.SUPERSEDED, old.state)
-        assertEquals(new.id.value, old.supersededById)
+        assertEquals(new.id, old.supersededById)
         assertEquals(101L, new.transactionNumber)
         assertEquals(TseTransactionState.FINISHED, new.state)
         val supersededAudit =
@@ -146,7 +152,7 @@ class TseVorgangSignerTest {
         assertEquals(1, supersededAudit.size)
         assertEquals(
             1,
-            transaction { TseExplanationTable.selectAll().count() }.toInt(),
+            db.count("tse_explanation").toInt(),
             "the system explains a superseded TANR itself",
         )
     }
@@ -163,7 +169,8 @@ class TseVorgangSignerTest {
 
     @Test
     fun `a failed first write leaves only an open TANR on the device, and the retry signs cleanly`() {
-        val failing = FailingWritesRepository(TseTransactionRepositoryImpl(), failCreates = true)
+        // Fails every repeat too: the signer's bounded repeat of the write cannot absorb a lasting outage.
+        val failing = FailingWritesRepository(TseTransactionRepositoryImpl(db.engine), failCreates = true)
 
         assertEquals(PosErrorCode.TSE_SIGNING_FAILED, signOrFail(signer(failing)).code)
         assertEquals(setOf(100L), device.openOnDevice, "window c: an empty open transaction, aborted by maintenance")
@@ -175,7 +182,7 @@ class TseVorgangSignerTest {
 
     @Test
     fun `a failed second write is resolved by superseding, never by a silent duplicate`() {
-        val failing = FailingWritesRepository(TseTransactionRepositoryImpl(), failUpdates = true)
+        val failing = FailingWritesRepository(TseTransactionRepositoryImpl(db.engine), failUpdates = true)
 
         assertEquals(PosErrorCode.TSE_SIGNING_FAILED, signOrFail(signer(failing)).code)
         assertEquals(TseTransactionState.STARTED, rows().single().state)
@@ -187,11 +194,38 @@ class TseVorgangSignerTest {
     }
 
     @Test
+    fun `one failed FINISHED write is repeated, so the device's signature is kept on the same TANR`() {
+        val failing = FailingWritesRepository(TseTransactionRepositoryImpl(db.engine), failUpdatesOnce = true)
+
+        runBlocking { signer(failing).sign(receipt) }
+
+        assertEquals(listOf("start", "finish:100:Kassenbeleg-V1"), device.calls, "the device is never asked twice")
+        assertEquals(2, failing.results, "only the database write was repeated")
+        val row = rows().single()
+        assertEquals(100L, row.transactionNumber)
+        assertEquals(TseTransactionState.FINISHED, row.state, "no SUPERSEDED row: the signature was not thrown away")
+        assertNotNull(row.signature)
+    }
+
+    @Test
+    fun `one failed STARTED insert is repeated, so the open TANR gets its row`() {
+        val failing = FailingWritesRepository(TseTransactionRepositoryImpl(db.engine), failCreatesOnce = true)
+
+        runBlocking { signer(failing).sign(receipt) }
+
+        assertEquals(listOf("start", "finish:100:Kassenbeleg-V1"), device.calls, "exactly one start on the device")
+        assertEquals(2, failing.inserts)
+        val row = rows().single()
+        assertEquals(100L, row.transactionNumber)
+        assertEquals(TseTransactionState.FINISHED, row.state)
+    }
+
+    @Test
     fun `signing inside a database transaction is refused as a signing failure, not a 500`() {
         // PosException/TSE_SIGNING_FAILED, because that is the only failure every call site already
         // routes into "queue for Nachsignierung"; an IllegalStateException would escape as a 500
         // after the sale had committed.
-        val failure = assertFailsWith<PosException> { transaction { runBlocking { signer().sign(receipt) } } }
+        val failure = assertFailsWith<PosException> { db.seed.write { runBlocking { signer().sign(receipt) } } }
 
         assertEquals(PosErrorCode.TSE_SIGNING_FAILED, failure.code)
         assertEquals(emptyList(), device.calls)
@@ -230,7 +264,7 @@ class TseVorgangSignerTest {
         assertEquals("79", new.referenceId)
         assertEquals(2L, new.transactionNumber)
         assertEquals(ScriptedTseSignProvider.REPLACEMENT_SERIAL_HEX, new.tseSerialNumber)
-        assertEquals(new.id.value, old.supersededById)
+        assertEquals(new.id, old.supersededById)
     }
 
     @Test
@@ -258,7 +292,7 @@ class TseVorgangSignerTest {
         assertEquals(null, old.signature)
         assertEquals(TseTransactionState.FINISHED, new.state)
         assertEquals(101L, new.transactionNumber)
-        assertEquals(new.id.value, old.supersededById)
+        assertEquals(new.id, old.supersededById)
     }
 
     @Test
@@ -297,7 +331,7 @@ class TseVorgangSignerTest {
         assertEquals(ScriptedTseSignProvider.SERIAL_HEX, old.tseSerialNumber, "nor may a foreign serial overwrite it")
         assertEquals(TseTransactionState.FINISHED, new.state)
         assertEquals(101L, new.transactionNumber, "the Vorgang is signed again under a new TANR")
-        assertEquals(new.id.value, old.supersededById)
+        assertEquals(new.id, old.supersededById)
     }
 
     @Test
@@ -347,21 +381,56 @@ class TseVorgangSignerTest {
         assertEquals(TseMode.SIMULATION, rows().last().tseMode)
     }
 
+    /** Runs [s]'s sign in its own job, as a request handler would, and returns how the call ended. */
+    private fun signInJob(s: TseVorgangSigner): Result<Any> {
+        var outcome: Result<Any>? = null
+        runBlocking { launch { outcome = runCatching { s.sign(receipt) } }.join() }
+        return checkNotNull(outcome)
+    }
+
+    @Test
+    fun `a caller cancelled after the start still records STARTED`() {
+        val outcome = signInJob(db.fiscal.vorgangSigner(CancellingTseSignProvider(device, "start"), TseTransactionRepositoryImpl(db.engine), audit))
+
+        assertTrue(outcome.exceptionOrNull() is CancellationException, "sign ends with the caller's cancellation: $outcome")
+        assertEquals(listOf("start"), device.calls, "a cancelled caller never reaches the finish")
+        val row = rows().single()
+        assertEquals(TseTransactionState.STARTED, row.state)
+        assertEquals(100L, row.transactionNumber, "the TANR the device opened is on file, so no gap appears")
+
+        runBlocking { signer().sign(receipt) }
+        assertEquals("finish:100:Kassenbeleg-V1", device.calls.last(), "the retry finishes the same TANR")
+        assertEquals(TseTransactionState.FINISHED, rows().single().state)
+    }
+
+    @Test
+    fun `a caller cancelled after the finish still records FINISHED`() {
+        signInJob(db.fiscal.vorgangSigner(CancellingTseSignProvider(device, "finish"), TseTransactionRepositoryImpl(db.engine), audit))
+
+        assertEquals(listOf("start", "finish:100:Kassenbeleg-V1"), device.calls)
+        val row = rows().single()
+        assertEquals(TseTransactionState.FINISHED, row.state)
+        assertEquals(100L, row.transactionNumber)
+        assertNotNull(row.signature, "the signature the device gave is on file")
+
+        device.calls.clear()
+        runBlocking { signer().sign(receipt) }
+        assertEquals(emptyList(), device.calls, "the next attempt adopts the signature instead of signing twice")
+    }
+
     @Test
     fun `a signed row from before entity_type existed is adopted by reference and exact payload`() {
-        transaction {
-            TseTransaction.new {
-                tseSerialNumber = ScriptedTseSignProvider.SERIAL_HEX
-                transactionNumber = 42L
-                processType = "Kassenbeleg-V1"
-                processDataHash = receipt.processData
-                signature = "c2ln"
-                clientId = "TER-008"
-                startTime = currentTimeStamp()
-                tseMode = TseMode.NORMAL
-                referenceId = "79"
-            }
-        }
+        db.seed.tseTransactionRow(
+            serial = ScriptedTseSignProvider.SERIAL_HEX,
+            transactionNumber = 42L,
+            processType = "Kassenbeleg-V1",
+            processDataHash = receipt.processData,
+            signature = "c2ln",
+            clientId = "TER-008",
+            startTime = currentTimeStamp(),
+            tseMode = TseMode.NORMAL,
+            referenceId = "79",
+        )
 
         runBlocking { signer().sign(receipt) }
 

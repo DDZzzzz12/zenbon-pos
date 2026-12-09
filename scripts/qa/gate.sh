@@ -48,6 +48,12 @@ STEPS=(
   "accounting-api|:accounting-api:cleanJvmTest :accounting-api:jvmTest|accounting/api/build/test-results/jvmTest"
   "backoffice-api|:backoffice-api:cleanJvmTest :backoffice-api:jvmTest|backoffice/api/build/test-results/jvmTest"
   "money|:platform-money:cleanJvmTest :platform-money:jvmTest|platform/money/build/test-results/jvmTest"
+  "platform-db|:platform-db:cleanJvmTest :platform-db:jvmTest|platform/db/build/test-results/jvmTest"
+  "platform-db-testing|:platform-db-testing:cleanTest :platform-db-testing:test|platform/db-testing/build/test-results/test"
+  "ecr-sqldelight|:ecr-sqldelight:cleanJvmTest :ecr-sqldelight:jvmTest|ecr/sqldelight/build/test-results/jvmTest"
+  "fiscal-sqldelight|:fiscal-sqldelight:cleanJvmTest :fiscal-sqldelight:jvmTest|fiscal/sqldelight/build/test-results/jvmTest"
+  "accounting-sqldelight|:accounting-sqldelight:cleanJvmTest :accounting-sqldelight:jvmTest|accounting/sqldelight/build/test-results/jvmTest"
+  "backoffice-sqldelight|:backoffice-sqldelight:cleanJvmTest :backoffice-sqldelight:jvmTest|backoffice/sqldelight/build/test-results/jvmTest"
   "shared-ui|:ui-shared:cleanDesktopTest :ui-shared:desktopTest|ui/shared/build/test-results/desktopTest"
   "composeApp|:ui-till:cleanDesktopTest :ui-till:desktopTest|ui/till/build/test-results/desktopTest"
   "adminApp|:ui-backoffice:cleanWasmJsBrowserTest :ui-backoffice:wasmJsBrowserTest|ui/backoffice/build/test-results/wasmJsBrowserTest"
@@ -138,12 +144,10 @@ for root, _, files in os.walk(src):
             continue
         pkg = re.search(r"^package\s+([\w.]+)", text, re.M)
         want.add((pkg.group(1) + "." if pkg else "") + n[:-3])
-have = set()
-if os.path.isdir(res):
-    for n in os.listdir(res):
-        m = re.match(r"TEST-(?:wasmJsBrowserTest\.)?(.+)\.xml$", n)
-        if m:
-            have.add(m.group(1))
+# Gradle shortens a long result name to TEST-<cut prefix>-<hash>.<class>.xml
+# (TEST-wasmJsBrowse-MLAQ8VL9RNGA0.org.example...Test.xml), so match on the class suffix.
+names = [n for n in os.listdir(res) if n.endswith(".xml")] if os.path.isdir(res) else []
+have = {c for c in want if any(n == f"TEST-{c}.xml" or n.endswith(f".{c}.xml") for n in names)}
 print("\n".join(sorted(want - have)))
 PY
 }
@@ -182,8 +186,12 @@ for spec in "${STEPS[@]}"; do
       echo "  adminApp: $(wc -l <<<"$MISSING" | tr -d ' ') suite(s) without results - re-running them by name" | tee -a "$LOG"
       RERUN=()
       while read -r cls; do RERUN+=(--tests "$cls"); done <<<"$MISSING"
+      # The re-run replaces the results directory: keep the first run's XMLs and put them back after it.
+      KEEP=$OUT/adminApp-first-run
+      rm -rf "$KEEP" && cp -R "$WT/$RESDIR" "$KEEP"
       run_gradle "$LOG" :ui-backoffice:wasmJsBrowserTest "${RERUN[@]}"
       RC2=$?
+      mkdir -p "$WT/$RESDIR" && cp -n "$KEEP"/*.xml "$WT/$RESDIR"/ 2>/dev/null
       MISSING=$(admin_missing)
       [[ $RC2 -ne 0 ]] && RC=$RC2
       if [[ -n $MISSING ]]; then

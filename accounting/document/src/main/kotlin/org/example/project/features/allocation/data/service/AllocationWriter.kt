@@ -1,14 +1,16 @@
 package org.example.project.features.allocation.data.service
 
+import org.example.project.core.locks.AccountingLocks
+import org.example.project.db.WriteLock
 import org.example.project.features.allocation.domain.models.AllocationSourceKind
 import org.example.project.features.allocation.domain.models.AllocationTargetKind
 import org.example.project.features.allocation.domain.models.NewAllocation
-import org.example.project.features.allocation.domain.models.PaymentAllocation
+import org.example.project.features.allocation.domain.models.PaymentAllocationRecord
 import org.example.project.features.allocation.domain.repository.AllocationRepository
-import org.example.project.features.contract.domain.models.ContractInstalment
-import org.example.project.features.document.domain.models.BankStatementTransaction
-import org.example.project.features.document.domain.models.Invoice
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
+import org.example.project.features.contract.domain.repository.ContractRepository
+import org.example.project.features.document.domain.repository.BankStatementRecordRepository
+import org.example.project.features.document.domain.repository.InvoiceRecordRepository
+import org.example.project.features.salesinvoice.domain.repository.SalesInvoiceRecordRepository
 
 /**
  * The only supported way to add or remove an allocation.
@@ -20,17 +22,31 @@ import org.example.project.features.salesinvoice.domain.models.SalesInvoice
  *
  * Both residuals are **recomputed** from the surviving allocation rows, never adjusted by a delta.
  * Delta arithmetic is faster and drifts the moment any other path touches a row; a recompute cannot.
+ * The bases are read through the owning record repositories and the residual is written back with a plain
+ * `UPDATE … SET open_amount` on each.
  *
- * **Requires an ambient transaction** and never opens its own, so the allocation and the residuals
- * commit as one. Nothing here writes to `kassenbuch_header`: those rows are TSE-signed and lockable,
- * and a cash-book entry is a *source*, read only.
+ * **Runs in the caller's write transaction** and never opens its own, so the allocation and the residuals
+ * commit as one. Each write takes [AccountingLocks.ALLOCATION_LEDGER] first: the recompute is a
+ * read-modify-write, and two concurrent allocations on one target would otherwise each sum only their own
+ * view and the later commit would overwrite the other's residual. The caller normally holds the key already
+ * (it takes it before its own headroom and status checks); taking it again here is free
+ * (`pg_advisory_xact_lock` is re-entrant within a transaction) and protects a caller that forgot.
+ *
+ * Nothing here writes to `kassenbuch_header`: those rows are TSE-signed and lockable, and a cash-book entry
+ * is a *source*, read only.
  */
 class AllocationWriter(
     private val repository: AllocationRepository,
+    private val invoices: InvoiceRecordRepository,
+    private val salesInvoices: SalesInvoiceRecordRepository,
+    private val contracts: ContractRepository,
+    private val statements: BankStatementRecordRepository,
+    private val writeLock: WriteLock,
 ) {
     /** Writes [allocation], then recomputes the residual on each side that has one. */
-    fun allocate(allocation: NewAllocation): PaymentAllocation {
+    fun allocate(allocation: NewAllocation): PaymentAllocationRecord {
         requireSourceId(allocation)
+        writeLock.lock(AccountingLocks.ALLOCATION_LEDGER)
         val written = repository.create(allocation)
         recomputeSourceResidual(allocation.sourceKind, allocation.bankTransactionId)
         recomputeTargetResidual(allocation.targetKind, allocation.invoiceId, allocation.contractInstalmentId, allocation.salesInvoiceId)
@@ -42,20 +58,20 @@ class AllocationWriter(
      * nothing — there is then nothing whose removal could have changed a residual.
      */
     fun remove(allocationId: Long) {
-        val existing = repository.findById(allocationId) ?: return
-        val sourceKind = AllocationSourceKind.valueOf(existing.sourceKind)
-        val targetKind = AllocationTargetKind.valueOf(existing.targetKind)
-        val bankTransactionId = existing.bankTransaction?.id?.value
-        val invoiceId = existing.invoice?.id?.value
+        writeLock.lock(AccountingLocks.ALLOCATION_LEDGER)
         // Read off the stored row, not a request: reversal is the only path that learns which
         // target a residual has to be restored on from the allocation itself.
-        val contractInstalmentId = existing.contractInstalment?.id?.value
-        val salesInvoiceId = existing.salesInvoice?.id?.value
+        val existing = repository.findById(allocationId) ?: return
 
         repository.delete(allocationId)
 
-        recomputeSourceResidual(sourceKind, bankTransactionId)
-        recomputeTargetResidual(targetKind, invoiceId, contractInstalmentId, salesInvoiceId)
+        recomputeSourceResidual(AllocationSourceKind.valueOf(existing.sourceKind), existing.bankTransactionId)
+        recomputeTargetResidual(
+            AllocationTargetKind.valueOf(existing.targetKind),
+            existing.invoiceId,
+            existing.contractInstalmentId,
+            existing.salesInvoiceId,
+        )
     }
 
     /**
@@ -99,29 +115,35 @@ class AllocationWriter(
     }
 
     private fun recomputeBankTransaction(transactionId: Long) {
-        val bankTransaction = BankStatementTransaction.findById(transactionId) ?: return
-        bankTransaction.openAmount =
-            residualOf(bankTransaction.amount, repository.allocatedAmountsForBankTransaction(transactionId))
+        val entry = statements.transactionsByIds(listOf(transactionId))[transactionId] ?: return
+        statements.setTransactionOpenAmount(
+            transactionId,
+            residualOf(entry.amount, repository.allocatedAmountsForBankTransaction(transactionId)),
+        )
     }
 
     /** `amount_due` wins over the gross: it is what the supplier actually asks to be paid. */
     private fun recomputeInvoice(invoiceId: Long) {
-        val invoice = Invoice.findById(invoiceId) ?: return
-        invoice.openAmount =
+        val invoice = invoices.findById(invoiceId) ?: return
+        invoices.setOpenAmount(
+            invoiceId,
             residualOf(
-                invoice.amountDue ?: invoice.taxInclusiveTotal,
+                invoice.header.amountDue ?: invoice.header.taxInclusiveTotal,
                 repository.allocatedAmountsForInvoice(invoiceId),
-            )
+            ),
+        )
     }
 
     /** The AR mirror of [recomputeInvoice]: `amount_due` wins over the gross here too. */
     private fun recomputeSalesInvoice(salesInvoiceId: Long) {
-        val invoice = SalesInvoice.findById(salesInvoiceId) ?: return
-        invoice.openAmount =
+        val invoice = salesInvoices.findById(salesInvoiceId) ?: return
+        salesInvoices.setOpenAmount(
+            salesInvoiceId,
             residualOf(
-                invoice.amountDue ?: invoice.taxInclusiveTotal,
+                invoice.totals.amountDue ?: invoice.totals.taxInclusiveTotal,
                 repository.allocatedAmountsForSalesInvoice(salesInvoiceId),
-            )
+            ),
+        )
     }
 
     /**
@@ -129,9 +151,11 @@ class AllocationWriter(
      * "nothing is expected" is not "nothing is owed", and a zero here would render it settled.
      */
     private fun recomputeInstalment(instalmentId: Long) {
-        val instalment = ContractInstalment.findById(instalmentId) ?: return
-        instalment.openAmount =
-            residualOf(instalment.expectedAmount, repository.allocatedAmountsForInstalment(instalmentId))
+        val instalment = contracts.findInstalment(instalmentId) ?: return
+        contracts.setInstalmentOpenAmount(
+            instalmentId,
+            residualOf(instalment.expectedAmount, repository.allocatedAmountsForInstalment(instalmentId)),
+        )
     }
 
     /**

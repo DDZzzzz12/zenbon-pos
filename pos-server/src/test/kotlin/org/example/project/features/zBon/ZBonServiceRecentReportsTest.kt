@@ -3,89 +3,52 @@ package org.example.project.features.zBon
 import kotlinx.coroutines.runBlocking
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.config.IShopConfigurationManager
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
-import org.example.project.features.kassenbuch.data.service.CashBookTransferServiceImpl
-import org.example.project.features.kassenbuch.data.service.KassenbuchTseSigner
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.tse.data.service.TseVorgangSigner
-import org.example.project.features.tse.domain.factory.TseServiceFactory
-import org.example.project.features.zBon.data.repository.ZBonRepositoryImpl
 import org.example.project.features.zBon.data.service.ZBonServiceImpl
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
+import org.example.project.features.zBon.domain.models.ZBonRecord
 import org.example.project.testutils.atStoredPrecision
-import org.example.project.testutils.testKassenbuchDocuments
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.fiscalRows
+import org.example.project.testutils.seed.zbon.ZBonServicePorts
+import org.example.project.testutils.seed.zbon.notUsed
+import org.example.project.testutils.seed.zbon.zBon
+import org.example.project.testutils.seed.zbon.zBonService
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Proxy
 import java.math.BigDecimal
+import java.util.UUID
 import kotlin.test.assertEquals
 
 @DisplayName("ZBonServiceImpl getRecentReports")
+@Tag("testdb")
 class ZBonServiceRecentReportsTest {
+    private lateinit var db: TestDbScope
     private lateinit var service: ZBonServiceImpl
-    private lateinit var employee: Employee
-    private lateinit var shop: ShopInfo
+    private lateinit var employee: UUID
+    private var shop = 0L
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
-        employee = TestData.createAdmin()
-        shop = TestData.createShopInfo()
+        db = TestDbScope.open()
+        employee = db.seed.admin().id
+        shop = db.seed.shop().shopId
 
         service =
-            ZBonServiceImpl(
-                repository = ZBonRepositoryImpl(),
-                kassenbuchRepository = noopProxy(),
-                cashBookRepository = noopProxy(),
-                cashBookTransferService =
-                    CashBookTransferServiceImpl(
-                        configManager = simpleConfigManager(),
-                        cashBookRepository = noopProxy(),
-                        kassenbuchRepository = KassenbuchRepositoryImpl(testKassenbuchDocuments()),
-                        employeeRepository = noopProxy(),
-                        terminalRepository = noopProxy(),
-                        documents = testKassenbuchDocuments(pdfGenerationService = noopProxy()),
-                        tseSigner =
-                            KassenbuchTseSigner(
-                                configManager = simpleConfigManager(),
-                                tseServiceFactory =
-                                    TseServiceFactory(
-                                        tseTransactionRepository = noopProxy(),
-                                        tseSignClient = noopProxy(),
-                                        signer = TseVorgangSigner(noopProxy(), noopProxy(), noopProxy()),
-                                    ),
-                                tseSigningQueueService = noopProxy(),
-                            ),
-                    ),
-                tseServiceFactory =
-                    TseServiceFactory(
-                        tseTransactionRepository = noopProxy(),
-                        tseSignClient = noopProxy(),
-                        signer = TseVorgangSigner(noopProxy(), noopProxy(), noopProxy()),
-                    ),
-                tseSigningQueueService = noopProxy(),
-                terminalRepository = noopProxy(),
-                documents = testKassenbuchDocuments(pdfGenerationService = noopProxy(), documentManagementService = noopProxy()),
-                favouriteProductService = noopProxy(),
-                configManager = simpleConfigManager(),
-                cardTerminalService = noopProxy(),
-                cardSettlementService = noopProxy(),
-                tableSessionRepository = noopProxy(),
-                invoices = SalesInvoiceBillInvoiceLink(),
+            db.seed.zBonService(
+                ZBonServicePorts(
+                    configManager = simpleConfigManager(),
+                    terminalRepository = notUsed(),
+                ),
             )
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
@@ -98,8 +61,8 @@ class ZBonServiceRecentReportsTest {
             val reports = service.getRecentReports(limit = 2)
 
             assertEquals(2, reports.size)
-            assertEquals(newest.id.value, reports[0].id)
-            assertEquals(newer.id.value, reports[1].id)
+            assertEquals(newest.id, reports[0].id)
+            assertEquals(newer.id, reports[1].id)
         }
 
     @Test
@@ -139,7 +102,7 @@ class ZBonServiceRecentReportsTest {
 
             assertEquals(1, reports.size)
             val summary = reports[0]
-            assertEquals(report.id.value, summary.id)
+            assertEquals(report.id, summary.id)
             assertEquals(42L, summary.zbonNummer)
             assertEquals("123.45", summary.totalRevenue)
             assertEquals(report.startTime.toString(), summary.startTime)
@@ -154,24 +117,10 @@ class ZBonServiceRecentReportsTest {
         totalPosRevenue: BigDecimal,
         startTime: LocalDateTime = currentTimeStamp(),
         endTime: LocalDateTime = currentTimeStamp(),
-    ): ZBon =
-        TestData
-            .createZBon(
-                shop = shop,
-                employee = employee,
-                start = startTime,
-                end = endTime,
-                nummer = zbonNummer,
-            ).also { transaction { it.totalPosRevenue = totalPosRevenue } }
-
-    private inline fun <reified T : Any> noopProxy(): T {
-        @Suppress("UNCHECKED_CAST")
-        return Proxy.newProxyInstance(
-            T::class.java.classLoader,
-            arrayOf(T::class.java),
-        ) { _, method, _ ->
-            throw NotImplementedError("Stub: ${T::class.simpleName}.${method.name} should not be called in this test")
-        } as T
+    ): ZBonRecord {
+        val id = db.fiscalRows.zBonOver(shop, employee, startTime, endTime, zbonNummer)
+        db.fiscalRows.updateZBon(id, "total_pos_revenue" to totalPosRevenue)
+        return db.seed.zBon(id)
     }
 
     private fun simpleConfigManager(): IShopConfigurationManager {

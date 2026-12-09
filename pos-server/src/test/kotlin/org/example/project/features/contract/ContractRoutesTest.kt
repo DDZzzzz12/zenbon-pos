@@ -13,10 +13,11 @@ import io.ktor.http.contentType
 import org.example.project.core.domain.dto.contract.ContractDto
 import org.example.project.features.contract.domain.models.ContractInterval
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -32,12 +33,20 @@ import kotlin.test.assertTrue
  *
  * There is no DELETE to test — deactivation rides on `PUT` via `isActive`.
  */
+@Tag("testdb")
 @DisplayName("Contract Routes")
 class ContractRoutesTest {
-    private fun setup() {
-        TestData.createShopInfo()
-        TestData.createManager()
-        TestData.createCashier()
+    private lateinit var db: TestDbScope
+
+    private fun bind(scope: TestDbScope) {
+        db = scope
+    }
+
+    private fun setup(scope: TestDbScope) {
+        db = scope
+        scope.seed.shop()
+        scope.seed.manager()
+        scope.seed.cashier()
     }
 
     private fun createBody(
@@ -69,14 +78,14 @@ class ContractRoutesTest {
 
     @Test
     fun `the list without a token is 401`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             assertEquals(HttpStatusCode.Unauthorized, client.get("/api/contracts").status)
         }
     }
 
     @Test
     fun `the list as a cashier is 403`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsCashier(client)
             assertEquals(
                 HttpStatusCode.Forbidden,
@@ -87,7 +96,7 @@ class ContractRoutesTest {
 
     @Test
     fun `creating as a cashier is 403`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsCashier(client)
             val response =
                 client.post("/api/contracts") {
@@ -101,7 +110,7 @@ class ContractRoutesTest {
 
     @Test
     fun `a manager creates a contract and then reads it back`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             val created = createContract(client, token)
 
@@ -119,7 +128,7 @@ class ContractRoutesTest {
 
     @Test
     fun `a deactivated contract is listed only with includeInactive`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             val created = createContract(client, token)
 
@@ -152,7 +161,7 @@ class ContractRoutesTest {
 
     @Test
     fun `the instalment list of a fresh contract is empty`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             val created = createContract(client, token)
 
@@ -166,14 +175,14 @@ class ContractRoutesTest {
 
     @Test
     fun `the instalment list without a token is 401`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             assertEquals(HttpStatusCode.Unauthorized, client.get("/api/contracts/1/instalments").status)
         }
     }
 
     @Test
     fun `a non-numeric id is 400`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             assertEquals(
                 HttpStatusCode.BadRequest,
@@ -188,7 +197,7 @@ class ContractRoutesTest {
 
     @Test
     fun `a bad payload is 400`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             val response =
                 client.post("/api/contracts") {
@@ -202,7 +211,7 @@ class ContractRoutesTest {
 
     @Test
     fun `a weekly contract without a weekday is rejected`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             val response =
                 client.post("/api/contracts") {
@@ -221,7 +230,7 @@ class ContractRoutesTest {
 
     @Test
     fun `a monthly contract carrying a weekday is rejected`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             val response =
                 client.post("/api/contracts") {
@@ -239,7 +248,7 @@ class ContractRoutesTest {
 
     @Test
     fun `a weekly contract with a weekday is accepted`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             val response =
                 client.post("/api/contracts") {
@@ -257,7 +266,7 @@ class ContractRoutesTest {
 
     @Test
     fun `a lowercase weekly interval without a weekday is still rejected`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             val response =
                 client.post("/api/contracts") {
@@ -276,7 +285,7 @@ class ContractRoutesTest {
 
     @Test
     fun `an unknown contract is 404`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             assertEquals(
                 HttpStatusCode.NotFound,

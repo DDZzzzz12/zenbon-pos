@@ -1,11 +1,9 @@
 package org.example.project.features.supplier.data.service
 
-import org.example.project.core.utils.TaxNumberFormat
-import org.example.project.core.utils.VatIdFormat
-import org.example.project.features.document.domain.models.Invoice
-import org.example.project.features.partner.domain.models.BusinessPartner
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.supplier.domain.models.Supplier
+import org.example.project.features.partner.domain.models.BusinessPartnerRecord
+import org.example.project.features.partner.domain.models.NewBusinessPartner
+import org.example.project.features.partner.domain.repository.BusinessPartnerRepository
+import org.example.project.features.supplier.domain.models.SupplierRecord
 import org.example.project.features.supplier.domain.repository.SupplierRepository
 
 /**
@@ -25,86 +23,84 @@ import org.example.project.features.supplier.domain.repository.SupplierRepositor
  * address; only the IBAN set grows. Nor is an existing **link** overwritten: an invoice that already
  * carries a supplier is returned as-is, so re-resolving it is a read.
  *
- * Requires an ambient transaction.
+ * **Never writes the invoice**; see `InvoiceSupplierAssignment`, which links the result. Runs inside the
+ * caller's transaction (the repository opens none).
  */
 class SupplierResolver(
     private val suppliers: SupplierRepository,
+    private val partners: BusinessPartnerRepository,
 ) {
-    fun resolveAndLink(invoice: Invoice): SupplierResolution {
+    fun resolve(facts: InvoiceSellerFacts): SupplierResolution {
         // A link, once made, is never silently replaced — the invariant lives here rather than at
         // the call sites, so a re-parse of an already-linked invoice (ParsedInvoiceWriter's update
         // leg) cannot move it to a different creditor behind an operator's back. The IBAN check
         // still runs: a re-issued invoice quoting a new bank account is exactly the case worth
         // reporting. Nothing is written.
-        invoice.supplier?.let { linked ->
-            return SupplierResolution(linked, created = false, ibanWasUnknown = ibanIsUnknownTo(linked, invoice))
+        facts.linkedSupplierId?.let { linkedId ->
+            val linked = checkNotNull(suppliers.findById(linkedId)) { "Linked supplier $linkedId not found" }
+            return SupplierResolution(linked, created = false, ibanWasUnknown = ibanIsUnknownTo(linked, facts))
         }
 
         // Two stages. The party is the company; the creditor role is one direction of trade with it.
         // Where the party already exists as a debtor, this attaches a role instead of creating a
-        // second company — which is the whole point of the model. Before it, a company we already
-        // sold to was invisible here, so its invoice minted a duplicate whose payables and
-        // receivables could never be seen together.
-        val party = findParty(invoice) ?: createPartyFrom(invoice) ?: return SupplierResolution(null, false, false)
-        val existingRole = suppliers.creditorRoleFor(party)
-        val ibanWasUnknown = existingRole != null && ibanIsUnknownTo(existingRole, invoice)
+        // second company — which is the whole point of the model.
+        val party = findParty(facts) ?: newPartyFrom(facts) ?: return SupplierResolution(null, false, false)
+        val existingRole = suppliers.creditorRoleFor(party.id)
+        val ibanWasUnknown = existingRole != null && ibanIsUnknownTo(existingRole, facts)
 
         val supplier =
-            existingRole ?: suppliers.createCreditorRole(party, isProvisional = invoice.sellerVatId.isNullOrBlank())
+            existingRole ?: suppliers.createCreditorRole(party.id, isProvisional = facts.sellerVatId.isNullOrBlank())
 
-        invoice.supplier = supplier
-        invoice.paymentIban?.takeIf { it.isNotBlank() }?.let {
-            suppliers.registerBankAccount(supplier, it, bic = null, invoiceId = invoice.id.value)
+        facts.paymentIban?.takeIf { it.isNotBlank() }?.let {
+            suppliers.registerBankAccount(supplier.partnerId, it, bic = null, invoiceId = facts.invoiceId)
         }
 
         return SupplierResolution(supplier, created = existingRole == null, ibanWasUnknown = ibanWasUnknown)
     }
 
     private fun ibanIsUnknownTo(
-        supplier: Supplier,
-        invoice: Invoice,
+        supplier: SupplierRecord,
+        facts: InvoiceSellerFacts,
     ): Boolean =
-        !invoice.paymentIban.isNullOrBlank() &&
-            !suppliers.knowsIban(supplier, invoice.paymentIban)
+        !facts.paymentIban.isNullOrBlank() &&
+            !suppliers.knowsIban(supplier.partnerId, facts.paymentIban)
 
     /**
-     * VAT id, then tax number, then IBAN, then normalized name — the order that was already here,
-     * now asking "which company?" rather than "which creditor?".
+     * VAT id, then tax number, then IBAN, then normalized name — asking "which company?" rather than
+     * "which creditor?".
      *
-     * The IBAN leg only ever *matches*; it never creates. That matters more than it used to: once
-     * debtor-side IBAN capture exists, this searches accounts a human entered, and a shared platform
-     * or factoring IBAN would otherwise pull an invoice onto the wrong company.
+     * The IBAN leg only ever *matches*; it never creates. A shared platform or factoring IBAN would
+     * otherwise pull an invoice onto the wrong company.
      */
-    private fun findParty(invoice: Invoice): BusinessPartner? =
-        suppliers.findPartner(invoice.sellerVatId, invoice.sellerTaxNumber, name = null)
-            ?: suppliers.findPartnerByIban(invoice.paymentIban)
-            ?: suppliers.findPartner(vatId = null, taxNumber = null, name = invoice.sellerName)
+    private fun findParty(facts: InvoiceSellerFacts): BusinessPartnerRecord? =
+        suppliers.findPartner(facts.sellerVatId, facts.sellerTaxNumber, name = null)
+            ?: suppliers.findPartnerByIban(facts.paymentIban)
+            ?: suppliers.findPartner(vatId = null, taxNumber = null, name = facts.sellerName)
 
-    /** Null when the invoice names no seller at all — there is nothing to create a company from. */
-    private fun createPartyFrom(invoice: Invoice): BusinessPartner? {
-        val name = invoice.sellerName?.takeIf { it.isNotBlank() } ?: return null
-        return BusinessPartner.new {
-            // Single-shop assumption, the same one `SupplierRepositoryImpl.create` states: this path
-            // has no shop to hand, so it takes the only one that exists.
-            this.shop = ShopInfo.all().first()
-            this.name = name
-            this.normalizedName = normalizeSupplierName(name)
-            // Canonicalized like every other writer of this column: what an invoice asserts
-            // is the rawest input we have, and the next invoice's lookup compares against it
-            // with an exact `eq`.
-            this.vatId = invoice.sellerVatId?.let { VatIdFormat.canonical(it) }?.takeIf { it.isNotBlank() }
-            // Canonicalized like the VAT id, and for the sharper version of the same reason: an
-            // XML text node routinely carries surrounding whitespace, so what an invoice asserts is
-            // the likeliest value of all to differ only in punctuation from what is already stored.
-            this.taxNumber = invoice.sellerTaxNumber?.let { TaxNumberFormat.canonical(it) }?.takeIf { it.isNotBlank() }
-            this.street = invoice.sellerStreet
-            this.zip = invoice.sellerZip
-            this.city = invoice.sellerCity
-            this.country = invoice.sellerCountry
-            this.email = invoice.sellerEmail
-            this.phone = invoice.sellerPhone
-            // No `legalName`: EN 16931 gives one seller name (BT-27) and `Invoice` stores exactly
-            // that, so there is no second, more formal name to carry here.
-        }
+    /**
+     * Null when the invoice names no seller at all — there is nothing to create a company from. The
+     * repository canonicalises the VAT id and tax number like every other writer of those columns: what an
+     * invoice asserts is the rawest input we have, and the next invoice's lookup compares against it with
+     * an exact `=`.
+     */
+    private fun newPartyFrom(facts: InvoiceSellerFacts): BusinessPartnerRecord? {
+        val name = facts.sellerName?.takeIf { it.isNotBlank() } ?: return null
+        return partners.create(
+            NewBusinessPartner(
+                // Single-shop assumption: this path has no shop to hand, so it takes the lowest one.
+                shopId = checkNotNull(suppliers.firstShopId()) { "No shop configured" },
+                name = name,
+                // No legal name: EN 16931 gives one seller name (BT-27), so there is no second,
+                // more formal name to carry here.
+                vatId = facts.sellerVatId,
+                taxNumber = facts.sellerTaxNumber,
+                street = facts.sellerStreet,
+                zip = facts.sellerZip,
+                city = facts.sellerCity,
+                country = facts.sellerCountry,
+                email = facts.sellerEmail,
+                phone = facts.sellerPhone,
+            ),
+        )
     }
 }

@@ -1,9 +1,9 @@
 /**
- * Repository interface for TSE signing queue data access operations.
+ * Data access to `tse_signing_queue`, the Vorgänge waiting for a (re)try against the TSE.
  *
- * Per `pos-server/CLAUDE.md`: repositories never return Result and never throw
- * `PosException` — just plain data access. Lookups return `T?`; create/update
- * return the entity.
+ * Plain data access: never returns Result, never throws `PosException`, and never opens a transaction — every member
+ * runs on the caller's (`Transactor.run`). Lookups return `T?`; create and the marks return the stored record, null
+ * when there is no such entry.
  *
  * @since 1.0.0
  * @author Generated with Claude Code
@@ -13,8 +13,8 @@ package org.example.project.features.tse.domain.repository
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.enums.tse.TseEntityType
 import org.example.project.core.domain.enums.tse.TseSigningStatus
-import org.example.project.features.tse.domain.models.TseSigningQueue
-import org.example.project.features.tse.domain.models.TseTransaction
+import org.example.project.features.tse.domain.models.NewTseSigningQueueEntry
+import org.example.project.features.tse.domain.models.TseSigningQueueRecord
 
 interface TseSigningQueueRepository {
     companion object {
@@ -46,114 +46,144 @@ interface TseSigningQueueRepository {
         const val PROCESSING_LEASE_MINUTES = 15L
     }
 
-    /** Creates a new entry in the signing queue. */
-    suspend fun create(
-        referenceId: String,
-        entityType: TseEntityType,
-        processType: String,
-        processData: String,
-        clientId: String,
-        priority: Int = 5,
-        openTseTransactionNumber: Long? = null,
-    ): TseSigningQueue
+    /** Stores [new] PENDING, retry 0 of 10, created now; returns the stored record. */
+    fun create(new: NewTseSigningQueueEntry): TseSigningQueueRecord
 
     /** Retrieves a queue entry by its ID, or null if not found. */
-    suspend fun findById(id: Long): TseSigningQueue?
+    fun findById(id: Long): TseSigningQueueRecord?
 
-    /** Retrieves a queue entry by entity reference, or null if not found. */
-    suspend fun findByReference(
+    /**
+     * The queue entry of Vorgang ([referenceId], [entityType]), or null. After a terminal entry a Vorgang can hold
+     * several; the newest (highest id) still open one is returned (PENDING, PROCESSING, QUEUED, or FAILED, which an
+     * operator may retry), else the newest of all (SIGNED or CANCELLED).
+     */
+    fun findByReference(
         referenceId: String,
         entityType: TseEntityType,
-    ): TseSigningQueue?
+    ): TseSigningQueueRecord?
+
+    /**
+     * The entry of Vorgang ([referenceId], [entityType]) still being worked on (PENDING, PROCESSING or QUEUED), the
+     * newest if there are several, or null. Unlike [findByReference], a newer FAILED entry does not hide it.
+     */
+    fun findActiveByReference(
+        referenceId: String,
+        entityType: TseEntityType,
+    ): TseSigningQueueRecord?
 
     /**
      * True if ANY queue row already references this entity, regardless of status (incl. terminal
      * SIGNED/FAILED/CANCELLED). Existence of any row means the worker path already owns this
      * Vorgang, so the PENDING-sweeper (TSER-9) must not double-enqueue it.
      */
-    suspend fun existsForReference(
+    fun existsForReference(
         referenceId: String,
         entityType: TseEntityType,
     ): Boolean
 
     /**
      * Retrieves queue entries ready for processing: PENDING/QUEUED whose retry time has come, plus
-     * PROCESSING entries whose lease has expired (see [PROCESSING_LEASE_MINUTES]).
+     * PROCESSING entries whose lease has expired (see [PROCESSING_LEASE_MINUTES]), oldest first
+     * (`created_at`, then id).
      *
      * [ignoreBackoff] also takes PENDING/QUEUED entries whose retry time has not come yet — what an
      * operator's "retry now" means once they have removed the cause (E2E round 4, R4-8). An
      * unexpired PROCESSING lease is never taken either way: that entry is on the device right now.
      */
-    suspend fun findReadyForProcessing(
+    fun findReadyForProcessing(
         limit: Int = 50,
         ignoreBackoff: Boolean = false,
-    ): List<TseSigningQueue>
+    ): List<TseSigningQueueRecord>
 
     /** The oldest entry still waiting to be signed (PENDING or QUEUED), or null when none waits. */
-    suspend fun findOldestAwaitingSigning(): TseSigningQueue?
+    fun findOldestAwaitingSigning(): TseSigningQueueRecord?
 
-    /** Retrieves queue entries by signing status. */
-    suspend fun findByStatus(
+    /** Queue entries in [status], newest first (ties by id, descending). */
+    fun findByStatus(
         status: TseSigningStatus,
         limit: Int = 100,
         offset: Int = 0,
-    ): List<TseSigningQueue>
+    ): List<TseSigningQueueRecord>
 
-    /** Retrieves queue entries by entity type. */
-    suspend fun findByEntityType(
+    /** Queue entries of [entityType], newest first (ties by id, descending). */
+    fun findByEntityType(
         entityType: TseEntityType,
         limit: Int = 100,
         offset: Int = 0,
-    ): List<TseSigningQueue>
+    ): List<TseSigningQueueRecord>
 
-    /** Updates the status of a queue entry. Returns null if not found. */
-    suspend fun updateStatus(
+    /**
+     * Sets the status; a null [error] or [errorCode] keeps the stored one. Writes only those columns, never the retry
+     * count or the transaction link. Returns null if not found.
+     */
+    fun updateStatus(
         id: Long,
         status: TseSigningStatus,
         error: String? = null,
         errorCode: String? = null,
-    ): TseSigningQueue?
+    ): TseSigningQueueRecord?
 
-    /** Marks a queue entry as processing (in progress). Returns null if not found. */
-    suspend fun markAsProcessing(id: Long): TseSigningQueue?
+    /** Marks a queue entry as processing (in progress), its attempt stamped now. Returns null if not found. */
+    fun markAsProcessing(id: Long): TseSigningQueueRecord?
 
-    /** Marks a queue entry as successfully signed. Returns null if not found. */
-    suspend fun markAsSigned(
+    /** Marks a queue entry as signed now by [tseTransactionId], its error cleared. Returns null if not found. */
+    fun markAsSigned(
         id: Long,
-        tseTransaction: TseTransaction,
-    ): TseSigningQueue?
+        tseTransactionId: Long,
+    ): TseSigningQueueRecord?
 
-    /** Marks a queue entry for retry (queued status). Returns null if not found. */
-    suspend fun markForRetry(
+    /** Marks a queue entry for retry (QUEUED, one more retry counted in SQL). Returns null if not found. */
+    fun markForRetry(
         id: Long,
         error: String,
         errorCode: String? = null,
         nextRetryAt: LocalDateTime,
-    ): TseSigningQueue?
+    ): TseSigningQueueRecord?
 
-    /** Marks a queue entry as permanently failed. Returns null if not found. */
-    suspend fun markAsFailed(
+    /**
+     * Marks a queue entry for retry after an attempt that never reached the device (QUEUED, the retry count
+     * unchanged, the error and [nextRetryAt] written). Returns null if not found.
+     */
+    fun markForRetryUncounted(
         id: Long,
         error: String,
         errorCode: String? = null,
-    ): TseSigningQueue?
+        nextRetryAt: LocalDateTime,
+    ): TseSigningQueueRecord?
+
+    /**
+     * Marks a queue entry as permanently failed, its last attempt counted (the retry count includes it, so an entry
+     * that failed its 10th attempt shows 10 of 10). Returns null if not found.
+     */
+    fun markAsFailed(
+        id: Long,
+        error: String,
+        errorCode: String? = null,
+    ): TseSigningQueueRecord?
+
+    /**
+     * For an operator's retry: when entry [id] has used up its counted attempts (retry count at or above the maximum),
+     * raises the maximum to one past the count, so exactly one more counted attempt is allowed and the count stays the
+     * number of attempts made. True when the maximum was raised, false when attempts were left or there is no entry.
+     */
+    fun allowOneMoreAttempt(id: Long): Boolean
 
     /** Cancels a queue entry. Returns null if not found. */
-    suspend fun cancel(id: Long): TseSigningQueue?
+    fun cancel(id: Long): TseSigningQueueRecord?
 
-    /** Counts queue entries by status. */
-    suspend fun countByStatus(status: TseSigningStatus? = null): Long
+    /** The number of entries in every status, zero for a status no entry has. */
+    fun getStatusCounts(): Map<TseSigningStatus, Long>
 
-    /** Gets queue statistics summary. */
-    suspend fun getStatusCounts(): Map<TseSigningStatus, Long>
-
-    /** Deletes old completed/failed/cancelled entries. */
-    suspend fun deleteOldEntries(
+    /**
+     * Deletes the entries created before [olderThan] in one of [statuses]; returns how many. The default is the settled
+     * statuses only: SIGNED and CANCELLED (an abandonment is recorded in the late-signing and audit tables). A FAILED
+     * entry is a Vorgang that never got its signature and is kept until an operator retries or abandons it (rt77).
+     */
+    fun deleteOldEntries(
         olderThan: LocalDateTime,
         statuses: List<TseSigningStatus> =
             listOf(
                 TseSigningStatus.SIGNED,
-                TseSigningStatus.FAILED,
                 TseSigningStatus.CANCELLED,
             ),
     ): Int

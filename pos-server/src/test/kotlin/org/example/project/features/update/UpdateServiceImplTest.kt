@@ -26,7 +26,7 @@ import org.example.project.features.update.domain.models.UpdateChannel
 import org.example.project.features.update.domain.models.UpdateCheckOutcome
 import org.example.project.features.update.domain.models.UpdateSettings
 import org.example.project.features.update.domain.models.UpdateSettingsEdit
-import org.example.project.features.update.domain.repository.UpdateSettingsRepository
+import org.example.project.features.update.domain.service.UpdateSettingsService
 import org.example.project.infrastructure.errors.PosException
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -57,9 +57,9 @@ class UpdateServiceImplTest {
 
     // ---------- fakes ----------
 
-    private class FakeSettingsRepository(
+    private class FakeSettingsService(
         var settings: UpdateSettings,
-    ) : UpdateSettingsRepository {
+    ) : UpdateSettingsService {
         val recorded = mutableListOf<UpdateCheckOutcome>()
         val stagedPaths = mutableListOf<String?>()
 
@@ -160,7 +160,7 @@ class UpdateServiceImplTest {
         )
 
     private class Rig(
-        val repo: FakeSettingsRepository,
+        val repo: FakeSettingsService,
         val recorder: RecordingEngine,
         val stagingDir: File,
         val installDir: File,
@@ -199,7 +199,7 @@ class UpdateServiceImplTest {
         releaseTag: String? = "v1.2.0",
         status: HttpStatusCode = HttpStatusCode.OK,
     ): Rig {
-        val repo = FakeSettingsRepository(settings)
+        val repo = FakeSettingsService(settings)
         val recorder = RecordingEngine()
         val stagingDir = Files.createTempDirectory("update-staging").toFile()
         val installDir = Files.createTempDirectory("update-install").toFile()
@@ -519,7 +519,7 @@ class UpdateServiceImplTest {
     private class DeltaWorld(
         val service: UpdateServiceImpl,
         val counts: Counts,
-        val settings: FakeSettingsRepository,
+        val settings: FakeSettingsService,
         val publishedJar: ByteArray,
         val stagingDir: File,
     ) {
@@ -636,7 +636,7 @@ class UpdateServiceImplTest {
                 }
             }
 
-        val repo = FakeSettingsRepository(settings())
+        val repo = FakeSettingsService(settings())
         val releasesClient = GithubReleaseClient(HttpClient(engine))
         val serverStager = UpdateStager(stagingDir)
         val clientStore = ClientArtifactStore(Files.createTempDirectory("client").toFile(), serverStager)

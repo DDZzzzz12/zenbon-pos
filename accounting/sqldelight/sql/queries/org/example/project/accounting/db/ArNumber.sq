@@ -1,0 +1,20 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *. "year" is quoted, as Exposed quotes it on H2: bare as the INSERT column,
+-- table-qualified elsewhere.
+--
+-- The Ausgangsrechnung counter, one row per (prefix, year). next_value is what the NEXT issuance hands out.
+-- An issuance increments first: the UPDATE takes the row lock a SELECT ... FOR UPDATE used to take, and the
+-- value is read back after it (ArNumberSequenceRepositoryImpl). A missing row is seeded with insert under
+-- AccountingLocks.AR_NUMBER_SEED.
+
+increment:
+UPDATE ar_number_sequence SET next_value = next_value + 1
+WHERE ar_number_sequence.prefix = :prefix AND ar_number_sequence."year" = :year;
+
+find:
+SELECT ar_number_sequence.next_value
+FROM ar_number_sequence
+WHERE ar_number_sequence.prefix = :prefix AND ar_number_sequence."year" = :year;
+
+insert:
+INSERT INTO ar_number_sequence (prefix, "year", next_value) VALUES (?, ?, ?);

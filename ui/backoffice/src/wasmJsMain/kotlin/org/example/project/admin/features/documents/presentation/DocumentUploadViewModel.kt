@@ -46,7 +46,7 @@ private const val DUPLICATE_CONTENT_STATUS = 409
  */
 private fun UiError.isDuplicateContent(): Boolean =
     this is UiError.FromServer &&
-        code == PosErrorCode.VALIDATION_FAILED &&
+        (code == PosErrorCode.DOCUMENT_DUPLICATE_CONTENT || code == PosErrorCode.VALIDATION_FAILED) &&
         httpStatus == DUPLICATE_CONTENT_STATUS
 
 /** The 422s the server answers when an unlock was requested and the password did not do it. */

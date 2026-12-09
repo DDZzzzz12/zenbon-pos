@@ -2,7 +2,7 @@ package org.example.project.features.bill.domain.service
 
 import org.example.project.core.domain.enums.tse.TseLateSigningReason
 import org.example.project.core.domain.enums.tse.TseSigningStatus
-import org.example.project.features.tse.domain.models.TseTransaction
+import org.example.project.features.tse.domain.models.TseTransactionRecord
 import org.example.project.infrastructure.errors.PosException
 
 /**
@@ -15,7 +15,7 @@ import org.example.project.infrastructure.errors.PosException
  * - [lateReason]/[lateReasonText]: the permanent Nachsignierung cause, set **only** when [enqueue].
  */
 data class SaleSigningAttempt(
-    val transaction: TseTransaction?,
+    val transaction: TseTransactionRecord?,
     val status: TseSigningStatus,
     val enqueue: Boolean,
     val rethrow: PosException?,

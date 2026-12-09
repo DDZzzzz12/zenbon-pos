@@ -1,14 +1,14 @@
 package org.example.project.features.tse
 
 import kotlinx.coroutines.runBlocking
-import org.example.project.features.terminal.data.repository.TerminalRepositoryImpl
-import org.example.project.features.terminal.domain.models.Terminal
+import org.example.project.features.terminal.domain.models.TerminalRecord
 import org.example.project.features.tse.data.provider.local.TseDriverClient
-import org.example.project.testutils.TestDatabase
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscal.fiscal
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -22,26 +22,31 @@ import kotlin.test.assertNull
  * the driver classifies as a hardware error and tears the connection down — so the fallback did
  * strictly worse than having no client, which refuses before any device call.
  */
+@Tag("testdb")
 @DisplayName("TSE driver client — a registered active terminal, never a guess")
 class TseDriverClientTest {
-    private val repository = TerminalRepositoryImpl()
-    private val driverClient = TseDriverClient(repository)
+    private lateinit var db: TestDbScope
+
+    private val repository by lazy { db.fiscal.terminalRepository() }
+    private val driverClient by lazy { TseDriverClient(repository, db.engine.transactor) }
 
     @BeforeEach
-    fun setup() = TestDatabase.setup()
+    fun setup() {
+        db = TestDbScope.open()
+    }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
     private fun terminal(
         registered: Boolean,
         active: Boolean = true,
-    ): Terminal =
-        transaction {
-            repository.createUnbound(name = "Kasse", role = "CASHIER", fiscal = true).also {
-                it.tseClientRegistered = registered
-                it.isActive = active
-            }
+    ): TerminalRecord =
+        db.seed.write {
+            val created = repository.createUnbound(name = "Kasse", role = "CASHIER", fiscal = true)
+            repository.setTseClientRegistered(created.id, registered)
+            if (!active) repository.deactivate(created.id)
+            repository.findById(created.id)!!
         }
 
     @Test

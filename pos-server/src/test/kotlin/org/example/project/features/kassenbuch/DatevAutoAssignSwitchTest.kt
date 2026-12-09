@@ -12,23 +12,23 @@ import org.example.project.core.error.PosErrorCode
 import org.example.project.core.utils.datev.DatevAccountMappingDefaults
 import org.example.project.export.datevbuchungsstapel.DatevBuchungsstapelExportBuilder
 import org.example.project.export.datevbuchungsstapel.model.BuchungsstapelFileConfig
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
+import org.example.project.features.employee.domain.models.EmployeeRecord
 import org.example.project.features.kassenbuch.data.service.DatevBuchungsstapelMappingGate
 import org.example.project.features.kassenbuch.data.service.DatevXmlExportServiceImpl
 import org.example.project.features.kassenbuch.data.service.KassenbuchAccountResolver
 import org.example.project.features.kassenbuch.data.service.KassenbuchAccountResolver.Resolution
 import org.example.project.features.kassenbuch.data.service.KassenbuchBuchungsstapelRowMapper
 import org.example.project.features.kassenbuch.data.service.KassenbuchUnassignedContra
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.setup.domain.models.ShopInfo
+import org.example.project.features.setup.domain.models.ShopInfoRecord
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testKassenbuchDocuments
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.exportEntry
+import org.example.project.testutils.seed.closing.kassenbuchExportSource
+import org.example.project.testutils.seed.closing.view
+import org.example.project.testutils.seed.kassenbuchEntry
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Proxy
 import java.time.LocalDate
@@ -45,22 +45,22 @@ import kotlin.test.assertTrue
  * left empty; a cell with the switch ON still must carry an account. An all-ON mapping exports
  * byte-identically to before the switch existed.
  */
+@Tag("testdb")
 class DatevAutoAssignSwitchTest {
-    private lateinit var repository: KassenbuchRepositoryImpl
-    private lateinit var shop: ShopInfo
-    private lateinit var employee: Employee
+    private lateinit var db: TestDbScope
+    private lateinit var shop: ShopInfoRecord
+    private lateinit var employee: EmployeeRecord
     private val seed = DatevAccountMappingDefaults.seed(Kontenrahmen.SKR03, emptyList())
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
-        repository = KassenbuchRepositoryImpl(testKassenbuchDocuments())
-        shop = TestData.createShopInfo()
-        employee = TestData.createAdmin()
+        db = TestDbScope.open()
+        shop = db.seed.shop()
+        employee = db.seed.admin()
     }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
     /** [seed] with income STANDARD 7 % switched off — empty, as the operator may leave it. */
     private val sevenOff =
@@ -72,14 +72,22 @@ class DatevAutoAssignSwitchTest {
                 ),
         )
 
-    private fun sale(gegenkonto: String? = null): KassenbuchHeader =
-        repository.createEntry(
-            shop = shop,
-            employee = employee,
+    /** One Beleg-Nr per cash book (V139): each sale takes the next number. */
+    private var nextSaleNumber = 300
+
+    private fun sale(gegenkonto: String? = null): Long = sale(gegenkonto, "2026-07-0${nextSaleNumber++}")
+
+    private fun sale(
+        gegenkonto: String?,
+        belegNr: String,
+    ): Long =
+        db.seed.kassenbuchEntry(
+            shopId = shop.shopId,
+            employeeId = employee.id,
             headerData =
                 KassenbuchDto.KassenbuchData(
                     entryType = KassenbuchEntryType.CASH_SALE,
-                    belegNr = "2026-07-0300",
+                    belegNr = belegNr,
                     vorzBetrag = "30.0",
                     belegDatum = "08.07.2026",
                     belegtext = "Barverkauf",
@@ -93,14 +101,14 @@ class DatevAutoAssignSwitchTest {
                 ),
         )
 
-    private fun surplus(): KassenbuchHeader =
-        repository.createEntry(
-            shop = shop,
-            employee = employee,
+    private fun surplus(): Long =
+        db.seed.kassenbuchEntry(
+            shopId = shop.shopId,
+            employeeId = employee.id,
             headerData =
                 KassenbuchDto.KassenbuchData(
                     entryType = KassenbuchEntryType.CASH_SURPLUS,
-                    belegNr = "2026-07-0301",
+                    belegNr = "2026-07-0900",
                     vorzBetrag = "1.50",
                     belegDatum = "08.07.2026",
                     belegtext = "Kassendifferenz",
@@ -182,9 +190,9 @@ class DatevAutoAssignSwitchTest {
 
     @Test
     fun `Buchungsstapel writes the switched-off line with an empty Gegenkonto and BU and everything else intact`() {
-        transaction {
+        run {
             val header = sale()
-            val rows = KassenbuchBuchungsstapelRowMapper.mapHeader(header, mapping = sevenOff)
+            val rows = KassenbuchBuchungsstapelRowMapper.mapHeader(db.seed.view(header), mapping = sevenOff)
             assertEquals(listOf(8400, null), rows.map { it.gegenkonto })
 
             val lines = dataLines(DatevBuchungsstapelExportBuilder.build(cfg, rows))
@@ -207,13 +215,13 @@ class DatevAutoAssignSwitchTest {
 
     @Test
     fun `an all-ON mapping exports byte-identically and reports nothing`() {
-        transaction {
+        run {
             val header = sale()
-            val rows = KassenbuchBuchungsstapelRowMapper.mapHeader(header, mapping = seed)
+            val rows = KassenbuchBuchungsstapelRowMapper.mapHeader(db.seed.view(header), mapping = seed)
             assertEquals(listOf(8400, 8300), rows.map { it.gegenkonto })
             val lines = dataLines(DatevBuchungsstapelExportBuilder.build(cfg, rows))
             assertTrue(lines.all { it.split(";")[7].isNotEmpty() })
-            assertNull(KassenbuchUnassignedContra.collect(listOf(header), seed))
+            assertNull(KassenbuchUnassignedContra.collect(listOf(db.seed.view(header)), seed))
             // A stored mapping that names the flag explicitly ON is the same mapping.
             val explicitOn = seed.copy(special = seed.special.mapValues { (_, c) -> c.copy(autoAssign = true) })
             assertEquals(seed, explicitOn)
@@ -222,11 +230,11 @@ class DatevAutoAssignSwitchTest {
 
     @Test
     fun `the export counts the lines it left without a contra account, per cell`() {
-        transaction {
+        run {
             val headers = listOf(sale(), sale(), surplus())
             val mapping =
                 sevenOff.copy(special = sevenOff.special + (KassenbuchSpecialBooking.CASH_SURPLUS to AccountCell(null, autoAssign = false)))
-            val summary = assertNotNull(KassenbuchUnassignedContra.collect(headers, mapping))
+            val summary = assertNotNull(KassenbuchUnassignedContra.collect(headers.map { db.seed.view(it) }, mapping))
             assertEquals(3, summary.lineCount)
             assertEquals(
                 mapOf(
@@ -242,15 +250,14 @@ class DatevAutoAssignSwitchTest {
     fun `XML omits accountNo and buCode for a switched-off line`() {
         val service =
             DatevXmlExportServiceImpl(
-                kassenbuchRepository = repository,
-                shopInfoRepository = noopProxy(),
+                source = db.seed.kassenbuchExportSource(),
                 zBonService = noopProxy(),
                 configManager = noopProxy(),
                 exportLogService = noopProxy(),
-                documentRepository = noopProxy(),
+                tx = noopProxy(),
             )
-        transaction {
-            val entries = service.mapHeaderToEntries(sale(), sevenOff)
+        run {
+            val entries = service.mapHeaderToEntries(db.seed.exportEntry(sale()), sevenOff)
             assertEquals("8400", entries[0].accountNo)
             assertNull(entries[1].accountNo)
             assertNull(entries[1].buCode)

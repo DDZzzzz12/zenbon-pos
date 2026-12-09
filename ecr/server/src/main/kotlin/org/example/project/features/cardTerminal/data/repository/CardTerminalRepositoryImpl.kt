@@ -1,25 +1,29 @@
 package org.example.project.features.cardTerminal.data.repository
 
-import org.example.project.features.cardTerminal.database.tables.CardTerminalTable
-import org.example.project.features.cardTerminal.domain.models.CardTerminal
+import kotlinx.datetime.LocalDateTime
+import org.example.project.db.DatabaseEngine
+import org.example.project.ecr.db.EcrDatabases
+import org.example.project.features.cardTerminal.domain.models.CardTerminalRecord
 import org.example.project.features.cardTerminal.domain.repository.CardTerminalRepository
-import org.example.project.features.setup.domain.models.ShopInfo
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.jdbc.*
 
 /**
- * Implementation of CardTerminalRepository using Exposed ORM.
+ * [CardTerminalRepository] on any [DatabaseEngine] (SQLite or PostgreSQL): one set of
+ * queries (`CardTerminal.sq`). Never opens a transaction; the calling service owns it.
  *
- * Provides data access operations for CardTerminal entities. Returns plain entities;
- * exceptions propagate naturally to the service layer.
+ * [now] supplies `created_at`/`updated_at`; the column adapter truncates it to the microsecond the column keeps.
  */
-class CardTerminalRepositoryImpl : CardTerminalRepository {
-    override fun getAll(): List<CardTerminal> = CardTerminal.all().toList()
+class CardTerminalRepositoryImpl(
+    private val engine: DatabaseEngine,
+    private val now: () -> LocalDateTime = ::currentTimeStamp,
+) : CardTerminalRepository {
+    private val queries = EcrDatabases.create(engine.driver).cardTerminalQueries
 
-    override fun getById(id: Long): CardTerminal? = CardTerminal.findById(id)
+    override fun getAll(): List<CardTerminalRecord> = queries.selectAll(::toRecord).executeAsList()
 
-    override fun getActiveTerminals(): List<CardTerminal> = CardTerminal.find { CardTerminalTable.isActive eq true }.toList()
+    override fun getById(id: Long): CardTerminalRecord? = queries.selectById(id, ::toRecord).executeAsOneOrNull()
+
+    override fun getActiveTerminals(): List<CardTerminalRecord> = queries.selectActive(::toRecord).executeAsList()
 
     override fun create(
         name: String,
@@ -27,23 +31,19 @@ class CardTerminalRepositoryImpl : CardTerminalRepository {
         port: Int,
         password: String,
         shopInfoId: Long,
-    ): CardTerminal {
-        val shopInfo =
-            ShopInfo.findById(shopInfoId)
-                ?: throw NoSuchElementException("ShopInfo not found: $shopInfoId")
-        val timestamp = currentTimeStamp()
-        return CardTerminal.new {
-            this.name = name
-            this.host = host
-            this.port = port
-            this.password = password
-            this.shopInfo = shopInfo
-            this.isActive = true
-            this.isConnected = false
-            this.isBusy = false
-            this.createdAt = timestamp
-            this.updatedAt = timestamp
-        }
+    ): CardTerminalRecord {
+        val timestamp = now()
+        queries.insert(
+            name = name,
+            host = host,
+            port = port.toLong(),
+            password = password,
+            shop_info_id = shopInfoId,
+            created_at = timestamp,
+            updated_at = timestamp,
+        )
+        val id = engine.sql.lastInsertId()
+        return checkNotNull(getById(id)) { "Card terminal $id vanished after its insert" }
     }
 
     override fun update(
@@ -52,62 +52,75 @@ class CardTerminalRepositoryImpl : CardTerminalRepository {
         host: String?,
         port: Int?,
         password: String?,
-    ): CardTerminal? {
-        val terminal = CardTerminal.findById(id) ?: return null
-        name?.let { terminal.name = it }
-        host?.let { terminal.host = it }
-        port?.let { terminal.port = it }
-        password?.let { terminal.password = it }
-        terminal.updatedAt = currentTimeStamp()
-        return terminal
+    ): CardTerminalRecord? {
+        val updated =
+            queries
+                .update(
+                    name = name,
+                    host = host,
+                    port = port?.toLong(),
+                    password = password,
+                    updatedAt = now(),
+                    id = id,
+                ).value
+        if (updated == 0L) return null
+        return getById(id)
     }
 
-    override fun delete(id: Long): Boolean {
-        val terminal = CardTerminal.findById(id) ?: return false
-        terminal.isActive = false
-        terminal.updatedAt = currentTimeStamp()
-        return true
-    }
+    override fun deactivate(id: Long): Boolean = queries.deactivate(updatedAt = now(), id = id).value > 0
 
     override fun updateConnectionState(
         id: Long,
         isConnected: Boolean,
-    ) {
-        val terminal =
-            CardTerminal.findById(id)
-                ?: throw NoSuchElementException("CardTerminal not found: $id")
-        terminal.isConnected = isConnected
-        terminal.updatedAt = currentTimeStamp()
-    }
+    ): Boolean = queries.updateConnectionState(isConnected = isConnected, updatedAt = now(), id = id).value > 0
 
-    override fun updateBusyState(
-        id: Long,
-        isBusy: Boolean,
-    ) {
-        val terminal =
-            CardTerminal.findById(id)
-                ?: throw NoSuchElementException("CardTerminal not found: $id")
-        terminal.isBusy = isBusy
-        terminal.updatedAt = currentTimeStamp()
-    }
+    override fun claimBusy(id: Long): Boolean = queries.claimBusy(updatedAt = now(), id = id).value > 0
+
+    override fun releaseBusy(id: Long): Boolean = queries.releaseBusy(updatedAt = now(), id = id).value > 0
 
     override fun updateTerminalInfo(
         id: Long,
         terminalId: String?,
         softwareVersion: String?,
-    ) {
-        val terminal =
-            CardTerminal.findById(id)
-                ?: throw NoSuchElementException("CardTerminal not found: $id")
-        terminalId?.let { terminal.terminalId = it }
-        softwareVersion?.let { terminal.softwareVersion = it }
-        terminal.updatedAt = currentTimeStamp()
-    }
+    ): Boolean =
+        queries
+            .updateTerminalInfo(
+                terminalId = terminalId,
+                softwareVersion = softwareVersion,
+                updatedAt = now(),
+                id = id,
+            ).value > 0
 
-    override fun resetRuntimeState() {
-        CardTerminal.all().forEach { terminal ->
-            terminal.isConnected = false
-            terminal.isBusy = false
-        }
-    }
+    override fun resetRuntimeState(): Int = queries.resetRuntimeState().value.toInt()
+
+    @Suppress("LongParameterList") // the column list of a card_terminal row
+    private fun toRecord(
+        id: Long,
+        name: String,
+        host: String,
+        port: Long,
+        password: String,
+        terminalId: String?,
+        softwareVersion: String?,
+        isActive: Boolean,
+        isConnected: Boolean,
+        isBusy: Boolean,
+        shopInfoId: Long,
+        createdAt: LocalDateTime,
+        updatedAt: LocalDateTime,
+    ) = CardTerminalRecord(
+        id = id,
+        name = name,
+        host = host,
+        port = port.toInt(),
+        password = password,
+        terminalId = terminalId,
+        softwareVersion = softwareVersion,
+        isActive = isActive,
+        isConnected = isConnected,
+        isBusy = isBusy,
+        shopInfoId = shopInfoId,
+        createdAt = createdAt,
+        updatedAt = updatedAt,
+    )
 }

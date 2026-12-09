@@ -8,40 +8,33 @@ import org.example.project.core.domain.enums.tse.TseEntityType
 import org.example.project.core.domain.enums.tse.TseLateSigningReason
 import org.example.project.core.domain.enums.tse.TseSigningStatus
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.audit.data.repository.TransactionAuditRepositoryImpl
-import org.example.project.features.audit.data.service.TransactionAuditServiceImpl
-import org.example.project.features.tse.data.repository.TseSigningQueueRepositoryImpl
-import org.example.project.features.tse.data.repository.TseTransactionRepositoryImpl
 import org.example.project.features.tse.data.service.TseSigningQueueServiceImpl
-import org.example.project.features.tse.domain.models.TseSigningQueue
-import org.example.project.features.tse.domain.models.TseTransaction
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestDatabase
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscal.fiscal
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
 /** E2E R2-4: a backlog is signed in the order the Vorgänge happened, whatever their type. */
+@Tag("testdb")
 class QueueDrainOrderTest {
+    private lateinit var db: TestDbScope
+
     private val device = ScriptedTseSignProvider()
     private lateinit var svc: TseSigningQueueServiceImpl
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
         svc =
-            TseSigningQueueServiceImpl(
-                TseSigningQueueRepositoryImpl(),
-                TseTransactionRepositoryImpl(),
-                device,
-                TransactionAuditServiceImpl(TransactionAuditRepositoryImpl(), Json),
-            )
+            db.fiscal.queueService(device, db.fiscal.auditService(Json))
     }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
     /** Enqueues a Vorgang and backdates it, the way the E2E backlog built up over the outage. */
     private fun queued(
@@ -62,7 +55,7 @@ class QueueDrainOrderTest {
                         reasonText = "test",
                     ).id
             }
-        transaction { TseSigningQueue.findById(id)!!.createdAt = LocalDateTime.parse(createdAt) }
+        db.seed.write { db.seed.rows.update("tse_signing_queue", set = mapOf("created_at" to LocalDateTime.parse(createdAt)), where = mapOf("id" to id)) }
     }
 
     @Test
@@ -77,7 +70,7 @@ class QueueDrainOrderTest {
 
         runBlocking { svc.processBatch(batchSize = 50) }
 
-        val signedInTanrOrder = transaction { TseTransaction.all().sortedBy { it.transactionNumber }.map { it.referenceId } }
+        val signedInTanrOrder = db.sql.strings("SELECT reference_id FROM tse_transaction ORDER BY transaction_number")
         assertEquals(listOf("9317", "4711", "5179"), signedInTanrOrder)
     }
 
@@ -89,8 +82,12 @@ class QueueDrainOrderTest {
 
         runBlocking { svc.processBatch(batchSize = 50) }
 
-        val entries = transaction { TseSigningQueue.all().sortedBy { it.referenceId }.map { Triple(it.referenceId, it.signingStatus, it.retryCount) } }
-        assertEquals(Triple("1", TseSigningStatus.QUEUED, 1), entries[0])
+        val entries =
+            db.sql.rows("SELECT reference_id, signing_status, retry_count FROM tse_signing_queue ORDER BY reference_id").map {
+                Triple(it["reference_id"] as String, TseSigningStatus.valueOf(it["signing_status"] as String), it["retry_count"] as Int)
+            }
+        // B6(a): the device was never reached, so the attempt is not counted either.
+        assertEquals(Triple("1", TseSigningStatus.QUEUED, 0), entries[0])
         assertEquals(Triple("2", TseSigningStatus.PENDING, 0), entries[1], "not attempted, so no retry burned")
         assertEquals(listOf("start"), device.calls)
     }

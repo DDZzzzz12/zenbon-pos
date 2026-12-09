@@ -23,6 +23,7 @@ import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.domain.routes.notification.notificationStreamRoutes
 import org.example.project.database.DatabaseFactory
 import org.example.project.database.DatabaseFactory.getConnectionPoolStats
+import org.example.project.database.DriftReportHolder
 import org.example.project.features.admin.domain.routes.adminRoutes
 import org.example.project.features.allocation.domain.routes.allocationRoutes
 import org.example.project.features.audit.domain.routes.changeFeedRoutes
@@ -178,7 +179,7 @@ fun Application.configureRouting() {
         /**
          * Check that the server is alive.
          *
-         * Description: Public and unauthenticated, for load balancers and monitoring. Answers 200 with a plain-text line in every case — the body says whether the database is connected and carries the connection-pool statistics, so a database outage is reported in the text rather than as a failed status code.
+         * Description: Public and unauthenticated, for load balancers and monitoring. Answers 200 with a plain-text line in every case — the body says whether the database is connected and carries the connection-pool statistics, so a database outage is reported in the text rather than as a failed status code. When the start-up schema drift check has run, a second line `Schema drift: N` gives the number of differences between the database schema and the baseline snapshot (`Schema drift: unknown` if the check itself could not run); it is informational only and never changes the status. On a SQLite test or demo database the body reads `OK - Database connected (SQLite). Pool stats: n/a` followed by the line `Database engine: SQLite (test/demo only)`, and there is no drift line.
          *
          * Tag: infrastructure
          */
@@ -186,8 +187,13 @@ fun Application.configureRouting() {
             try {
                 // Test database connection if initialized
                 if (DatabaseFactory.isInitialized()) {
-                    val stats = getConnectionPoolStats()
-                    call.respondText("OK - Database connected. Pool stats: $stats")
+                    call.respondText(
+                        HealthText.connected(
+                            kind = DatabaseFactory.kind(),
+                            poolStats = { getConnectionPoolStats() },
+                            driftLine = { DriftReportHolder.current()?.healthLine() },
+                        ),
+                    )
                 } else {
                     call.respondText("OK - Application running (database not initialized)")
                 }

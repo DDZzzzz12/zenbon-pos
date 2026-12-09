@@ -7,9 +7,9 @@
 package org.example.project.features.terminal.data.service
 
 import org.example.project.core.domain.enums.terminal.ClientKind
-import org.example.project.features.terminal.domain.models.Terminal
+import org.example.project.db.Transactor
+import org.example.project.features.terminal.domain.models.TerminalRecord
 import org.example.project.features.terminal.domain.repository.TerminalRepository
-import org.example.project.utils.dbQuery
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -18,9 +18,12 @@ import java.util.concurrent.ConcurrentHashMap
  * DIRECTLY on any terminal mutation (provision/bind/rebind/revoke/tse-register/deactivate) — see
  * [org.example.project.features.terminal.data.service.TerminalServiceImpl]. A live SSE role-change
  * (Phase C) invalidates via the same [invalidate] call.
+ *
+ * @param tx Opens the read transaction of a cache miss
  */
 class TerminalCapabilityResolver(
     private val repository: TerminalRepository,
+    private val tx: Transactor,
 ) {
     private val byDevice = ConcurrentHashMap<String, TerminalCapability>()
     private val byTokenHash = ConcurrentHashMap<String, TerminalCapability>()
@@ -31,7 +34,7 @@ class TerminalCapabilityResolver(
     /** Cached lookup by the physical device id, falling back to a DB read on a cache miss. */
     suspend fun byDeviceId(deviceId: String): TerminalCapability? {
         byDevice[deviceId]?.let { return it }
-        val cap = dbQuery { repository.findByDeviceId(deviceId)?.toCapability() } ?: return null
+        val cap = tx.run { repository.findByDeviceId(deviceId)?.toCapability() } ?: return null
         byDevice[deviceId] = cap
         return cap
     }
@@ -56,7 +59,7 @@ class TerminalCapabilityResolver(
     /** Cached lookup by the device-token hash, falling back to a DB read on a cache miss. */
     suspend fun byTokenHash(tokenHash: String): TerminalCapability? {
         byTokenHash[tokenHash]?.let { return it }
-        val cap = dbQuery { repository.findByDeviceTokenHash(tokenHash)?.toCapability() } ?: return null
+        val cap = tx.run { repository.findByDeviceTokenHash(tokenHash)?.toCapability() } ?: return null
         byTokenHash[tokenHash] = cap
         return cap
     }
@@ -90,9 +93,9 @@ class TerminalCapabilityResolver(
         const val MISSING_TTL_MILLIS = 30_000L
     }
 
-    private fun Terminal.toCapability() =
+    private fun TerminalRecord.toCapability() =
         TerminalCapability(
-            terminalDbId = id.value,
+            terminalDbId = id,
             clientId = clientId,
             deviceId = deviceId,
             role = role,

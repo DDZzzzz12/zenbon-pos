@@ -10,16 +10,19 @@ import java.sql.SQLException
 /**
  * Turns a bill write that still conflicts after its retries into 409 `BILL_NUMBER_COLLISION`.
  *
- * Bill numbers are drawn from a counter row locked `FOR UPDATE` (`bill_number_sequence`), so
- * parallel bills from one shop serialise on it. Under REPEATABLE_READ every waiter that lost the
- * race gets a serialization failure and is retried with a fresh snapshot; with enough bills in
- * flight at once a request can exhaust [RetryConfig.AGGRESSIVE]. That is contention, not a server
- * fault: it surfaced as a 500 (real-TSE QA rt12, together with the duplicate key the old `count(*)`
- * produced), while the bill routes promise 409. A unique violation on `bill_number` is mapped the
- * same way as a last line of defence. Nothing was committed in either case, so retrying is safe.
+ * Bill numbers are drawn from the month's counter row (`bill_number_sequence`) by an `UPDATE` that
+ * increments it and takes its row lock (not a `SELECT … FOR UPDATE`), so parallel bills from one shop
+ * serialise on it. Under REPEATABLE_READ every waiter that lost the race gets a serialization failure
+ * and is retried with a fresh snapshot; with enough bills in flight at once a request can exhaust
+ * [RetryConfig.AGGRESSIVE]. That is contention, not a server fault: it surfaced as a 500 (real-TSE QA
+ * rt12, together with the duplicate key the old `count(*)` produced), while the bill routes promise
+ * 409. A unique violation on `bill_number` is mapped the same way as a last line of defence; so is
+ * one on `bill_number_sequence_period_unique`, which two first bills of a month that both seed the
+ * month's row inline on their own transactions can meet. Nothing was committed in any case, so
+ * retrying is safe.
  */
 object BillWriteConflict {
-    /** Postgres serialization failure / deadlock, and H2's "concurrent update" (the test engine). */
+    /** Postgres serialization failure / deadlock; 90131 is H2's former "concurrent update" code. */
     private val CONFLICT_STATES = setOf("40001", "40P01", "90131")
 
     private const val UNIQUE_VIOLATION = "23505"

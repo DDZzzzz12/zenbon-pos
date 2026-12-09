@@ -6,6 +6,13 @@
  * is locked. [close] is where the Kassensturz actually happens: it reuses [buildPreview] (so a
  * book that cannot be previewed cannot be closed either), books the counted/book difference as a
  * real accounting entry, and locks the period.
+ *
+ * [preview] and [closeHistory] read records in one [Transactor.run]. [close] books through [PrerenderedEigenbelege]
+ * (fiscal slice 4, lead ruling 1): a read-only pre-check runs the guards and builds the difference entry's Eigenbeleg,
+ * the PDF is rendered outside any transaction, and the locked transaction (first statement `FiscalLocks.CASH_LEDGER`)
+ * re-runs the guards, re-derives the close and, when it still matches what was rendered, records the document, books
+ * the difference entry, locks the period and writes the close row together. A count that matches the book renders
+ * nothing and books no entry.
  */
 package org.example.project.features.kassenbuch.data.service
 
@@ -23,42 +30,45 @@ import org.example.project.core.domain.enums.kassenbuch.CashBookCloseInterval
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.domain.enums.tse.TseSigningStatus
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.employee.domain.models.Employee
+import org.example.project.db.DatabaseEngine
+import org.example.project.db.Transactor
 import org.example.project.features.employee.domain.repository.EmployeeRepository
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
-import org.example.project.features.kassenbuch.database.tables.CashBookCloseTable
-import org.example.project.features.kassenbuch.database.tables.KassenbuchHeaderTable
-import org.example.project.features.kassenbuch.domain.models.CashBook
-import org.example.project.features.kassenbuch.domain.models.CashBookClose
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.kassenbuch.domain.repository.CashBookRepository
+import org.example.project.features.kassenbuch.domain.KassenbuchEntryDrafts
+import org.example.project.features.kassenbuch.domain.models.CashBookCloseRecord
+import org.example.project.features.kassenbuch.domain.models.CashBookRecord
+import org.example.project.features.kassenbuch.domain.models.EigenbelegContent
+import org.example.project.features.kassenbuch.domain.models.NewCashBookClose
+import org.example.project.features.kassenbuch.domain.repository.CashBookCloseRepository
+import org.example.project.features.kassenbuch.domain.repository.CashBookRecordRepository
+import org.example.project.features.kassenbuch.domain.repository.KassenbuchRecordRepository
 import org.example.project.features.kassenbuch.domain.service.CashBookCloseService
 import org.example.project.features.kassenbuch.domain.service.KassenbuchDocuments
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 import org.example.project.utils.formatter.currentTimeStamp
 import org.example.project.utils.formatter.formatGerman
 import org.example.project.utils.formatter.toDecimalString
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.core.less
-import org.jetbrains.exposed.v1.core.or
-import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
 import java.math.BigDecimal
 import java.util.UUID
 
 class CashBookCloseServiceImpl(
-    private val cashBookRepository: CashBookRepository,
-    private val kassenbuchRepository: KassenbuchRepositoryImpl,
-    private val employeeRepository: EmployeeRepository,
+    private val books: CashBookRecordRepository,
+    private val closes: CashBookCloseRepository,
+    private val kassenbuch: KassenbuchRecordRepository,
+    /** The one Kassenbuch row writer and Beleg-Nr source. */
+    private val writer: KassenbuchEntryWriter,
+    private val links: KassenbuchDocumentLinks,
+    private val employees: EmployeeRepository,
     private val documents: KassenbuchDocuments,
+    private val engine: DatabaseEngine,
+    private val tx: Transactor,
 ) : CashBookCloseService {
+    private val prerendered = PrerenderedEigenbelege(documents, tx, engine)
+
     override suspend fun preview(cashBookId: Long): CashBookDto.ClosePreviewDto =
-        dbQuery {
+        tx.run {
             val data = buildPreview(cashBookId)
             CashBookDto.ClosePreviewDto(
-                cashBookId = data.book.id.value,
+                cashBookId = data.book.id,
                 cashBookName = data.book.name,
                 periodStart = data.periodStart.toString(),
                 periodEnd = data.periodEnd.toString(),
@@ -72,77 +82,122 @@ class CashBookCloseServiceImpl(
         countedBalance: BigDecimal,
         notes: String?,
     ): CashBookDto.CloseResponseDto =
-        dbQuery {
-            // Round-8 R7-D9, the SAME lock and the SAME reason as CashBookTransferServiceImpl
-            // .createTransfer / KassenbuchServiceImpl.createSignedEntry: this path creates a
-            // Kassenbuch entry, so it must serialize against ZBonServiceImpl.createReport, which
-            // holds pg_advisory_xact_lock(1) for its whole closing transaction. Without it the
-            // difference entry could commit invisibly INSIDE the closing's REPEATABLE_READ
-            // snapshot and be stranded is_locked=false — and there is no unlock/delete/repair path
-            // for a stranded entry.
-            //
-            // Must be the FIRST statement. Postgres-only; H2 aliases it to a no-op (TestDatabase).
-            TransactionManager.current().exec("SELECT pg_advisory_xact_lock(1)")
-
-            val data = buildPreview(cashBookId)
-            val difference = countedBalance - data.bookBalance
-
-            val employee =
-                employeeRepository.getEmployeeById(UUID.fromString(employeeId))
-                    ?: throw employeeNotFound(employeeId)
-
-            // A Kassensturz that never books the delta is bookkeeping theatre: the book would
-            // stay knowingly wrong and the discrepancy would compound into the next period.
-            val differenceHeader =
-                if (difference.signum() != 0) {
-                    createDifferenceEntry(
-                        book = data.book,
-                        employee = employee,
-                        bookBalance = data.bookBalance,
-                        countedBalance = countedBalance,
-                        difference = difference,
-                        periodEnd = data.periodEnd,
-                    )
-                } else {
-                    null
-                }
-
-            lockPeriod(cashBookId, data.periodEnd, differenceHeader?.id?.value)
-
-            CashBookClose
-                .new {
-                    this.cashBook = data.book
-                    this.periodStart = data.periodStart
-                    this.periodEnd = data.periodEnd
-                    this.bookBalance = data.bookBalance
-                    this.countedBalance = countedBalance
-                    this.difference = difference
-                    this.differenceHeader = differenceHeader
-                    this.closedBy = employee
-                    this.notes = notes
-                }.toResponseDto()
-        }
+        // Round-8 R7-D9, the SAME lock and the SAME reason as CashBookTransferServiceImpl.createTransfer /
+        // KassenbuchServiceImpl.createSignedEntry: this path creates a Kassenbuch entry, so it must serialize against
+        // ZBonServiceImpl.createReport, which holds FiscalLocks.CASH_LEDGER for its whole closing transaction. Without
+        // it the difference entry could commit invisibly INSIDE the closing's REPEATABLE_READ snapshot and be stranded
+        // is_locked=false — and there is no unlock/delete/repair path for a stranded entry. PrerenderedEigenbelege
+        // takes the lock as the first statement of the locked transaction; the close that binds is the one re-derived
+        // under it.
+        prerendered
+            .book(
+                plan = { planClose(cashBookId, countedBalance, employeeId) },
+                contentsOf = { listOfNotNull(it.content) },
+                bookNamesOf = { listOf(it.preview.book.name) },
+                bindingOf = { it.binding },
+                write = { plan, documentIds -> writeClose(plan, documentIds, notes) },
+            ).toResponseDto()
 
     override suspend fun closeHistory(cashBookId: Long): List<CashBookDto.CloseResponseDto> =
-        dbQuery {
-            cashBookRepository.findById(cashBookId) ?: throw bookNotFound(cashBookId)
-
-            CashBookClose
-                .find { CashBookCloseTable.cashBookId eq cashBookId }
-                .orderBy(CashBookCloseTable.periodEnd to SortOrder.DESC, CashBookCloseTable.id to SortOrder.DESC)
-                .map { it.toResponseDto() }
+        tx.run {
+            books.findById(cashBookId) ?: throw bookNotFound(cashBookId)
+            closes.historyOf(cashBookId).map { it.toResponseDto() }
         }
 
     /** What [preview] and [close] share: the derived period plus the guards that gate both. */
     private data class PreviewData(
-        val book: CashBook,
+        val book: CashBookRecord,
         val periodStart: LocalDate,
         val periodEnd: LocalDate,
         val bookBalance: BigDecimal,
     )
 
+    /**
+     * A Kassensturz as the guards and the book give it, before anything is written: the preview, the count and its
+     * difference, the employee, and — when the count differs — the difference entry's number and its Eigenbeleg.
+     */
+    private data class ClosePlan(
+        val preview: PreviewData,
+        val countedBalance: BigDecimal,
+        val difference: BigDecimal,
+        val employeeId: UUID,
+        val belegNr: String?,
+    ) {
+        val entryType: KassenbuchEntryType
+            get() = if (difference.signum() > 0) KassenbuchEntryType.CASH_SURPLUS else KassenbuchEntryType.CASH_SHORTAGE
+
+        val belegDatum: String get() = formatBelegDatum(preview.periodEnd)
+
+        /** Everything the close row takes from the book: a booking or a close in between changes it. */
+        val binding: List<Any> get() = listOf(preview.periodStart, preview.periodEnd, preview.bookBalance, difference)
+
+        /** The difference entry's Eigenbeleg; null when the count matches the book. */
+        val content: EigenbelegContent?
+            get() {
+                val number = belegNr ?: return null
+                val amountLabel =
+                    if (difference.signum() > 0) "+${formatGerman(difference)} EUR" else "-${formatGerman(difference.abs())} EUR"
+                return EigenbelegContent(
+                    belegNr = number,
+                    date = belegDatum,
+                    entryType = entryType.displayName,
+                    amount = amountLabel,
+                    description =
+                        "Kassensturz ${preview.book.name} zum $belegDatum: gezählt ${formatGerman(countedBalance)} EUR, " +
+                            "Buch ${formatGerman(preview.bookBalance)} EUR",
+                    employeeId = employeeId,
+                )
+            }
+    }
+
+    /** The guards of a close, in their order, and what it books; caller's transaction, writes nothing. */
+    private fun planClose(
+        cashBookId: Long,
+        countedBalance: BigDecimal,
+        employeeId: String,
+    ): ClosePlan {
+        val data = buildPreview(cashBookId)
+        val difference = countedBalance - data.bookBalance
+        val employeeUuid = UUID.fromString(employeeId)
+        employees.getEmployeeById(employeeUuid) ?: throw employeeNotFound(employeeId)
+        // A Kassensturz that never books the delta is bookkeeping theatre: the book would
+        // stay knowingly wrong and the discrepancy would compound into the next period.
+        val belegNr = if (difference.signum() != 0) writer.nextBelegNr(data.book.id) else null
+        return ClosePlan(data, countedBalance, difference, employeeUuid, belegNr)
+    }
+
+    /**
+     * The close's writes, under the lock: the difference entry linked to its Eigenbeleg (if any), the period lock and
+     * the close row. Non-suspend, caller's transaction.
+     */
+    private fun writeClose(
+        plan: ClosePlan,
+        documentIds: List<Long>,
+        notes: String?,
+    ): CashBookCloseRecord {
+        val book = plan.preview.book
+        val differenceHeaderId = plan.belegNr?.let { belegNr -> createDifferenceEntry(plan, belegNr, documentIds.single()) }
+
+        lockPeriod(book.id, plan.preview.periodEnd, differenceHeaderId)
+
+        return closes.create(
+            NewCashBookClose(
+                cashBookId = book.id,
+                periodStart = plan.preview.periodStart,
+                periodEnd = plan.preview.periodEnd,
+                bookBalance = plan.preview.bookBalance,
+                countedBalance = plan.countedBalance,
+                difference = plan.difference,
+                differenceHeaderId = differenceHeaderId,
+                closedBy = plan.employeeId,
+                closedAt = currentTimeStamp(),
+                notes = notes,
+            ),
+        )
+    }
+
     private fun buildPreview(cashBookId: Long): PreviewData {
-        val book = cashBookRepository.findById(cashBookId) ?: throw bookNotFound(cashBookId)
+        val book = books.findById(cashBookId) ?: throw bookNotFound(cashBookId)
         requireNonFiscal(book)
 
         val derivedStart = derivePeriodStart(book) ?: throw nothingToClose(book)
@@ -165,7 +220,7 @@ class CashBookCloseServiceImpl(
         val periodStart =
             when {
                 periodEnd >= derivedStart -> derivedStart
-                hasUnlockedEntries(book) -> today
+                kassenbuch.hasUnlockedEntriesInBook(book.id) -> today
                 else ->
                     throw PosException(
                         PosErrorCode.VALIDATION_FAILED,
@@ -175,19 +230,12 @@ class CashBookCloseServiceImpl(
                     )
             }
 
-        val balance = kassenbuchRepository.getCurrentBalance(book.shop, cashBookId)
+        val balance = kassenbuch.currentBalance(book.shopId, cashBookId)
 
         return PreviewData(book, periodStart, periodEnd, balance)
     }
 
-    /** `true` when [book] holds an entry no Kassensturz has locked yet — booked since its last close. */
-    private fun hasUnlockedEntries(book: CashBook): Boolean =
-        !KassenbuchHeader
-            .find { (KassenbuchHeaderTable.cashBookId eq book.id.value) and (KassenbuchHeaderTable.isLocked eq false) }
-            .limit(1)
-            .empty()
-
-    private fun requireNonFiscal(book: CashBook) {
+    private fun requireNonFiscal(book: CashBookRecord) {
         if (book.isFiscal) {
             throw PosException(
                 PosErrorCode.VALIDATION_FAILED,
@@ -201,24 +249,15 @@ class CashBookCloseServiceImpl(
      * The day after the previous close's `periodEnd`, or the date of the book's earliest entry
      * when it has never been closed. Null when there is neither — nothing to close yet.
      */
-    private fun derivePeriodStart(book: CashBook): LocalDate? {
-        val previousClose =
-            CashBookClose
-                .find { CashBookCloseTable.cashBookId eq book.id.value }
-                .orderBy(CashBookCloseTable.periodEnd to SortOrder.DESC, CashBookCloseTable.id to SortOrder.DESC)
-                .firstOrNull()
+    private fun derivePeriodStart(book: CashBookRecord): LocalDate? {
+        val previousClose = closes.latestFor(book.id)
         if (previousClose != null) {
             return previousClose.periodEnd.plus(1, DateTimeUnit.DAY)
         }
 
         // createdAt, not belegDatum — the latter is an operator-typed varchar that neither sorts
-        // nor parses reliably (see KassenbuchRepository.getEntriesByDateRange's comment).
-        val earliestEntry =
-            KassenbuchHeader
-                .find { KassenbuchHeaderTable.cashBookId eq book.id.value }
-                .orderBy(KassenbuchHeaderTable.createdAt to SortOrder.ASC)
-                .firstOrNull()
-        return earliestEntry?.createdAt?.date
+        // nor parses reliably (see KassenbuchEntryFilter).
+        return kassenbuch.earliestCreatedAtInBook(book.id)?.date
     }
 
     private fun computePeriodEnd(
@@ -250,67 +289,40 @@ class CashBookCloseServiceImpl(
     }
 
     /**
-     * Books the counted/book difference as one CASH_SURPLUS (positive) or CASH_SHORTAGE
-     * (negative) entry, dated [periodEnd], drawing its belegNr from [book]'s own series, with a
-     * mandatory Eigenbeleg.
+     * Books the counted/book difference as one CASH_SURPLUS (positive) or CASH_SHORTAGE (negative) entry, dated the
+     * period's end, numbered [belegNr] from the book's own series, linked to its mandatory Eigenbeleg [documentId].
+     * Returns the entry's id.
      */
-    private suspend fun createDifferenceEntry(
-        book: CashBook,
-        employee: Employee,
-        bookBalance: BigDecimal,
-        countedBalance: BigDecimal,
-        difference: BigDecimal,
-        periodEnd: LocalDate,
-    ): KassenbuchHeader {
-        val entryType = if (difference.signum() > 0) KassenbuchEntryType.CASH_SURPLUS else KassenbuchEntryType.CASH_SHORTAGE
-        val belegNr = kassenbuchRepository.nextBelegNrBlocking(book.id.value)
-        val belegDatum = formatBelegDatum(periodEnd)
-        val signedAmount = difference.toPlainString()
-        val amountLabel =
-            if (difference.signum() > 0) "+${formatGerman(difference)} EUR" else "-${formatGerman(difference.abs())} EUR"
-        val belegtext = KassensturzBelegtext.of(book.name, entryType)
-        val description =
-            "Kassensturz ${book.name} zum $belegDatum: gezählt ${formatGerman(countedBalance)} EUR, " +
-                "Buch ${formatGerman(bookBalance)} EUR"
-
-        val documentId =
-            documents.createEigenbeleg(
-                belegNr = belegNr,
-                date = belegDatum,
-                entryType = entryType.displayName,
-                amount = amountLabel,
-                description = description,
-                employeeId = employee.id.value,
-            )
-
-        val header =
-            kassenbuchRepository.createEntry(
-                shop = book.shop,
-                employee = employee,
-                headerData =
-                    KassenbuchDto.KassenbuchData(
-                        entryType = entryType,
-                        belegNr = belegNr,
-                        vorzBetrag = signedAmount,
-                        belegDatum = belegDatum,
-                        belegtext = belegtext,
-                        cashBookId = book.id.value,
-                    ),
-                lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = signedAmount, ustSatz = null)),
-            )
-
+    private fun createDifferenceEntry(
+        plan: ClosePlan,
+        belegNr: String,
+        documentId: Long,
+    ): Long {
+        val book = plan.preview.book
+        val signedAmount = plan.difference.toPlainString()
         // A non-fiscal book (guaranteed by requireNonFiscal, above) is not an elektronisches
-        // Aufzeichnungssystem — §146a does not reach it, so this entry is never signed.
-        // createEntry itself leaves tseSigningStatus at its table default (PENDING) — every other
-        // non-fiscal caller (CashBookTransferServiceImpl, KassenbuchServiceImpl.createSignedEntry)
-        // sets it explicitly afterwards for the same reason, so this does too.
-        header.tseSigningStatus = TseSigningStatus.NOT_APPLICABLE
-        kassenbuchRepository.linkDocument(header.id.value, documentId)
-        return header
+        // Aufzeichnungssystem — §146a does not reach it, so this entry is never signed: NOT_APPLICABLE from the insert.
+        val header =
+            writer.create(
+                KassenbuchEntryDrafts.of(
+                    shopId = book.shopId,
+                    employeeId = plan.employeeId,
+                    header =
+                        KassenbuchDto.KassenbuchData(
+                            entryType = plan.entryType,
+                            belegNr = belegNr,
+                            vorzBetrag = signedAmount,
+                            belegDatum = plan.belegDatum,
+                            belegtext = KassensturzBelegtext.of(book.name, plan.entryType),
+                            cashBookId = book.id,
+                        ),
+                    lines = listOf(KassenbuchDto.LineItemData(vorzBetrag = signedAmount, ustSatz = null)),
+                    status = TseSigningStatus.NOT_APPLICABLE,
+                ),
+            )
+        links.link(header.id, documentId)
+        return header.id
     }
-
-    @Suppress("DefaultLocale")
-    private fun formatBelegDatum(date: LocalDate): String = String.format("%02d.%02d.%04d", date.dayOfMonth, date.monthNumber, date.year)
 
     /**
      * Locks every unlocked entry in [bookId] up to [periodEnd] — the difference entry included,
@@ -319,49 +331,35 @@ class CashBookCloseServiceImpl(
      * later close would exclude it again for the same reason, and there is no repair path (see
      * `KassenbuchHeaderTable.isLocked`'s KDoc).
      *
-     * Scoped to `cashBookId eq bookId` ONLY, never by date/shop alone — the second-writer
-     * invariant in that same KDoc requires this predicate be structurally incapable of touching
-     * the fiscal book's rows (the Z-Bon sweep's) or another non-fiscal book's rows.
+     * Scoped to the book ONLY, never by date/shop alone — the second-writer invariant in that same
+     * KDoc requires this predicate be structurally incapable of touching the fiscal book's rows (the
+     * Z-Bon sweep's) or another non-fiscal book's rows ([KassenbuchRecordRepository.lockUnlockedInBook]).
      */
     private fun lockPeriod(
         bookId: Long,
         periodEnd: LocalDate,
         differenceHeaderId: Long?,
     ) {
-        val periodEndExclusive = periodEnd.plus(1, DateTimeUnit.DAY).atTime(0, 0, 0)
-        val createdWithinPeriod = KassenbuchHeaderTable.createdAt less periodEndExclusive
-        val lockCondition =
-            if (differenceHeaderId != null) {
-                createdWithinPeriod or (KassenbuchHeaderTable.id eq differenceHeaderId)
-            } else {
-                createdWithinPeriod
-            }
-
-        KassenbuchHeader
-            .find {
-                (KassenbuchHeaderTable.cashBookId eq bookId) and
-                    (KassenbuchHeaderTable.isLocked eq false) and
-                    lockCondition
-            }.forEach { it.isLocked = true }
+        kassenbuch.lockUnlockedInBook(bookId, periodEnd.plus(1, DateTimeUnit.DAY).atTime(0, 0, 0), differenceHeaderId)
     }
 
-    private fun CashBookClose.toResponseDto(): CashBookDto.CloseResponseDto =
+    private fun CashBookCloseRecord.toResponseDto(): CashBookDto.CloseResponseDto =
         CashBookDto.CloseResponseDto(
-            cashBookId = cashBook.id.value,
+            cashBookId = cashBookId,
             periodStart = periodStart.toString(),
             periodEnd = periodEnd.toString(),
             bookBalance = bookBalance.toDecimalString(),
             countedBalance = countedBalance.toDecimalString(),
             difference = difference.toDecimalString(),
-            differenceHeaderId = differenceHeader?.id?.value,
-            closedByEmployeeId = closedBy.id.value.toString(),
+            differenceHeaderId = differenceHeaderId,
+            closedByEmployeeId = closedBy.toString(),
             closedAt = closedAt.toString(),
             notes = notes,
         )
 
     private fun bookNotFound(id: Long) = PosException(PosErrorCode.RESOURCE_NOT_FOUND, HttpStatusCode.NotFound, "Cash book with id=$id not found")
 
-    private fun nothingToClose(book: CashBook) =
+    private fun nothingToClose(book: CashBookRecord) =
         PosException(
             PosErrorCode.VALIDATION_FAILED,
             HttpStatusCode.UnprocessableEntity,
@@ -369,4 +367,9 @@ class CashBookCloseServiceImpl(
         )
 
     private fun employeeNotFound(employeeId: String) = PosException(PosErrorCode.EMPLOYEE_NOT_FOUND, HttpStatusCode.NotFound, "Employee not found: $employeeId")
+
+    private companion object {
+        @Suppress("DefaultLocale")
+        fun formatBelegDatum(date: LocalDate): String = String.format("%02d.%02d.%04d", date.dayOfMonth, date.monthNumber, date.year)
+    }
 }

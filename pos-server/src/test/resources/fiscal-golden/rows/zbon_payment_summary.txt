@@ -1,0 +1,8 @@
+id|zbon_id|payment_type_name|currency|amount
+1|1|1|EUR|95.1000
+2|1|2|EUR|22.0000
+3|1|7|EUR|10.0000
+4|1|8|EUR|15.0000
+5|1|11|EUR|24.5000
+6|1|5|CHF|20.0000
+7|1|6|CHF|9.2600

@@ -1,13 +1,14 @@
 package org.example.project.features.kassenbuch.data.service
 
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
+import org.example.project.features.kassenbuch.domain.models.KassenbuchEntryView
+import org.example.project.features.kassenbuch.domain.models.KassenbuchHeaderRecord
 
 /**
  * The header whose booking decides a Kassenbuch entry's DATEV accounts (F64).
  *
  * For every ordinary entry that is the entry itself. A Storno — a `CORRECTION_IN`/`CORRECTION_OUT`
- * linked to the entry it reverses through `correctsHeader` — is NOT a Geschäftsvorfall of its own:
+ * linked to the entry it reverses through `corrects_header_id` — is NOT a Geschäftsvorfall of its own:
  * it reverses the original booking, so it must hit the original's accounts with the opposite sign.
  * Resolving it through its own entry type instead put every Storno on the generic income or
  * expense table: a Privateinlage of +20 in a Tresor exported as `1010 / Privateinlage`, while its
@@ -32,9 +33,9 @@ import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
 object KassenbuchBookingSource {
     private val reversalTypes = setOf(KassenbuchEntryType.CORRECTION_IN, KassenbuchEntryType.CORRECTION_OUT)
 
-    /** The header to read entry type and Gegenkonto/BU overrides from when resolving [header]'s accounts. */
-    fun of(header: KassenbuchHeader): KassenbuchHeader {
-        if (header.entryType !in reversalTypes) return header
-        return header.correctsHeader ?: header
+    /** The header to read entry type and Gegenkonto/BU overrides from when resolving [view]'s accounts. */
+    fun of(view: KassenbuchEntryView): KassenbuchHeaderRecord {
+        if (view.header.entryType !in reversalTypes) return view.header
+        return view.correctedHeader ?: view.header
     }
 }

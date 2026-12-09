@@ -2,7 +2,7 @@ package org.example.project.features.customexport
 
 import io.ktor.http.HttpMethod
 import org.example.project.core.domain.enums.auth.Capability
-import org.example.project.features.bill.database.tables.BillTable
+import org.example.project.db.testing.BaselineColumns
 import org.example.project.features.customexport.domain.catalogue.Cardinality
 import org.example.project.features.customexport.domain.catalogue.ExportAggregateField
 import org.example.project.features.customexport.domain.catalogue.ExportCatalogue
@@ -11,10 +11,6 @@ import org.example.project.features.customexport.domain.catalogue.ExportTableReg
 import org.example.project.features.customexport.domain.catalogue.ForbiddenExportTargets
 import org.example.project.features.customexport.domain.catalogue.NonTraversableForeignKeys
 import org.example.project.features.customexport.domain.catalogue.SchemaGraph
-import org.example.project.features.employee.database.tables.EmployeeInfoTable
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.kassenbuch.database.tables.KassenbuchHeaderTable
-import org.example.project.features.salesinvoice.database.tables.SalesInvoiceTable
 import org.example.project.infrastructure.security.AccessLevel
 import org.example.project.infrastructure.security.rules.EmployeeRules
 import org.junit.jupiter.api.DisplayName
@@ -41,8 +37,8 @@ class StaffSubjectTest {
         val subject = assertNotNull(ExportCatalogue.subject("personal"))
 
         assertEquals("Personal", subject.label)
-        assertEquals(EmployeeTable, subject.root)
-        assertEquals(EmployeeTable.createdAt, subject.dateColumn)
+        assertEquals("employees", subject.root)
+        assertEquals(baseline("employees", "created_at"), subject.dateColumn)
         assertEquals(
             null,
             subject.shopColumn,
@@ -62,9 +58,10 @@ class StaffSubjectTest {
      */
     @Test
     fun `both staff tables are gated by the capability the staff-list route requires`() {
-        listOf(EmployeeTable, EmployeeInfoTable).forEach { table ->
-            val entry = assertNotNull(ExportTableRegistry.entryFor(table), "unregistered: ${table.tableName}")
-            assertEquals(Capability.EMPLOYEE_READ, entry.capability, "on ${table.tableName}")
+        listOf("employees", "employee_info").forEach { table ->
+            assertTrue(table in BaselineColumns.tables(), "not a table of the baseline schema: $table")
+            val entry = assertNotNull(ExportTableRegistry.entryFor(table), "unregistered: $table")
+            assertEquals(Capability.EMPLOYEE_READ, entry.capability, "on $table")
         }
         assertEquals(
             AccessLevel.Cap(Capability.EMPLOYEE_READ),
@@ -102,11 +99,11 @@ class StaffSubjectTest {
      */
     @Test
     fun `the personnel record contributes only the name, the position and the start date`() {
-        val entry = assertNotNull(ExportTableRegistry.entryFor(EmployeeInfoTable))
+        val entry = assertNotNull(ExportTableRegistry.entryFor("employee_info"))
 
         assertEquals(
             listOf("first_name", "last_name", "job_title", "hire_date"),
-            entry.columns.map { it.column.name },
+            entry.columns.map { it.name },
         )
         assertEquals("Personaldaten", entry.label)
     }
@@ -114,34 +111,34 @@ class StaffSubjectTest {
     /**
      * The list of what a staff export must not carry, stated positively.
      *
-     * Every name below is a real column of one of the two registered tables — resolved through
-     * `Column.name` rather than typed as a string, so a rename cannot leave this test guarding a
-     * column that no longer exists. Nothing offered anywhere in the catalogue may read one.
+     * Every name below is a real column of one of the two registered tables — checked against the
+     * fresh-install baseline schema, so a rename cannot leave this test guarding a column that no
+     * longer exists. Nothing offered anywhere in the catalogue may read one.
      */
     @Test
     fun `no offered field anywhere reads a private staff column`() {
         val withheld =
             listOf(
-                EmployeeTable.username,
-                EmployeeTable.passwordHash,
-                EmployeeTable.pin,
-                EmployeeTable.lastLogin,
-                EmployeeTable.notes,
-                EmployeeTable.personnelNumber,
-                EmployeeInfoTable.dateOfBirth,
-                EmployeeInfoTable.salary,
-                EmployeeInfoTable.hourlyRate,
-                EmployeeInfoTable.contractedHours,
-                EmployeeInfoTable.street,
-                EmployeeInfoTable.city,
-                EmployeeInfoTable.zipCode,
-                EmployeeInfoTable.email,
-                EmployeeInfoTable.phoneNumber,
-            ).map { "${it.table.tableName.lowercase()}.${it.name.lowercase()}" }
+                "employees" to "username",
+                "employees" to "password_hash",
+                "employees" to "pin",
+                "employees" to "last_login",
+                "employees" to "notes",
+                "employees" to "personnel_number",
+                "employee_info" to "date_of_birth",
+                "employee_info" to "salary",
+                "employee_info" to "hourly_rate",
+                "employee_info" to "contracted_hours",
+                "employee_info" to "street",
+                "employee_info" to "city",
+                "employee_info" to "zip_code",
+                "employee_info" to "email",
+                "employee_info" to "phone_number",
+            ).map { (table, column) -> "$table.${baseline(table, column)}" }
 
         val offered =
             ExportCatalogue.subjects
-                .flatMap { subject -> subject.allFields.map { "${it.column.table.tableName.lowercase()}.${it.column.name.lowercase()}" } }
+                .flatMap { subject -> subject.allFields.map { "${it.table.lowercase()}.${it.column.lowercase()}" } }
                 .toSet()
 
         val leaked = withheld.filter { it in offered }
@@ -154,19 +151,19 @@ class StaffSubjectTest {
      * The allowlist is what protects these columns today; the denylist is what stops a future
      * contributor registering "Gehalt" or "Geburtsdatum" in good faith. A denylist entry spelled the
      * Kotlin way (`dateOfBirth`) or against the wrong table would match nothing and report clean
-     * forever, so the strings are resolved through the same accessors the guard uses and the denial
-     * is asserted on the resolved value — and on a column that must stay exportable, or a rule that
+     * forever, so each string is checked to be a real column of the fresh-install baseline schema and
+     * the denial is asserted on it — and on a column that must stay exportable, or a rule that
      * denied everything would also pass.
      */
     @Test
-    fun `the denylist matches the pay and date-of-birth columns Exposed actually reports`() {
+    fun `the denylist matches the pay and date-of-birth columns of the baseline schema`() {
         listOf(
-            "employees.username" to EmployeeTable.username,
-            "employee_info.date_of_birth" to EmployeeInfoTable.dateOfBirth,
-            "employee_info.salary" to EmployeeInfoTable.salary,
-            "employee_info.hourly_rate" to EmployeeInfoTable.hourlyRate,
-        ).forEach { (expected, column) ->
-            assertEquals(expected, "${column.table.tableName}.${column.name}")
+            "employees.username",
+            "employee_info.date_of_birth",
+            "employee_info.salary",
+            "employee_info.hourly_rate",
+        ).forEach { expected ->
+            baseline(expected.substringBefore('.'), expected.substringAfter('.'))
             assertTrue(expected in ForbiddenExportTargets.COLUMNS, "not on the denylist: $expected")
             assertTrue(ForbiddenExportTargets.deniesColumn(expected), "deniesColumn does not fire on $expected")
         }
@@ -231,17 +228,17 @@ class StaffSubjectTest {
      */
     @Test
     fun `the cash book and the outgoing invoice reach the staff row by their own foreign keys`() {
-        fun directRoutes(table: org.jetbrains.exposed.v1.core.Table) =
+        fun directRoutes(table: String) =
             SchemaGraph
                 .pathsFrom(table)
-                .filter { it.target == EmployeeTable && it.hops.size == 1 }
+                .filter { it.target == "employees" && it.hops.size == 1 }
                 .map { it.key }
 
-        assertEquals(listOf("employees:via:employee_id"), directRoutes(KassenbuchHeaderTable))
-        assertEquals(listOf("employees:via:employee_id"), directRoutes(BillTable))
+        assertEquals(listOf("employees:via:employee_id"), directRoutes("kassenbuch_header"))
+        assertEquals(listOf("employees:via:employee_id"), directRoutes("bill"))
         assertEquals(
             listOf("employees:via:issued_by", "employees:via:cancelled_by"),
-            directRoutes(SalesInvoiceTable),
+            directRoutes("sales_invoice"),
             "two foreign keys, two routes — who issued it and who cancelled it are different people",
         )
         assertEquals(
@@ -252,8 +249,8 @@ class StaffSubjectTest {
                 "sales_invoice:by:bill_id.employees:via:cancelled_by",
             ),
             SchemaGraph
-                .pathsFrom(BillTable)
-                .filter { it.target == EmployeeTable && it.hops.size == 2 }
+                .pathsFrom("bill")
+                .filter { it.target == "employees" && it.hops.size == 2 }
                 .map { it.key },
             "a bill also reaches staff through the outgoing invoice it clears, and through the one " +
                 "raised from it — the reach is two hops wide, not one",
@@ -276,18 +273,18 @@ class StaffSubjectTest {
      */
     @Test
     fun `the personnel record is reachable by exactly one to-one route, the authoritative one`() {
-        val paths = SchemaGraph.pathsFrom(EmployeeTable).filter { it.target == EmployeeInfoTable }
+        val paths = SchemaGraph.pathsFrom("employees").filter { it.target == "employee_info" }
 
         assertEquals(listOf("employee_info:by:employee_id"), paths.map { it.key })
         assertEquals(Cardinality.ONE, paths.single().cardinality)
         assertEquals(listOf("Personaldaten"), paths.map { it.label })
         assertEquals(
-            EmployeeInfoTable.employeeId,
+            baseline("employee_info", "employee_id"),
             paths
                 .single()
                 .hops
                 .single()
-                .to,
+                .toColumn,
             "the route that survived must be the one joining on employee_info.employee_id",
         )
     }
@@ -365,7 +362,7 @@ class StaffSubjectTest {
      */
     @Test
     fun `the two cash books a Kassenbuch entry reaches survive the ban`() {
-        val books = SchemaGraph.pathsFrom(KassenbuchHeaderTable).filter { it.key.startsWith("cash_book:") }
+        val books = SchemaGraph.pathsFrom("kassenbuch_header").filter { it.key.startsWith("cash_book:") }
 
         assertEquals(
             listOf(
@@ -479,5 +476,17 @@ class StaffSubjectTest {
             partner.allAggregates.isNotEmpty(),
             "the partner subject's outgoing-invoice summaries are untouched by a staff-list decision",
         )
+    }
+
+    /**
+     * [column], checked to be a column of [table] in the fresh-install baseline schema, so a rename
+     * cannot leave a test here naming a column that no longer exists.
+     */
+    private fun baseline(
+        table: String,
+        column: String,
+    ): String {
+        assertTrue(column in BaselineColumns.columnsOf(table), "$table.$column is not a column of the baseline schema")
+        return column
     }
 }

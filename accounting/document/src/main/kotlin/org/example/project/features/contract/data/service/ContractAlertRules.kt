@@ -5,7 +5,7 @@ import java.math.BigDecimal
 /**
  * The contract-level facts every one of its instalments is judged against.
  *
- * Plain values, not an entity, so the derivation stays pure and free of Exposed.
+ * Plain values, not an entity, so the derivation stays pure and free of the database.
  *
  * @param expectsInvoice whether a document is expected at all. When false, no instalment of this
  *   contract can ever raise `INVOICE_MISSING`, however late it is — otherwise every rent contract

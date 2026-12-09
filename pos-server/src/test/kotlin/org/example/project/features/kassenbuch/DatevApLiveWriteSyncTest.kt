@@ -2,14 +2,13 @@ package org.example.project.features.kassenbuch
 
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.document.DocumentDto
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
-import org.example.project.features.document.data.service.InvoiceBackfill
 import org.example.project.features.document.domain.service.DocumentManagementService
 import org.example.project.features.kassenbuch.domain.service.DatevApExportService
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.ClosingDocuments
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
@@ -46,7 +45,10 @@ import kotlin.test.assertTrue
  * than retired. The backfill leg in test 2 is deliberately kept: `InvoiceBackfill` still runs at
  * startup and is still the only populator of `InvoiceTable` for pre-migration rows.
  */
+@Tag("testdb")
 class DatevApLiveWriteSyncTest {
+    private lateinit var db: TestDbScope
+
     private companion object {
         const val START_DATE = "2026-03-01"
         const val END_DATE = "2026-03-31"
@@ -54,7 +56,7 @@ class DatevApLiveWriteSyncTest {
 
     private lateinit var adminId: UUID
     private var documentId: Long = 0
-    private val repo = DocumentRepositoryImpl()
+    private val repo by lazy { ClosingDocuments(db.seed) }
 
     /** Creates the INVOICE document an invoice hangs off. The file itself never has to exist. */
     private fun invoiceDocument(filename: String): Long =
@@ -68,17 +70,18 @@ class DatevApLiveWriteSyncTest {
                 uploadedBy = adminId,
                 contentHash = "hash-${System.nanoTime()}",
                 mediaType = "application/pdf",
-            ).id.value
+            ).id
 
     @Test
     fun `an invoice booked through the live path is exportable without a server restart`() {
-        testApp(
+        testDbApp(
             setupData = {
-                TestData.createShopInfo()
-                adminId = TestData.createAdmin().id.value
-                documentId = transaction { invoiceDocument("invoice-live.pdf") }
+                db = it
+                db.seed.shop()
+                adminId = db.seed.admin().id
+                documentId = run { invoiceDocument("invoice-live.pdf") }
             },
-        ) { _ ->
+        ) { _, _ ->
             val invoice =
                 documentService().createInvoiceForDocument(
                     documentId,
@@ -133,12 +136,13 @@ class DatevApLiveWriteSyncTest {
 
     @Test
     fun `a correction to an already-backfilled invoice reaches the export`() {
-        testApp(
+        testDbApp(
             setupData = {
-                TestData.createShopInfo()
-                adminId = TestData.createAdmin().id.value
+                db = it
+                db.seed.shop()
+                adminId = db.seed.admin().id
 
-                transaction {
+                run {
                     documentId = invoiceDocument("invoice-corrected.pdf")
                     repo.updateInvoiceMetadata(
                         documentId = documentId,
@@ -151,10 +155,10 @@ class DatevApLiveWriteSyncTest {
                         accountNo = "70000",
                         bookingText = "Falscher Text",
                     )
-                    InvoiceBackfill(repo).run()
+                    ClosingDocuments(db.seed).runInvoiceBackfill()
                 }
             },
-        ) { _ ->
+        ) { _, _ ->
             // The accountant corrects the invoice number and the booking text on the normalized
             // model. Supplier content is a full replace, not a patch, so everything else is
             // re-sent unchanged; booking is a separate, field-level update.
@@ -213,13 +217,14 @@ class DatevApLiveWriteSyncTest {
 
     @Test
     fun `a mixed-VAT invoice still exports one ledger entry per rate`() {
-        testApp(
+        testDbApp(
             setupData = {
-                TestData.createShopInfo()
-                adminId = TestData.createAdmin().id.value
-                documentId = transaction { invoiceDocument("invoice-mixed-vat.pdf") }
+                db = it
+                db.seed.shop()
+                adminId = db.seed.admin().id
+                documentId = run { invoiceDocument("invoice-mixed-vat.pdf") }
             },
-        ) { _ ->
+        ) { _, _ ->
             // A 7 % food line alongside a 19 % drinks line on one supplier invoice. The per-rate
             // split lives in the VAT breakdown, and the export emits one <accountsPayableLedger>
             // entry per breakdown row — collapsing it would lose the Vorsteuer split the

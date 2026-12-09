@@ -531,6 +531,9 @@ object ChineseSettingsStrings {
             TseSettingsKeys.cancelEntryReasonLabel to "原因（必填）",
             TseSettingsKeys.cancelEntryReasonRequired to "必须填写原因",
             TseSettingsKeys.cancelEntryConfirm to "放弃签名",
+            TseSettingsKeys.retryEntrySigned to "条目已签名",
+            TseSettingsKeys.retryEntryNotSigned to "未签名——该条目仍留在队列中",
+            TseSettingsKeys.entryCancelled to "已放弃签名",
             // --- TSE 2.0 (SDK 6.0) ---
             TseSettingsKeys.tseGeneration to "TSE 代次",
             TseSettingsKeys.tseGenerationV2 to "TSE 2.0",
@@ -578,6 +581,7 @@ object ChineseSettingsStrings {
             SettingsKeys.openTime to "开门",
             SettingsKeys.closeTime to "关门",
             SettingsKeys.noOverrides to "未配置特殊日期",
+            SettingsKeys.overrideExistsForDate to "{0} 已有特殊营业时间，请直接编辑。",
             SettingsKeys.saveSchedule to "保存时间表",
             SettingsKeys.openingMustPrecedeClosing to "开始时间必须早于结束时间。跨午夜营业请添加两个时间段（例如 18:00–23:59 和次日 00:00–02:00）。",
             // Account Section

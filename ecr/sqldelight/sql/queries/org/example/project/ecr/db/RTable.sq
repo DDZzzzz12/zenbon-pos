@@ -1,0 +1,249 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+
+-- The table row lock: a write that changes no value. Every writer of the row, and the fiscal Z-Bon's
+-- SELECT ... FOR UPDATE, has to wait for this transaction; on SQLite writers are serialised at BEGIN.
+-- One row affected <=> the table exists.
+lockRow:
+UPDATE r_table
+SET table_status = table_status
+WHERE table_id = :id;
+
+-- Table reads: the r_table row, its location type's names and flags, and the session current_table_session_id
+-- points at (LEFT JOIN, whatever its completed flag). r_table.created_at is the sync stamp. The geometry
+-- columns are REAL with no AS type: the repository reads a Double and returns toFloat(). An optional filter is
+-- (CAST(:x AS TEXT) IS NULL OR col = CAST(:x AS TEXT)) because SQLDelight rewrites a bare `= :x` to `IS ?` for
+-- a nullable parameter, which PostgreSQL rejects. :activeStates is (TRUE) or (TRUE, FALSE).
+-- Pages are LIMIT :limit OFFSET :offset; an unbounded page passes Int.MAX_VALUE.
+selectList:
+SELECT r_table.table_id, r_table.table_number, r_table.seats, r_table.location_type_id,
+       location_types."name" AS location_type_name, location_types.english_name, location_types.chinese_name,
+       location_types.is_virtual, location_types.is_takeaway, r_table.table_status, r_table.created_at,
+       r_table.current_table_session_id, table_session.employee_id AS session_employee_id,
+       table_session.completed AS session_completed, table_session.is_training AS session_is_training,
+       r_table.position_x, r_table.position_y, r_table.rotation, r_table.width, r_table.height,
+       r_table.is_active, r_table.assignment_priority, r_table.is_system
+FROM r_table
+JOIN location_types ON location_types.id = r_table.location_type_id
+LEFT JOIN table_session ON table_session.table_session_id = r_table.current_table_session_id
+WHERE (CAST(:status AS TEXT) IS NULL OR r_table.table_status = CAST(:status AS TEXT))
+  AND (CAST(:locationTypeId AS INTEGER) IS NULL OR r_table.location_type_id = CAST(:locationTypeId AS INTEGER))
+  AND r_table.is_active IN :activeStates
+ORDER BY r_table.table_id
+LIMIT :limit OFFSET :offset;
+
+selectById:
+SELECT r_table.table_id, r_table.table_number, r_table.seats, r_table.location_type_id,
+       location_types."name" AS location_type_name, location_types.english_name, location_types.chinese_name,
+       location_types.is_virtual, location_types.is_takeaway, r_table.table_status, r_table.created_at,
+       r_table.current_table_session_id, table_session.employee_id AS session_employee_id,
+       table_session.completed AS session_completed, table_session.is_training AS session_is_training,
+       r_table.position_x, r_table.position_y, r_table.rotation, r_table.width, r_table.height,
+       r_table.is_active, r_table.assignment_priority, r_table.is_system
+FROM r_table
+JOIN location_types ON location_types.id = r_table.location_type_id
+LEFT JOIN table_session ON table_session.table_session_id = r_table.current_table_session_id
+WHERE r_table.table_id = ?;
+
+selectByNumber:
+SELECT r_table.table_id, r_table.table_number, r_table.seats, r_table.location_type_id,
+       location_types."name" AS location_type_name, location_types.english_name, location_types.chinese_name,
+       location_types.is_virtual, location_types.is_takeaway, r_table.table_status, r_table.created_at,
+       r_table.current_table_session_id, table_session.employee_id AS session_employee_id,
+       table_session.completed AS session_completed, table_session.is_training AS session_is_training,
+       r_table.position_x, r_table.position_y, r_table.rotation, r_table.width, r_table.height,
+       r_table.is_active, r_table.assignment_priority, r_table.is_system
+FROM r_table
+JOIN location_types ON location_types.id = r_table.location_type_id
+LEFT JOIN table_session ON table_session.table_session_id = r_table.current_table_session_id
+WHERE r_table.table_number = ?;
+
+-- Strict: a row stamped exactly at :since is not returned. Inactive tables are included.
+selectUpdatedAfter:
+SELECT r_table.table_id, r_table.table_number, r_table.seats, r_table.location_type_id,
+       location_types."name" AS location_type_name, location_types.english_name, location_types.chinese_name,
+       location_types.is_virtual, location_types.is_takeaway, r_table.table_status, r_table.created_at,
+       r_table.current_table_session_id, table_session.employee_id AS session_employee_id,
+       table_session.completed AS session_completed, table_session.is_training AS session_is_training,
+       r_table.position_x, r_table.position_y, r_table.rotation, r_table.width, r_table.height,
+       r_table.is_active, r_table.assignment_priority, r_table.is_system
+FROM r_table
+JOIN location_types ON location_types.id = r_table.location_type_id
+LEFT JOIN table_session ON table_session.table_session_id = r_table.current_table_session_id
+WHERE r_table.created_at > :since
+  AND location_types.is_virtual = FALSE
+ORDER BY r_table.table_id;
+
+-- The search candidates: every non-virtual table (active only unless :activeStates holds FALSE), by id. The
+-- substring match and its ranking run in Kotlin, so they are literal and case-sensitive on every engine.
+selectSearchCandidates:
+SELECT r_table.table_id, r_table.table_number, r_table.seats, r_table.location_type_id,
+       location_types."name" AS location_type_name, location_types.english_name, location_types.chinese_name,
+       location_types.is_virtual, location_types.is_takeaway, r_table.table_status, r_table.created_at,
+       r_table.current_table_session_id, table_session.employee_id AS session_employee_id,
+       table_session.completed AS session_completed, table_session.is_training AS session_is_training,
+       r_table.position_x, r_table.position_y, r_table.rotation, r_table.width, r_table.height,
+       r_table.is_active, r_table.assignment_priority, r_table.is_system
+FROM r_table
+JOIN location_types ON location_types.id = r_table.location_type_id
+LEFT JOIN table_session ON table_session.table_session_id = r_table.current_table_session_id
+WHERE location_types.is_virtual = FALSE
+  AND r_table.is_active IN :activeStates
+ORDER BY r_table.table_id;
+
+-- The OPEN lines' prices of the given sessions. No SUM: the repository adds the exact Decimals, so the
+-- total is the same on SQLite (TEXT) as on PostgreSQL/H2 (numeric). The caller never passes an empty list.
+selectOpenLinePrices:
+SELECT t_order_item.table_session_id, t_order_item.final_price
+FROM t_order_item
+WHERE t_order_item.item_status = 'OPEN'
+  AND t_order_item.table_session_id IN ?
+ORDER BY t_order_item.id;
+
+-- The tables a reservation can be seated at: active, with a seat count, location type neither virtual nor takeaway.
+selectReservable:
+SELECT r_table.table_id, r_table.table_number, r_table.seats, r_table.is_active, r_table.location_type_id,
+       location_types."name" AS location_type_name, location_types.is_virtual, location_types.is_takeaway,
+       r_table.assignment_priority
+FROM r_table
+JOIN location_types ON location_types.id = r_table.location_type_id
+WHERE r_table.is_active = TRUE
+  AND r_table.seats IS NOT NULL
+  AND location_types.is_virtual = FALSE
+  AND location_types.is_takeaway = FALSE
+ORDER BY r_table.table_id;
+
+selectReservableByIds:
+SELECT r_table.table_id, r_table.table_number, r_table.seats, r_table.is_active, r_table.location_type_id,
+       location_types."name" AS location_type_name, location_types.is_virtual, location_types.is_takeaway,
+       r_table.assignment_priority
+FROM r_table
+JOIN location_types ON location_types.id = r_table.location_type_id
+WHERE r_table.table_id IN ?
+ORDER BY r_table.table_id;
+
+-- The tables among the given ids, by id.
+selectByIds:
+SELECT r_table.table_id, r_table.table_number, r_table.seats, r_table.location_type_id,
+       location_types."name" AS location_type_name, location_types.english_name, location_types.chinese_name,
+       location_types.is_virtual, location_types.is_takeaway, r_table.table_status, r_table.created_at,
+       r_table.current_table_session_id, table_session.employee_id AS session_employee_id,
+       table_session.completed AS session_completed, table_session.is_training AS session_is_training,
+       r_table.position_x, r_table.position_y, r_table.rotation, r_table.width, r_table.height,
+       r_table.is_active, r_table.assignment_priority, r_table.is_system
+FROM r_table
+JOIN location_types ON location_types.id = r_table.location_type_id
+LEFT JOIN table_session ON table_session.table_session_id = r_table.current_table_session_id
+WHERE r_table.table_id IN ?
+ORDER BY r_table.table_id;
+
+selectIdsWithCurrentSession:
+SELECT table_id
+FROM r_table
+WHERE current_table_session_id IS NOT NULL
+ORDER BY table_id;
+
+-- The table with the lowest id on a location type (the VOUCHER table lookup).
+selectFirstByLocationType:
+SELECT r_table.table_id, r_table.table_number, r_table.seats, r_table.location_type_id,
+       location_types."name" AS location_type_name, location_types.english_name, location_types.chinese_name,
+       location_types.is_virtual, location_types.is_takeaway, r_table.table_status, r_table.created_at,
+       r_table.current_table_session_id, table_session.employee_id AS session_employee_id,
+       table_session.completed AS session_completed, table_session.is_training AS session_is_training,
+       r_table.position_x, r_table.position_y, r_table.rotation, r_table.width, r_table.height,
+       r_table.is_active, r_table.assignment_priority, r_table.is_system
+FROM r_table
+JOIN location_types ON location_types.id = r_table.location_type_id
+LEFT JOIN table_session ON table_session.table_session_id = r_table.current_table_session_id
+WHERE r_table.location_type_id = ?
+ORDER BY r_table.table_id
+LIMIT 1;
+
+-- Table writes. created_at is the sync stamp: create, update, position updates and the soft delete set it;
+-- markSystem does not. A new table is active with no session; the generated id is read back with
+-- EngineSql.lastInsertId(). Geometry is written as Float.toDouble().
+insert:
+INSERT INTO r_table(table_number, seats, location_type_id, table_status, created_at, position_x, position_y, rotation,
+                    width, height, is_active, assignment_priority, is_system)
+VALUES (:tableNumber, :seats, :locationTypeId, :tableStatus, :createdAt, :positionX, :positionY, :rotation,
+        :width, :height, TRUE, :assignmentPriority, :isSystem);
+
+-- Writes every value of RTableValues; the session pointer, is_active and is_system stay.
+update:
+UPDATE r_table
+SET table_number = :tableNumber,
+    seats = :seats,
+    location_type_id = :locationTypeId,
+    table_status = :tableStatus,
+    position_x = :positionX,
+    position_y = :positionY,
+    rotation = :rotation,
+    width = :width,
+    height = :height,
+    assignment_priority = :assignmentPriority,
+    created_at = :createdAt
+WHERE table_id = :id;
+
+updatePosition:
+UPDATE r_table
+SET position_x = :positionX,
+    position_y = :positionY,
+    rotation = :rotation,
+    width = :width,
+    height = :height,
+    created_at = :createdAt
+WHERE table_id = :id;
+
+-- The soft delete: the row stays, so bills and sessions keep their table.
+deactivate:
+UPDATE r_table
+SET is_active = FALSE,
+    created_at = :createdAt
+WHERE table_id = :id;
+
+markSystem:
+UPDATE r_table
+SET is_system = TRUE
+WHERE table_id = :id;
+
+-- The session lifecycle's table writes. occupy and reset leave the sync stamp alone, as the entity's
+-- startSession and reset did; touch writes only the sync stamp ("write the locked row" under REPEATABLE_READ).
+occupy:
+UPDATE r_table
+SET table_status = 'OCCUPIED',
+    current_table_session_id = :sessionId
+WHERE table_id = :id;
+
+reset:
+UPDATE r_table
+SET table_status = 'FREE',
+    current_table_session_id = NULL
+WHERE table_id = :id;
+
+touch:
+UPDATE r_table
+SET created_at = :createdAt
+WHERE table_id = :id;
+
+-- The Z-Bon closing's candidates: every table pointing at a session (any state) or not FREE; by id. The tables of the
+-- open sessions join them through selectExistingIds.
+selectOccupiedIds:
+SELECT table_id
+FROM r_table
+WHERE current_table_session_id IS NOT NULL
+   OR table_status <> 'FREE'
+ORDER BY table_id;
+
+-- The tables among the given ids that exist, by id.
+selectExistingIds:
+SELECT table_id
+FROM r_table
+WHERE table_id IN ?
+ORDER BY table_id;
+
+-- The setup status's table count and the system reset's clear (InitialSetupServiceImpl).
+countAll:
+SELECT COUNT(*) FROM r_table;
+
+deleteAll:
+DELETE FROM r_table;

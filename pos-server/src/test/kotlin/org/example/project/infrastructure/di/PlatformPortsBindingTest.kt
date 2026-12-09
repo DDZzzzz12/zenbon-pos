@@ -9,7 +9,9 @@ import org.example.project.features.backup.domain.service.PostRestoreHook
 import org.example.project.features.employee.domain.service.EmployeeService
 import org.example.project.features.employee.domain.service.StaffRosterListener
 import org.example.project.features.maintenance.data.service.LogSearchService
+import org.example.project.features.order.mapper.OrderResponses
 import org.example.project.features.payment.domain.service.VatRateAdmission
+import org.example.project.features.salesinvoice.data.service.BillTseSnapshotReader
 import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.features.setup.data.service.ShopInfoServiceImpl
 import org.example.project.features.setup.data.service.VatServiceImpl
@@ -18,16 +20,21 @@ import org.example.project.features.setup.domain.service.ShopIdentityChangeGuard
 import org.example.project.features.terminal.data.service.TerminalServiceImpl
 import org.example.project.features.terminal.domain.service.TerminalFiscalGateway
 import org.example.project.features.terminal.domain.service.TerminalService
+import org.example.project.features.tse.data.repository.TseTransactionRepositoryImpl
 import org.example.project.features.tse.data.service.TseTerminalFiscalGateway
 import org.example.project.features.tse.domain.provider.TseAdminProvider
+import org.example.project.features.tse.domain.repository.TseTransactionReader
+import org.example.project.features.tse.domain.repository.TseTransactionRepository
 import org.example.project.features.zBon.domain.FiscalShopIdentityGuard
 import org.example.project.infrastructure.security.RouteRuleCatalog
-import org.example.project.testutils.TestDatabase
 import org.example.project.testutils.injectedList
 import org.example.project.testutils.injectedValue
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.services.closeAudited
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.Koin
 import org.koin.dsl.koinApplication
@@ -49,19 +56,24 @@ import kotlin.test.assertTrue
  * least one.
  */
 @DisplayName("Platform ports are bound by the production Koin modules")
+@Tag("testdb")
 class PlatformPortsBindingTest {
+    private lateinit var scope: TestDbScope
     private lateinit var koin: Koin
 
     @BeforeEach
     fun start() {
-        TestDatabase.setup()
-        koin = koinApplication(createEagerInstances = false) { modules(serializationModule, httpClientModule, reposModule, servicesModule) }.koin
+        scope = TestDbScope.open()
+        koin =
+            koinApplication(
+                createEagerInstances = false,
+            ) { modules(serializationModule, httpClientModule, reposModuleOn { scope.engine }, servicesModule) }.koin
     }
 
     @AfterEach
     fun stop() {
         koin.close()
-        TestDatabase.teardown()
+        scope.closeAudited()
     }
 
     @Test
@@ -146,6 +158,16 @@ class PlatformPortsBindingTest {
         assertNotNull(koin.get<ConfigurationRepository>())
     }
 
+    /** The TSE transaction read port ecr and accounting reach `tse_transaction` through; fiscal implements it. */
+    @Test
+    fun `tse transaction reader is bound to the fiscal implementation and injected`() {
+        val reader = koin.get<TseTransactionReader>()
+        assertTrue(reader is TseTransactionRepositoryImpl)
+        assertSame(reader, koin.get<TseTransactionRepository>(), "one instance serves the signer and the read port")
+        assertSame(reader, injectedValue(koin.get<OrderResponses>(), "tse"))
+        assertSame(reader, injectedValue(koin.get<BillTseSnapshotReader>(), "tse"))
+    }
+
     @Test
     fun `shop identity change guard is bound to the fiscal implementation and injected`() {
         assertTrue(koin.get<ShopIdentityChangeGuard>() is FiscalShopIdentityGuard)
@@ -171,7 +193,13 @@ class PlatformPortsBindingTest {
         val withDevice =
             koinApplication(createEagerInstances = false) {
                 allowOverride(true)
-                modules(serializationModule, httpClientModule, reposModule, servicesModule, module { single<TseAdminProvider> { inertDevice } })
+                modules(
+                    serializationModule,
+                    httpClientModule,
+                    reposModuleOn { scope.engine },
+                    servicesModule,
+                    module { single<TseAdminProvider> { inertDevice } },
+                )
             }.koin
         try {
             assertTrue(withDevice.get<TerminalFiscalGateway>() is TseTerminalFiscalGateway)

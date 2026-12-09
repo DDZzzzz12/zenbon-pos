@@ -72,6 +72,19 @@ object AdminUrlSlugs {
         return ROUTE_PACKAGE + pascal(head) + ROUTE_SUFFIX + rest
     }
 
+    /**
+     * The text the browser binding appends to the page address for a back-stack entry: the slug behind a `#`.
+     *
+     * `bindToBrowserNavigation` builds the new address as `origin + pathname + <this>` and, unlike its
+     * default mapper, adds no `#` to a custom one. Handed the bare slug it rewrote the PATH
+     * (`/permission-groups`), and after a re-login the second binding appended to that path
+     * (`/permission-groupsstaff`) — rt77 N6.
+     */
+    fun fragmentOf(entry: NavBackStackEntry): String = asFragment(slugOf(entry))
+
+    /** [slug] as a URL fragment. */
+    fun asFragment(slug: String): String = "#$slug"
+
     /** The slug for a back-stack entry: its route's argument values, defaults and nulls dropped. */
     fun slugOf(entry: NavBackStackEntry): String {
         val pattern = entry.destination.route.orEmpty()

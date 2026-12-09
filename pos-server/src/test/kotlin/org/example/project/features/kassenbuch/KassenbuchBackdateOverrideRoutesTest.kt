@@ -12,23 +12,17 @@ import kotlinx.datetime.LocalDate
 import kotlinx.datetime.minus
 import kotlinx.datetime.number
 import org.example.project.features.auth.data.TemporarySessionStore
-import org.example.project.features.document.domain.models.Document
-import org.example.project.features.employee.database.tables.EmployeePermissionGroupTable
-import org.example.project.features.employee.database.tables.PermissionGroupTable
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.database.tables.KassenbuchHeaderTable
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
+import org.example.project.features.employee.domain.models.EmployeeRecord
+import org.example.project.features.employee.domain.repository.EmployeeRepository
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.ClosingDocuments
+import org.example.project.testutils.seed.closing.fundFirstShop
+import org.example.project.testutils.seed.closing.headers
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
-import org.jetbrains.exposed.v1.jdbc.update
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -46,7 +40,10 @@ import kotlin.test.assertTrue
  * and a date more than a year back stay refused even for a manager.
  */
 @DisplayName("Kassenbuch — backdating override past the Beleg-age limit")
+@Tag("testdb")
 class KassenbuchBackdateOverrideRoutesTest {
+    private lateinit var db: TestDbScope
+
     private val today = currentTimeStamp().date
     private val tooOld = today.minus(DatePeriod(days = 40))
 
@@ -57,34 +54,33 @@ class KassenbuchBackdateOverrideRoutesTest {
         val documentId: Long,
     )
 
-    private fun fixture(uploader: Employee): Fixture {
-        val shop = TestData.createShopInfo()
-        return transaction {
-            val tresor = CashBookRepositoryImpl().create(shop, "Tresor", isFiscal = false, datevAccount = "1010")
+    private fun fixture(uploader: EmployeeRecord): Fixture {
+        val shop = db.seed.shop()
+        return run {
+            val tresor = db.seed.cashBook(shop.shopId, "Tresor", isFiscal = false, datevAccount = "1010")
             val doc =
-                Document.new {
-                    this.filename = "late.pdf"
-                    this.fileType = "INVOICE"
-                    this.filePath = "/nonexistent/late.pdf"
-                    this.fileSize = 1024L
-                    this.uploadedAt = currentTimeStamp()
-                    this.uploadedBy = uploader
-                    this.isActive = true
-                    this.contentHash = "hash-late-${uploader.employeeNumber}"
-                    this.mediaType = "application/pdf"
-                }
-            Fixture(tresor.id.value, doc.id.value)
+                ClosingDocuments(db.seed)
+                    .create(
+                        filename = "late.pdf",
+                        fileType = "INVOICE",
+                        filePath = "/nonexistent/late.pdf",
+                        fileSize = 1024L,
+                        uploadedAt = currentTimeStamp(),
+                        uploadedBy = uploader.id,
+                        contentHash = "hash-late-${uploader.employeeNumber}",
+                        mediaType = "application/pdf",
+                    ).id
+            Fixture(tresor.id, doc)
         }.also {
             // F59: the 12.00 expense is paid out of what the Tresor holds (Kassenminus guard). The
             // deposit is a second Tresor entry, so the assertions below pick the receipt by its
             // belegtext rather than taking "the only Tresor entry".
-            TestData.fundCashBook("100.00", it.tresorId)
+            db.seed.fundFirstShop("100.00", it.tresorId)
         }
     }
 
     /** The Tresor entries this test's request books — the receipt, never the funding deposit. */
-    private fun bookedReceipts(f: Fixture) =
-        KassenbuchHeader.find { (KassenbuchHeaderTable.cashBookId eq f.tresorId) and (KassenbuchHeaderTable.belegtext eq RECEIPT_TEXT) }
+    private fun bookedReceipts(f: Fixture) = db.headers().filter { it.cashBookId == f.tresorId && it.belegtext == RECEIPT_TEXT }
 
     private fun body(
         f: Fixture,
@@ -98,19 +94,16 @@ class KassenbuchBackdateOverrideRoutesTest {
     }
 
     /** Moves [employee] into the ACCOUNTANT group: may post to the cash book, may not backdate. */
-    private fun makeAccountant(employee: Employee) =
-        transaction {
-            val accountantGroup =
-                PermissionGroupTable.selectAll().first { it[PermissionGroupTable.code] == "ACCOUNTANT" }[PermissionGroupTable.id]
-            EmployeePermissionGroupTable.update({ EmployeePermissionGroupTable.employee eq employee.id }) {
-                it[EmployeePermissionGroupTable.group] = accountantGroup
-            }
-        }
+    private fun makeAccountant(employee: EmployeeRecord) =
+        check(db.seed.write { db.seed.repository<EmployeeRepository>().setPermissionGroupByCode(employee.id, "ACCOUNTANT") }) { "no employee ${employee.id}" }
 
     @Test
     fun `a manager books a receipt past the limit with a reason, and the reason is stored`() {
         lateinit var f: Fixture
-        testApp(setupData = { f = fixture(TestData.createManager()) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            f = fixture(db.seed.manager())
+        }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
 
             val response =
@@ -120,7 +113,7 @@ class KassenbuchBackdateOverrideRoutesTest {
                 }
 
             assertEquals(HttpStatusCode.Created, response.status, response.bodyAsText())
-            transaction {
+            run {
                 val header = bookedReceipts(f).single()
                 assertEquals(germanDate(tooOld), header.belegDatum, "the receipt keeps its real date")
                 assertEquals("Lieferantenrechnung verspaetet erhalten", header.lateBookingReason)
@@ -131,7 +124,10 @@ class KassenbuchBackdateOverrideRoutesTest {
     @Test
     fun `without a reason the receipt past the limit is refused`() {
         lateinit var f: Fixture
-        testApp(setupData = { f = fixture(TestData.createManager()) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            f = fixture(db.seed.manager())
+        }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
 
             val response =
@@ -147,13 +143,14 @@ class KassenbuchBackdateOverrideRoutesTest {
     @Test
     fun `someone who may post but not backdate gets a manager-approval request`() {
         lateinit var f: Fixture
-        testApp(
+        testDbApp(
             setupData = {
-                val bookkeeper = TestData.createManager()
+                db = it
+                val bookkeeper = db.seed.manager()
                 makeAccountant(bookkeeper)
                 f = fixture(bookkeeper)
             },
-        ) { client ->
+        ) { client, _ ->
             val token = TestAuthHelper.loginAs(client, "manager", deviceId = "backdate-test-device")
             val pendingBefore = TemporarySessionStore.getPendingRequests().size
 
@@ -168,9 +165,9 @@ class KassenbuchBackdateOverrideRoutesTest {
             assertEquals(pendingBefore + 1, TemporarySessionStore.getPendingRequests().size)
             assertEquals("BACKDATE_CASH_BOOK_ENTRY", request.operation)
             assertEquals("Quittung im Fahrzeug gefunden", request.details["reason"])
-            transaction {
+            run {
                 assertTrue(
-                    bookedReceipts(f).empty(),
+                    bookedReceipts(f).isEmpty(),
                     "nothing is booked until a manager approves",
                 )
             }
@@ -182,7 +179,10 @@ class KassenbuchBackdateOverrideRoutesTest {
     @Test
     fun `a receipt more than a year back is refused even for a manager`() {
         lateinit var f: Fixture
-        testApp(setupData = { f = fixture(TestData.createManager()) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            f = fixture(db.seed.manager())
+        }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
 
             val response =
@@ -200,7 +200,10 @@ class KassenbuchBackdateOverrideRoutesTest {
     @Test
     fun `a reason on a receipt inside the limit is not stored`() {
         lateinit var f: Fixture
-        testApp(setupData = { f = fixture(TestData.createManager()) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            f = fixture(db.seed.manager())
+        }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
 
             val response =
@@ -210,7 +213,7 @@ class KassenbuchBackdateOverrideRoutesTest {
                 }
 
             assertEquals(HttpStatusCode.Created, response.status, response.bodyAsText())
-            transaction {
+            run {
                 val header = bookedReceipts(f).single()
                 assertNull(header.lateBookingReason, "only an actual override carries a late-booking reason")
             }

@@ -3,16 +3,15 @@ package org.example.project.features.bill
 import org.example.project.core.domain.dto.bill.BillDto
 import org.example.project.core.domain.enums.bill.BillKind
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.database.tables.BillTable
-import org.example.project.features.bill.domain.models.Bill
 import org.example.project.features.bill.mapper.BillRelationLoader
 import org.example.project.features.bill.mapper.RebilledOriginals
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.sales.SeededRebillFixture
+import org.example.project.testutils.seed.sales.billInvoiceLink
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -24,9 +23,11 @@ import kotlin.test.assertTrue
  * on its relations (`rebilledFromBills`, "(teilweise)" via `rebillIsPartial`). Derived from the
  * bill's own items' `duplicated_from_bill_id` — no bill column — through the real bill service.
  */
+@Tag("testdb")
 @DisplayName("Bill relations — a re-bill names the stornoed originals its items came from")
 class BillRebillRelationsTest {
     private val deviceId = "rebill-relations-device"
+    private lateinit var db: TestDbScope
 
     @AfterEach
     fun tearDown() {
@@ -34,26 +35,19 @@ class BillRebillRelationsTest {
     }
 
     private fun relationsOf(vararg ids: Long): Map<Long, BillDto.BillRelationsDto> =
-        transaction {
-            BillRelationLoader.load(ids.toList(), SalesInvoiceBillInvoiceLink())
-        }
+        db.seed.read { db.seed.repository<BillRelationLoader>().load(ids.toList(), db.seed.billInvoiceLink()) }
 
-    private fun numberOf(id: Long): String = transaction { Bill.findById(id)!!.billNumber }
+    private fun numberOf(id: Long): String = db.sql.string("SELECT bill_number FROM bill WHERE id = ?", id)!!
 
     private fun link(id: Long) = BillDto.BillLinkDto(id, numberOf(id))
 
-    private fun stornoOf(id: Long): Long =
-        transaction {
-            Bill
-                .find { BillTable.deletedBillId eq id }
-                .single()
-                .id.value
-        }
+    private fun stornoOf(id: Long): Long = db.sql.long("SELECT id FROM bill WHERE deleted_bill_id = ?", id)
 
     @Test
     fun `a mixed bill links to the original and reads as partial`() =
-        testApp { _ ->
-            val f = RebillFixture(deviceId, "RBM").seed()
+        testDbApp { _, scope ->
+            db = scope
+            val f = SeededRebillFixture(db, deviceId, "RBM").seed()
             val original = f.bill(f.order("10.00", "5.00"))
             f.stornoReopen(original)
             val added = f.order("3.00")
@@ -75,8 +69,9 @@ class BillRebillRelationsTest {
 
     @Test
     fun `a bill of new items only links nothing, and handed-back items split over two bills link from both`() =
-        testApp { _ ->
-            val f = RebillFixture(deviceId, "RBS").seed()
+        testDbApp { _, scope ->
+            db = scope
+            val f = SeededRebillFixture(db, deviceId, "RBS").seed()
             val original = f.bill(f.order("10.00", "5.00"))
             f.stornoReopen(original)
             val newOnly = f.bill(f.order("3.00"))
@@ -94,8 +89,9 @@ class BillRebillRelationsTest {
 
     @Test
     fun `a table re-opened by two Stornos is re-billed with links to both originals`() =
-        testApp { _ ->
-            val f = RebillFixture(deviceId, "RB2").seed()
+        testDbApp { _, scope ->
+            db = scope
+            val f = SeededRebillFixture(db, deviceId, "RB2").seed()
             // Two partial bills of one round: a bill that pays every open line completes the session.
             val (line1, line2) = f.order("10.00", "5.00")
             val first = f.bill(listOf(line1))
@@ -112,8 +108,9 @@ class BillRebillRelationsTest {
 
     @Test
     fun `a Zahlartwechsel keeps its own link and names no original twice`() =
-        testApp { _ ->
-            val f = RebillFixture(deviceId, "RBZ").seed()
+        testDbApp { _, scope ->
+            db = scope
+            val f = SeededRebillFixture(db, deviceId, "RBZ").seed()
             val original = f.bill(f.order("10.00"))
             // Plain Zahlartwechsel: its copies carry the original too, which rebooksBill already names.
             val neubuchung = f.rebookToCard(original, "10.00")
@@ -127,8 +124,9 @@ class BillRebillRelationsTest {
 
     @Test
     fun `a Zahlartwechsel of a re-bill names the re-bill, not the earlier original`() =
-        testApp { _ ->
-            val f = RebillFixture(deviceId, "RBC").seed()
+        testDbApp { _, scope ->
+            db = scope
+            val f = SeededRebillFixture(db, deviceId, "RBC").seed()
             val original = f.bill(f.order("10.00"))
             f.stornoReopen(original)
             val rebill = f.bill(f.handedBackFrom(original) + f.order("3.00"))

@@ -365,6 +365,8 @@ private fun RowScope.TableRowActions(
     onDelete: () -> Unit,
 ) {
     val touch = touchTargetSize(32.dp) > 32.dp
+    // The server refuses to delete an occupied table (409 TABLE_HAS_ACTIVE_SESSION); offer no delete for one.
+    val deletable = !table.isOccupied()
     if (edit.isDirty(table)) {
         PosFilledIconButton(
             icon = Icons.Default.Check,
@@ -377,7 +379,7 @@ private fun RowScope.TableRowActions(
         Spacer(Modifier.width(8.dp))
     }
     if (touch) {
-        RowActionsMenu(language = language, onOpenCombine = onOpenCombine, onDelete = onDelete)
+        RowActionsMenu(language = language, deletable = deletable, onOpenCombine = onOpenCombine, onDelete = onDelete)
     } else {
         PosIconButton(
             icon = Icons.Default.Link,
@@ -389,8 +391,9 @@ private fun RowScope.TableRowActions(
         Spacer(Modifier.width(8.dp))
         PosIconButton(
             icon = Icons.Default.Delete,
-            contentDescription = getString(CommonKeys.delete, language),
+            contentDescription = getString(if (deletable) CommonKeys.delete else BackOfficeErrorKeys.tableOccupiedHint, language),
             onClick = onDelete,
+            enabled = deletable,
             size = 32.dp,
             iconSize = 18.dp,
         )
@@ -401,6 +404,7 @@ private fun RowScope.TableRowActions(
 @Composable
 private fun RowActionsMenu(
     language: Language,
+    deletable: Boolean,
     onOpenCombine: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -426,6 +430,8 @@ private fun RowActionsMenu(
                 text = getString(CommonKeys.delete, language),
                 leadingIcon = Icons.Default.Delete,
                 color = MaterialTheme.colorScheme.error,
+                enabled = deletable,
+                supportingText = if (deletable) null else getString(BackOfficeErrorKeys.tableOccupiedHint, language),
                 onClick = {
                     expanded = false
                     onDelete()

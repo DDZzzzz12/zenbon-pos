@@ -1,0 +1,184 @@
+-- bank_statement_transaction (BankStatementRecordRepositoryImpl): the statement entries. No identifier is
+-- quoted. Amounts are never summed or ordered in SQL; MIN/MAX are over dates only (the adapter's fixed-width
+-- text orders exactly on SQLite). insertTransaction leaves open_amount (the allocation code's residual),
+-- reversal_processed_at and duplicate_of_transaction_id NULL. Deleting an entry CASCADE-deletes its
+-- payment_allocation rows and SET NULLs every duplicate pointer to it.
+
+deleteByStatement:
+DELETE FROM bank_statement_transaction WHERE bank_statement_transaction.statement_id = :statementId;
+
+insertTransaction:
+INSERT INTO bank_statement_transaction (statement_id, booking_date, value_date, amount, currency, credit_debit, status,
+                                        bank_tx_domain, bank_tx_family, bank_tx_subfamily, account_servicer_reference,
+                                        end_to_end_id, mandate_id, creditor_id, counterparty_name, counterparty_iban,
+                                        counterparty_bic, remittance_unstructured, remittance_structured_ref,
+                                        reversal_indicator, raw_entry)
+VALUES (:statementId, :bookingDate, :valueDate, :amount, :currency, :creditDebit, :status,
+        :bankTxDomain, :bankTxFamily, :bankTxSubfamily, :accountServicerReference,
+        :endToEndId, :mandateId, :creditorId, :counterpartyName, :counterpartyIban,
+        :counterpartyBic, :remittanceUnstructured, :remittanceStructuredRef,
+        :reversalIndicator, :rawEntry);
+
+selectByStatement:
+SELECT bank_statement_transaction.id, bank_statement_transaction.statement_id, bank_statement_transaction.booking_date,
+       bank_statement_transaction.value_date, bank_statement_transaction.amount, bank_statement_transaction.currency,
+       bank_statement_transaction.credit_debit, bank_statement_transaction.status,
+       bank_statement_transaction.bank_tx_domain, bank_statement_transaction.bank_tx_family,
+       bank_statement_transaction.bank_tx_subfamily, bank_statement_transaction.account_servicer_reference,
+       bank_statement_transaction.end_to_end_id, bank_statement_transaction.mandate_id,
+       bank_statement_transaction.creditor_id, bank_statement_transaction.counterparty_name,
+       bank_statement_transaction.counterparty_iban, bank_statement_transaction.counterparty_bic,
+       bank_statement_transaction.remittance_unstructured, bank_statement_transaction.remittance_structured_ref,
+       bank_statement_transaction.reversal_indicator, bank_statement_transaction.reversal_processed_at,
+       bank_statement_transaction.raw_entry, bank_statement_transaction.open_amount,
+       bank_statement_transaction.duplicate_of_transaction_id
+FROM bank_statement_transaction
+WHERE bank_statement_transaction.statement_id = :statementId
+ORDER BY bank_statement_transaction.id;
+
+selectByStatements:
+SELECT bank_statement_transaction.id, bank_statement_transaction.statement_id, bank_statement_transaction.booking_date,
+       bank_statement_transaction.value_date, bank_statement_transaction.amount, bank_statement_transaction.currency,
+       bank_statement_transaction.credit_debit, bank_statement_transaction.status,
+       bank_statement_transaction.bank_tx_domain, bank_statement_transaction.bank_tx_family,
+       bank_statement_transaction.bank_tx_subfamily, bank_statement_transaction.account_servicer_reference,
+       bank_statement_transaction.end_to_end_id, bank_statement_transaction.mandate_id,
+       bank_statement_transaction.creditor_id, bank_statement_transaction.counterparty_name,
+       bank_statement_transaction.counterparty_iban, bank_statement_transaction.counterparty_bic,
+       bank_statement_transaction.remittance_unstructured, bank_statement_transaction.remittance_structured_ref,
+       bank_statement_transaction.reversal_indicator, bank_statement_transaction.reversal_processed_at,
+       bank_statement_transaction.raw_entry, bank_statement_transaction.open_amount,
+       bank_statement_transaction.duplicate_of_transaction_id
+FROM bank_statement_transaction
+WHERE bank_statement_transaction.statement_id IN ?
+ORDER BY bank_statement_transaction.id;
+
+-- Dates, not money: the span of each statement's entries. A statement without entries has no group.
+selectDateRanges:
+SELECT bank_statement_transaction.statement_id, MIN(bank_statement_transaction.booking_date),
+       MAX(bank_statement_transaction.booking_date)
+FROM bank_statement_transaction
+WHERE bank_statement_transaction.statement_id IN ?
+GROUP BY bank_statement_transaction.statement_id;
+
+markDuplicate:
+UPDATE bank_statement_transaction SET duplicate_of_transaction_id = :duplicateOfId
+WHERE bank_statement_transaction.id = :id;
+
+countByStatements:
+SELECT bank_statement_transaction.statement_id, COUNT(*)
+FROM bank_statement_transaction
+WHERE bank_statement_transaction.statement_id IN ?
+GROUP BY bank_statement_transaction.statement_id;
+
+-- id breaks value-date ties, so a page boundary never repeats or skips an entry.
+selectPage:
+SELECT bank_statement_transaction.id, bank_statement_transaction.statement_id, bank_statement_transaction.booking_date,
+       bank_statement_transaction.value_date, bank_statement_transaction.amount, bank_statement_transaction.currency,
+       bank_statement_transaction.credit_debit, bank_statement_transaction.status,
+       bank_statement_transaction.bank_tx_domain, bank_statement_transaction.bank_tx_family,
+       bank_statement_transaction.bank_tx_subfamily, bank_statement_transaction.account_servicer_reference,
+       bank_statement_transaction.end_to_end_id, bank_statement_transaction.mandate_id,
+       bank_statement_transaction.creditor_id, bank_statement_transaction.counterparty_name,
+       bank_statement_transaction.counterparty_iban, bank_statement_transaction.counterparty_bic,
+       bank_statement_transaction.remittance_unstructured, bank_statement_transaction.remittance_structured_ref,
+       bank_statement_transaction.reversal_indicator, bank_statement_transaction.reversal_processed_at,
+       bank_statement_transaction.raw_entry, bank_statement_transaction.open_amount,
+       bank_statement_transaction.duplicate_of_transaction_id
+FROM bank_statement_transaction
+WHERE bank_statement_transaction.statement_id = :statementId
+ORDER BY bank_statement_transaction.value_date, bank_statement_transaction.id
+LIMIT :limit OFFSET :offset;
+
+countByStatement:
+SELECT COUNT(*) FROM bank_statement_transaction WHERE bank_statement_transaction.statement_id = :statementId;
+
+-- The entry with its statement's own-account assignment (NULL while unassigned).
+selectOnAccount:
+SELECT bank_statement_transaction.id, bank_statement_transaction.statement_id, bank_statement_transaction.booking_date,
+       bank_statement_transaction.value_date, bank_statement_transaction.amount, bank_statement_transaction.currency,
+       bank_statement_transaction.credit_debit, bank_statement_transaction.status,
+       bank_statement_transaction.bank_tx_domain, bank_statement_transaction.bank_tx_family,
+       bank_statement_transaction.bank_tx_subfamily, bank_statement_transaction.account_servicer_reference,
+       bank_statement_transaction.end_to_end_id, bank_statement_transaction.mandate_id,
+       bank_statement_transaction.creditor_id, bank_statement_transaction.counterparty_name,
+       bank_statement_transaction.counterparty_iban, bank_statement_transaction.counterparty_bic,
+       bank_statement_transaction.remittance_unstructured, bank_statement_transaction.remittance_structured_ref,
+       bank_statement_transaction.reversal_indicator, bank_statement_transaction.reversal_processed_at,
+       bank_statement_transaction.raw_entry, bank_statement_transaction.open_amount,
+       bank_statement_transaction.duplicate_of_transaction_id, bank_statement.bank_account_id
+FROM bank_statement_transaction
+JOIN bank_statement ON bank_statement.id = bank_statement_transaction.statement_id
+WHERE bank_statement_transaction.id = :id;
+
+selectUnsweptReversals:
+SELECT bank_statement_transaction.id, bank_statement_transaction.statement_id, bank_statement_transaction.booking_date,
+       bank_statement_transaction.value_date, bank_statement_transaction.amount, bank_statement_transaction.currency,
+       bank_statement_transaction.credit_debit, bank_statement_transaction.status,
+       bank_statement_transaction.bank_tx_domain, bank_statement_transaction.bank_tx_family,
+       bank_statement_transaction.bank_tx_subfamily, bank_statement_transaction.account_servicer_reference,
+       bank_statement_transaction.end_to_end_id, bank_statement_transaction.mandate_id,
+       bank_statement_transaction.creditor_id, bank_statement_transaction.counterparty_name,
+       bank_statement_transaction.counterparty_iban, bank_statement_transaction.counterparty_bic,
+       bank_statement_transaction.remittance_unstructured, bank_statement_transaction.remittance_structured_ref,
+       bank_statement_transaction.reversal_indicator, bank_statement_transaction.reversal_processed_at,
+       bank_statement_transaction.raw_entry, bank_statement_transaction.open_amount,
+       bank_statement_transaction.duplicate_of_transaction_id, bank_statement.bank_account_id
+FROM bank_statement_transaction
+JOIN bank_statement ON bank_statement.id = bank_statement_transaction.statement_id
+WHERE bank_statement_transaction.reversal_indicator = TRUE AND bank_statement_transaction.reversal_processed_at IS NULL
+ORDER BY bank_statement_transaction.id;
+
+-- Both bounds inclusive.
+selectNonReversalsBetween:
+SELECT bank_statement_transaction.id, bank_statement_transaction.statement_id, bank_statement_transaction.booking_date,
+       bank_statement_transaction.value_date, bank_statement_transaction.amount, bank_statement_transaction.currency,
+       bank_statement_transaction.credit_debit, bank_statement_transaction.status,
+       bank_statement_transaction.bank_tx_domain, bank_statement_transaction.bank_tx_family,
+       bank_statement_transaction.bank_tx_subfamily, bank_statement_transaction.account_servicer_reference,
+       bank_statement_transaction.end_to_end_id, bank_statement_transaction.mandate_id,
+       bank_statement_transaction.creditor_id, bank_statement_transaction.counterparty_name,
+       bank_statement_transaction.counterparty_iban, bank_statement_transaction.counterparty_bic,
+       bank_statement_transaction.remittance_unstructured, bank_statement_transaction.remittance_structured_ref,
+       bank_statement_transaction.reversal_indicator, bank_statement_transaction.reversal_processed_at,
+       bank_statement_transaction.raw_entry, bank_statement_transaction.open_amount,
+       bank_statement_transaction.duplicate_of_transaction_id, bank_statement.bank_account_id
+FROM bank_statement_transaction
+JOIN bank_statement ON bank_statement.id = bank_statement_transaction.statement_id
+WHERE bank_statement_transaction.reversal_indicator = FALSE
+  AND bank_statement_transaction.value_date >= :from AND bank_statement_transaction.value_date <= :to
+ORDER BY bank_statement_transaction.id;
+
+markReversalsProcessed:
+UPDATE bank_statement_transaction SET reversal_processed_at = :at WHERE bank_statement_transaction.id IN :ids;
+
+-- A read of payment_allocation, a table the allocation code owns: its writes belong to slice 7, this is the
+-- reversal sweep's lookup of what a returned debit settled.
+selectAllocationsOn:
+SELECT payment_allocation.id, payment_allocation.bank_transaction_id, payment_allocation.target_kind,
+       payment_allocation.invoice_id, payment_allocation.sales_invoice_id, payment_allocation.contract_instalment_id,
+       payment_allocation.amount
+FROM payment_allocation
+WHERE payment_allocation.bank_transaction_id IN ?
+ORDER BY payment_allocation.id;
+
+selectByIds:
+SELECT bank_statement_transaction.id, bank_statement_transaction.statement_id, bank_statement_transaction.booking_date,
+       bank_statement_transaction.value_date, bank_statement_transaction.amount, bank_statement_transaction.currency,
+       bank_statement_transaction.credit_debit, bank_statement_transaction.status,
+       bank_statement_transaction.bank_tx_domain, bank_statement_transaction.bank_tx_family,
+       bank_statement_transaction.bank_tx_subfamily, bank_statement_transaction.account_servicer_reference,
+       bank_statement_transaction.end_to_end_id, bank_statement_transaction.mandate_id,
+       bank_statement_transaction.creditor_id, bank_statement_transaction.counterparty_name,
+       bank_statement_transaction.counterparty_iban, bank_statement_transaction.counterparty_bic,
+       bank_statement_transaction.remittance_unstructured, bank_statement_transaction.remittance_structured_ref,
+       bank_statement_transaction.reversal_indicator, bank_statement_transaction.reversal_processed_at,
+       bank_statement_transaction.raw_entry, bank_statement_transaction.open_amount,
+       bank_statement_transaction.duplicate_of_transaction_id
+FROM bank_statement_transaction
+WHERE bank_statement_transaction.id IN ?
+ORDER BY bank_statement_transaction.id;
+
+-- The allocation residual, recomputed by AllocationWriter from the surviving payment_allocation rows.
+setOpenAmount:
+UPDATE bank_statement_transaction SET open_amount = :openAmount WHERE bank_statement_transaction.id = :id;

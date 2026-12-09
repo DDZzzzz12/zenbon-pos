@@ -3,7 +3,7 @@ package org.example.project.features.monthlyclose.data.service.checks
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.monthlyclose.MonthlyCloseDetailCodes
 import org.example.project.core.domain.dto.monthlyclose.MonthlyCloseDto
-import org.example.project.features.kassenbuch.domain.repository.KassenbuchRepository
+import org.example.project.features.kassenbuch.domain.repository.KassenbuchRecordRepository
 
 /**
  * Checks that all Kassenbuch (cash book) entries in the period have a linked document.
@@ -18,9 +18,9 @@ import org.example.project.features.kassenbuch.domain.repository.KassenbuchRepos
  * affectedCount = number of entries without a linked document.
  */
 class CashMovementsDocumentedCheck(
-    private val kassenbuchRepository: KassenbuchRepository,
+    private val kassenbuchRepository: KassenbuchRecordRepository,
 ) {
-    suspend fun run(
+    fun run(
         startLdt: LocalDateTime,
         endLdt: LocalDateTime,
     ): MonthlyCloseDto.ChecklistItemDto {

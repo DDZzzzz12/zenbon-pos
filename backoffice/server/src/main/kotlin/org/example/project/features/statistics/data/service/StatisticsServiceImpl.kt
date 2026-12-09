@@ -20,16 +20,17 @@ import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.domain.dto.statistics.StatisticsDto
 import org.example.project.core.domain.enums.auth.Capability
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
 import org.example.project.features.employee.domain.EmployeeHrNames
+import org.example.project.features.employee.domain.repository.EmployeeRepository
 import org.example.project.features.statistics.domain.ComparisonWindow
 import org.example.project.features.statistics.domain.ComparisonWindowResolver
 import org.example.project.features.statistics.domain.deltaPercent
 import org.example.project.features.statistics.domain.repository.StatisticsRepository
 import org.example.project.features.statistics.domain.service.StatisticsService
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 import org.example.project.utils.formatter.currentTimeStamp
-import org.example.project.utils.resolveTargetEmployee
+import org.example.project.utils.resolveTargetEmployeeId
 import org.slf4j.LoggerFactory
 import java.math.BigDecimal
 import java.math.RoundingMode
@@ -44,13 +45,21 @@ import java.math.RoundingMode
 class StatisticsServiceImpl(
     private val statisticsRepository: StatisticsRepository,
     private val configManager: IShopConfigurationManager,
+    private val employeeRepository: EmployeeRepository,
+    private val tx: Transactor,
 ) : StatisticsService {
     private val logger = LoggerFactory.getLogger(StatisticsServiceImpl::class.java)
 
     /**
-     * Validates that the requesting employee may access training-only data.
-     * Must be invoked inside a [dbQuery] block since it performs an Exposed lookup.
+     * Which employee's rows to read (null = everyone's): [resolveTargetEmployeeId] with existence answered by
+     * [employeeRepository]. Runs inside the caller's `tx.run`.
      */
+    private fun targetEmployee(
+        employeeId: String,
+        filterEmployeeId: String?,
+        seesEveryone: Boolean,
+    ) = resolveTargetEmployeeId(employeeId, filterEmployeeId, seesEveryone) { employeeRepository.getEmployeeById(it) != null }
+
     /*
      * `validateTrainingAccess` used to sit here, refusing `trainingOnly` unless the employee's ROLE
      * was manager-or-admin. It is gone: `parseStatisticsParams` refuses the same request on
@@ -79,8 +88,8 @@ class StatisticsServiceImpl(
             compareGranularity,
         )
         val currency = configManager.getDefaultCurrency()
-        return dbQuery {
-            val target = resolveTargetEmployee(employeeId, filterEmployeeId, seesEveryone)
+        return tx.run {
+            val target = targetEmployee(employeeId, filterEmployeeId, seesEveryone)
             val current =
                 statisticsRepository.getSalesOverviewSummary(
                     startDate,
@@ -96,7 +105,7 @@ class StatisticsServiceImpl(
                     // reaches into now's period at this granularity; otherwise it is a complete past
                     // period, which compares to the whole previous one rather than a same-elapsed slice.
                     ComparisonWindowResolver.resolve(startDate, endDate, gran, complete = !windowReachesNow(endDate, gran))
-                } ?: return@dbQuery current
+                } ?: return@run current
 
             // Same currency, employee scope and training flag as the current period. Anything else
             // makes the two windows incomparable, which is worse than no comparison at all.
@@ -130,8 +139,8 @@ class StatisticsServiceImpl(
         // Same currency the overview resolves. The DTO carries it so the client formats from the
         // response rather than a client-side constant (platform/money/README.md).
         val currency = configManager.getDefaultCurrency()
-        return dbQuery {
-            val target = resolveTargetEmployee(employeeId, filterEmployeeId, seesEveryone)
+        return tx.run {
+            val target = targetEmployee(employeeId, filterEmployeeId, seesEveryone)
             statisticsRepository.getSalesTrends(startDate, endDate, currency, target, trainingOnly)
         }
     }
@@ -149,8 +158,8 @@ class StatisticsServiceImpl(
         paymentTypes: List<String>?,
     ): StatisticsDto.PaginatedBillsResponseDto {
         logger.debug("getPaginatedBills: page={}, pageSize={}, sort={}", page, pageSize, sort)
-        return dbQuery {
-            val target = resolveTargetEmployee(employeeId, filterEmployeeId, seesEveryone)
+        return tx.run {
+            val target = targetEmployee(employeeId, filterEmployeeId, seesEveryone)
             statisticsRepository.getPaginatedBills(
                 startDate,
                 endDate,
@@ -175,8 +184,8 @@ class StatisticsServiceImpl(
         trainingOnly: Boolean,
         paymentTypes: List<String>?,
     ): StatisticsDto.PaginatedTableCardsResponseDto =
-        dbQuery {
-            val target = resolveTargetEmployee(employeeId, filterEmployeeId, seesEveryone)
+        tx.run {
+            val target = targetEmployee(employeeId, filterEmployeeId, seesEveryone)
             statisticsRepository.getPaginatedTableCards(
                 startDate,
                 endDate,
@@ -198,8 +207,8 @@ class StatisticsServiceImpl(
         trainingOnly: Boolean,
         paymentTypes: List<String>?,
     ): StatisticsDto.TableSessionsResponseDto =
-        dbQuery {
-            val target = resolveTargetEmployee(employeeId, filterEmployeeId, seesEveryone)
+        tx.run {
+            val target = targetEmployee(employeeId, filterEmployeeId, seesEveryone)
             StatisticsDto.TableSessionsResponseDto(
                 sessions =
                     statisticsRepository.getSessionSummariesForTable(
@@ -226,8 +235,8 @@ class StatisticsServiceImpl(
         paymentTypes: List<String>?,
         callerCapabilities: Set<Capability>,
     ): StatisticsDto.PaginatedEmployeeGroupsResponseDto =
-        dbQuery {
-            val target = resolveTargetEmployee(employeeId, filterEmployeeId, seesEveryone)
+        tx.run {
+            val target = targetEmployee(employeeId, filterEmployeeId, seesEveryone)
             statisticsRepository.getPaginatedEmployeeGroups(
                 startDate,
                 endDate,
@@ -252,8 +261,8 @@ class StatisticsServiceImpl(
         sort: StatisticsDto.StatisticsSortOption,
         trainingOnly: Boolean,
     ): StatisticsDto.PaginatedPaymentsResponseDto =
-        dbQuery {
-            val target = resolveTargetEmployee(employeeId, filterEmployeeId, seesEveryone)
+        tx.run {
+            val target = targetEmployee(employeeId, filterEmployeeId, seesEveryone)
             statisticsRepository.getPaymentRecords(
                 startDate,
                 endDate,
@@ -277,8 +286,8 @@ class StatisticsServiceImpl(
         completed: Boolean?,
         callerCapabilities: Set<Capability>,
     ): StatisticsDto.PaginatedSessionsResponseDto =
-        dbQuery {
-            val target = resolveTargetEmployee(employeeId, filterEmployeeId, seesEveryone)
+        tx.run {
+            val target = targetEmployee(employeeId, filterEmployeeId, seesEveryone)
             statisticsRepository.getPaginatedSessions(
                 startDate,
                 endDate,
@@ -301,8 +310,8 @@ class StatisticsServiceImpl(
         callerCapabilities: Set<Capability>,
     ): StatisticsDto.CanceledItemsResponseDto {
         logger.debug("getCanceledItems: startDate={}, endDate={}", startDate, endDate)
-        return dbQuery {
-            val target = resolveTargetEmployee(employeeId, filterEmployeeId, seesEveryone)
+        return tx.run {
+            val target = targetEmployee(employeeId, filterEmployeeId, seesEveryone)
             statisticsRepository.getCanceledItems(
                 startDate,
                 endDate,
@@ -323,8 +332,8 @@ class StatisticsServiceImpl(
     ): StatisticsDto.FinancialOverviewResponseDto {
         logger.debug("getFinancialOverview: startDate={}, endDate={}", startDate, endDate)
         val currency = configManager.getDefaultCurrency()
-        return dbQuery {
-            val target = resolveTargetEmployee(employeeId, filterEmployeeId, seesEveryone)
+        return tx.run {
+            val target = targetEmployee(employeeId, filterEmployeeId, seesEveryone)
             statisticsRepository.getFinancialOverview(startDate, endDate, currency, target, trainingOnly)
         }
     }
@@ -345,7 +354,7 @@ class StatisticsServiceImpl(
             compareGranularity,
         )
         val currency = configManager.getDefaultCurrency()
-        return dbQuery {
+        return tx.run {
             val current =
                 StatisticsDto.CatalogBreakdownResponseDto(
                     period = "$startDate to $endDate",
@@ -364,7 +373,7 @@ class StatisticsServiceImpl(
             val window =
                 compareGranularity?.let { gran ->
                     ComparisonWindowResolver.resolve(startDate, endDate, gran, complete = !windowReachesNow(endDate, gran))
-                } ?: return@dbQuery current
+                } ?: return@run current
 
             val previous =
                 StatisticsDto.CatalogBreakdownResponseDto(
@@ -411,7 +420,7 @@ class StatisticsServiceImpl(
             compareGranularity,
         )
         val currency = configManager.getDefaultCurrency()
-        return dbQuery {
+        return tx.run {
             val current = statisticsRepository.getPromotionBreakdown(startDate, endDate, currency, trainingOnly)
 
             val window =

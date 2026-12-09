@@ -3,16 +3,15 @@ package org.example.project.features.setup
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.setup.VatDto
-import org.example.project.features.setup.data.repository.VatRepositoryImpl
 import org.example.project.features.setup.data.service.VatRateGuard
 import org.example.project.features.setup.data.service.VatServiceImpl
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.operationAuditor
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -24,26 +23,27 @@ import kotlin.test.assertTrue
  * carrying a NON-ZERO computed USt, while vat.csv declares key 7 = 0,00 % — an arithmetic
  * contradiction. The guard rejects an unmappable rate at VAT create/update; a mapped rate succeeds.
  */
+@Tag("testdb")
 @DisplayName("VatService — reject VAT rates outside the DSFinV-K mapping (STAM-4)")
 class VatServiceRateMappingTest {
-    private val service = VatServiceImpl(VatRepositoryImpl(), VatRateGuard)
+    private lateinit var db: TestDbScope
+    private lateinit var service: VatServiceImpl
     private lateinit var adminId: String
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
+        service = VatServiceImpl(db.seed.repository(), db.engine.transactor, db.operationAuditor(), VatRateGuard)
         adminId =
-            transaction {
-                TestData
-                    .createAdmin()
-                    .id.value
-                    .toString()
-            }
+            db.seed
+                .admin()
+                .id
+                .toString()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
@@ -143,7 +143,7 @@ class VatServiceRateMappingTest {
     fun `test_vat_rate_not_mappable_is_rejected_via_admission`() {
         val seen = mutableListOf<Double>()
         val rejecting =
-            VatServiceImpl(VatRepositoryImpl()) { rate ->
+            VatServiceImpl(db.seed.repository(), db.engine.transactor, db.operationAuditor()) { rate ->
                 seen += rate
                 VatRateGuard.requireMappable(rate)
             }

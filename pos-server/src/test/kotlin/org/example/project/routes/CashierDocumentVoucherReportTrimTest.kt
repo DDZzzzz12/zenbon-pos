@@ -5,9 +5,9 @@ import io.ktor.client.request.get
 import io.ktor.client.request.post
 import io.ktor.http.HttpStatusCode
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
@@ -17,11 +17,12 @@ import kotlin.test.assertNotEquals
  * capability gate on the route, so this asserts the 403 end to end — and that the manager, who got
  * both back through `MANAGER`, and the till's own voucher route are untouched.
  */
+@Tag("testdb")
 @DisplayName("Cashier is refused document reading and shop-wide voucher reporting")
 class CashierDocumentVoucherReportTrimTest {
     @Test
     fun `cashier gets 403 on document search and detail reads`() =
-        testApp(setupData = { TestData.createCashier() }) { client ->
+        testDbApp(setupData = { db -> db.seed.cashier() }) { client, db ->
             val token = TestAuthHelper.loginAsCashier(client)
             assertEquals(HttpStatusCode.Forbidden, client.get("/api/documents") { bearerAuth(token) }.status)
             assertEquals(HttpStatusCode.Forbidden, client.get("/api/documents/1") { bearerAuth(token) }.status)
@@ -31,7 +32,7 @@ class CashierDocumentVoucherReportTrimTest {
 
     @Test
     fun `cashier gets 403 on the voucher reporting routes`() =
-        testApp(setupData = { TestData.createCashier() }) { client ->
+        testDbApp(setupData = { db -> db.seed.cashier() }) { client, db ->
             val token = TestAuthHelper.loginAsCashier(client)
             listOf(
                 "/api/vouchers/statistics",
@@ -46,12 +47,12 @@ class CashierDocumentVoucherReportTrimTest {
 
     @Test
     fun `cashier keeps the till voucher routes, and the manager keeps the reads`() =
-        testApp(
-            setupData = {
-                TestData.createCashier()
-                TestData.createManager()
+        testDbApp(
+            setupData = { db ->
+                db.seed.cashier()
+                db.seed.manager()
             },
-        ) { client ->
+        ) { client, db ->
             val cashier = TestAuthHelper.loginAsCashier(client)
             val history = client.get("/api/vouchers/number/NOPE/redemption-history") { bearerAuth(cashier) }
             assertNotEquals(HttpStatusCode.Forbidden, history.status, "VOUCHER_READ must survive for the till")

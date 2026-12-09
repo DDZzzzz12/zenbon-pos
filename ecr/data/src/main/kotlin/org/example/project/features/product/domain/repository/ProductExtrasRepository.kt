@@ -1,80 +1,41 @@
-/**
- * Repository interface for ProductExtras data operations.
- *
- * Defines the contract for ProductExtras data access operations.
- * Returns plain entities; exceptions propagate naturally to the service layer.
- *
- * @since 1.0.0
- * @author Generated with Claude Code
- */
 package org.example.project.features.product.domain.repository
 
-import org.example.project.features.product.domain.models.ProductExtras
-import java.math.BigDecimal
+import kotlinx.datetime.LocalDateTime
+import org.example.project.features.product.domain.models.ProductExtrasChange
+import org.example.project.features.product.domain.models.ProductExtrasRecord
 
 /**
- * Repository interface for ProductExtras operations.
- *
- * Provides data access methods for product extras management including
- * CRUD operations, validation, and extras-specific business logic.
+ * Product extras on SQL. Methods never open a transaction: the calling service owns it. Validation and
+ * the duplicate-name check belong to the service ([nameTaken] is its question), not to the repository.
  */
 interface ProductExtrasRepository {
-    /**
-     * Retrieve all product extras.
-     */
-    fun getAllExtras(includeInactive: Boolean = false): List<ProductExtras>
+    /** Active extras, or all of them with [includeInactive]; ordered by id. */
+    fun list(includeInactive: Boolean): List<ProductExtrasRecord>
 
-    /**
-     * Retrieve a product extra by its ID.
-     */
-    fun getExtraById(id: Int): ProductExtras?
+    fun findById(id: Int): ProductExtrasRecord?
 
-    /**
-     * Retrieve a product extra by its name.
-     */
-    fun getExtraByName(name: String): ProductExtras?
+    /** The known extras among [ids] by id; unknown ids are absent. An empty set runs no query. */
+    fun findByIds(ids: Collection<Int>): Map<Int, ProductExtrasRecord>
 
-    /**
-     * Create a new product extra.
-     */
-    fun createExtra(
+    /** Whether an extra (active or not) other than [excludeId] already carries [name]. */
+    fun nameTaken(
         name: String,
-        enName: String? = null,
-        chName: String? = null,
-        price: BigDecimal,
-        isActive: Boolean = true,
-    ): ProductExtras
+        excludeId: Int? = null,
+    ): Boolean
 
-    /**
-     * Update an existing product extra.
-     */
-    fun updateExtra(
+    fun create(change: ProductExtrasChange): ProductExtrasRecord
+
+    /** Writes the whole [change] and stamps `updated_at`; null for an unknown id. */
+    fun update(
         id: Int,
-        name: String,
-        price: BigDecimal,
-        isActive: Boolean,
-        enName: String?,
-        chName: String?,
-    ): ProductExtras?
+        change: ProductExtrasChange,
+    ): ProductExtrasRecord?
 
-    /**
-     * Delete a product extra (soft-delete).
-     * @return The name of the deleted extra
-     */
-    fun deleteExtra(id: Int): String
+    /** Soft delete: `is_active = false`, `updated_at` stamped. False for an unknown id. */
+    fun deactivate(id: Int): Boolean
 
-    /**
-     * Get all active product extras.
-     */
-    fun getActiveExtras(): List<ProductExtras>
+    /** Extras (active or not) whose `updated_at` is strictly after [since], ordered by `updated_at`, id. */
+    fun updatedAfter(since: LocalDateTime): List<ProductExtrasRecord>
 
-    /**
-     * Get extras by category (through product category relationship).
-     */
-    fun getExtrasByCategory(categoryId: Int): List<ProductExtras>
-
-    /**
-     * Get product extras updated after the specified timestamp for synchronization.
-     */
-    fun getExtrasUpdatedAfter(lastSyncTime: kotlinx.datetime.LocalDateTime): List<ProductExtras>
+    fun deleteAll()
 }

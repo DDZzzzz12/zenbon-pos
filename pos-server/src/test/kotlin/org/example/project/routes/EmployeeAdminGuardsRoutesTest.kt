@@ -13,18 +13,17 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
 import org.example.project.core.domain.enums.employee.EmployeeRole
 import org.example.project.core.error.ProblemDetail
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.table.domain.models.TableSession
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
 import org.example.project.testutils.assertStatus
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.employeeById
+import org.example.project.testutils.seed.employeeOrNull
+import org.example.project.testutils.seed.routes.terminalPrincipal
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -41,28 +40,26 @@ import kotlin.test.assertTrue
  * which lists TERMINAL_DEVICE disabled.
  */
 @DisplayName("Employee Admin Guards")
+@Tag("testdb")
 class EmployeeAdminGuardsRoutesTest {
-    private fun idOf(username: String) =
-        transaction {
-            Employee
-                .find { EmployeeTable.username eq username }
-                .first()
-                .id.value
-        }
+    private fun idOf(
+        db: TestDbScope,
+        username: String,
+    ) = db.seed.employeeByUsername(username).id
 
     @Nested
     @DisplayName("PUT /api/employees/{id} — role change")
     inner class RoleChange {
         @Test
         fun `rejects an admin changing their own role`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createAdmin(employeeNumber = "ADM002", username = "admin2")
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.admin(employeeNumber = "ADM002", username = "admin2")
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
-                val selfId = idOf("admin")
+                val selfId = idOf(db, "admin")
                 assertStatus(HttpStatusCode.Conflict) {
                     client.put("/api/employees/$selfId") {
                         bearerAuth(token)
@@ -73,15 +70,15 @@ class EmployeeAdminGuardsRoutesTest {
 
         @Test
         fun `rejects demoting the last active admin`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createManager()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.manager()
                 },
-            ) { client ->
+            ) { client, db ->
                 // Only an admin may act on an admin record, so the sole admin is the actor here.
                 val token = TestAuthHelper.loginAsAdmin(client)
-                val adminId = idOf("admin")
+                val adminId = idOf(db, "admin")
                 assertStatus(HttpStatusCode.Conflict) {
                     client.put("/api/employees/$adminId") {
                         bearerAuth(token)
@@ -92,15 +89,15 @@ class EmployeeAdminGuardsRoutesTest {
 
         @Test
         fun `refuses a manager changing an admin's role`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createAdmin(employeeNumber = "ADM002", username = "admin2")
-                    TestData.createManager()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.admin(employeeNumber = "ADM002", username = "admin2")
+                    db.seed.manager()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
-                val otherAdminId = idOf("admin2")
+                val otherAdminId = idOf(db, "admin2")
                 assertStatus(HttpStatusCode.Forbidden) {
                     client.put("/api/employees/$otherAdminId") {
                         bearerAuth(token)
@@ -117,14 +114,14 @@ class EmployeeAdminGuardsRoutesTest {
 
         @Test
         fun `allows demoting an admin when another active admin exists`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createAdmin(employeeNumber = "ADM002", username = "admin2")
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.admin(employeeNumber = "ADM002", username = "admin2")
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
-                val otherAdminId = idOf("admin2")
+                val otherAdminId = idOf(db, "admin2")
                 assertStatus(HttpStatusCode.OK) {
                     client.put("/api/employees/$otherAdminId") {
                         bearerAuth(token)
@@ -135,11 +132,11 @@ class EmployeeAdminGuardsRoutesTest {
 
         @Test
         fun `stores a blank note and a blank personnel number as null`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
-                val selfId = idOf("admin")
+                val selfId = idOf(db, "admin")
                 assertStatus(HttpStatusCode.OK) {
                     client.put("/api/employees/$selfId") {
                         bearerAuth(token)
@@ -152,20 +149,18 @@ class EmployeeAdminGuardsRoutesTest {
                         setBody(TextContent("""{"notes":"  ","personnelNumber":" "}""", ContentType.Application.Json))
                     }
                 }
-                transaction {
-                    val stored = Employee.findById(selfId)!!
-                    assertNull(stored.notes)
-                    assertNull(stored.personnelNumber)
-                }
+                val stored = db.seed.employeeById(selfId)
+                assertNull(stored.notes)
+                assertNull(stored.personnelNumber)
             }
 
         @Test
         fun `allows a self update that does not change role`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
-                val selfId = idOf("admin")
+                val selfId = idOf(db, "admin")
                 assertStatus(HttpStatusCode.OK) {
                     client.put("/api/employees/$selfId") {
                         bearerAuth(token)
@@ -190,15 +185,15 @@ class EmployeeAdminGuardsRoutesTest {
 
         @Test
         fun `refuses moving a table session owner onto the terminal role`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
                     // The owner is cashier `tbl_T1`, with an active session on table T1.
-                    TestData.createTableWithSession(tableNumber = "T1")
+                    db.seed.tableWithSession(tableNumber = "T1")
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
-                val ownerId = idOf("tbl_T1")
+                val ownerId = idOf(db, "tbl_T1")
 
                 val response =
                     client.put("/api/employees/$ownerId") {
@@ -207,18 +202,16 @@ class EmployeeAdminGuardsRoutesTest {
                     }
 
                 assertValidationFailed(response)
-                transaction {
-                    assertEquals(EmployeeRole.CASHIER, Employee.findById(ownerId)!!.role)
-                    val session = TableSession.all().single { it.employeeId.id.value == ownerId }
-                    assertFalse(session.completed)
-                }
+                assertEquals(EmployeeRole.CASHIER, db.seed.employeeById(ownerId).role)
+                val completed = db.sql.rows("SELECT completed FROM table_session WHERE employee_id = ?", ownerId).single()["completed"]
+                assertFalse(completed as Boolean)
             }
 
         @Test
         fun `refuses creating an employee with the terminal role`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
 
                 val response =
@@ -233,14 +226,14 @@ class EmployeeAdminGuardsRoutesTest {
                     }
 
                 assertValidationFailed(response)
-                assertNull(transaction { Employee.find { EmployeeTable.username eq "newterminal" }.firstOrNull() })
+                assertNull(db.seed.employeeOrNull("newterminal"))
             }
 
         @Test
         fun `refuses a create whose role string would fall back to the terminal role`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
 
                 // `EmployeeRole.getRole` resolves the legacy alias — and any unknown string — to TERMINAL_DEVICE.
@@ -256,7 +249,7 @@ class EmployeeAdminGuardsRoutesTest {
                     }
 
                 assertValidationFailed(response)
-                assertNull(transaction { Employee.find { EmployeeTable.username eq "legacyalias" }.firstOrNull() })
+                assertNull(db.seed.employeeOrNull("legacyalias"))
             }
 
         /**
@@ -266,9 +259,9 @@ class EmployeeAdminGuardsRoutesTest {
          */
         @Test
         fun `refuses a permission-group code as a role and names the real rule`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
 
                 val response =
@@ -289,19 +282,19 @@ class EmployeeAdminGuardsRoutesTest {
                 assertTrue("'AUDITOR' is not an employee role" in detail, detail)
                 assertTrue("CASHIER, MANAGER, ADMIN" in detail, detail)
                 assertTrue("is a permission group" in detail, detail)
-                assertNull(transaction { Employee.find { EmployeeTable.username eq "auditor1" }.firstOrNull() })
+                assertNull(db.seed.employeeOrNull("auditor1"))
             }
 
         @Test
         fun `refuses an unknown role on update with the same message`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createCashier()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.cashier()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
-                val cashierId = idOf("cashier")
+                val cashierId = idOf(db, "cashier")
 
                 val response =
                     client.put("/api/employees/$cashierId") {
@@ -318,14 +311,14 @@ class EmployeeAdminGuardsRoutesTest {
 
         @Test
         fun `a person still holding the terminal role can be edited and moved off it`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    TestData.createTerminal()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    db.seed.terminalPrincipal()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
-                val holderId = idOf("terminal")
+                val holderId = idOf(db, "terminal")
 
                 // The editor always sends the role; an unchanged one must not trip the guard.
                 val unchanged =
@@ -341,7 +334,7 @@ class EmployeeAdminGuardsRoutesTest {
                         setBody(TextContent("""{"role":"CASHIER"}""", ContentType.Application.Json))
                     }
                 assertEquals(HttpStatusCode.OK, moved.status, moved.bodyAsText())
-                assertEquals(EmployeeRole.CASHIER, transaction { Employee.findById(holderId)!!.role })
+                assertEquals(EmployeeRole.CASHIER, db.seed.employeeById(holderId).role)
             }
     }
 
@@ -350,14 +343,14 @@ class EmployeeAdminGuardsRoutesTest {
     inner class Deactivate {
         @Test
         fun `rejects deactivating the last active admin`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createManager()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.manager()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
-                val adminId = idOf("admin")
+                val adminId = idOf(db, "admin")
                 assertStatus(HttpStatusCode.Conflict) {
                     client.patch("/api/employees/$adminId/deactivate") { bearerAuth(token) }
                 }
@@ -365,15 +358,15 @@ class EmployeeAdminGuardsRoutesTest {
 
         @Test
         fun `refuses a manager deactivating or deleting an admin`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createAdmin(employeeNumber = "ADM002", username = "admin2")
-                    TestData.createManager()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.admin(employeeNumber = "ADM002", username = "admin2")
+                    db.seed.manager()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
-                val otherAdminId = idOf("admin2")
+                val otherAdminId = idOf(db, "admin2")
                 assertStatus(HttpStatusCode.Forbidden) {
                     client.patch("/api/employees/$otherAdminId/deactivate") { bearerAuth(token) }
                 }
@@ -384,15 +377,15 @@ class EmployeeAdminGuardsRoutesTest {
 
         @Test
         fun `refuses a manager assigning a permission group to an admin`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createAdmin(employeeNumber = "ADM002", username = "admin2")
-                    TestData.createManager()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.admin(employeeNumber = "ADM002", username = "admin2")
+                    db.seed.manager()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
-                val otherAdminId = idOf("admin2")
+                val otherAdminId = idOf(db, "admin2")
                 val response =
                     client.put("/api/employees/$otherAdminId/permission-group") {
                         bearerAuth(token)
@@ -404,15 +397,15 @@ class EmployeeAdminGuardsRoutesTest {
 
         @Test
         fun `allows deactivating an admin when another active admin exists`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createAdmin(employeeNumber = "ADM002", username = "admin2")
-                    TestData.createManager()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.admin(employeeNumber = "ADM002", username = "admin2")
+                    db.seed.manager()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
-                val otherAdminId = idOf("admin2")
+                val otherAdminId = idOf(db, "admin2")
                 assertStatus(HttpStatusCode.OK) {
                     client.patch("/api/employees/$otherAdminId/deactivate") { bearerAuth(token) }
                 }

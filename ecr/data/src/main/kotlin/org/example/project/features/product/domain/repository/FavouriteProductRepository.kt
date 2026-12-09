@@ -1,29 +1,30 @@
 package org.example.project.features.product.domain.repository
 
-import org.example.project.core.domain.dto.product.FavouriteProductDto
+import org.example.project.features.product.domain.models.FavouriteProductRecord
 
 /**
- * Repository interface for favorite product analytics operations.
- * Returns plain types; exceptions propagate naturally to the service layer.
+ * Favourite-product slots (`favourite_product`, ids 1..limit) and the order-history ranking that fills them.
+ * Never opens a transaction; the calling service owns it.
+ *
+ * There is no upsert and no lock: [replaceSlots] deletes the slots up to the limit and inserts the new
+ * ones, and is serialised by the Z-Bon lock, its only caller.
  */
 interface FavouriteProductRepository {
     /**
-     * Calculate and populate favorite products based on order history.
-     * @param limit Maximum number of products to include
-     * @param periodDays Number of days to look back for current period
+     * The ids of the [limit] most ordered products, highest count first, ties by product id. Counts every
+     * order line whose status is not `CANCELLED`.
      */
-    fun calculateAndPopulateFavourites(
-        limit: Int = 20,
-        periodDays: Int = 30,
+    fun topOrderedProductIds(limit: Int): List<Long>
+
+    /**
+     * Writes [productIds] into slots 1..n (`sorting_position` 0..n-1, analytics columns at their defaults)
+     * and clears the slots up to [limit] they do not fill. Slots above [limit] are left untouched.
+     */
+    fun replaceSlots(
+        productIds: List<Long>,
+        limit: Int,
     )
 
-    /**
-     * Get list of favorite product IDs ordered by ranking.
-     */
-    fun getFavourites(): List<Long>
-
-    /**
-     * Get favorite products with full analytics data.
-     */
-    fun getFavouritesWithAnalytics(): List<FavouriteProductDto.FavouriteProductAnalyticsDto>
+    /** Every slot, ordered by `sorting_position`, then id. */
+    fun list(): List<FavouriteProductRecord>
 }

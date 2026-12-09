@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<LedgerImport xmlns="http://xml.datev.de/bedi/tps/ledger/v060" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://xml.datev.de/bedi/tps/ledger/v060 Belegverwaltung_online_ledger_import_v060.xsd" version="6.0" generator_info="Test Shop" generating_system="POS-KMP" xml_data="Kopie nur zur Verbuchung berechtigt nicht zum Vorsteuerabzug">
+  <consolidate consolidatedAmount="-3.00" consolidatedDate="2026-03-03" consolidatedCurrencyCode="EUR">
+    <cashLedger>
+      <date>2026-03-03</date>
+      <amount>-3.00</amount>
+      <accountNo>1590</accountNo>
+      <information>Auszahlung Trinkgeld (Arbeitnehmer) an gold_anna aus Z-Bon Nr. 1</information>
+      <currencyCode>EUR</currencyCode>
+      <bookingText>TA:Trinkgeld-Auszahlung gold_anna</bookingText>
+    </cashLedger>
+  </consolidate>
+</LedgerImport>

@@ -1,0 +1,188 @@
+-- tse_signing_queue: Vorgänge waiting for a (re)try against the TSE ("Nachsignieren"). entity_type and signing_status
+-- are bare TEXT holding the TseEntityType / TseSigningStatus name. Every select lists the columns in
+-- TseSigningQueueRecord's order.
+
+insert:
+INSERT INTO tse_signing_queue (reference_id, open_tse_transaction_number, entity_type, process_type, process_data,
+    client_id, signing_status, retry_count, max_retries, created_at, priority)
+VALUES (:referenceId, :openTseTransactionNumber, :entityType, :processType, :processData, :clientId, :signingStatus,
+    :retryCount, :maxRetries, :createdAt, :priority);
+
+selectById:
+SELECT tse_signing_queue.id, tse_signing_queue.reference_id, tse_signing_queue.open_tse_transaction_number,
+       tse_signing_queue.entity_type, tse_signing_queue.process_type, tse_signing_queue.process_data,
+       tse_signing_queue.client_id, tse_signing_queue.signing_status, tse_signing_queue.retry_count,
+       tse_signing_queue.max_retries, tse_signing_queue.last_error, tse_signing_queue.last_error_code,
+       tse_signing_queue.created_at, tse_signing_queue.last_attempt_at, tse_signing_queue.signed_at,
+       tse_signing_queue.next_retry_at, tse_signing_queue.priority, tse_signing_queue.tse_transaction_id
+FROM tse_signing_queue
+WHERE tse_signing_queue.id = :id;
+
+-- A Vorgang's entry: after a terminal row a Vorgang can hold several. The newest (highest id) still open one is read
+-- (PENDING, PROCESSING, QUEUED, or FAILED, which an operator may retry); when none is open, the newest of all.
+selectByReference:
+SELECT tse_signing_queue.id, tse_signing_queue.reference_id, tse_signing_queue.open_tse_transaction_number,
+       tse_signing_queue.entity_type, tse_signing_queue.process_type, tse_signing_queue.process_data,
+       tse_signing_queue.client_id, tse_signing_queue.signing_status, tse_signing_queue.retry_count,
+       tse_signing_queue.max_retries, tse_signing_queue.last_error, tse_signing_queue.last_error_code,
+       tse_signing_queue.created_at, tse_signing_queue.last_attempt_at, tse_signing_queue.signed_at,
+       tse_signing_queue.next_retry_at, tse_signing_queue.priority, tse_signing_queue.tse_transaction_id
+FROM tse_signing_queue
+WHERE tse_signing_queue.reference_id = :referenceId AND tse_signing_queue.entity_type = :entityType
+ORDER BY CASE WHEN tse_signing_queue.signing_status IN ('PENDING', 'PROCESSING', 'QUEUED', 'FAILED') THEN 0 ELSE 1 END,
+         tse_signing_queue.id DESC
+LIMIT 1;
+
+-- A Vorgang's entry still being worked on (PENDING, PROCESSING or QUEUED), the newest if there are several. Enqueue
+-- reads this, not selectByReference: a newer FAILED entry must not hide an older one still waiting.
+selectActiveByReference:
+SELECT tse_signing_queue.id, tse_signing_queue.reference_id, tse_signing_queue.open_tse_transaction_number,
+       tse_signing_queue.entity_type, tse_signing_queue.process_type, tse_signing_queue.process_data,
+       tse_signing_queue.client_id, tse_signing_queue.signing_status, tse_signing_queue.retry_count,
+       tse_signing_queue.max_retries, tse_signing_queue.last_error, tse_signing_queue.last_error_code,
+       tse_signing_queue.created_at, tse_signing_queue.last_attempt_at, tse_signing_queue.signed_at,
+       tse_signing_queue.next_retry_at, tse_signing_queue.priority, tse_signing_queue.tse_transaction_id
+FROM tse_signing_queue
+WHERE tse_signing_queue.reference_id = :referenceId AND tse_signing_queue.entity_type = :entityType
+  AND tse_signing_queue.signing_status IN ('PENDING', 'PROCESSING', 'QUEUED')
+ORDER BY tse_signing_queue.id DESC
+LIMIT 1;
+
+countByReference:
+SELECT COUNT(*)
+FROM tse_signing_queue
+WHERE tse_signing_queue.reference_id = :referenceId AND tse_signing_queue.entity_type = :entityType;
+
+-- Ready: PENDING/QUEUED whose retry time has come, plus PROCESSING whose lease expired (last attempt before
+-- :leaseExpiry). Oldest first; the priority column is not read (E2E R2-4).
+selectReady:
+SELECT tse_signing_queue.id, tse_signing_queue.reference_id, tse_signing_queue.open_tse_transaction_number,
+       tse_signing_queue.entity_type, tse_signing_queue.process_type, tse_signing_queue.process_data,
+       tse_signing_queue.client_id, tse_signing_queue.signing_status, tse_signing_queue.retry_count,
+       tse_signing_queue.max_retries, tse_signing_queue.last_error, tse_signing_queue.last_error_code,
+       tse_signing_queue.created_at, tse_signing_queue.last_attempt_at, tse_signing_queue.signed_at,
+       tse_signing_queue.next_retry_at, tse_signing_queue.priority, tse_signing_queue.tse_transaction_id
+FROM tse_signing_queue
+WHERE (tse_signing_queue.signing_status IN ('PENDING', 'QUEUED')
+        AND (tse_signing_queue.next_retry_at IS NULL OR tse_signing_queue.next_retry_at <= :now))
+   OR (tse_signing_queue.signing_status = 'PROCESSING'
+        AND (tse_signing_queue.last_attempt_at IS NULL OR tse_signing_queue.last_attempt_at < :leaseExpiry))
+ORDER BY tse_signing_queue.created_at, tse_signing_queue.id
+LIMIT :limit;
+
+-- selectReady without the retry time: the operator's "retry now". An unexpired lease is still not taken.
+selectReadyIgnoringBackoff:
+SELECT tse_signing_queue.id, tse_signing_queue.reference_id, tse_signing_queue.open_tse_transaction_number,
+       tse_signing_queue.entity_type, tse_signing_queue.process_type, tse_signing_queue.process_data,
+       tse_signing_queue.client_id, tse_signing_queue.signing_status, tse_signing_queue.retry_count,
+       tse_signing_queue.max_retries, tse_signing_queue.last_error, tse_signing_queue.last_error_code,
+       tse_signing_queue.created_at, tse_signing_queue.last_attempt_at, tse_signing_queue.signed_at,
+       tse_signing_queue.next_retry_at, tse_signing_queue.priority, tse_signing_queue.tse_transaction_id
+FROM tse_signing_queue
+WHERE tse_signing_queue.signing_status IN ('PENDING', 'QUEUED')
+   OR (tse_signing_queue.signing_status = 'PROCESSING'
+        AND (tse_signing_queue.last_attempt_at IS NULL OR tse_signing_queue.last_attempt_at < :leaseExpiry))
+ORDER BY tse_signing_queue.created_at, tse_signing_queue.id
+LIMIT :limit;
+
+selectOldestAwaiting:
+SELECT tse_signing_queue.id, tse_signing_queue.reference_id, tse_signing_queue.open_tse_transaction_number,
+       tse_signing_queue.entity_type, tse_signing_queue.process_type, tse_signing_queue.process_data,
+       tse_signing_queue.client_id, tse_signing_queue.signing_status, tse_signing_queue.retry_count,
+       tse_signing_queue.max_retries, tse_signing_queue.last_error, tse_signing_queue.last_error_code,
+       tse_signing_queue.created_at, tse_signing_queue.last_attempt_at, tse_signing_queue.signed_at,
+       tse_signing_queue.next_retry_at, tse_signing_queue.priority, tse_signing_queue.tse_transaction_id
+FROM tse_signing_queue
+WHERE tse_signing_queue.signing_status IN ('PENDING', 'QUEUED')
+ORDER BY tse_signing_queue.created_at, tse_signing_queue.id
+LIMIT 1;
+
+-- Newest first; ties by id descending so consecutive pages neither skip nor repeat an entry.
+selectByStatus:
+SELECT tse_signing_queue.id, tse_signing_queue.reference_id, tse_signing_queue.open_tse_transaction_number,
+       tse_signing_queue.entity_type, tse_signing_queue.process_type, tse_signing_queue.process_data,
+       tse_signing_queue.client_id, tse_signing_queue.signing_status, tse_signing_queue.retry_count,
+       tse_signing_queue.max_retries, tse_signing_queue.last_error, tse_signing_queue.last_error_code,
+       tse_signing_queue.created_at, tse_signing_queue.last_attempt_at, tse_signing_queue.signed_at,
+       tse_signing_queue.next_retry_at, tse_signing_queue.priority, tse_signing_queue.tse_transaction_id
+FROM tse_signing_queue
+WHERE tse_signing_queue.signing_status = :status
+ORDER BY tse_signing_queue.created_at DESC, tse_signing_queue.id DESC
+LIMIT :limit OFFSET :offset;
+
+selectByEntityType:
+SELECT tse_signing_queue.id, tse_signing_queue.reference_id, tse_signing_queue.open_tse_transaction_number,
+       tse_signing_queue.entity_type, tse_signing_queue.process_type, tse_signing_queue.process_data,
+       tse_signing_queue.client_id, tse_signing_queue.signing_status, tse_signing_queue.retry_count,
+       tse_signing_queue.max_retries, tse_signing_queue.last_error, tse_signing_queue.last_error_code,
+       tse_signing_queue.created_at, tse_signing_queue.last_attempt_at, tse_signing_queue.signed_at,
+       tse_signing_queue.next_retry_at, tse_signing_queue.priority, tse_signing_queue.tse_transaction_id
+FROM tse_signing_queue
+WHERE tse_signing_queue.entity_type = :entityType
+ORDER BY tse_signing_queue.created_at DESC, tse_signing_queue.id DESC
+LIMIT :limit OFFSET :offset;
+
+-- One UPDATE per mark, each setting only the columns that mark owns, so a concurrent writer's columns survive
+-- (follow-up 3): no read-modify-write, and retry_count is counted in SQL. Every TIMESTAMP is written as an explicit
+-- value or left out, never "keep the column when the parameter is null" (not safe over a TIMESTAMP on SQLite).
+setStatus:
+UPDATE tse_signing_queue
+SET signing_status = :signingStatus
+WHERE tse_signing_queue.id = :id;
+
+setLastError:
+UPDATE tse_signing_queue
+SET last_error = :lastError
+WHERE tse_signing_queue.id = :id;
+
+setLastErrorCode:
+UPDATE tse_signing_queue
+SET last_error_code = :lastErrorCode
+WHERE tse_signing_queue.id = :id;
+
+markProcessing:
+UPDATE tse_signing_queue
+SET signing_status = 'PROCESSING', last_attempt_at = :lastAttemptAt
+WHERE tse_signing_queue.id = :id;
+
+markSigned:
+UPDATE tse_signing_queue
+SET signing_status = 'SIGNED', signed_at = :signedAt, tse_transaction_id = :tseTransactionId, last_error = NULL,
+    last_error_code = NULL
+WHERE tse_signing_queue.id = :id;
+
+-- A counted failed attempt: QUEUED again, one more retry counted.
+markRetry:
+UPDATE tse_signing_queue
+SET signing_status = 'QUEUED', retry_count = retry_count + 1, last_error = :lastError,
+    last_error_code = :lastErrorCode, next_retry_at = :nextRetryAt
+WHERE tse_signing_queue.id = :id;
+
+-- An attempt that never reached the device: QUEUED again, retry_count unchanged.
+markRetryUncounted:
+UPDATE tse_signing_queue
+SET signing_status = 'QUEUED', last_error = :lastError, last_error_code = :lastErrorCode, next_retry_at = :nextRetryAt
+WHERE tse_signing_queue.id = :id;
+
+-- The last counted attempt failed: FAILED, that attempt counted too.
+markFailed:
+UPDATE tse_signing_queue
+SET signing_status = 'FAILED', retry_count = retry_count + 1, last_error = :lastError,
+    last_error_code = :lastErrorCode
+WHERE tse_signing_queue.id = :id;
+
+-- An operator's retry of an entry whose counted attempts are used up: one more counted attempt is allowed, so the
+-- count stays the number of attempts made and the maximum rises past it by one.
+allowOneMoreAttempt:
+UPDATE tse_signing_queue
+SET max_retries = retry_count + 1
+WHERE tse_signing_queue.id = :id AND tse_signing_queue.retry_count >= tse_signing_queue.max_retries;
+
+countByStatusGrouped:
+SELECT tse_signing_queue.signing_status, COUNT(*)
+FROM tse_signing_queue
+GROUP BY tse_signing_queue.signing_status;
+
+deleteOld:
+DELETE FROM tse_signing_queue
+WHERE tse_signing_queue.created_at < :olderThan AND tse_signing_queue.signing_status IN :statuses;

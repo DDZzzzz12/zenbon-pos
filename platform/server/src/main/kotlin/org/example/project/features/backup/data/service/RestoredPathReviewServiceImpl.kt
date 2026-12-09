@@ -9,12 +9,12 @@ import org.example.project.core.domain.dto.setup.RestoredPathsDto
 import org.example.project.core.domain.enums.setting.RestoredPathDecision
 import org.example.project.core.domain.enums.setting.RestoredPathSetting
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
 import org.example.project.features.backup.domain.service.RestoredPathReviewService
 import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.features.setup.database.tables.ConfigKey
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.utils.OsUtils
-import org.example.project.utils.dbQuery
 import org.slf4j.LoggerFactory
 
 /**
@@ -25,13 +25,14 @@ import org.slf4j.LoggerFactory
  */
 class RestoredPathReviewServiceImpl(
     private val configRepository: ConfigurationRepository,
+    private val tx: Transactor,
     private val configManager: IShopConfigurationManager,
     private val appDataDirectory: () -> String = { OsUtils.getAppDataDirectory() },
     private val shopId: Long = 1L,
 ) : RestoredPathReviewService {
     private val logger = LoggerFactory.getLogger(RestoredPathReviewServiceImpl::class.java)
 
-    override suspend fun getReview(): RestoredPathsDto.ReviewDto = reviewOf(dbQuery { readPending() })
+    override suspend fun getReview(): RestoredPathsDto.ReviewDto = reviewOf(tx.run { readPending() })
 
     override suspend fun resolve(request: RestoredPathsDto.ResolveRequestDto): RestoredPathsDto.ReviewDto {
         try {
@@ -41,12 +42,12 @@ class RestoredPathReviewServiceImpl(
         }
         val appDataDir = appDataDirectory()
         val remaining =
-            dbQuery {
+            tx.run(write = true) {
                 val pending = readPending()
                 val applicable = request.decisions.filter { it.setting in pending }
                 if (applicable.isEmpty()) {
                     logger.info("resolve: nothing pending among {} — no change", request.decisions.map { it.setting })
-                    return@dbQuery pending
+                    return@run pending
                 }
                 applicable
                     .filter { it.decision == RestoredPathDecision.USE_DEFAULT }
@@ -73,10 +74,10 @@ class RestoredPathReviewServiceImpl(
     ) {
         val appDataDir = appDataDirectory()
         val changed =
-            dbQuery {
+            tx.run(write = true) {
                 val pending = readPending()
                 val updated = RestoredPathPolicy.afterConfigured(pending, setting, configuredPath, appDataDir)
-                if (updated == pending) return@dbQuery false
+                if (updated == pending) return@run false
                 configRepository.setSetting(shopId, ConfigKey.RESTORED_PATHS_REVIEW, RestoredPathPolicy.encodeReview(updated))
                 if (setting in updated) {
                     logger.info("onPathConfigured: {} set to another foreign path '{}' — still awaits review", setting, configuredPath)
@@ -88,11 +89,11 @@ class RestoredPathReviewServiceImpl(
         if (changed) configManager.refreshConfiguration()
     }
 
-    private suspend fun readPending(): Map<RestoredPathSetting, String> =
+    private fun readPending(): Map<RestoredPathSetting, String> =
         RestoredPathPolicy.decodeReview(configRepository.getSetting(shopId, ConfigKey.RESTORED_PATHS_REVIEW.key))
 
     /** Replaces only the path field of the setting's config object; every other field is kept. */
-    private suspend fun writeDefault(
+    private fun writeDefault(
         setting: RestoredPathSetting,
         appDataDir: String,
     ) {

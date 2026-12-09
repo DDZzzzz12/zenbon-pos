@@ -8,13 +8,13 @@ package org.example.project.features.employee.data.service
 import io.ktor.http.HttpStatusCode
 import org.example.project.core.domain.dto.employee.WorkScheduleDto
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.employee.domain.models.WorkSchedule
+import org.example.project.db.Transactor
+import org.example.project.features.employee.domain.models.WorkScheduleRecord
 import org.example.project.features.employee.domain.repository.EmployeeInfoRepository
 import org.example.project.features.employee.domain.repository.EmployeeRepository
 import org.example.project.features.employee.domain.repository.WorkScheduleRepository
 import org.example.project.features.employee.domain.service.WorkScheduleService
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 import org.slf4j.LoggerFactory
 import java.util.UUID
 
@@ -22,11 +22,12 @@ class WorkScheduleServiceImpl(
     private val workScheduleRepository: WorkScheduleRepository,
     private val employeeRepository: EmployeeRepository,
     private val employeeInfoRepository: EmployeeInfoRepository,
+    private val tx: Transactor,
 ) : WorkScheduleService {
     private val logger = LoggerFactory.getLogger(WorkScheduleServiceImpl::class.java)
 
     override suspend fun getWeeklySchedule(employeeId: UUID): WorkScheduleDto.WeeklyScheduleResponseDto =
-        dbQuery {
+        tx.run {
             employeeRepository.getEmployeeById(employeeId)
                 ?: throw employeeNotFound(employeeId.toString())
             val schedules = workScheduleRepository.findByEmployeeId(employeeId)
@@ -43,7 +44,7 @@ class WorkScheduleServiceImpl(
         } catch (e: IllegalArgumentException) {
             throw validationFailed(e.message ?: "Invalid schedule data")
         }
-        return dbQuery {
+        return tx.run(write = true) {
             employeeRepository.getEmployeeById(employeeId)
                 ?: throw employeeNotFound(employeeId.toString())
             workScheduleRepository.deleteByEmployeeIdAndDay(employeeId, request.dayOfWeek)
@@ -72,7 +73,7 @@ class WorkScheduleServiceImpl(
         } catch (e: IllegalArgumentException) {
             throw validationFailed(e.message ?: "Invalid schedule data")
         }
-        return dbQuery {
+        return tx.run(write = true) {
             employeeRepository.getEmployeeById(employeeId)
                 ?: throw employeeNotFound(employeeId.toString())
             workScheduleRepository.deleteAllByEmployeeId(employeeId)
@@ -97,7 +98,7 @@ class WorkScheduleServiceImpl(
     private fun mapToWeeklyResponse(
         employeeId: UUID,
         contractedHours: Double?,
-        schedules: List<WorkSchedule>,
+        schedules: List<WorkScheduleRecord>,
     ): WorkScheduleDto.WeeklyScheduleResponseDto {
         val dayGroups =
             (1..7).map { day ->
@@ -107,7 +108,7 @@ class WorkScheduleServiceImpl(
                     shifts =
                         shifts.map { ws ->
                             WorkScheduleDto.ShiftDto(
-                                id = ws.id.value.toString(),
+                                id = ws.id.toString(),
                                 startTime = ws.startTime,
                                 endTime = ws.endTime,
                                 breakDuration = ws.breakDuration,

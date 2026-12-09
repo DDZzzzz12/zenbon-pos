@@ -30,7 +30,7 @@ fun BillDto.BillResponseDto.isActiveBill(): Boolean =
 
 /**
  * True when this bill is turnover: an [isActiveBill] receipt that is neither a receivable clearing
- * nor a Schulungsbeleg (a training receipt is listed, never revenue — the server's `TrainingFilter`).
+ * nor a Schulungsbeleg (a training receipt is listed, never revenue — the server's statistics and Z-Bon filters).
  */
 fun BillDto.BillResponseDto.countsAsRevenue(): Boolean = isActiveBill() && relations.kind != BillKind.RECEIVABLE_CLEARING && !isTraining
 

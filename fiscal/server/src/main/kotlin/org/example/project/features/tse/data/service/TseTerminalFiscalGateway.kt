@@ -1,30 +1,31 @@
 package org.example.project.features.tse.data.service
 
 import io.ktor.http.HttpStatusCode
-import org.example.project.core.domain.enums.tse.TseSigningStatus
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.bill.database.tables.BillTable
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.order.database.tables.OrdersTable
-import org.example.project.features.order.domain.models.Orders
+import org.example.project.features.bill.domain.repository.BillRepository
+import org.example.project.features.order.domain.repository.OrderRepository
 import org.example.project.features.terminal.domain.service.TerminalFiscalGateway
 import org.example.project.features.terminal.domain.service.TseClientOpResult
 import org.example.project.features.tse.domain.provider.TseAdminProvider
 import org.example.project.features.tse.domain.session.TseAdminSession
 import org.example.project.features.zBon.domain.KassenStammdatenSnapshot
 import org.example.project.infrastructure.errors.PosException
-import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.core.dao.id.EntityID
-import org.jetbrains.exposed.v1.core.eq
 
 /**
  * The fiscal side of terminal commissioning: [TerminalFiscalGateway] over [TseAdminProvider],
  * [TseAdminSession], [KassenStammdatenSnapshot] and the ecr bill/order signing state. Each member
  * is the call `TerminalServiceImpl` made inline before the extraction (ZenBon B2-1a Task 11),
  * moved verbatim; nothing here catches or re-wraps a [PosException] the device raises.
+ *
+ * @param bills the ecr bills, read for [hasPendingSigning] only.
+ * @param orders the ecr orders, read for [hasPendingSigning] only.
+ * @param kassenSources the records [freezeStammdatenBeforeTerminalRewrite] reads and writes.
  */
 class TseTerminalFiscalGateway(
     private val tseAdminClient: TseAdminProvider,
+    private val bills: BillRepository,
+    private val orders: OrderRepository,
+    private val kassenSources: KassenStammdatenSnapshot.Sources,
 ) : TerminalFiscalGateway {
     override suspend fun isTseInitialized(): Boolean = tseAdminClient.isInitialized()
 
@@ -79,26 +80,17 @@ class TseTerminalFiscalGateway(
     override suspend fun startedTransactionCount(clientId: String): Int = tseAdminClient.listTransactions(clientId).count
 
     /**
-     * True if the terminal owns any PENDING-signed bill OR order. Runs inside the caller's
-     * dbQuery. Reused by revokeBinding today; a future Phase-C fiscal-demotion path (removing
-     * fiscal capability from a terminal's role/fiscal flag) must gate on this too — a terminal
-     * mid-signature must not be stripped of its TSE identity while a signature is outstanding.
+     * True if the terminal owns any PENDING-signed bill OR order. Opens no transaction: it runs inside
+     * the caller's. In `TerminalServiceImpl.revokeBinding` that is one write transaction around the check
+     * and the write it guards; `requireRetired` reads it in its own read transaction, and the
+     * deregistration write follows later, outside it. Reused by revokeBinding today; a future Phase-C
+     * fiscal-demotion path (removing fiscal capability from a terminal's role/fiscal flag) must gate on
+     * this too — a terminal mid-signature must not be stripped of its TSE identity while a signature
+     * is outstanding.
      */
-    override fun hasPendingSigning(terminalId: EntityID<Long>): Boolean {
-        val openBills =
-            Bill
-                .find {
-                    (BillTable.terminalId eq terminalId) and (BillTable.tseSigningStatus eq TseSigningStatus.PENDING)
-                }.any()
-        val openOrders =
-            Orders
-                .find {
-                    (OrdersTable.terminalId eq terminalId) and (OrdersTable.tseSigningStatus eq TseSigningStatus.PENDING)
-                }.any()
-        return openBills || openOrders
-    }
+    override fun hasPendingSigning(terminalId: Long): Boolean = bills.hasPendingSigningOnTerminal(terminalId) || orders.hasPendingSigningOnTerminal(terminalId)
 
     override fun freezeStammdatenBeforeTerminalRewrite() {
-        KassenStammdatenSnapshot.freezeUnsnapshottedClosingsBeforeTerminalRewrite()
+        KassenStammdatenSnapshot.freezeUnsnapshottedClosingsBeforeTerminalRewrite(kassenSources)
     }
 }

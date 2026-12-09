@@ -5,7 +5,7 @@ import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.utils.DeviceIdentifiers
 import org.example.project.features.terminal.data.service.TransactionSigningGuard
-import org.example.project.features.terminal.domain.models.Terminal
+import org.example.project.features.terminal.domain.models.TerminalRecord
 import org.example.project.features.terminal.domain.repository.TerminalRepository
 import org.example.project.infrastructure.errors.PosException
 
@@ -49,8 +49,8 @@ import org.example.project.infrastructure.errors.PosException
  * even chance of forgetting it. A required parameter cannot be forgotten: there is no longer a
  * weaker guard to reach for.
  *
- * Must be called inside an ambient `dbQuery` transaction (it calls
- * [TerminalRepository.findByDeviceId]).
+ * It reads through [TerminalRepository.findByDeviceId], a `:platform-db` record read, so it needs no ambient
+ * transaction; called inside a `Transactor` transaction it reads in that one.
  *
  * @param mode the shop's current TSE mode, from `IShopConfigurationManager.getTseMode()`. Resolve it
  *   *before* creating anything the guard's rejection would have to roll back — see
@@ -60,19 +60,30 @@ fun requireSigningTerminal(
     terminalRepository: TerminalRepository,
     deviceId: String,
     mode: TseMode,
-): Terminal {
+): TerminalRecord {
+    val terminal = lookUpTill(deviceId) { terminalRepository.findByDeviceId(it) }
+    TransactionSigningGuard.assertMaySign(terminal, mode)
+    return terminal
+}
+
+/**
+ * The till behind [deviceId], found by [find], or the not-a-till refusal: 403 `AUTH_FORBIDDEN` for the
+ * admin console (before [find] is called), 404 `CARD_TERMINAL_NOT_FOUND` for an unregistered device. Used
+ * by [requireSigningTerminal].
+ */
+private inline fun lookUpTill(
+    deviceId: String,
+    find: (String) -> TerminalRecord?,
+): TerminalRecord {
     if (DeviceIdentifiers.isAdminWebDevice(deviceId)) {
         throw PosException(PosErrorCode.AUTH_FORBIDDEN, HttpStatusCode.Forbidden, notATillDetail(deviceId))
     }
-    val terminal =
-        terminalRepository.findByDeviceId(deviceId)
-            ?: throw PosException(
-                PosErrorCode.CARD_TERMINAL_NOT_FOUND,
-                HttpStatusCode.NotFound,
-                notATillDetail(deviceId),
-            )
-    TransactionSigningGuard.assertMaySign(terminal, mode)
-    return terminal
+    return find(deviceId)
+        ?: throw PosException(
+            PosErrorCode.CARD_TERMINAL_NOT_FOUND,
+            HttpStatusCode.NotFound,
+            notATillDetail(deviceId),
+        )
 }
 
 /**
@@ -90,7 +101,7 @@ const val TSE_DISABLED_CLIENT_ID: String = "TSE-DISABLED"
 /**
  * The TSE client id a Kassenbuch-family operation (manual Kassenbuch entry or correction, cash-book
  * transfer leg, Z-Bon closing movement) signs under — the variant of [requireSigningTerminal] for
- * callers that need only the id **string**, never a `Terminal` entity.
+ * callers that need only the id **string**, never a terminal record.
  *
  * - **NORMAL / SIMULATION:** exactly `requireSigningTerminal(...).clientId` — admin-web is refused
  *   with 403, an unregistered device with 404, an unfit till by `assertMaySign`. Nothing is weakened.
@@ -99,9 +110,9 @@ const val TSE_DISABLED_CLIENT_ID: String = "TSE-DISABLED"
  *   (a deactivated till is refused in every mode) and its own client id is returned, so entries stay
  *   attributed to it as in the signed case.
  *
- * Callers that persist a `Terminal` reference or read terminal fields (orders, order items, bills,
- * sales-invoice clearing bills — `bill.terminal` / `order.terminal`, DSFinV-K attribution) must keep
- * using [requireSigningTerminal]: they cannot work without a terminal row.
+ * Callers that need the terminal record (orders, order items, bills, sales-invoice clearing bills;
+ * DSFinV-K attribution) must keep using [requireSigningTerminal]: they cannot work without a terminal
+ * row.
  */
 fun resolveSigningClientId(
     terminalRepository: TerminalRepository,

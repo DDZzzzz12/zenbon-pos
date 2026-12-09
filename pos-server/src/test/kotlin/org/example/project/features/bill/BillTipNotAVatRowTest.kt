@@ -6,32 +6,29 @@ import org.example.project.core.domain.dto.payment.PaymentDto
 import org.example.project.core.domain.dto.promotion.PromotionDto
 import org.example.project.core.domain.dto.voucher.VoucherDto
 import org.example.project.core.domain.enums.bill.TipRecipient
-import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.promotion.DiscountType
 import org.example.project.core.domain.enums.promotion.PromotionScope
-import org.example.project.core.domain.enums.tse.BonType
-import org.example.project.core.domain.enums.tse.ProcessType
 import org.example.project.core.domain.models.setup.VoucherSourceType
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.database.tables.BillTable
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.bill.domain.models.BillVatDetail
 import org.example.project.features.bill.domain.service.BillService
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.domain.models.Vat
-import org.example.project.features.promotion.domain.models.Promotion
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.features.bill.mapper.forSale
+import org.example.project.features.bill.mapper.forStorno
+import org.example.project.features.employee.domain.models.EmployeeRecord
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.decimal
+import org.example.project.testutils.seed.long
+import org.example.project.testutils.seed.sales.billRepositories
+import org.example.project.testutils.seed.sales.orderLine
+import org.example.project.testutils.seed.sales.promotion
+import org.example.project.testutils.seed.terminal
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.NonTaxableTipCarrier
+import org.example.project.utils.builder.KassenbelegInput
 import org.example.project.utils.builder.ProcessDataBuilder
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.utils.toBigDecimal
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
@@ -53,6 +50,7 @@ import kotlin.test.assertTrue
  * Each interaction case below is a path where the new invariant
  * (`Σ vatDetails == paidAmount − non-taxable tip`) could break.
  */
+@Tag("testdb")
 @DisplayName("Employee tip is not a VAT row (E2E-2026-09-15 N1)")
 class BillTipNotAVatRowTest {
     private val deviceId = "tip-not-a-vat-row-device"
@@ -80,98 +78,115 @@ class BillTipNotAVatRowTest {
         return ParsedProcessData(vatSlots, paymentTotal, processData)
     }
 
+    private lateinit var db: TestDbScope
+
     /**
-     * Rebuilds the signed Kassenbeleg-V1 payload for [billId] and parses it — through `buildForBill`
-     * for a forward sale (BillServiceImpl.kt:378), and through the storno shape (reversed VAT rows +
-     * the refund payments + [NonTaxableTipCarrier]) for a reverse bill (BillServiceImpl.kt:669).
+     * Rebuilds the signed Kassenbeleg-V1 payload for [billId] and parses it, from the stored records: production's
+     * `KassenbelegInput.forSale` build for a forward sale, and `KassenbelegInput.forStorno` (reversed VAT rows + the
+     * refund payments + [NonTaxableTipCarrier]) for a reverse bill.
      *
-     * The forward leg calls production's own entry point, so it IS a witness to what gets signed.
-     * The storno leg only **mirrors** the call site — it reassembles the same arguments rather than
-     * invoking it — so it is NOT a gate on that call site: deleting the storno change would leave
-     * these assertions green. A real gate would have to read the `processData` persisted to the
-     * signing queue, which `deleteBill` writes only when `decision.enqueue` is true — i.e. only when
-     * a sign attempt FAILS under `TseFailureBehavior.QUEUE` (see TseSigningOutcomeResolver), which
-     * does not occur under `testApp`'s simulated TSE.
+     * On TestDb (step 5 S4e) the forward leg is production's own record build; on H2 it was the entity twin
+     * `entitySaleKassenbeleg`, held equal to it by `BillKassenbelegParityTest`. The storno leg calls the same record
+     * input the Storno call site builds, but still reassembles its arguments rather than invoking the call site, so it is
+     * NOT a gate on that call site. A real gate would have to read the `processData` persisted to the signing queue,
+     * which `deleteBill` writes only when a sign attempt FAILS under `TseFailureBehavior.QUEUE` (see
+     * TseSigningOutcomeResolver), which does not occur under the simulated TSE.
      */
-    private fun parseProcessData(billId: Long): ParsedProcessData =
-        transaction {
-            val bill = Bill.findById(billId)!!
-            val stornoedBill = bill.deletedBill
-            val processData =
-                if (stornoedBill == null) {
-                    ProcessDataBuilder.buildForBill(bill)
+    private fun parseProcessData(billId: Long): ParsedProcessData {
+        val repositories = db.seed.billRepositories()
+        val processData =
+            db.seed.read {
+                val bill = repositories.bills.findRecord(billId)!!
+                val originalId = bill.deletedBillId
+                if (originalId == null) {
+                    ProcessDataBuilder.buildKassenbeleg(
+                        KassenbelegInput.forSale(
+                            bill = bill,
+                            vat = repositories.vatDetails.byBill(billId),
+                            payments = repositories.payments.byBill(billId),
+                        ),
+                    )
                 } else {
-                    ProcessDataBuilder.build(
-                        processType = ProcessType.KASSENBELEG_V1,
-                        bonType = if (bill.isTraining) BonType.AV_TRAINING else BonType.BELEG,
-                        vatDetail = bill.vatDetails.toList(),
-                        payments = bill.refundPayments.toList(),
-                        nonTaxableExtra = NonTaxableTipCarrier.outsideVatDetails(bill),
+                    ProcessDataBuilder.buildKassenbeleg(
+                        KassenbelegInput.forStorno(
+                            original = repositories.bills.findRecord(originalId)!!,
+                            originalVatTotals = repositories.vatDetails.byBill(originalId).map { it.totalAmount.toBigDecimal() },
+                            reverseVat = repositories.vatDetails.byBill(billId),
+                            refunded = repositories.payments.refundsOf(listOf(billId)).getValue(billId),
+                        ),
                     )
                 }
-            parse(processData)
-        }
-
-    private fun createTerminal() =
-        transaction {
-            val now = currentTimeStamp()
-            Terminal.new {
-                this.deviceId = this@BillTipNotAVatRowTest.deviceId
-                this.clientId = "TERM-TIP-NOT-VAT"
-                this.registeredAt = now
-                this.lastSeenAt = now
             }
+        return parse(processData)
+    }
+
+    /** Bill [billId]'s VAT rows as (rate, total), by row id. */
+    private fun vatRows(billId: Long): List<Pair<BigDecimal, BigDecimal>> =
+        db.sql
+            .rows(
+                "SELECT v.vat_rate, d.total_amount FROM bill_vat_detail d JOIN vat v ON v.id = d.vat_id WHERE d.bill_id = ? ORDER BY d.id",
+                billId,
+            ).map { (it.decimal("vat_rate")) to (it.decimal("total_amount")) }
+
+    private fun vatSum(billId: Long): BigDecimal = vatRows(billId).fold(BigDecimal.ZERO) { acc, row -> acc + row.second }
+
+    /** Bill [billId]'s `(paid_amount, tips)`. */
+    private fun paidAndTips(billId: Long): Pair<BigDecimal, BigDecimal> {
+        val row = db.sql.rows("SELECT paid_amount, tips FROM bill WHERE id = ?", billId).single()
+        return (row.decimal("paid_amount")) to (row.decimal("tips"))
+    }
+
+    /** [NonTaxableTipCarrier] over bill [billId]'s records, as the signer calls it. */
+    private fun carrierOutsideVatDetails(billId: Long): BigDecimal {
+        val repositories = db.seed.billRepositories()
+        return db.seed.read {
+            val bill = repositories.bills.findRecord(billId)!!
+            NonTaxableTipCarrier.outsideVatDetails(
+                tipRecipient = bill.tipRecipient,
+                tips = bill.tips.toBigDecimal(),
+                paidAmount = bill.paidAmount.toBigDecimal(),
+                vatTotals = repositories.vatDetails.byBill(billId).map { it.totalAmount.toBigDecimal() },
+            )
         }
+    }
+
+    private fun createTerminal() = db.seed.terminal(deviceId, "TERM-TIP-NOT-VAT")
 
     /** The 0 %/key-5 "Nicht steuerbar" rate the pre-fix tip row used — seeded so its absence is a real finding. */
-    private fun ensureZeroRateVat(): Vat =
-        transaction {
-            Vat.findById("C") ?: Vat.new("C") {
-                this.vatClass = "Zero"
-                this.vatRate = BigDecimal("0.0000")
-            }
-        }
+    private fun ensureZeroRateVat(): String = db.seed.vat("C", "Zero", "0.0000")
 
     /** `BillRepositoryImpl` derives TrinkgeldAN for every non-ADMIN closer and TrinkgeldAG for an ADMIN. */
     private fun closerFor(
         recipient: TipRecipient,
         suffix: String,
-    ): Employee =
+    ): EmployeeRecord =
         if (recipient == TipRecipient.OWNER) {
-            TestData.createAdmin(employeeNumber = "TNV_A_$suffix", username = "tnv_a_$suffix")
+            db.seed.admin(employeeNumber = "TNV_A_$suffix", username = "tnv_a_$suffix")
         } else {
-            TestData.createManager(employeeNumber = "TNV_M_$suffix", username = "tnv_m_$suffix")
+            db.seed.manager(employeeNumber = "TNV_M_$suffix", username = "tnv_m_$suffix")
         }
 
+    /**
+     * A table whose session the closer owns (works for ADMIN too — isManager() is MANAGER-only, so we cannot rely on
+     * it for the OWNER case), with one OPEN line of [productId] at [price]. Returns (session id, line id).
+     */
     private fun seedOpenItem(
-        sessionId: Long,
-        closer: Employee,
-        product: org.example.project.features.product.domain.models.Product,
-        vat: Vat,
+        tableNumber: String,
+        closer: EmployeeRecord,
+        productId: Long,
+        vatId: String,
         price: BigDecimal,
-    ): Long =
-        transaction {
-            val session = TableSession.findById(sessionId)!!
-            // Authorize the closer as the session owner (works for ADMIN too — isManager() is
-            // MANAGER-only, so we cannot rely on it for the OWNER case).
-            session.employeeId = closer
-            OrderItem
-                .new {
-                    this.session = session
-                    this.product = product
-                    this.unitPrice = price
-                    this.finalPrice = price
-                    this.itemStatus = ItemStatus.OPEN
-                    this.vat = vat
-                    this.discount = BigDecimal.ONE
-                    this.customPrice = false
-                    this.takeAway = false
-                    this.transferred = false
-                    this.sideNotes = null
-                }.id.value
-        }
+    ): Pair<Long, Long> {
+        val tws = db.seed.tableWithSession(tableNumber, owner = closer.id)
+        return tws.sessionId to db.seed.orderLine(tws.sessionId, productId, vatId, price.toPlainString())
+    }
 
     private fun billService(): BillService = GlobalContext.get().get<BillService>()
+
+    private fun createBill(
+        closer: EmployeeRecord,
+        request: BillDto.CreateBillRequestDto,
+    ): Long = runBlocking { billService().createBill(employeeId = closer.id.toString(), deviceId = deviceId, request = request) }.billId
 
     /**
      * Seeds a one-item (20.00 @ 19 %) session and closes it through the real service with [tip],
@@ -182,39 +197,29 @@ class BillTipNotAVatRowTest {
         recipient: TipRecipient,
         suffix: String,
     ): Long {
-        val vat19 = TestData.createDefaultVatRates().first()
+        val seed = db.seed
+        val vat19 = seed.defaultVatRates().first()
         ensureZeroRateVat()
         val closer = closerFor(recipient, suffix)
-        val cash = TestData.createPaymentType("Cash_$suffix", isCash = true)
-        val tws = TestData.createTableWithSession("TIPNV_$suffix")
-        val category = TestData.createCategory("Tip NV Cat $suffix")
-        val product =
-            TestData.createProduct(category.id.value, "Tip NV Product $suffix", "TNV_$suffix", BigDecimal("20.0000"))
+        val cash = seed.paymentType("Cash_$suffix", isCash = true)
+        val category = seed.category("Tip NV Cat $suffix")
+        val product = seed.product(category.id, "Tip NV Product $suffix", "TNV_$suffix", "20.0000")
         createTerminal()
+        val (sessionId, itemId) = seedOpenItem("TIPNV_$suffix", closer, product.id, vat19, BigDecimal("20.00"))
 
-        val itemId = seedOpenItem(tws.session.id.value, closer, product, vat19, BigDecimal("20.00"))
-
-        return runBlocking {
-            billService()
-                .createBill(
-                    employeeId = closer.id.value.toString(),
-                    deviceId = deviceId,
-                    request =
-                        BillDto.CreateBillRequestDto(
-                            tableSessionId = tws.session.id.value,
-                            orderItems = listOf(itemId),
-                            billAmount = "20.00",
-                            tips = tip.toPlainString(),
-                            payments =
-                                listOf(
-                                    PaymentDto.PaymentRequest(
-                                        amount = (BigDecimal("20.00") + tip).toPlainString(),
-                                        paymentTypeId = cash.id.value,
-                                    ),
-                                ),
-                        ),
-                ).billId
-        }
+        return createBill(
+            closer,
+            BillDto.CreateBillRequestDto(
+                tableSessionId = sessionId,
+                orderItems = listOf(itemId),
+                billAmount = "20.00",
+                tips = tip.toPlainString(),
+                payments =
+                    listOf(
+                        PaymentDto.PaymentRequest(amount = (BigDecimal("20.00") + tip).toPlainString(), paymentTypeId = cash.id),
+                    ),
+            ),
+        )
     }
 
     /** One [item] @19 %, a BILL_WIDE FIXED_AMOUNT [promotion], an EMPLOYEE [tip], the rest in cash. */
@@ -223,60 +228,38 @@ class BillTipNotAVatRowTest {
         promotion: BigDecimal,
         tip: BigDecimal,
     ): Long {
-        val vat19 = TestData.createDefaultVatRates().first()
+        val seed = db.seed
+        val vat19 = seed.defaultVatRates().first()
         ensureZeroRateVat()
         val closer = closerFor(TipRecipient.EMPLOYEE, "PRO")
-        val cash = TestData.createPaymentType("Cash_PRO", isCash = true)
-        val tws = TestData.createTableWithSession("TIPNV_PRO")
-        val category = TestData.createCategory("Tip NV Cat PRO")
-        val product = TestData.createProduct(category.id.value, "Tip NV Product PRO", "TNV_PRO", item)
+        val cash = seed.paymentType("Cash_PRO", isCash = true)
+        val category = seed.category("Tip NV Cat PRO")
+        val product = seed.product(category.id, "Tip NV Product PRO", "TNV_PRO", item.toPlainString())
         createTerminal()
-
-        val itemId = seedOpenItem(tws.session.id.value, closer, product, vat19, item)
+        val (sessionId, itemId) = seedOpenItem("TIPNV_PRO", closer, product.id, vat19, item)
         val promotionId =
-            transaction {
-                Promotion
-                    .new {
-                        this.name = "${promotion.toPlainString()} off bill"
-                        this.description = null
-                        this.discountType = DiscountType.FIXED_AMOUNT
-                        this.discountValue = promotion
-                        this.scope = PromotionScope.BILL_WIDE
-                        this.targetProduct = null
-                        this.isMultiUse = false
-                        this.validFrom = currentTimeStamp()
-                        this.validUntil = null
-                        this.isActive = true
-                        this.createdBy = closer
-                        this.createdAt = currentTimeStamp()
-                    }.id.value
-            }
+            seed.promotion(
+                name = "${promotion.toPlainString()} off bill",
+                discountType = DiscountType.FIXED_AMOUNT,
+                discountValue = promotion.toPlainString(),
+                scope = PromotionScope.BILL_WIDE,
+                createdBy = closer.id,
+            )
 
-        return runBlocking {
-            billService()
-                .createBill(
-                    employeeId = closer.id.value.toString(),
-                    deviceId = deviceId,
-                    request =
-                        BillDto.CreateBillRequestDto(
-                            tableSessionId = tws.session.id.value,
-                            orderItems = listOf(itemId),
-                            billAmount = item.toPlainString(),
-                            tips = tip.toPlainString(),
-                            payments =
-                                listOf(
-                                    PaymentDto.PaymentRequest(
-                                        amount = (item - promotion + tip).toPlainString(),
-                                        paymentTypeId = cash.id.value,
-                                    ),
-                                ),
-                            promotions =
-                                listOf(
-                                    PromotionDto.PromotionApplyRequestDto(promotionId = promotionId, orderItemId = null),
-                                ),
-                        ),
-                ).billId
-        }
+        return createBill(
+            closer,
+            BillDto.CreateBillRequestDto(
+                tableSessionId = sessionId,
+                orderItems = listOf(itemId),
+                billAmount = item.toPlainString(),
+                tips = tip.toPlainString(),
+                payments =
+                    listOf(
+                        PaymentDto.PaymentRequest(amount = (item - promotion + tip).toPlainString(), paymentTypeId = cash.id),
+                    ),
+                promotions = listOf(PromotionDto.PromotionApplyRequestDto(promotionId = promotionId, orderItemId = null)),
+            ),
+        )
     }
 
     /** One [item] @19 %, part-paid by a [voucher] Mehrzweckgutschein tender, an EMPLOYEE [tip], rest cash. */
@@ -285,53 +268,41 @@ class BillTipNotAVatRowTest {
         voucher: BigDecimal,
         tip: BigDecimal,
     ): Long {
-        val vat19 = TestData.createDefaultVatRates().first()
+        val seed = db.seed
+        val vat19 = seed.defaultVatRates().first()
         ensureZeroRateVat()
         val closer = closerFor(TipRecipient.EMPLOYEE, "VOU")
-        val cash = TestData.createPaymentType("Cash_VOU", isCash = true)
-        val voucherTender = TestData.createPaymentType("Voucher_VOU", isCash = false, isVoucher = true)
-        val tws = TestData.createTableWithSession("TIPNV_VOU")
-        val category = TestData.createCategory("Tip NV Cat VOU")
-        val product = TestData.createProduct(category.id.value, "Tip NV Product VOU", "TNV_VOU", item)
+        val cash = seed.paymentType("Cash_VOU", isCash = true)
+        val voucherTender = seed.paymentType("Voucher_VOU", isCash = false, isVoucher = true)
+        val category = seed.category("Tip NV Cat VOU")
+        val product = seed.product(category.id, "Tip NV Product VOU", "TNV_VOU", item.toPlainString())
         createTerminal()
+        val (sessionId, itemId) = seedOpenItem("TIPNV_VOU", closer, product.id, vat19, item)
 
-        val itemId = seedOpenItem(tws.session.id.value, closer, product, vat19, item)
-
-        return runBlocking {
-            billService()
-                .createBill(
-                    employeeId = closer.id.value.toString(),
-                    deviceId = deviceId,
-                    request =
-                        BillDto.CreateBillRequestDto(
-                            tableSessionId = tws.session.id.value,
-                            orderItems = listOf(itemId),
-                            billAmount = item.toPlainString(),
-                            tips = tip.toPlainString(),
-                            payments =
-                                listOf(
-                                    PaymentDto.PaymentRequest(
-                                        amount = voucher.toPlainString(),
-                                        paymentTypeId = voucherTender.id.value,
-                                    ),
-                                    PaymentDto.PaymentRequest(
-                                        amount = (item - voucher + tip).toPlainString(),
-                                        paymentTypeId = cash.id.value,
-                                    ),
-                                ),
-                            // EXTERNAL source: no internal Voucher row lookup, so the fixture stays
-                            // focused on the tender's effect on the non-taxable bucket.
-                            voucherRedeem =
-                                listOf(
-                                    VoucherDto.RedeemVoucherRequestDto(
-                                        voucherNumber = "EXT-TNV-1",
-                                        redeemedAmount = voucher.toPlainString(),
-                                        voucherSource = VoucherSourceType.EXTERNAL,
-                                    ),
-                                ),
+        return createBill(
+            closer,
+            BillDto.CreateBillRequestDto(
+                tableSessionId = sessionId,
+                orderItems = listOf(itemId),
+                billAmount = item.toPlainString(),
+                tips = tip.toPlainString(),
+                payments =
+                    listOf(
+                        PaymentDto.PaymentRequest(amount = voucher.toPlainString(), paymentTypeId = voucherTender.id),
+                        PaymentDto.PaymentRequest(amount = (item - voucher + tip).toPlainString(), paymentTypeId = cash.id),
+                    ),
+                // EXTERNAL source: no internal Voucher row lookup, so the fixture stays
+                // focused on the tender's effect on the non-taxable bucket.
+                voucherRedeem =
+                    listOf(
+                        VoucherDto.RedeemVoucherRequestDto(
+                            voucherNumber = "EXT-TNV-1",
+                            redeemedAmount = voucher.toPlainString(),
+                            voucherSource = VoucherSourceType.EXTERNAL,
                         ),
-                ).billId
-        }
+                    ),
+            ),
+        )
     }
 
     /** One [item] at the 0 % rate plus an EMPLOYEE [tip] — item row and tip share the same slot. */
@@ -339,113 +310,88 @@ class BillTipNotAVatRowTest {
         item: BigDecimal,
         tip: BigDecimal,
     ): Long {
-        TestData.createDefaultVatRates()
+        val seed = db.seed
+        seed.defaultVatRates()
         val vat0 = ensureZeroRateVat()
         val closer = closerFor(TipRecipient.EMPLOYEE, "ZER")
-        val cash = TestData.createPaymentType("Cash_ZER", isCash = true)
-        val tws = TestData.createTableWithSession("TIPNV_ZER")
-        val category = TestData.createCategory("Tip NV Cat ZER")
-        val product = TestData.createProduct(category.id.value, "Tip NV Product ZER", "TNV_ZER", item)
+        val cash = seed.paymentType("Cash_ZER", isCash = true)
+        val category = seed.category("Tip NV Cat ZER")
+        val product = seed.product(category.id, "Tip NV Product ZER", "TNV_ZER", item.toPlainString())
         createTerminal()
+        val (sessionId, itemId) = seedOpenItem("TIPNV_ZER", closer, product.id, vat0, item)
 
-        val itemId = seedOpenItem(tws.session.id.value, closer, product, vat0, item)
-
-        return runBlocking {
-            billService()
-                .createBill(
-                    employeeId = closer.id.value.toString(),
-                    deviceId = deviceId,
-                    request =
-                        BillDto.CreateBillRequestDto(
-                            tableSessionId = tws.session.id.value,
-                            orderItems = listOf(itemId),
-                            billAmount = item.toPlainString(),
-                            tips = tip.toPlainString(),
-                            payments =
-                                listOf(
-                                    PaymentDto.PaymentRequest(
-                                        amount = (item + tip).toPlainString(),
-                                        paymentTypeId = cash.id.value,
-                                    ),
-                                ),
-                        ),
-                ).billId
-        }
+        return createBill(
+            closer,
+            BillDto.CreateBillRequestDto(
+                tableSessionId = sessionId,
+                orderItems = listOf(itemId),
+                billAmount = item.toPlainString(),
+                tips = tip.toPlainString(),
+                payments = listOf(PaymentDto.PaymentRequest(amount = (item + tip).toPlainString(), paymentTypeId = cash.id)),
+            ),
+        )
     }
 
     /** Stornos [billId] through the real service (by its own closer) and returns the reverse bill id. */
     private fun stornoOf(billId: Long): Long {
-        val closerId =
-            transaction {
-                val original = Bill.findById(billId)!!
-                original.employeeId.id.value
-            }
+        val closerId = db.sql.string("SELECT employee_id FROM bill WHERE id = ?", billId)!!
         runBlocking {
             billService().deleteBill(
-                employeeId = closerId.toString(),
+                employeeId = closerId,
                 deviceId = deviceId,
                 billId = billId.toString(),
                 deletingReason = "tip storno test",
             )
         }
-        return transaction {
-            val reversal = Bill.find { BillTable.deletedBillId eq billId }.single()
-            reversal.id.value
-        }
+        return db.sql.long("SELECT id FROM bill WHERE deleted_bill_id = ?", billId)
     }
 
     /**
      * Rewrites [billId] into the shape a bill closed BEFORE this change had: the employee tip stored
-     * as a 0 % [BillVatDetail] row, so `Σ vatDetails == paidAmount`. `TsePendingSweeper` re-derives
-     * exactly such a bill when it is stranded PENDING across a deploy.
+     * as a 0 % `bill_vat_detail` row, so `Σ vatDetails == paidAmount`. `TsePendingSweeper` re-derives
+     * exactly such a bill when it is stranded PENDING across a deploy. No repository writes that shape any more, so it
+     * is a row-builder insert (step 5 S4e).
      */
     private fun addLegacyZeroRateTipRow(billId: Long) {
-        val zeroVat = ensureZeroRateVat()
-        transaction {
-            val target = Bill.findById(billId)!!
-            BillVatDetail.new {
-                this.bill = target
-                this.totalAmount = target.tips
-                this.netAmount = target.tips
-                this.vatAmount = BigDecimal.ZERO
-                this.vat = zeroVat
-            }
-        }
+        val tips = paidAndTips(billId).second
+        db.seed.rows.insert(
+            "bill_vat_detail",
+            "bill_id" to billId,
+            "vat_id" to ensureZeroRateVat(),
+            "total_amount" to tips,
+            "net_amount" to tips,
+            "vat_amount" to BigDecimal.ZERO,
+        )
     }
 
     @Test
     fun `employee tip - no zero-rate BillVatDetail row is written`() {
         var billId = 0L
-        testApp(
-            setupData = {
+        testDbApp(
+            setupData = { scope ->
+                db = scope
                 // 20.00 item @19%, 3.00 employee tip, 23.00 cash
                 billId = closeBillWithTip(tip = BigDecimal("3.00"), recipient = TipRecipient.EMPLOYEE, suffix = "NZR")
             },
-        ) { _ ->
-            transaction {
-                val bill = Bill.findById(billId)!!
-                assertTrue(
-                    bill.vatDetails.none { it.vat.vatRate.compareTo(BigDecimal.ZERO) == 0 },
-                    "employee tip must not be represented as a 0% VAT row; got " +
-                        "${bill.vatDetails.map { it.vat.vatRate to it.totalAmount }}",
-                )
-                assertEquals(
-                    0,
-                    bill.vatDetails.sumOf { it.totalAmount }.compareTo(BigDecimal("20.00")),
-                    "vatDetails must sum to the taxable turnover only",
-                )
-            }
+        ) { _, _ ->
+            val rows = vatRows(billId)
+            assertTrue(
+                rows.none { it.first.compareTo(BigDecimal.ZERO) == 0 },
+                "employee tip must not be represented as a 0% VAT row; got $rows",
+            )
+            assertEquals(0, vatSum(billId).compareTo(BigDecimal("20.00")), "vatDetails must sum to the taxable turnover only")
         }
     }
 
     @Test
     fun `employee tip - signed ProcessData is unchanged - tip still in the 0pct slot`() {
         var billId = 0L
-        testApp(
-            setupData = {
+        testDbApp(
+            setupData = { scope ->
+                db = scope
                 billId = closeBillWithTip(tip = BigDecimal("3.00"), recipient = TipRecipient.EMPLOYEE, suffix = "SIG")
             },
-        ) { _ ->
+        ) { _, _ ->
             val parsed = parseProcessData(billId)
             assertEquals("20.00", parsed.vatSlots[0].toPlainString(), "19% slot")
             assertEquals("3.00", parsed.vatSlots[4].toPlainString(), "non-taxable slot carries the tip")
@@ -454,7 +400,7 @@ class BillTipNotAVatRowTest {
     }
 
     /**
-     * Pins the COUPLING between [NonTaxableTipCarrier] and `BillServiceImpl.createBillInternal`'s
+     * Pins the COUPLING between [NonTaxableTipCarrier] and `BillServiceImpl.writeSale`'s
      * "8. Validate VAT calculation" block (BillServiceImpl.kt:1892-1905).
      *
      * The carrier tells a post-change bill from a pre-upgrade one purely by whether
@@ -466,32 +412,31 @@ class BillTipNotAVatRowTest {
     @Test
     fun `employee tip via the service - vatDetails never equal paidAmount - pins the carrier's discriminator`() {
         var billId = 0L
-        testApp(
-            setupData = {
+        testDbApp(
+            setupData = { scope ->
+                db = scope
                 billId = closeBillWithTip(tip = BigDecimal("3.00"), recipient = TipRecipient.EMPLOYEE, suffix = "CPL")
             },
-        ) { _ ->
-            transaction {
-                val bill = Bill.findById(billId)!!
-                val vatSum = bill.vatDetails.sumOf { it.totalAmount }
-                assertTrue(
-                    vatSum.compareTo(bill.paidAmount) != 0,
-                    "Σ vatDetails ($vatSum) must NEVER equal paidAmount (${bill.paidAmount}) on a bill closed " +
-                        "through the service with a non-zero employee tip — NonTaxableTipCarrier reads that " +
-                        "equality as 'pre-upgrade, the tip is already a row' and would drop the tip from the " +
-                        "signed payload",
-                )
-                assertEquals(
-                    0,
-                    vatSum.compareTo(bill.paidAmount - bill.tips),
-                    "the invariant createBillInternal enforces: Σ vatDetails == paidAmount − non-taxable tip",
-                )
-                assertEquals(
-                    0,
-                    NonTaxableTipCarrier.outsideVatDetails(bill).compareTo(bill.tips),
-                    "with that invariant holding, the carrier must classify the bill as post-change and carry the whole tip",
-                )
-            }
+        ) { _, _ ->
+            val vatSum = vatSum(billId)
+            val (paidAmount, tips) = paidAndTips(billId)
+            assertTrue(
+                vatSum.compareTo(paidAmount) != 0,
+                "Σ vatDetails ($vatSum) must NEVER equal paidAmount ($paidAmount) on a bill closed " +
+                    "through the service with a non-zero employee tip — NonTaxableTipCarrier reads that " +
+                    "equality as 'pre-upgrade, the tip is already a row' and would drop the tip from the " +
+                    "signed payload",
+            )
+            assertEquals(
+                0,
+                vatSum.compareTo(paidAmount - tips),
+                "the invariant writeSale enforces: Σ vatDetails == paidAmount − non-taxable tip",
+            )
+            assertEquals(
+                0,
+                carrierOutsideVatDetails(billId).compareTo(tips),
+                "with that invariant holding, the carrier must classify the bill as post-change and carry the whole tip",
+            )
         }
     }
 
@@ -500,8 +445,9 @@ class BillTipNotAVatRowTest {
     @Test
     fun `bill-wide promotion plus employee tip - vatDetails sum to billAmount minus promotion`() {
         var billId = 0L
-        testApp(
-            setupData = {
+        testDbApp(
+            setupData = { scope ->
+                db = scope
                 // 20.00 @19%, 5.00 bill-wide promotion, 3.00 employee tip, 18.00 cash.
                 billId =
                     closeBillWithPromotionAndTip(
@@ -510,15 +456,8 @@ class BillTipNotAVatRowTest {
                         tip = BigDecimal("3.00"),
                     )
             },
-        ) { _ ->
-            transaction {
-                val bill = Bill.findById(billId)!!
-                assertEquals(
-                    0,
-                    bill.vatDetails.sumOf { it.totalAmount }.compareTo(BigDecimal("15.00")),
-                    "post-promotion turnover only",
-                )
-            }
+        ) { _, _ ->
+            assertEquals(0, vatSum(billId).compareTo(BigDecimal("15.00")), "post-promotion turnover only")
             val parsed = parseProcessData(billId)
             assertEquals("15.00", parsed.vatSlots[0].toPlainString())
             assertEquals("3.00", parsed.vatSlots[4].toPlainString())
@@ -529,8 +468,9 @@ class BillTipNotAVatRowTest {
     @Test
     fun `voucher redemption plus employee tip - both share the non-taxable slot`() {
         var billId = 0L
-        testApp(
-            setupData = {
+        testDbApp(
+            setupData = { scope ->
+                db = scope
                 // 20.00 @19%, 10.00 Mehrzweckgutschein, 3.00 employee tip, 13.00 cash.
                 billId =
                     closeBillWithVoucherAndTip(
@@ -539,7 +479,7 @@ class BillTipNotAVatRowTest {
                         tip = BigDecimal("3.00"),
                     )
             },
-        ) { _ ->
+        ) { _, _ ->
             val parsed = parseProcessData(billId)
             assertEquals("20.00", parsed.vatSlots[0].toPlainString(), "19% slot unchanged")
             assertEquals(
@@ -554,16 +494,14 @@ class BillTipNotAVatRowTest {
     @Test
     fun `zero-rated item plus employee tip - one VAT row, tip added on top of the same slot`() {
         var billId = 0L
-        testApp(
-            setupData = {
+        testDbApp(
+            setupData = { scope ->
+                db = scope
                 // 5.00 @0% item, 3.00 employee tip, 8.00 cash.
                 billId = closeZeroRatedBillWithTip(item = BigDecimal("5.00"), tip = BigDecimal("3.00"))
             },
-        ) { _ ->
-            transaction {
-                val bill = Bill.findById(billId)!!
-                assertEquals(1, bill.vatDetails.count(), "only the item's own 0% row remains")
-            }
+        ) { _, _ ->
+            assertEquals(1, vatRows(billId).size, "only the item's own 0% row remains")
             val parsed = parseProcessData(billId)
             assertEquals("8.00", parsed.vatSlots[4].toPlainString(), "item + tip in the non-taxable slot")
             assertEquals(0, parsed.vatTotal.compareTo(parsed.paymentTotal), parsed.raw)
@@ -573,23 +511,21 @@ class BillTipNotAVatRowTest {
     @Test
     fun `pre-upgrade bill whose tip is still a 0pct row - the tip is not counted twice`() {
         var billId = 0L
-        testApp(
-            setupData = {
+        testDbApp(
+            setupData = { scope ->
+                db = scope
                 billId = closeBillWithTip(tip = BigDecimal("3.00"), recipient = TipRecipient.EMPLOYEE, suffix = "LEG")
                 addLegacyZeroRateTipRow(billId)
             },
-        ) { _ ->
+        ) { _, _ ->
             // Prove the fixture really produced the legacy shape: an ineffective fixture would
             // leave a post-change bill, and the assertions below would then pass vacuously.
-            transaction {
-                val bill = Bill.findById(billId)!!
-                assertEquals(2, bill.vatDetails.count(), "legacy shape: the 19% row plus the 0% tip row")
-                assertEquals(
-                    0,
-                    bill.vatDetails.sumOf { it.totalAmount }.compareTo(bill.paidAmount),
-                    "legacy shape: Σ vatDetails == paidAmount is exactly the discriminator the carrier keys on",
-                )
-            }
+            assertEquals(2, vatRows(billId).size, "legacy shape: the 19% row plus the 0% tip row")
+            assertEquals(
+                0,
+                vatSum(billId).compareTo(paidAndTips(billId).first),
+                "legacy shape: Σ vatDetails == paidAmount is exactly the discriminator the carrier keys on",
+            )
             val parsed = parseProcessData(billId)
             assertEquals(
                 "3.00",
@@ -610,33 +546,32 @@ class BillTipNotAVatRowTest {
     @Test
     fun `pre-upgrade bill with a 0pct item and a 0pct tip row - the tip is still not counted twice`() {
         var billId = 0L
-        testApp(
-            setupData = {
+        testDbApp(
+            setupData = { scope ->
+                db = scope
                 // 5.00 @0% item, 3.00 employee tip, 8.00 cash — then rewritten to the legacy shape.
                 billId = closeZeroRatedBillWithTip(item = BigDecimal("5.00"), tip = BigDecimal("3.00"))
                 addLegacyZeroRateTipRow(billId)
             },
-        ) { _ ->
+        ) { _, _ ->
             // Fixture shape first, as in the other pre-upgrade case: without it the assertions
             // below would pass vacuously on a post-change bill.
-            transaction {
-                val bill = Bill.findById(billId)!!
-                assertEquals(2, bill.vatDetails.count(), "legacy shape: the 0% item row plus the 0% tip row")
-                assertTrue(
-                    bill.vatDetails.all { it.vat.vatRate.compareTo(BigDecimal.ZERO) == 0 },
-                    "both rows are 0%-rated, so no rate-based test could tell the item row from the tip row",
-                )
-                assertEquals(
-                    0,
-                    bill.vatDetails.sumOf { it.totalAmount }.compareTo(bill.paidAmount),
-                    "legacy shape: Σ vatDetails == paidAmount is exactly the discriminator the carrier keys on",
-                )
-                assertEquals(
-                    0,
-                    NonTaxableTipCarrier.outsideVatDetails(bill).compareTo(BigDecimal.ZERO),
-                    "a genuine 0%-rated item must not stop the carrier recognising the pre-upgrade shape",
-                )
-            }
+            val rows = vatRows(billId)
+            assertEquals(2, rows.size, "legacy shape: the 0% item row plus the 0% tip row")
+            assertTrue(
+                rows.all { it.first.compareTo(BigDecimal.ZERO) == 0 },
+                "both rows are 0%-rated, so no rate-based test could tell the item row from the tip row",
+            )
+            assertEquals(
+                0,
+                vatSum(billId).compareTo(paidAndTips(billId).first),
+                "legacy shape: Σ vatDetails == paidAmount is exactly the discriminator the carrier keys on",
+            )
+            assertEquals(
+                0,
+                carrierOutsideVatDetails(billId).compareTo(BigDecimal.ZERO),
+                "a genuine 0%-rated item must not stop the carrier recognising the pre-upgrade shape",
+            )
             val parsed = parseProcessData(billId)
             assertEquals(
                 "8.00",
@@ -651,13 +586,14 @@ class BillTipNotAVatRowTest {
     @Test
     fun `storno of a pre-upgrade tipped bill - the tip is reversed exactly once`() {
         var reversalId = 0L
-        testApp(
-            setupData = {
+        testDbApp(
+            setupData = { scope ->
+                db = scope
                 val originalId = closeBillWithTip(tip = BigDecimal("3.00"), recipient = TipRecipient.EMPLOYEE, suffix = "LGS")
                 addLegacyZeroRateTipRow(originalId)
                 reversalId = stornoOf(originalId)
             },
-        ) { _ ->
+        ) { _, _ ->
             val parsed = parseProcessData(reversalId)
             assertEquals("-20.00", parsed.vatSlots[0].toPlainString(), "19% slot negated")
             assertEquals(
@@ -677,12 +613,13 @@ class BillTipNotAVatRowTest {
     @Test
     fun `storno of a tipped bill - the reversed Beleg still balances`() {
         var reversalId = 0L
-        testApp(
-            setupData = {
+        testDbApp(
+            setupData = { scope ->
+                db = scope
                 val originalId = closeBillWithTip(tip = BigDecimal("3.00"), recipient = TipRecipient.EMPLOYEE, suffix = "STO")
                 reversalId = stornoOf(originalId)
             },
-        ) { _ ->
+        ) { _, _ ->
             val parsed = parseProcessData(reversalId)
             assertEquals("-20.00", parsed.vatSlots[0].toPlainString(), "19% slot negated")
             assertEquals("-3.00", parsed.vatSlots[4].toPlainString(), "the tip must be reversed too")

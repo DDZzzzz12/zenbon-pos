@@ -14,10 +14,9 @@ import io.ktor.http.content.TextContent
 import org.example.project.core.domain.enums.employee.EmployeeRole
 import org.example.project.core.security.JwtConfig
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.time.Instant
 import java.util.Date
@@ -36,8 +35,9 @@ import kotlin.test.assertTrue
  *
  * A presented bearer that fails verification must answer 401 — `AUTH_SESSION_EXPIRED` for an
  * expired one — so the client refreshes and retries. The device token is not a fallback identity
- * for a person whose session lapsed.
+ * for a person whose session lapsed. On TestDb.
  */
+@Tag("testdb")
 @DisplayName("An expired bearer token answers 401, never a downgrade to the device principal")
 class ExpiredBearerIsNotDowngradedTest {
     private data class PairedStation(
@@ -108,17 +108,15 @@ class ExpiredBearerIsNotDowngradedTest {
     fun `an expired employee token on a paired till answers 401 session expired, not 403 as the device`() {
         lateinit var adminId: String
         lateinit var adminNumber: String
-        testApp(
-            setupData = {
-                val admin = TestData.createAdmin()
-                transaction {
-                    adminId = admin.id.value.toString()
-                    adminNumber = admin.employeeNumber
-                }
-                TestData.createTerminalDeviceEmployee()
-                TestData.createShopInfo()
+        testDbApp(
+            setupData = { db ->
+                // The terminal-device employee comes with the boot defaults.
+                val admin = db.seed.admin()
+                adminId = admin.id.toString()
+                adminNumber = admin.employeeNumber
+                db.seed.shop()
             },
-        ) { client ->
+        ) { client, _ ->
             val adminToken = TestAuthHelper.loginAsAdmin(client)
             val station = pairOrderStation(client, adminToken, deviceId)
 

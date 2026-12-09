@@ -1,13 +1,18 @@
 package org.example.project.features.document
 
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
-import org.example.project.features.document.domain.repository.DocumentRepository
+import org.example.project.features.document.domain.repository.VatBreakdownRow
 import org.example.project.features.document.domain.service.DocumentManagementService
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.documents.bankStatementMetadata
+import org.example.project.testutils.seed.documents.createDocument
+import org.example.project.testutils.seed.documents.invoice
+import org.example.project.testutils.seed.documents.legacyInvoiceMetadata
+import org.example.project.testutils.seed.documents.replaceVatBreakdown
+import org.example.project.testutils.seed.documents.upsertInvoiceBooking
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
@@ -38,17 +43,18 @@ import kotlin.test.assertNull
  *    "Gutschrift" is worse than rendering nothing — the localized label lives in adminApp's
  *    `InvoiceTypeCode`, reachable through `GET /api/documents/{id}/invoice`.
  */
+@Tag("testdb")
 @DisplayName("Document detail — invoice metadata reads the normalized model")
 class DocumentDetailInvoiceSourceTest {
     private lateinit var adminId: UUID
-    private val repo = DocumentRepositoryImpl()
+    private lateinit var repo: TestSeed
 
     private fun document(
         filename: String,
         fileType: String = "INVOICE",
     ): Long =
         repo
-            .create(
+            .createDocument(
                 filename = filename,
                 fileType = fileType,
                 filePath = "/nonexistent/$filename",
@@ -57,58 +63,57 @@ class DocumentDetailInvoiceSourceTest {
                 uploadedBy = adminId,
                 contentHash = "hash-${System.nanoTime()}",
                 mediaType = "application/pdf",
-            ).id.value
+            ).id
 
     private fun documentService(): DocumentManagementService = GlobalContext.get().get()
 
     @Test
     fun `an invoice that exists only on the new model populates the detail metadata`() {
         var documentId = 0L
-        testApp(
-            setupData = {
-                adminId = TestData.createAdmin().id.value
-                transaction {
-                    documentId = document("nur-neues-modell-detail.pdf")
-                    val invoice =
-                        repo.createInvoice(
-                            sourceDocumentId = documentId,
-                            invoiceNumber = "RE-DETAIL-1",
-                            issueDate = kotlinx.datetime.LocalDateTime.parse("2026-03-14T00:00:00"),
-                            dueDate = kotlinx.datetime.LocalDateTime.parse("2026-04-14T00:00:00"),
-                            currency = "EUR",
-                            sellerName = "Nur Neues Modell GmbH",
-                            sellerVatId = "DE123456789",
-                            sellerStreet = "Musterweg 1",
-                            sellerZip = "12345",
-                            sellerCity = "Musterstadt",
-                            paymentIban = "DE02120300000000202051",
-                            paymentReference = "Verwendungszweck 4711",
-                            taxExclusiveTotal = BigDecimal("200.00"),
-                            taxTotal = BigDecimal("38.00"),
-                            taxInclusiveTotal = BigDecimal("238.00"),
-                        )
-                    repo.replaceVatBreakdown(
-                        invoice.id.value,
-                        listOf(
-                            DocumentRepository.VatBreakdownRow(
-                                vatCategoryCode = "S",
-                                vatRate = BigDecimal("19.00"),
-                                taxableAmount = BigDecimal("200.00"),
-                                vatAmount = BigDecimal("38.00"),
-                                description = "Wareneinkauf",
-                            ),
+        testDbApp(
+            setupData = { db ->
+                repo = db.seed
+                adminId = db.seed.admin().id
+                documentId = document("nur-neues-modell-detail.pdf")
+                val invoice =
+                    repo.invoice(
+                        sourceDocumentId = documentId,
+                        invoiceNumber = "RE-DETAIL-1",
+                        issueDate = kotlinx.datetime.LocalDateTime.parse("2026-03-14T00:00:00"),
+                        dueDate = kotlinx.datetime.LocalDateTime.parse("2026-04-14T00:00:00"),
+                        currency = "EUR",
+                        sellerName = "Nur Neues Modell GmbH",
+                        sellerVatId = "DE123456789",
+                        sellerStreet = "Musterweg 1",
+                        sellerZip = "12345",
+                        sellerCity = "Musterstadt",
+                        paymentIban = "DE02120300000000202051",
+                        paymentReference = "Verwendungszweck 4711",
+                        taxExclusiveTotal = BigDecimal("200.00"),
+                        taxTotal = BigDecimal("38.00"),
+                        taxInclusiveTotal = BigDecimal("238.00"),
+                    )
+                repo.replaceVatBreakdown(
+                    invoice.id,
+                    listOf(
+                        VatBreakdownRow(
+                            vatCategoryCode = "S",
+                            vatRate = BigDecimal("19.00"),
+                            taxableAmount = BigDecimal("200.00"),
+                            vatAmount = BigDecimal("38.00"),
+                            description = "Wareneinkauf",
                         ),
-                    )
-                    repo.upsertInvoiceBooking(
-                        invoiceId = invoice.id.value,
-                        accountNo = "3400",
-                        bpAccountNo = "70001",
-                        bookingText = "Wareneinkauf",
-                        costAmount = BigDecimal("238.00"),
-                    )
-                }
+                    ),
+                )
+                repo.upsertInvoiceBooking(
+                    invoiceId = invoice.id,
+                    accountNo = "3400",
+                    bpAccountNo = "70001",
+                    bookingText = "Wareneinkauf",
+                    costAmount = BigDecimal("238.00"),
+                )
             },
-        ) { _ ->
+        ) { _, db ->
             val metadata = documentService().getDocumentById(documentId).invoiceMetadata
             assertNotNull(metadata, "an invoice on the new model must produce invoice metadata")
 
@@ -141,21 +146,20 @@ class DocumentDetailInvoiceSourceTest {
     @Test
     fun `invoiceType stays null on the normalized leg rather than showing the UNTDID code`() {
         var documentId = 0L
-        testApp(
-            setupData = {
-                adminId = TestData.createAdmin().id.value
-                transaction {
-                    documentId = document("gutschrift.pdf")
-                    repo.createInvoice(
-                        sourceDocumentId = documentId,
-                        invoiceNumber = "GS-1",
-                        invoiceTypeCode = "381",
-                        precedingInvoiceReference = "RE-ORIGINAL-9",
-                        sellerName = "Gutschrift GmbH",
-                    )
-                }
+        testDbApp(
+            setupData = { db ->
+                repo = db.seed
+                adminId = db.seed.admin().id
+                documentId = document("gutschrift.pdf")
+                repo.invoice(
+                    sourceDocumentId = documentId,
+                    invoiceNumber = "GS-1",
+                    invoiceTypeCode = "381",
+                    precedingInvoiceReference = "RE-ORIGINAL-9",
+                    sellerName = "Gutschrift GmbH",
+                )
             },
-        ) { _ ->
+        ) { _, db ->
             val metadata = documentService().getDocumentById(documentId).invoiceMetadata
             assertNotNull(metadata)
             assertNull(
@@ -170,28 +174,27 @@ class DocumentDetailInvoiceSourceTest {
     @Test
     fun `the normalized invoice wins over a legacy metadata row for the same document`() {
         var documentId = 0L
-        testApp(
-            setupData = {
-                adminId = TestData.createAdmin().id.value
-                transaction {
-                    documentId = document("beides-vorhanden-detail.pdf")
-                    repo.createInvoiceMetadata(
-                        documentId = documentId,
-                        vendorName = "Alt Legacy GmbH",
-                        invoiceNumber = "RE-ALT",
-                        grossAmount = BigDecimal("11.11"),
-                        currency = "EUR",
-                    )
-                    repo.createInvoice(
-                        sourceDocumentId = documentId,
-                        invoiceNumber = "RE-NEU",
-                        sellerName = "Neu Normalisiert GmbH",
-                        currency = "EUR",
-                        taxInclusiveTotal = BigDecimal("222.22"),
-                    )
-                }
+        testDbApp(
+            setupData = { db ->
+                repo = db.seed
+                adminId = db.seed.admin().id
+                documentId = document("beides-vorhanden-detail.pdf")
+                repo.legacyInvoiceMetadata(
+                    documentId = documentId,
+                    vendorName = "Alt Legacy GmbH",
+                    invoiceNumber = "RE-ALT",
+                    grossAmount = BigDecimal("11.11"),
+                    currency = "EUR",
+                )
+                repo.invoice(
+                    sourceDocumentId = documentId,
+                    invoiceNumber = "RE-NEU",
+                    sellerName = "Neu Normalisiert GmbH",
+                    currency = "EUR",
+                    taxInclusiveTotal = BigDecimal("222.22"),
+                )
             },
-        ) { _ ->
+        ) { _, db ->
             val metadata = documentService().getDocumentMetadata(documentId).invoiceMetadata
             assertNotNull(metadata)
             assertEquals(
@@ -207,21 +210,20 @@ class DocumentDetailInvoiceSourceTest {
     @Test
     fun `a document with no normalized invoice still falls back to its legacy row`() {
         var documentId = 0L
-        testApp(
-            setupData = {
-                adminId = TestData.createAdmin().id.value
-                transaction {
-                    documentId = document("nur-legacy-detail.pdf")
-                    repo.createInvoiceMetadata(
-                        documentId = documentId,
-                        vendorName = "Nur Legacy GmbH",
-                        invoiceNumber = "RE-NUR-ALT",
-                        grossAmount = BigDecimal("33.33"),
-                        currency = "EUR",
-                    )
-                }
+        testDbApp(
+            setupData = { db ->
+                repo = db.seed
+                adminId = db.seed.admin().id
+                documentId = document("nur-legacy-detail.pdf")
+                repo.legacyInvoiceMetadata(
+                    documentId = documentId,
+                    vendorName = "Nur Legacy GmbH",
+                    invoiceNumber = "RE-NUR-ALT",
+                    grossAmount = BigDecimal("33.33"),
+                    currency = "EUR",
+                )
             },
-        ) { _ ->
+        ) { _, db ->
             val metadata = documentService().getDocumentById(documentId).invoiceMetadata
             assertNotNull(metadata)
             assertEquals(
@@ -236,21 +238,20 @@ class DocumentDetailInvoiceSourceTest {
     @Test
     fun `a bank statement is untouched by the invoice repoint`() {
         var documentId = 0L
-        testApp(
-            setupData = {
-                adminId = TestData.createAdmin().id.value
-                transaction {
-                    documentId = document("kontoauszug-detail.pdf", fileType = "BANK_STATEMENT")
-                    repo.createBankStatementMetadata(
-                        documentId = documentId,
-                        bankName = "Sparkasse Musterstadt",
-                        statementNumber = "2026/03",
-                        statementDate = kotlinx.datetime.LocalDateTime.parse("2026-03-31T00:00:00"),
-                        closingBalance = BigDecimal("1234.56"),
-                    )
-                }
+        testDbApp(
+            setupData = { db ->
+                repo = db.seed
+                adminId = db.seed.admin().id
+                documentId = document("kontoauszug-detail.pdf", fileType = "BANK_STATEMENT")
+                repo.bankStatementMetadata(
+                    documentId = documentId,
+                    bankName = "Sparkasse Musterstadt",
+                    statementNumber = "2026/03",
+                    statementDate = kotlinx.datetime.LocalDateTime.parse("2026-03-31T00:00:00"),
+                    closingBalance = BigDecimal("1234.56"),
+                )
             },
-        ) { _ ->
+        ) { _, db ->
             val response = documentService().getDocumentById(documentId)
             assertNull(response.invoiceMetadata, "a bank statement has no invoice metadata")
             assertEquals("Sparkasse Musterstadt", response.bankStatementMetadata?.bankName)

@@ -3,7 +3,6 @@ package org.example.project.features.customexport
 import org.example.project.features.customexport.domain.catalogue.ExportCatalogue
 import org.example.project.features.customexport.domain.catalogue.ExportRelationLabels
 import org.example.project.features.customexport.domain.catalogue.SchemaGraph
-import org.example.project.features.kassenbuch.database.tables.KassenbuchHeaderTable
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
@@ -67,7 +66,7 @@ class RelationGroupLabelTest {
     /** The case that provoked the fix, pinned by name. */
     @Test
     fun `the two cash books a Kassenbuch entry reaches are headed differently`() {
-        val paths = SchemaGraph.pathsFrom(KassenbuchHeaderTable).filter { it.key.startsWith("cash_book:") }
+        val paths = SchemaGraph.pathsFrom("kassenbuch_header").filter { it.key.startsWith("cash_book:") }
 
         assertEquals(
             listOf("cash_book:via:cash_book_id" to "Kasse", "cash_book:via:counterparty_book_id" to "Gegenkasse (Geldtransit)"),

@@ -1,7 +1,5 @@
 package org.example.project.features.customexport
 
-import kotlinx.coroutines.runBlocking
-import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.customexport.CustomExportDto
 import org.example.project.core.domain.enums.auth.Capability
 import org.example.project.features.customexport.data.service.CustomExportServiceImpl
@@ -12,19 +10,12 @@ import org.example.project.features.customexport.domain.catalogue.ExportSubject
 import org.example.project.features.customexport.domain.catalogue.RelationHop
 import org.example.project.features.customexport.domain.catalogue.SchemaGraph
 import org.example.project.features.customexport.domain.catalogue.subjects.PartnerSubject
-import org.example.project.features.document.database.tables.InvoiceTable
-import org.example.project.features.partner.database.tables.BusinessPartnerTable
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.supplier.database.tables.SupplierTable
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.Column
-import org.jetbrains.exposed.v1.core.Table
-import org.jetbrains.exposed.v1.core.dao.id.EntityID
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.documents.creditorRow
+import org.example.project.testutils.seed.documents.partnerRow
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -40,10 +31,9 @@ import kotlin.test.assertTrue
  * a cell holding another route's value. So the assertions are on how many rows came out and on the
  * exact cells, never on the SQL.
  */
+@Tag("testdb")
 @DisplayName("Custom export relation run")
 class RelationRunTest {
-    private val service = CustomExportServiceImpl()
-
     /** Everything the `partner` subject's fields require, root and relation alike. */
     private val held = setOf(Capability.CREDITOR_READ)
 
@@ -52,113 +42,105 @@ class RelationRunTest {
 
     @Test
     fun `a to-one relation does not multiply rows`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                val shop = firstShop()
-                val withRole = partner(shop, name = "Alpha GmbH")
-                partner(shop, name = "Beta AG")
-                partner(shop, name = "Gamma KG")
-                supplier(withRole, creditorNo = "70001")
+        exportTest { shop ->
+            val service = customExportService()
+            val withRole = partner(shop, name = "Alpha GmbH")
+            partner(shop, name = "Beta AG")
+            partner(shop, name = "Gamma KG")
+            supplier(withRole, creditorNo = "70001")
 
-                val saved = service.save(relationRequest(), held, "admin")
-                val result = service.run(saved.id, held)
+            val saved = service.save(relationRequest(), held, "admin")
+            val result = service.run(saved.id, held)
 
-                assertEquals(
-                    3,
-                    result.rowCount,
-                    "one row per partner: a to-one join must leave the record count alone",
-                )
-                assertEquals(
-                    4,
-                    result.bytes.asCsvLines().size,
-                    "heading plus three data rows, counted in the produced file rather than the DTO",
-                )
-            }
+            assertEquals(
+                3,
+                result.rowCount,
+                "one row per partner: a to-one join must leave the record count alone",
+            )
+            assertEquals(
+                4,
+                result.bytes.asCsvLines().size,
+                "heading plus three data rows, counted in the produced file rather than the DTO",
+            )
         }
     }
 
     @Test
     fun `a partner without the related row still exports, with a blank cell`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                val shop = firstShop()
-                val withRole = partner(shop, name = "Alpha GmbH")
-                partner(shop, name = "Beta AG")
-                supplier(withRole, creditorNo = "70001")
+        exportTest { shop ->
+            val service = customExportService()
+            val withRole = partner(shop, name = "Alpha GmbH")
+            partner(shop, name = "Beta AG")
+            supplier(withRole, creditorNo = "70001")
 
-                val saved = service.save(relationRequest(), held, "admin")
-                val rows =
-                    service
-                        .run(saved.id, held)
-                        .bytes
-                        .asCsvLines()
-                        .drop(1)
+            val saved = service.save(relationRequest(), held, "admin")
+            val rows =
+                service
+                    .run(saved.id, held)
+                    .bytes
+                    .asCsvLines()
+                    .drop(1)
 
-                assertEquals(
-                    setOf("Alpha GmbH;70001", "Beta AG;"),
-                    rows.toSet(),
-                    "LEFT, not inner: a partner with no creditor role is still a partner, and an " +
-                        "inner join would drop exactly the rows an operator is hunting for",
-                )
-            }
+            assertEquals(
+                setOf("Alpha GmbH;70001", "Beta AG;"),
+                rows.toSet(),
+                "LEFT, not inner: a partner with no creditor role is still a partner, and an " +
+                    "inner join would drop exactly the rows an operator is hunting for",
+            )
         }
     }
 
     @Test
     fun `selecting only root fields is unaffected by the related rows`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                val shop = firstShop()
-                val withRole = partner(shop, name = "Alpha GmbH")
-                partner(shop, name = "Beta AG")
+        exportTest { shop ->
+            val service = customExportService()
+            val withRole = partner(shop, name = "Alpha GmbH")
+            partner(shop, name = "Beta AG")
 
-                val saved = service.save(rootOnlyRequest(), held, "admin")
-                val before = service.run(saved.id, held).bytes.asCsvLines()
+            val saved = service.save(rootOnlyRequest(), held, "admin")
+            val before = service.run(saved.id, held).bytes.asCsvLines()
 
-                supplier(withRole, creditorNo = "70001")
-                val after = service.run(saved.id, held).bytes.asCsvLines()
+            supplier(withRole, creditorNo = "70001")
+            val after = service.run(saved.id, held).bytes.asCsvLines()
 
-                assertEquals(
-                    listOf("Firma", "Alpha GmbH", "Beta AG"),
-                    before,
-                    "a root-only definition joins nothing",
-                )
-                assertEquals(
-                    before,
-                    after,
-                    "the creditor role must not reach a definition that never asked for it — a table " +
-                        "nobody ticked costs a join on every row and can only change the answer",
-                )
-            }
+            assertEquals(
+                listOf("Firma", "Alpha GmbH", "Beta AG"),
+                before,
+                "a root-only definition joins nothing",
+            )
+            assertEquals(
+                before,
+                after,
+                "the creditor role must not reach a definition that never asked for it — a table " +
+                    "nobody ticked costs a join on every row and can only change the answer",
+            )
         }
     }
 
     @Test
     fun `a definition past the join cap is refused, naming the count`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                val shop = firstShop()
-                val withRole = partner(shop, name = "Alpha GmbH")
-                supplier(withRole, creditorNo = "70001")
+        exportTest { shop ->
+            val service = customExportService()
+            val withRole = partner(shop, name = "Alpha GmbH")
+            supplier(withRole, creditorNo = "70001")
 
-                // The cap is a constructor parameter, so the refusal is provable without a schema
-                // wide enough to reach eight tables. Zero refuses the very first join.
-                val capped = CustomExportServiceImpl(maxJoinedTables = 0)
-                val saved = service.save(relationRequest(), held, "admin")
+            // The cap is a constructor parameter, so the refusal is provable without a schema
+            // wide enough to reach eight tables. Zero refuses the very first join.
+            val capped = customExportService(maxJoinedTables = 0)
+            val saved = service.save(relationRequest(), held, "admin")
 
-                val thrown = failureOf { capped.run(saved.id, held) }
-                assertTrue(thrown is PosException, "expected a refusal, but got: $thrown")
-                assertContains(
-                    thrown.message.orEmpty(),
-                    "1 related tables",
-                    message = "the refusal names how many tables the export would join",
-                )
-                assertContains(
-                    thrown.message.orEmpty(),
-                    "limit of 0",
-                    message = "and the limit it exceeded, so the operator knows what to cut back to",
-                )
-            }
+            val thrown = failureOf { capped.run(saved.id, held) }
+            assertTrue(thrown is PosException, "expected a refusal, but got: $thrown")
+            assertContains(
+                thrown.message.orEmpty(),
+                "1 related tables",
+                message = "the refusal names how many tables the export would join",
+            )
+            assertContains(
+                thrown.message.orEmpty(),
+                "limit of 0",
+                message = "and the limit it exceeded, so the operator knows what to cut back to",
+            )
         }
     }
 
@@ -188,7 +170,7 @@ class RelationRunTest {
     fun `a to-many path in alwaysJoined is refused at construction, saying it must be aggregated`() {
         val toMany =
             SchemaGraph
-                .pathsFrom(BusinessPartnerTable)
+                .pathsFrom("business_partner")
                 .first { it.cardinality == Cardinality.MANY }
 
         val thrown =
@@ -230,11 +212,11 @@ class RelationRunTest {
      */
     @Test
     fun `two paths reaching one table by different foreign keys are refused`() {
-        val fromPartner = pathTo(SupplierTable, from = BusinessPartnerTable.id, to = SupplierTable.partnerId)
-        val fromInvoice = pathTo(SupplierTable, from = InvoiceTable.supplierId, to = SupplierTable.id)
+        val fromPartner = pathTo("supplier", from = "business_partner" to "id", to = "supplier" to "partner_id")
+        val fromInvoice = pathTo("supplier", from = "invoice" to "supplier_id", to = "supplier" to "id")
 
         assertEquals(
-            SupplierTable,
+            "supplier",
             ExportRelationPath.tableJoinedTwoWays(listOf(fromPartner, fromInvoice)),
             "the two routes are detected by their hops, not by their target alone",
         )
@@ -244,11 +226,11 @@ class RelationRunTest {
         )
 
         val subject = PartnerSubject.subject.copy(alwaysJoined = listOf(fromPartner, fromInvoice))
-        val thrown = runCatching { service.joinSourceFor(subject, emptyList()) }.exceptionOrNull()
+        val thrown = TestDbScope.open().use { db -> runCatching { db.customExportService().joinSourceFor(subject, emptyList()) }.exceptionOrNull() }
         assertTrue(thrown is PosException, "expected a refusal, but got: $thrown")
         assertContains(
             thrown.message.orEmpty(),
-            SupplierTable.tableName,
+            "supplier",
             message = "the refusal names the table that would be joined twice",
         )
     }
@@ -274,46 +256,38 @@ class RelationRunTest {
 
     /** A single-hop path, for the isolation tests — the fields are irrelevant to a join check. */
     private fun pathTo(
-        target: Table,
-        from: Column<*>,
-        to: Column<*>,
+        target: String,
+        from: Pair<String, String>,
+        to: Pair<String, String>,
     ) = ExportRelationPath(
-        key = "${target.tableName}:test:${to.name}",
-        label = target.tableName,
-        hops = listOf(RelationHop(target = target, from = from, to = to)),
+        key = "$target:test:${to.second}",
+        label = target,
+        hops =
+            listOf(
+                RelationHop(
+                    target = target,
+                    fromTable = from.first,
+                    fromColumn = from.second,
+                    toTable = to.first,
+                    toColumn = to.second,
+                ),
+            ),
         cardinality = Cardinality.ONE,
         fields = emptyList(),
         requiredCapabilities = setOf(Capability.CREDITOR_READ),
     )
 
-    /** The shop `CustomExportServiceImpl` files definitions under — the first one created. */
-    private fun firstShop(): ShopInfo = transaction { ShopInfo.all().first() }
-
-    /** Inserted through the table, not a DAO, so `createdAt` is ours rather than the clientDefault's. */
-    private fun partner(
-        shop: ShopInfo,
+    /** Inserted as a row, not through the repository, so `createdAt` is ours rather than the clock's. */
+    private fun TestDbScope.partner(
+        shop: Long,
         name: String,
-    ): EntityID<Long> =
-        transaction {
-            BusinessPartnerTable
-                .insert {
-                    it[BusinessPartnerTable.shopId] = shop.id
-                    it[BusinessPartnerTable.name] = name
-                    it[BusinessPartnerTable.isActive] = true
-                    it[BusinessPartnerTable.createdAt] = LocalDateTime.parse("2026-03-01T10:00")
-                }[BusinessPartnerTable.id]
-        }
+    ): Long = seed.partnerRow(shop, name)
 
-    private fun supplier(
-        partner: EntityID<Long>,
+    private fun TestDbScope.supplier(
+        partner: Long,
         creditorNo: String,
     ) {
-        transaction {
-            SupplierTable.insert {
-                it[SupplierTable.partnerId] = partner
-                it[SupplierTable.creditorNo] = creditorNo
-            }
-        }
+        seed.creditorRow(partner, creditorNo)
     }
 
     /**

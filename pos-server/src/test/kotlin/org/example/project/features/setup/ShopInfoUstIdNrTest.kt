@@ -1,23 +1,18 @@
 package org.example.project.features.setup
 
 import kotlinx.coroutines.runBlocking
-import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.dto.setup.InitialSetupDto
 import org.example.project.core.domain.dto.setup.ShopInfoDto
-import org.example.project.features.employee.data.repository.EmployeeInfoRepositoryImpl
-import org.example.project.features.employee.data.repository.EmployeeRepositoryImpl
-import org.example.project.features.payment.data.repository.PaymentTypeRepositoryImpl
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.data.repository.ShopInfoRepositoryImpl
-import org.example.project.features.setup.data.repository.VatRepositoryImpl
-import org.example.project.features.setup.data.service.InitialSetupServiceImpl
+import org.example.project.features.setup.domain.repository.ShopInfoRepository
 import org.example.project.features.setup.mapper.toResponse
 import org.example.project.features.zBon.domain.FiscalShopIdentityGuard
-import org.example.project.testutils.TestDatabase
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.initialSetupService
+import org.example.project.testutils.seed.platform.openBusinessCheck
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -27,15 +22,23 @@ import kotlin.test.assertTrue
  * `ust_id_nr` is read on two fiscal paths — DSFinV-K `USTID` and the Z-Bon Stammdaten snapshot —
  * but until now no DTO carried it, so it was always null. These tests pin the write path.
  */
+@Tag("testdb")
 @DisplayName("ShopInfo — USt-IdNr is settable and round-trips")
 class ShopInfoUstIdNrTest {
-    private val repository = ShopInfoRepositoryImpl()
+    private lateinit var db: TestDbScope
+    private lateinit var repository: ShopInfoRepository
 
     @BeforeEach
-    fun setup() = TestDatabase.setup()
+    fun setup() {
+        db = TestDbScope.open()
+        repository = db.seed.repository()
+    }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
+
+    /** [block] in one write transaction of the test's engine, where the old test used an Exposed `transaction`. */
+    private fun <T> transaction(block: () -> T): T = db.seed.write(block)
 
     private fun createRequest(ustIdNr: String?) =
         ShopInfoDto.CreateShopInfoRequestDto(
@@ -53,7 +56,7 @@ class ShopInfoUstIdNrTest {
     fun create_persistsUstIdNr() =
         runBlocking {
             val shop = transaction { repository.create(createRequest("DE123456789")) }
-            val stored = transaction { repository.findById(shop.id.value) }
+            val stored = transaction { repository.findById(shop.shopId) }
             assertEquals("DE123456789", stored?.ustIdNr)
         }
 
@@ -63,7 +66,7 @@ class ShopInfoUstIdNrTest {
             // Pins the ShopInfoMapper.toResponse() edit — without it, the DAO entity still holds
             // ustIdNr but the client-facing response DTO silently drops it.
             val shop = transaction { repository.create(createRequest("DE123456789")) }
-            val response = transaction { repository.findById(shop.id.value)!!.toResponse() }
+            val response = transaction { repository.findById(shop.shopId)!!.toResponse() }
             assertEquals("DE123456789", response.ustIdNr)
         }
 
@@ -72,9 +75,9 @@ class ShopInfoUstIdNrTest {
         runBlocking {
             val shop = transaction { repository.create(createRequest("DE123456789")) }
             transaction {
-                repository.update(shop.id.value, ShopInfoDto.UpdateShopInfoRequestDto(ustIdNr = "DE987654321"))
+                repository.update(shop.shopId, ShopInfoDto.UpdateShopInfoRequestDto(ustIdNr = "DE987654321"))
             }
-            val stored = transaction { repository.findById(shop.id.value) }
+            val stored = transaction { repository.findById(shop.shopId) }
             assertEquals("DE987654321", stored?.ustIdNr)
         }
 
@@ -85,9 +88,9 @@ class ShopInfoUstIdNrTest {
             // field), so null MUST mean "not changing" — otherwise each save blanks a fiscal field.
             val shop = transaction { repository.create(createRequest("DE123456789")) }
             transaction {
-                repository.update(shop.id.value, ShopInfoDto.UpdateShopInfoRequestDto(shopCity = "Hamburg"))
+                repository.update(shop.shopId, ShopInfoDto.UpdateShopInfoRequestDto(shopCity = "Hamburg"))
             }
-            val stored = transaction { repository.findById(shop.id.value) }
+            val stored = transaction { repository.findById(shop.shopId) }
             assertEquals("DE123456789", stored?.ustIdNr)
             assertEquals("Hamburg", stored?.shopCity)
         }
@@ -96,16 +99,7 @@ class ShopInfoUstIdNrTest {
     fun completeSetup_persistsUstIdNr() =
         runBlocking {
             // Covers the InitialSetupServiceImpl pass-through, which the repository tests above skip.
-            val service =
-                InitialSetupServiceImpl(
-                    EmployeeRepositoryImpl(),
-                    EmployeeInfoRepositoryImpl(),
-                    ShopInfoRepositoryImpl(),
-                    ConfigurationRepository(),
-                    PaymentTypeRepositoryImpl(),
-                    VatRepositoryImpl(),
-                    ShopConfigurationManager,
-                )
+            val service = db.initialSetupService()
 
             service.executeCompleteSetup(
                 InitialSetupDto.CompleteSetupRequestDto(
@@ -138,12 +132,12 @@ class ShopInfoUstIdNrTest {
     fun changedUstIdNr_countsAsFiscalIdentityChange() =
         runBlocking {
             val shop = transaction { repository.create(createRequest("DE123456789")) }
-            val service = FiscalShopIdentityGuard()
+            val service = FiscalShopIdentityGuard(db.openBusinessCheck(), db.seed.repository())
 
             val changed =
                 transaction {
                     service.changesFiscalIdentity(
-                        repository.findById(shop.id.value)!!,
+                        repository.findById(shop.shopId)!!,
                         ShopInfoDto.UpdateShopInfoRequestDto(ustIdNr = "DE987654321"),
                     )
                 }
@@ -155,12 +149,12 @@ class ShopInfoUstIdNrTest {
     fun unchangedUstIdNr_isNotAFiscalIdentityChange() =
         runBlocking {
             val shop = transaction { repository.create(createRequest("DE123456789")) }
-            val service = FiscalShopIdentityGuard()
+            val service = FiscalShopIdentityGuard(db.openBusinessCheck(), db.seed.repository())
 
             val changed =
                 transaction {
                     service.changesFiscalIdentity(
-                        repository.findById(shop.id.value)!!,
+                        repository.findById(shop.shopId)!!,
                         ShopInfoDto.UpdateShopInfoRequestDto(ustIdNr = "DE123456789"),
                     )
                 }
@@ -175,12 +169,12 @@ class ShopInfoUstIdNrTest {
             // an operator makes is null -> a real value. That MUST trigger the closing duty, or the
             // new value is retroactively attributed to historical closings.
             val shop = transaction { repository.create(createRequest(null)) }
-            val service = FiscalShopIdentityGuard()
+            val service = FiscalShopIdentityGuard(db.openBusinessCheck(), db.seed.repository())
 
             val changed =
                 transaction {
                     service.changesFiscalIdentity(
-                        repository.findById(shop.id.value)!!,
+                        repository.findById(shop.shopId)!!,
                         ShopInfoDto.UpdateShopInfoRequestDto(ustIdNr = "DE123456789"),
                     )
                 }

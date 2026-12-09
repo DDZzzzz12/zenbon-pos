@@ -1,21 +1,14 @@
 package org.example.project.features.statistics
 
-import com.zaxxer.hikari.HikariConfig
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.atTime
 import org.example.project.core.domain.enums.bill.PaymentStatus
-import org.example.project.database.DatabaseFactory
-import org.example.project.features.bill.data.service.MapperBillSummaries
-import org.example.project.features.bill.database.tables.BillVatDetailTable
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.payment.database.tables.PaymentTable
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.statistics.data.repository.StatisticsRepositoryImpl
-import org.example.project.infrastructure.plugins.initDB
-import org.example.project.testutils.PostgresTestDatabase
-import org.example.project.testutils.TestData
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.billRow
+import org.example.project.testutils.seed.platform.row
+import org.example.project.testutils.seed.platform.statisticsRepository
+import org.example.project.testutils.seed.platform.tableWithSessionRef
+import org.example.project.testutils.seed.platform.zBonRef
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.DisplayName
@@ -27,20 +20,20 @@ import java.math.BigDecimal
 import kotlin.test.assertEquals
 
 /**
- * Runs `getFinancialOverview` against a real PostgreSQL (zonky embedded PG), not H2.
+ * Runs `getFinancialOverview` against a real PostgreSQL (zonky embedded PG).
  *
  * The Z-Bon attribution groups by `COALESCE(zbon.end_time, now)`. Postgres enforces that a grouped
  * SELECT expression match the GROUP BY expression exactly, so if the `now` fallback is a bound
  * parameter (a fresh `$N` per occurrence) the two COALESCEs read as different expressions and
- * Postgres throws "end_time must appear in the GROUP BY clause". H2 tolerates it. This test pins
+ * Postgres throws "end_time must appear in the GROUP BY clause". H2 tolerated it. This test pins
  * the financial aggregation on the real dialect.
  */
-@Tag("postgres")
+@Tag("testdb")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @DisplayName("StatisticsRepositoryImpl.getFinancialOverview runs on real PostgreSQL")
 class StatisticsFinancialPostgresTest {
-    private lateinit var pg: PostgresTestDatabase
-    private val repo = StatisticsRepositoryImpl(MapperBillSummaries(SalesInvoiceBillInvoiceLink()))
+    private lateinit var db: TestDbScope
+    private val repo by lazy { db.statisticsRepository() }
 
     private val day = LocalDate(2026, 6, 10)
     private val windowStart = LocalDate(2026, 6, 1).atTime(0, 0, 0)
@@ -48,75 +41,64 @@ class StatisticsFinancialPostgresTest {
 
     @BeforeAll
     fun startDatabase() {
-        pg = PostgresTestDatabase.start()
         stopKoin()
-        if (DatabaseFactory.isInitialized()) DatabaseFactory.close()
-        initDB(
-            HikariConfig().apply {
-                jdbcUrl = pg.jdbcUrl
-                driverClassName = "org.postgresql.Driver"
-                username = "postgres"
-                password = "postgres"
-                maximumPoolSize = 4
-                isAutoCommit = false
-            },
-            runMigrations = false,
-        )
+        db = TestDbScope.open()
 
-        val admin = TestData.createAdmin()
-        val shop = TestData.createShopInfo()
-        val vat = TestData.createDefaultVatRates().first { it.vatRate == BigDecimal("0.1900") }
-        val cash = TestData.createPaymentType(name = "Cash")
-        val tws = TestData.createTableWithSession("PGFIN")
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val vat = db.seed.defaultVatRates()[0]
+        val cash = db.seed.paymentType(name = "Cash")
+        val tws = db.seed.tableWithSessionRef("PGFIN")
         val zbon =
-            TestData.createZBon(
+            db.seed.zBonRef(
                 shop = shop,
                 employee = admin,
                 start = day.atTime(0, 0, 0),
                 end = day.atTime(23, 59, 59),
                 nummer = 1L,
             )
-        transaction {
+        run {
             val bill =
-                Bill.new {
-                    this.employeeId = tws.session.employeeId
-                    this.tableSession = tws.session
-                    this.billNumber = "PGFIN-1"
-                    this.billAmount = BigDecimal("42.0000")
-                    this.paidAmount = BigDecimal("42.0000")
-                    this.startTime = day.atTime(12, 0, 0)
-                    this.endTime = day.atTime(12, 0, 0)
-                    this.isTraining = false
-                    this.zBon = zbon
-                }
-            PaymentTable.insert {
-                it[billId] = bill.id
-                it[paymentTypeId] = cash.id
-                it[amount] = BigDecimal("42.0000")
-                it[paymentStatus] = PaymentStatus.COMPLETED
-                it[paymentTime] = day.atTime(12, 0, 0)
-                it[currency] = "EUR"
-            }
-            BillVatDetailTable.insert {
-                it[billId] = bill.id
-                it[vatId] = vat.id
-                it[netAmount] = BigDecimal("35.2941")
-                it[vatAmount] = BigDecimal("6.7059")
-                it[totalAmount] = BigDecimal("42.0000")
-            }
+                db.seed.billRow(
+                    "employee_id" to tws.session.employeeId,
+                    "table_session" to tws.session.id,
+                    "bill_number" to "PGFIN-1",
+                    "bill_amount" to BigDecimal("42.0000"),
+                    "paid_amount" to BigDecimal("42.0000"),
+                    "start_time" to day.atTime(12, 0, 0),
+                    "end_time" to day.atTime(12, 0, 0),
+                    "is_training" to false,
+                    "zbon_id" to zbon.id,
+                )
+            db.seed.row(
+                "payment",
+                "bill_id" to bill.id,
+                "payment_type_id" to cash.id,
+                "amount" to BigDecimal("42.0000"),
+                "payment_status" to PaymentStatus.COMPLETED,
+                "payment_time" to day.atTime(12, 0, 0),
+                "currency" to "EUR",
+            )
+            db.seed.row(
+                "bill_vat_detail",
+                "bill_id" to bill.id,
+                "vat_id" to vat,
+                "net_amount" to BigDecimal("35.2941"),
+                "vat_amount" to BigDecimal("6.7059"),
+                "total_amount" to BigDecimal("42.0000"),
+            )
         }
     }
 
     @AfterAll
     fun stopDatabase() {
-        DatabaseFactory.close()
-        pg.close()
+        db.close()
     }
 
     @Test
     fun `the grouped query executes and attributes by the Z-Bon day`() {
         val fin =
-            transaction {
+            db.seed.read {
                 repo.getFinancialOverview(windowStart, windowEnd, "EUR", null, false)
             }
         assertEquals("42.00", fin.grossRevenue, "the payment total for the Z-Bon day")

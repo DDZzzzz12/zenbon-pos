@@ -1,0 +1,793 @@
+import kotlin.Boolean;
+import kotlin.time.Instant;
+import kotlin.uuid.Uuid;
+import kotlinx.datetime.LocalDateTime;
+import org.example.project.money.Decimal;
+
+-- SQLite schema of the accounting tables; the Kotlin code is generated against it. Its PostgreSQL twin is
+-- accounting/pgcheck/sql/postgres-schema/.../AccountingSchema.sq (what Exposed creates on a fresh install).
+-- Storage: uuid columns are lower-case canonical TEXT (UuidTextAdapter); timestamp columns are fixed-width
+-- ISO-8601 TEXT with microseconds (LocalDateTimeTextAdapter); timestamptz columns are ISO-8601 UTC TEXT
+-- with microseconds and a Z (InstantTextAdapter); decimal columns are plain TEXT at the column's Exposed
+-- scale (DecimalTextAdapter, scale from AccountingDecimalScales); booleans are 0/1 INTEGER.
+--
+-- Columns Exposed fills client-side (clientDefault timestamps and normalized_name) have no default here
+-- either: the repositories write them. Money is never summed in SQL, and a shared query never orders by a
+-- bare decimal column (write `(col + 0.0)`): SQLite compares the TEXT, not the number.
+--
+-- The seven STUB tables stand in for tables other areas own (shop_info, employees: platform; customers,
+-- bill, t_order_item, bill_promotion, kassenbuch_header: ecr and fiscal). Each carries only the key column
+-- the accounting tables reference. Because every area's SQLite schema carries its own stubs, the area
+-- schemas cannot yet be created into one shared database file; one combined schema per installation is
+-- step 4's concern.
+--
+-- Tables come in reference order (a referenced table first; Postgres needs it, SQLite keeps the same order).
+-- Non-unique indexes carry Exposed's names; the parity tool does not compare them.
+--
+-- Quoting in shared queries follows what Exposed quotes on H2 (PostgreSQL mode), not its Postgres DDL:
+-- exactly business_partner."name", contract."name", contract."interval", datev_export_log."row_count",
+-- datev_export_log."source", sales_invoice_allowance_charge."position" and ar_number_sequence."year" are
+-- quoted (H2 keeps them lower-case). Every other column, including bank_statement.format and
+-- issue_report_settings.owner, is unquoted (H2 stores it upper-case; a quoted lower-case name is "column
+-- not found" there).
+
+-- STUB (ShopInfoTable): only the key bank_account, contract, business_partner, debtor and sales_invoice reference. Production has many more columns.
+CREATE TABLE shop_info (
+    shop_id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT
+);
+
+-- STUB (EmployeeTable): only the key documents and sales_invoice reference. Production has many more columns.
+CREATE TABLE employees (
+    employee_id TEXT AS Uuid NOT NULL PRIMARY KEY
+);
+
+-- STUB (CustomerTable): only the key debtor references. Production has many more columns.
+CREATE TABLE customers (
+    customer_id TEXT AS Uuid NOT NULL PRIMARY KEY
+);
+
+-- STUB (BillTable): only the key sales_invoice and payment_allocation reference. Production has many more columns.
+CREATE TABLE bill (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT
+);
+
+-- STUB (OrderItemTable): only the key sales_invoice_line references. Production has many more columns.
+CREATE TABLE t_order_item (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT
+);
+
+-- STUB (BillPromotionTable): only the key sales_invoice_allowance_charge references. Production has many more columns.
+CREATE TABLE bill_promotion (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT
+);
+
+-- STUB (KassenbuchHeaderTable): only the key payment_allocation references. Production has many more columns.
+CREATE TABLE kassenbuch_header (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT
+);
+
+-- business_partner (BusinessPartnerTable): the shared identity of a supplier and/or debtor. Exposed quotes "name";
+-- shared queries must too. normalized_name and created_at are client-stamped (clientDefault): no default.
+CREATE TABLE business_partner (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    shop_id INTEGER NOT NULL,
+    "name" TEXT NOT NULL,
+    legal_name TEXT,
+    vat_id TEXT,
+    tax_number TEXT,
+    street TEXT,
+    zip TEXT,
+    city TEXT,
+    country TEXT,
+    email TEXT,
+    phone TEXT,
+    normalized_name TEXT NOT NULL,
+    merged_into_partner_id INTEGER,
+    is_active INTEGER AS Boolean NOT NULL DEFAULT 1,
+    notes TEXT,
+    created_at TEXT AS LocalDateTime NOT NULL,
+    updated_at TEXT AS LocalDateTime,
+    CONSTRAINT fk_business_partner_shop_id__shop_id FOREIGN KEY (shop_id) REFERENCES shop_info(shop_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_business_partner_merged_into_partner_id__id FOREIGN KEY (merged_into_partner_id) REFERENCES business_partner(id) ON DELETE SET NULL ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_business_partner_normalized_name ON business_partner (normalized_name);
+CREATE INDEX idx_business_partner_vat_id ON business_partner (vat_id);
+CREATE INDEX idx_business_partner_shop ON business_partner (shop_id);
+CREATE INDEX idx_business_partner_merged_into ON business_partner (merged_into_partner_id);
+
+-- supplier (SupplierTable): the creditor role of a partner; at most one per partner.
+CREATE TABLE supplier (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    partner_id INTEGER NOT NULL,
+    creditor_no TEXT,
+    sepa_creditor_id TEXT,
+    default_account_no TEXT,
+    default_bu_code TEXT,
+    default_cost_center TEXT,
+    payment_terms_days INTEGER,
+    is_provisional INTEGER AS Boolean NOT NULL DEFAULT 0,
+    is_active INTEGER AS Boolean NOT NULL DEFAULT 1,
+    notes TEXT,
+    created_at TEXT AS LocalDateTime NOT NULL,
+    updated_at TEXT AS LocalDateTime,
+    CONSTRAINT idx_supplier_partner_unique UNIQUE (partner_id),
+    CONSTRAINT fk_supplier_partner_id__id FOREIGN KEY (partner_id) REFERENCES business_partner(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_supplier_is_provisional ON supplier (is_provisional);
+
+-- supplier_bank_account (SupplierBankAccountTable). first_seen_on_invoice_id is a bare BIGINT, not a foreign key.
+CREATE TABLE supplier_bank_account (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    partner_id INTEGER NOT NULL,
+    iban TEXT NOT NULL,
+    bic TEXT,
+    first_seen_on_invoice_id INTEGER,
+    verified INTEGER AS Boolean NOT NULL DEFAULT 0,
+    CONSTRAINT idx_supplier_bank_account_partner_iban UNIQUE (partner_id, iban),
+    CONSTRAINT fk_supplier_bank_account_partner_id__id FOREIGN KEY (partner_id) REFERENCES business_partner(id) ON DELETE CASCADE ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_supplier_bank_account_partner ON supplier_bank_account (partner_id);
+CREATE INDEX idx_supplier_bank_account_iban ON supplier_bank_account (iban);
+
+-- bank_account (BankAccountTable): one of our own accounts.
+CREATE TABLE bank_account (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    shop_id INTEGER NOT NULL,
+    iban TEXT NOT NULL,
+    bic TEXT,
+    bank_name TEXT,
+    account_holder TEXT,
+    ledger_account TEXT,
+    currency TEXT NOT NULL DEFAULT 'EUR',
+    is_active INTEGER AS Boolean NOT NULL DEFAULT 1,
+    created_at TEXT AS LocalDateTime NOT NULL,
+    updated_at TEXT AS LocalDateTime,
+    CONSTRAINT bank_account_iban_unique UNIQUE (iban),
+    CONSTRAINT fk_bank_account_shop_id__shop_id FOREIGN KEY (shop_id) REFERENCES shop_info(shop_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_bank_account_shop_id ON bank_account (shop_id);
+
+-- documents (DocumentTable). processing_started_at is epoch milliseconds (BIGINT), not a timestamp. The
+-- Flyway trigram index on ocr_text is not Exposed's and is not written here.
+CREATE TABLE documents (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    filename TEXT NOT NULL,
+    file_type TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    file_size INTEGER NOT NULL,
+    uploaded_at TEXT AS LocalDateTime NOT NULL,
+    updated_at TEXT AS LocalDateTime,
+    uploaded_by TEXT AS Uuid NOT NULL,
+    metadata_json TEXT,
+    is_active INTEGER AS Boolean NOT NULL DEFAULT 1,
+    content_hash TEXT NOT NULL,
+    ocr_text TEXT,
+    media_type TEXT NOT NULL DEFAULT 'application/pdf',
+    processing_status TEXT NOT NULL DEFAULT 'NONE',
+    processing_retry_count INTEGER NOT NULL DEFAULT 0,
+    processing_error TEXT,
+    processing_started_at INTEGER,
+    CONSTRAINT documents_file_path_unique UNIQUE (file_path),
+    CONSTRAINT fk_documents_uploaded_by__employee_id FOREIGN KEY (uploaded_by) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE INDEX documents_file_type ON documents (file_type);
+CREATE INDEX documents_uploaded_at ON documents (uploaded_at);
+CREATE INDEX documents_is_active ON documents (is_active);
+CREATE INDEX documents_uploaded_by ON documents (uploaded_by);
+CREATE INDEX documents_content_hash ON documents (content_hash);
+CREATE INDEX documents_media_type ON documents (media_type);
+CREATE INDEX documents_file_type_uploaded_at ON documents (file_type, uploaded_at);
+CREATE INDEX idx_documents_processing_status_uploaded_at ON documents (processing_status, uploaded_at);
+
+-- document_links (DocumentLinkTable). linked_by holds an employee UUID as text, not a foreign key.
+CREATE TABLE document_links (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    document_id INTEGER NOT NULL,
+    bank_statement_document_id INTEGER NOT NULL,
+    linked_by TEXT NOT NULL,
+    linked_at TEXT AS LocalDateTime NOT NULL,
+    notes TEXT,
+    CONSTRAINT document_links_document_id_bank_statement_document_id_unique UNIQUE (document_id, bank_statement_document_id),
+    CONSTRAINT fk_document_links_document_id__id FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_document_links_bank_statement_document_id__id FOREIGN KEY (bank_statement_document_id) REFERENCES documents(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE INDEX document_links_document_id ON document_links (document_id);
+CREATE INDEX document_links_bank_statement_document_id ON document_links (bank_statement_document_id);
+CREATE INDEX document_links_linked_by ON document_links (linked_by);
+CREATE INDEX document_links_linked_at ON document_links (linked_at);
+
+-- document_invoice_metadata (DocumentInvoiceMetadataTable): frozen legacy invoice metadata, read-only.
+CREATE TABLE document_invoice_metadata (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    pdf_document_id INTEGER NOT NULL,
+    vendor_name TEXT,
+    invoice_number TEXT,
+    invoice_date TEXT AS LocalDateTime,
+    due_date TEXT AS LocalDateTime,
+    net_amount TEXT AS Decimal,
+    gross_amount TEXT AS Decimal,
+    tax_amount TEXT AS Decimal,
+    tax_rate TEXT AS Decimal,
+    currency TEXT NOT NULL DEFAULT 'EUR',
+    iban TEXT,
+    payment_reference TEXT,
+    supplier_city TEXT,
+    vat_id TEXT,
+    account_no TEXT,
+    bp_account_no TEXT,
+    delivery_date TEXT AS LocalDateTime,
+    booking_text TEXT,
+    tax_line_items_json TEXT,
+    line_items_json TEXT,
+    payment_details_json TEXT,
+    discount_terms_json TEXT,
+    invoice_type TEXT,
+    drawee_no TEXT,
+    order_id TEXT,
+    supplier_street TEXT,
+    supplier_zip TEXT,
+    supplier_country TEXT,
+    supplier_phone TEXT,
+    supplier_email TEXT,
+    ship_to_country TEXT,
+    ship_from_country TEXT,
+    payment_conditions_text TEXT,
+    paid_at TEXT AS LocalDateTime,
+    payment_dunning_block INTEGER AS Boolean NOT NULL DEFAULT 0,
+    cost_category_id TEXT,
+    cost_category_id2 TEXT,
+    cost_amount TEXT AS Decimal,
+    exchange_rate TEXT AS Decimal,
+    eu_tax_rate TEXT AS Decimal,
+    bu_code TEXT,
+    type_of_receivable TEXT,
+    delivery_date_start TEXT AS LocalDateTime,
+    delivery_date_end TEXT AS LocalDateTime,
+    additional_info_json TEXT,
+    CONSTRAINT document_invoice_metadata_pdf_document_id_unique UNIQUE (pdf_document_id),
+    CONSTRAINT fk_document_invoice_metadata_pdf_document_id__id FOREIGN KEY (pdf_document_id) REFERENCES documents(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+-- document_bank_statement_metadata (DocumentBankStatementMetadataTable): legacy bank-statement metadata.
+CREATE TABLE document_bank_statement_metadata (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    pdf_document_id INTEGER NOT NULL,
+    bank_name TEXT,
+    bic TEXT,
+    iban TEXT,
+    account_number TEXT,
+    statement_number TEXT,
+    statement_date TEXT AS LocalDateTime,
+    period_start TEXT AS LocalDateTime,
+    period_end TEXT AS LocalDateTime,
+    opening_balance TEXT AS Decimal,
+    closing_balance TEXT AS Decimal,
+    currency TEXT NOT NULL DEFAULT 'EUR',
+    transactions_json TEXT,
+    CONSTRAINT document_bank_statement_metadata_pdf_document_id_unique UNIQUE (pdf_document_id),
+    CONSTRAINT fk_document_bank_statement_metadata_pdf_document_id__id FOREIGN KEY (pdf_document_id) REFERENCES documents(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+-- contract (ContractTable): a recurring obligation. Exposed quotes "name" and "interval"; shared queries must too.
+-- Flyway's chk_contract_due_weekday is not Exposed's and is not written here.
+CREATE TABLE contract (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    shop_id INTEGER NOT NULL,
+    supplier_id INTEGER,
+    "name" TEXT NOT NULL,
+    description TEXT,
+    expected_amount TEXT AS Decimal,
+    tolerance_pct TEXT AS Decimal,
+    tolerance_abs TEXT AS Decimal,
+    "interval" TEXT NOT NULL,
+    due_day INTEGER NOT NULL,
+    due_weekday INTEGER,
+    start_date TEXT AS LocalDateTime NOT NULL,
+    end_date TEXT AS LocalDateTime,
+    notice_period_days INTEGER,
+    expects_invoice INTEGER AS Boolean NOT NULL DEFAULT 0,
+    sepa_mandate_id TEXT,
+    default_account_no TEXT,
+    default_bu_code TEXT,
+    default_cost_center TEXT,
+    document_id INTEGER,
+    is_active INTEGER AS Boolean NOT NULL DEFAULT 1,
+    created_at TEXT AS LocalDateTime NOT NULL,
+    updated_at TEXT AS LocalDateTime,
+    CONSTRAINT fk_contract_shop_id__shop_id FOREIGN KEY (shop_id) REFERENCES shop_info(shop_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_contract_supplier_id__id FOREIGN KEY (supplier_id) REFERENCES supplier(id) ON DELETE SET NULL ON UPDATE RESTRICT,
+    CONSTRAINT fk_contract_document_id__id FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE SET NULL ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_contract_shop_id ON contract (shop_id);
+CREATE INDEX idx_contract_supplier_id ON contract (supplier_id);
+CREATE INDEX idx_contract_is_active ON contract (is_active);
+
+-- invoice (InvoiceTable): what a counterparty asserted. created_at has no default (the writer stamps it).
+CREATE TABLE invoice (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    source_document_id INTEGER,
+    e_invoice_format TEXT,
+    extraction_source TEXT NOT NULL DEFAULT 'MANUAL',
+    invoice_number TEXT,
+    issue_date TEXT AS LocalDateTime,
+    due_date TEXT AS LocalDateTime,
+    delivery_date TEXT AS LocalDateTime,
+    currency TEXT NOT NULL DEFAULT 'EUR',
+    invoice_type_code TEXT NOT NULL DEFAULT '380',
+    preceding_invoice_reference TEXT,
+    buyer_reference TEXT,
+    seller_name TEXT,
+    seller_vat_id TEXT,
+    seller_tax_number TEXT,
+    seller_street TEXT,
+    seller_zip TEXT,
+    seller_city TEXT,
+    seller_country TEXT,
+    seller_phone TEXT,
+    seller_email TEXT,
+    supplier_id INTEGER,
+    contract_id INTEGER,
+    payment_iban TEXT,
+    payment_reference TEXT,
+    payment_terms_text TEXT,
+    line_net_total TEXT AS Decimal,
+    tax_exclusive_total TEXT AS Decimal,
+    tax_total TEXT AS Decimal,
+    tax_inclusive_total TEXT AS Decimal,
+    amount_due TEXT AS Decimal,
+    open_amount TEXT AS Decimal,
+    created_at TEXT AS LocalDateTime NOT NULL,
+    updated_at TEXT AS LocalDateTime,
+    reviewed_at TEXT AS LocalDateTime,
+    CONSTRAINT fk_invoice_source_document_id__id FOREIGN KEY (source_document_id) REFERENCES documents(id) ON DELETE SET NULL ON UPDATE RESTRICT,
+    CONSTRAINT fk_invoice_supplier_id__id FOREIGN KEY (supplier_id) REFERENCES supplier(id) ON DELETE SET NULL ON UPDATE RESTRICT,
+    CONSTRAINT fk_invoice_contract_id__id FOREIGN KEY (contract_id) REFERENCES contract(id) ON DELETE SET NULL ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_invoice_invoice_number ON invoice (invoice_number);
+CREATE INDEX idx_invoice_issue_date ON invoice (issue_date);
+CREATE INDEX idx_invoice_seller_name ON invoice (seller_name);
+CREATE INDEX idx_invoice_source_document_id ON invoice (source_document_id);
+CREATE INDEX idx_invoice_supplier_id ON invoice (supplier_id);
+CREATE INDEX idx_invoice_contract_id ON invoice (contract_id);
+CREATE INDEX idx_invoice_reviewed_at ON invoice (reviewed_at);
+CREATE INDEX idx_invoice_open_amount ON invoice (open_amount);
+
+-- invoice_line (InvoiceLineTable), CASCADE-deleted with its invoice.
+CREATE TABLE invoice_line (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    invoice_id INTEGER NOT NULL,
+    line_id TEXT NOT NULL,
+    item_name TEXT NOT NULL,
+    item_description TEXT,
+    quantity TEXT AS Decimal NOT NULL,
+    unit_code TEXT NOT NULL,
+    net_unit_price TEXT AS Decimal NOT NULL,
+    line_net_amount TEXT AS Decimal NOT NULL,
+    vat_category_code TEXT NOT NULL,
+    vat_rate TEXT AS Decimal NOT NULL,
+    seller_item_id TEXT,
+    buyer_item_id TEXT,
+    item_standard_id TEXT,
+    CONSTRAINT idx_invoice_line_invoice_id_line_id UNIQUE (invoice_id, line_id),
+    CONSTRAINT fk_invoice_line_invoice_id__id FOREIGN KEY (invoice_id) REFERENCES invoice(id) ON DELETE CASCADE ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_invoice_line_invoice_id ON invoice_line (invoice_id);
+
+-- invoice_vat_breakdown (InvoiceVatBreakdownTable).
+CREATE TABLE invoice_vat_breakdown (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    invoice_id INTEGER NOT NULL,
+    vat_category_code TEXT NOT NULL,
+    vat_rate TEXT AS Decimal NOT NULL,
+    taxable_amount TEXT AS Decimal NOT NULL,
+    vat_amount TEXT AS Decimal NOT NULL,
+    exemption_reason_code TEXT,
+    exemption_reason_text TEXT,
+    description TEXT,
+    CONSTRAINT fk_invoice_vat_breakdown_invoice_id__id FOREIGN KEY (invoice_id) REFERENCES invoice(id) ON DELETE CASCADE ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_invoice_vat_breakdown_invoice_id ON invoice_vat_breakdown (invoice_id);
+
+-- invoice_allowance_charge (InvoiceAllowanceChargeTable).
+CREATE TABLE invoice_allowance_charge (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    invoice_id INTEGER NOT NULL,
+    is_charge INTEGER AS Boolean NOT NULL,
+    amount TEXT AS Decimal NOT NULL,
+    base_amount TEXT AS Decimal,
+    percentage TEXT AS Decimal,
+    reason_code TEXT,
+    reason_text TEXT,
+    vat_category_code TEXT NOT NULL,
+    vat_rate TEXT AS Decimal NOT NULL,
+    CONSTRAINT fk_invoice_allowance_charge_invoice_id__id FOREIGN KEY (invoice_id) REFERENCES invoice(id) ON DELETE CASCADE ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_invoice_allowance_charge_invoice_id ON invoice_allowance_charge (invoice_id);
+
+-- invoice_booking (InvoiceBookingTable): our booking decisions on an invoice; at most one per invoice.
+CREATE TABLE invoice_booking (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    invoice_id INTEGER NOT NULL,
+    account_no TEXT,
+    bp_account_no TEXT,
+    bu_code TEXT,
+    booking_text TEXT,
+    cost_category_id TEXT,
+    cost_category_id2 TEXT,
+    cost_amount TEXT AS Decimal,
+    type_of_receivable TEXT,
+    payment_dunning_block INTEGER AS Boolean NOT NULL DEFAULT 0,
+    paid_at TEXT AS LocalDateTime,
+    CONSTRAINT idx_invoice_booking_invoice_id UNIQUE (invoice_id),
+    CONSTRAINT fk_invoice_booking_invoice_id__id FOREIGN KEY (invoice_id) REFERENCES invoice(id) ON DELETE CASCADE ON UPDATE RESTRICT
+);
+
+-- contract_instalment (ContractInstalmentTable): one expected payment of a contract per due date.
+CREATE TABLE contract_instalment (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    contract_id INTEGER NOT NULL,
+    due_date TEXT AS LocalDateTime NOT NULL,
+    expected_amount TEXT AS Decimal,
+    invoice_id INTEGER,
+    status TEXT NOT NULL DEFAULT 'OPEN',
+    open_amount TEXT AS Decimal,
+    created_at TEXT AS LocalDateTime NOT NULL,
+    CONSTRAINT contract_instalment_contract_id_due_date_unique UNIQUE (contract_id, due_date),
+    CONSTRAINT fk_contract_instalment_contract_id__id FOREIGN KEY (contract_id) REFERENCES contract(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_contract_instalment_invoice_id__id FOREIGN KEY (invoice_id) REFERENCES invoice(id) ON DELETE SET NULL ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_contract_instalment_due_date ON contract_instalment (due_date);
+CREATE INDEX idx_contract_instalment_invoice_id ON contract_instalment (invoice_id);
+
+-- bank_statement (BankStatementTable). "format" is quoted here only because Exposed's Postgres DDL quotes it;
+-- on H2 Exposed leaves it unquoted (stored FORMAT), so shared queries write it unquoted. created_at has no
+-- default (the writer stamps it).
+CREATE TABLE bank_statement (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    source_document_id INTEGER,
+    bank_account_id INTEGER,
+    "format" TEXT NOT NULL DEFAULT 'manual',
+    account_iban TEXT,
+    account_bic TEXT,
+    bank_name TEXT,
+    account_number TEXT,
+    statement_number TEXT,
+    legal_sequence_number TEXT,
+    statement_date TEXT AS LocalDateTime,
+    period_start TEXT AS LocalDateTime,
+    period_end TEXT AS LocalDateTime,
+    opening_balance TEXT AS Decimal,
+    closing_balance TEXT AS Decimal,
+    currency TEXT NOT NULL DEFAULT 'EUR',
+    overlapping_statement_id INTEGER,
+    created_at TEXT AS LocalDateTime NOT NULL,
+    updated_at TEXT AS LocalDateTime,
+    CONSTRAINT fk_bank_statement_source_document_id__id FOREIGN KEY (source_document_id) REFERENCES documents(id) ON DELETE SET NULL ON UPDATE RESTRICT,
+    CONSTRAINT fk_bank_statement_bank_account_id__id FOREIGN KEY (bank_account_id) REFERENCES bank_account(id) ON DELETE SET NULL ON UPDATE RESTRICT,
+    CONSTRAINT fk_bank_statement_overlapping_statement_id__id FOREIGN KEY (overlapping_statement_id) REFERENCES bank_statement(id) ON DELETE SET NULL ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_bank_statement_source_document_id ON bank_statement (source_document_id);
+CREATE INDEX idx_bank_statement_bank_account_id ON bank_statement (bank_account_id);
+CREATE INDEX idx_bank_statement_account_iban ON bank_statement (account_iban);
+CREATE INDEX idx_bank_statement_statement_date ON bank_statement (statement_date);
+CREATE INDEX idx_bank_statement_overlapping_statement_id ON bank_statement (overlapping_statement_id);
+
+-- bank_statement_transaction (BankStatementTransactionTable), CASCADE-deleted with its statement.
+CREATE TABLE bank_statement_transaction (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    statement_id INTEGER NOT NULL,
+    booking_date TEXT AS LocalDateTime NOT NULL,
+    value_date TEXT AS LocalDateTime NOT NULL,
+    amount TEXT AS Decimal NOT NULL,
+    currency TEXT NOT NULL DEFAULT 'EUR',
+    credit_debit TEXT NOT NULL,
+    status TEXT,
+    bank_tx_domain TEXT,
+    bank_tx_family TEXT,
+    bank_tx_subfamily TEXT,
+    account_servicer_reference TEXT,
+    end_to_end_id TEXT,
+    mandate_id TEXT,
+    creditor_id TEXT,
+    counterparty_name TEXT,
+    counterparty_iban TEXT,
+    counterparty_bic TEXT,
+    remittance_unstructured TEXT,
+    remittance_structured_ref TEXT,
+    reversal_indicator INTEGER AS Boolean NOT NULL DEFAULT 0,
+    reversal_processed_at TEXT AS LocalDateTime,
+    raw_entry TEXT,
+    open_amount TEXT AS Decimal,
+    duplicate_of_transaction_id INTEGER,
+    CONSTRAINT fk_bank_statement_transaction_statement_id__id FOREIGN KEY (statement_id) REFERENCES bank_statement(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_bank_statement_transaction_duplicate_of_transaction_id__id FOREIGN KEY (duplicate_of_transaction_id) REFERENCES bank_statement_transaction(id) ON DELETE SET NULL ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_bank_statement_transaction_statement_id ON bank_statement_transaction (statement_id);
+CREATE INDEX idx_bank_statement_transaction_value_date ON bank_statement_transaction (value_date);
+CREATE INDEX idx_bank_statement_transaction_counterparty_iban ON bank_statement_transaction (counterparty_iban);
+CREATE INDEX idx_bank_statement_transaction_open_amount ON bank_statement_transaction (open_amount);
+CREATE INDEX idx_bank_statement_transaction_duplicate_of_transaction_id ON bank_statement_transaction (duplicate_of_transaction_id);
+
+-- datev_export_log (DatevExportLogTable). Exposed quotes "row_count" and "source"; shared queries must too.
+-- exported_by_user_id is a bare uuid, not a foreign key. No CHECK on export_type: Exposed declares none
+-- (V70's check is not the fresh-install shape).
+CREATE TABLE datev_export_log (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    export_type TEXT NOT NULL,
+    period_start TEXT AS LocalDateTime NOT NULL,
+    period_end TEXT AS LocalDateTime NOT NULL,
+    exported_at TEXT AS LocalDateTime NOT NULL,
+    exported_by_user_id TEXT AS Uuid NOT NULL,
+    file_hash TEXT NOT NULL,
+    file_name TEXT NOT NULL,
+    "row_count" INTEGER NOT NULL,
+    entry_count INTEGER NOT NULL,
+    period_folder TEXT NOT NULL,
+    "source" TEXT NOT NULL
+);
+
+-- issue_report_settings (IssueReportSettingsTable, a plain Table): the single problem-report settings row.
+-- "owner" is quoted here only because Exposed's Postgres DDL quotes it; on H2 Exposed leaves it unquoted
+-- (stored OWNER), so shared queries write it unquoted. The two CHECK constraints are those of
+-- V95__issue_report_settings.sql (Exposed does not model them, so a fresh Postgres install lacks them).
+CREATE TABLE issue_report_settings (
+    id INTEGER NOT NULL PRIMARY KEY DEFAULT 1,
+    "owner" TEXT,
+    repo TEXT,
+    api_base_url TEXT NOT NULL DEFAULT 'https://api.github.com',
+    is_public INTEGER AS Boolean,
+    use_update_token INTEGER AS Boolean NOT NULL DEFAULT 0,
+    token_ciphertext TEXT,
+    token_nonce TEXT,
+    token_set_at TEXT AS Instant,
+    updated_at TEXT AS Instant NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%f', 'now') || '000Z'),
+    CONSTRAINT issue_report_settings_singleton_chk CHECK (id = 1),
+    CONSTRAINT issue_report_settings_token_pair_chk CHECK ((token_ciphertext IS NULL AND token_nonce IS NULL AND token_set_at IS NULL) OR (token_ciphertext IS NOT NULL AND token_nonce IS NOT NULL AND token_set_at IS NOT NULL))
+);
+
+-- debtor (DebtorTable): the receivable role of a partner; at most one per partner.
+CREATE TABLE debtor (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    shop_id INTEGER NOT NULL,
+    partner_id INTEGER NOT NULL,
+    customer_id TEXT AS Uuid,
+    debtor_no TEXT,
+    default_revenue_account_no TEXT,
+    default_bu_code TEXT,
+    payment_terms_days INTEGER,
+    is_active INTEGER AS Boolean NOT NULL DEFAULT 1,
+    notes TEXT,
+    einvoice_format TEXT NOT NULL DEFAULT 'NONE',
+    created_at TEXT AS LocalDateTime NOT NULL,
+    updated_at TEXT AS LocalDateTime,
+    CONSTRAINT idx_debtor_partner_unique UNIQUE (partner_id),
+    CONSTRAINT fk_debtor_shop_id__shop_id FOREIGN KEY (shop_id) REFERENCES shop_info(shop_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_debtor_partner_id__id FOREIGN KEY (partner_id) REFERENCES business_partner(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_debtor_customer_id__customer_id FOREIGN KEY (customer_id) REFERENCES customers(customer_id) ON DELETE SET NULL ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_debtor_shop_id ON debtor (shop_id);
+CREATE INDEX idx_debtor_debtor_no ON debtor (debtor_no);
+CREATE INDEX idx_debtor_customer_id ON debtor (customer_id);
+
+-- sales_invoice (SalesInvoiceTable): an invoice we issued. invoice_number is nullable and unique (a draft has
+-- no number; NULLs never collide). sales_invoice_one_live_per_bill is partial: one live invoice per bill,
+-- a cancelled one frees the slot.
+CREATE TABLE sales_invoice (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    shop_id INTEGER NOT NULL,
+    invoice_number TEXT,
+    status TEXT NOT NULL DEFAULT 'DRAFT',
+    revenue_origin TEXT NOT NULL,
+    invoice_type_code TEXT NOT NULL DEFAULT '380',
+    preceding_sales_invoice_id INTEGER,
+    bill_id INTEGER,
+    debtor_id INTEGER,
+    buyer_name TEXT NOT NULL,
+    buyer_vat_id TEXT,
+    buyer_street TEXT,
+    buyer_zip TEXT,
+    buyer_city TEXT,
+    buyer_country TEXT,
+    buyer_email TEXT,
+    seller_name TEXT,
+    seller_vat_id TEXT,
+    seller_tax_number TEXT,
+    seller_street TEXT,
+    seller_zip TEXT,
+    seller_city TEXT,
+    seller_country TEXT,
+    issue_date TEXT AS LocalDateTime NOT NULL,
+    service_date TEXT AS LocalDateTime NOT NULL,
+    due_date TEXT AS LocalDateTime,
+    currency TEXT NOT NULL DEFAULT 'EUR',
+    line_net_total TEXT AS Decimal,
+    allowance_total TEXT AS Decimal,
+    charge_total TEXT AS Decimal,
+    tax_exclusive_total TEXT AS Decimal,
+    tax_total TEXT AS Decimal,
+    tax_inclusive_total TEXT AS Decimal,
+    prepaid_amount TEXT AS Decimal,
+    amount_due TEXT AS Decimal,
+    open_amount TEXT AS Decimal,
+    payment_terms_text TEXT,
+    payment_reference TEXT,
+    notes TEXT,
+    tse_serial_number TEXT,
+    tse_transaction_number INTEGER,
+    tse_signature_counter INTEGER,
+    tse_signature TEXT,
+    tse_signature_algorithm TEXT,
+    tse_log_time_format TEXT,
+    tse_process_type TEXT,
+    tse_start_time TEXT AS LocalDateTime,
+    tse_end_time TEXT AS LocalDateTime,
+    tse_timestamp INTEGER,
+    tse_start_timestamp INTEGER,
+    tse_qr_code_payload TEXT,
+    issued_at TEXT AS LocalDateTime,
+    issued_by TEXT AS Uuid,
+    cancelled_at TEXT AS LocalDateTime,
+    cancelled_by TEXT AS Uuid,
+    cancellation_reason TEXT,
+    document_id INTEGER,
+    created_at TEXT AS LocalDateTime NOT NULL,
+    updated_at TEXT AS LocalDateTime,
+    CONSTRAINT sales_invoice_invoice_number_unique UNIQUE (invoice_number),
+    CONSTRAINT fk_sales_invoice_shop_id__shop_id FOREIGN KEY (shop_id) REFERENCES shop_info(shop_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_sales_invoice_preceding_sales_invoice_id__id FOREIGN KEY (preceding_sales_invoice_id) REFERENCES sales_invoice(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_sales_invoice_bill_id__id FOREIGN KEY (bill_id) REFERENCES bill(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_sales_invoice_debtor_id__id FOREIGN KEY (debtor_id) REFERENCES debtor(id) ON DELETE SET NULL ON UPDATE RESTRICT,
+    CONSTRAINT fk_sales_invoice_issued_by__employee_id FOREIGN KEY (issued_by) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_sales_invoice_cancelled_by__employee_id FOREIGN KEY (cancelled_by) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_sales_invoice_document_id__id FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE SET NULL ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_sales_invoice_shop_id ON sales_invoice (shop_id);
+CREATE INDEX idx_sales_invoice_status ON sales_invoice (status);
+CREATE INDEX idx_sales_invoice_bill_id ON sales_invoice (bill_id);
+CREATE INDEX idx_sales_invoice_debtor_id ON sales_invoice (debtor_id);
+CREATE INDEX idx_sales_invoice_issue_date ON sales_invoice (issue_date);
+CREATE INDEX idx_sales_invoice_open_amount ON sales_invoice (open_amount);
+CREATE UNIQUE INDEX sales_invoice_one_live_per_bill ON sales_invoice (bill_id) WHERE bill_id IS NOT NULL AND status <> 'CANCELLED';
+
+-- sales_invoice_line (SalesInvoiceLineTable), CASCADE-deleted with its invoice.
+CREATE TABLE sales_invoice_line (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    sales_invoice_id INTEGER NOT NULL,
+    line_no INTEGER NOT NULL,
+    item_name TEXT NOT NULL,
+    item_description TEXT,
+    quantity TEXT AS Decimal NOT NULL,
+    unit_code TEXT NOT NULL DEFAULT 'C62',
+    net_unit_price TEXT AS Decimal NOT NULL,
+    line_net_amount TEXT AS Decimal NOT NULL,
+    vat_rate TEXT AS Decimal NOT NULL,
+    vat_category_code TEXT NOT NULL DEFAULT 'S',
+    vat_amount TEXT AS Decimal NOT NULL,
+    line_gross_amount TEXT AS Decimal NOT NULL,
+    gross_unit_price TEXT AS Decimal NOT NULL DEFAULT '0.0000',
+    source_order_item_id INTEGER,
+    CONSTRAINT sales_invoice_line_no_unique UNIQUE (sales_invoice_id, line_no),
+    CONSTRAINT fk_sales_invoice_line_sales_invoice_id__id FOREIGN KEY (sales_invoice_id) REFERENCES sales_invoice(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_sales_invoice_line_source_order_item_id__id FOREIGN KEY (source_order_item_id) REFERENCES t_order_item(id) ON DELETE SET NULL ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_sales_invoice_line_invoice_id ON sales_invoice_line (sales_invoice_id);
+
+-- sales_invoice_vat_breakdown (SalesInvoiceVatBreakdownTable).
+CREATE TABLE sales_invoice_vat_breakdown (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    sales_invoice_id INTEGER NOT NULL,
+    vat_category_code TEXT NOT NULL,
+    vat_rate TEXT AS Decimal NOT NULL,
+    taxable_amount TEXT AS Decimal NOT NULL,
+    vat_amount TEXT AS Decimal NOT NULL,
+    exemption_reason_text TEXT,
+    CONSTRAINT fk_sales_invoice_vat_breakdown_sales_invoice_id__id FOREIGN KEY (sales_invoice_id) REFERENCES sales_invoice(id) ON DELETE CASCADE ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_sales_invoice_vat_invoice_id ON sales_invoice_vat_breakdown (sales_invoice_id);
+
+-- sales_invoice_allowance_charge (SalesInvoiceAllowanceChargeTable). Exposed quotes "position"; shared
+-- queries must too.
+CREATE TABLE sales_invoice_allowance_charge (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    sales_invoice_id INTEGER NOT NULL,
+    "position" INTEGER NOT NULL,
+    is_charge INTEGER AS Boolean NOT NULL,
+    amount TEXT AS Decimal NOT NULL,
+    base_amount TEXT AS Decimal,
+    percentage TEXT AS Decimal,
+    vat_category_code TEXT NOT NULL,
+    vat_rate TEXT AS Decimal NOT NULL,
+    vat_amount TEXT AS Decimal NOT NULL,
+    gross_amount TEXT AS Decimal NOT NULL,
+    reason_text TEXT,
+    reason_code TEXT,
+    bill_promotion_id INTEGER,
+    CONSTRAINT sales_invoice_allowance_charge_position_unique UNIQUE (sales_invoice_id, "position"),
+    CONSTRAINT fk_sales_invoice_allowance_charge_sales_invoice_id__id FOREIGN KEY (sales_invoice_id) REFERENCES sales_invoice(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_sales_invoice_allowance_charge_bill_promotion_id__id FOREIGN KEY (bill_promotion_id) REFERENCES bill_promotion(id) ON DELETE SET NULL ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_sales_invoice_allowance_charge_invoice_id ON sales_invoice_allowance_charge (sales_invoice_id);
+
+-- sales_invoice_booking (SalesInvoiceBookingTable): at most one per sales invoice.
+CREATE TABLE sales_invoice_booking (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    sales_invoice_id INTEGER NOT NULL,
+    bp_account_no TEXT,
+    revenue_account_no TEXT,
+    bu_code TEXT,
+    cost_center TEXT,
+    booking_text TEXT,
+    posted_at TEXT AS LocalDateTime,
+    CONSTRAINT sales_invoice_booking_invoice_unique UNIQUE (sales_invoice_id),
+    CONSTRAINT fk_sales_invoice_booking_sales_invoice_id__id FOREIGN KEY (sales_invoice_id) REFERENCES sales_invoice(id) ON DELETE CASCADE ON UPDATE RESTRICT
+);
+
+-- ar_number_sequence (ArNumberSequenceTable): the gapless outgoing-invoice number per prefix and year.
+-- Exposed quotes "year"; shared queries must too.
+CREATE TABLE ar_number_sequence (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    prefix TEXT NOT NULL,
+    "year" INTEGER NOT NULL,
+    next_value INTEGER NOT NULL,
+    CONSTRAINT ar_number_sequence_prefix_year_unique UNIQUE (prefix, "year")
+);
+
+-- payment_allocation (PaymentAllocationTable): one money movement allocated to one target. rule_id is a bare
+-- BIGINT, not a foreign key.
+CREATE TABLE payment_allocation (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    source_kind TEXT NOT NULL,
+    bank_transaction_id INTEGER,
+    kassenbuch_header_id INTEGER,
+    bill_id INTEGER,
+    target_kind TEXT NOT NULL,
+    invoice_id INTEGER,
+    sales_invoice_id INTEGER,
+    contract_instalment_id INTEGER,
+    counter_kassenbuch_header_id INTEGER,
+    counter_bank_account_id INTEGER,
+    amount TEXT AS Decimal NOT NULL,
+    account_no TEXT,
+    booking_text TEXT,
+    matched_by TEXT NOT NULL,
+    matched_signal TEXT,
+    rule_id INTEGER,
+    confidence TEXT AS Decimal,
+    note TEXT,
+    created_at TEXT AS LocalDateTime NOT NULL,
+    created_by TEXT,
+    CONSTRAINT fk_payment_allocation_bank_transaction_id__id FOREIGN KEY (bank_transaction_id) REFERENCES bank_statement_transaction(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_payment_allocation_kassenbuch_header_id__id FOREIGN KEY (kassenbuch_header_id) REFERENCES kassenbuch_header(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_payment_allocation_bill_id__id FOREIGN KEY (bill_id) REFERENCES bill(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_payment_allocation_invoice_id__id FOREIGN KEY (invoice_id) REFERENCES invoice(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_payment_allocation_sales_invoice_id__id FOREIGN KEY (sales_invoice_id) REFERENCES sales_invoice(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_payment_allocation_contract_instalment_id__id FOREIGN KEY (contract_instalment_id) REFERENCES contract_instalment(id) ON DELETE SET NULL ON UPDATE RESTRICT,
+    CONSTRAINT fk_payment_allocation_counter_kassenbuch_header_id__id FOREIGN KEY (counter_kassenbuch_header_id) REFERENCES kassenbuch_header(id) ON DELETE SET NULL ON UPDATE RESTRICT,
+    CONSTRAINT fk_payment_allocation_counter_bank_account_id__id FOREIGN KEY (counter_bank_account_id) REFERENCES bank_account(id) ON DELETE SET NULL ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_payment_allocation_bank_transaction_id ON payment_allocation (bank_transaction_id);
+CREATE INDEX idx_payment_allocation_kassenbuch_header_id ON payment_allocation (kassenbuch_header_id);
+CREATE INDEX idx_payment_allocation_invoice_id ON payment_allocation (invoice_id);
+CREATE INDEX idx_payment_allocation_contract_instalment_id ON payment_allocation (contract_instalment_id);
+CREATE INDEX idx_payment_allocation_sales_invoice_id ON payment_allocation (sales_invoice_id);
+CREATE INDEX idx_payment_allocation_bill_id ON payment_allocation (bill_id);

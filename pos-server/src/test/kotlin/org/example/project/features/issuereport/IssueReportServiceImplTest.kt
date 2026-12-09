@@ -10,16 +10,18 @@ import org.example.project.features.issuereport.data.service.PreviewCache
 import org.example.project.features.issuereport.domain.models.IssueCreateResult
 import org.example.project.features.issuereport.domain.models.IssueReportSettings
 import org.example.project.features.issuereport.domain.models.UpdateTokenSource
-import org.example.project.features.issuereport.domain.repository.IssueReportSettingsRepository
+import org.example.project.features.issuereport.domain.service.IssueReportSettingsService
 import org.example.project.features.issuereport.domain.tracker.IssueTracker
 import org.example.project.features.update.data.crypto.TokenCipher
 import org.example.project.features.update.data.remote.GithubReleaseClient
 import org.example.project.features.update.domain.models.UpdateChannel
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.operationAuditor
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.time.Duration
 import java.time.Instant
@@ -29,6 +31,8 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
+/** On TestDb (the audit row is read back from its database). */
+@Tag("testdb")
 @DisplayName("IssueReportServiceImpl")
 class IssueReportServiceImplTest {
     private val fixedNow = Instant.parse("2026-10-10T12:00:00Z")
@@ -37,14 +41,16 @@ class IssueReportServiceImplTest {
     private var now = fixedNow
     private val secret = "github_pat_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
+    private lateinit var db: TestDbScope
+
     @BeforeEach
     fun setUp() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
     }
 
     @AfterEach
     fun tearDown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     private class FakeSettings(
@@ -58,7 +64,7 @@ class IssueReportServiceImplTest {
                 tokenUndecryptable = false,
                 tokenSetAt = null,
             ),
-    ) : IssueReportSettingsRepository {
+    ) : IssueReportSettingsService {
         override suspend fun load() = state
 
         override suspend fun saveTarget(
@@ -127,6 +133,7 @@ class IssueReportServiceImplTest {
         settings = repo,
         tracker = tracker,
         cipher = cipher,
+        auditor = db.operationAuditor(),
         updateChannel = { channel },
         updateTokenSource = { updateSource() },
         shopName = { shopName },
@@ -357,6 +364,18 @@ class IssueReportServiceImplTest {
         }
 
     @Test
+    fun `a sent report writes one CREATE_ISSUE_REPORT audit row naming the issue`() =
+        runTest {
+            service(repo = withToken()).submit("1", "dev", "MANAGER", request)
+
+            val rows = db.sql.rows("SELECT operation, entity_type, entity_id FROM transaction_audit_log")
+            assertEquals(1, rows.size, rows.toString())
+            assertEquals("CREATE_ISSUE_REPORT", rows.single()["operation"])
+            assertEquals("ISSUE_REPORT", rows.single()["entity_type"])
+            assertEquals("42", rows.single()["entity_id"])
+        }
+
+    @Test
     fun `a send without logs and without a previewId builds fresh text`() =
         runTest {
             val tracker = FakeTracker()
@@ -459,6 +478,21 @@ class IssueReportServiceImplTest {
 
             val priv = service(channel = UpdateChannel.PRIVATE).preview("1", "MANAGER", request)
             assertTrue(priv.body.contains("- Shop: Zum Anker"), priv.body)
+        }
+
+    @Test
+    fun `host details are omitted for a public target and the preview still equals the sent text`() =
+        runTest {
+            val tracker = FakeTracker()
+            val svc = service(repo = withToken(), tracker = tracker, channel = UpdateChannel.PUBLIC)
+            val pub = svc.preview("1", "MANAGER", request)
+            assertFalse(pub.body.contains("Java"), pub.body)
+            assertFalse(pub.body.contains("Linux"), pub.body)
+            assertFalse(pub.body.contains("- Platform:"), pub.body)
+            assertTrue(pub.body.contains("- App version: 1.1.2"), pub.body)
+
+            val priv = service(channel = UpdateChannel.PRIVATE).preview("1", "MANAGER", request)
+            assertTrue(priv.body.contains("- Platform: Linux / Java 21"), priv.body)
         }
 
     @Test

@@ -117,7 +117,7 @@ val httpClientModule =
         // `resolveClientId` is the one client lookup for startup, re-acquiring a TSE plugged in at
         // runtime and every self test (TseDriverClient: a registered active terminal, no fallback).
         single {
-            val driverClient = TseDriverClient(get())
+            val driverClient = TseDriverClient(get(), get())
             LocalTseLifecycleManager(
                 locate = { DevelopmentTseLocator.locate() },
                 resolveClientId = { driverClient.resolve() },
@@ -193,6 +193,7 @@ internal fun createConcreteAdminProvider(): TseAdminProvider {
         lifecycleManager = koin.get(),
         terminalRepository = koin.get(),
         capabilityResolver = koin.get(),
+        tx = koin.get(),
     )
 }
 

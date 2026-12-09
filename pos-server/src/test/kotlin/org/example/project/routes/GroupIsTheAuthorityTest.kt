@@ -10,22 +10,13 @@ import io.ktor.http.content.TextContent
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.enums.auth.Capability
 import org.example.project.core.domain.enums.employee.EmployeeRole
-import org.example.project.features.employee.data.service.GroupCapabilityResolver
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.database.tables.PermissionGroupCapabilityTable
-import org.example.project.features.employee.database.tables.PermissionGroupTable
-import org.example.project.features.employee.domain.models.Employee
+import org.example.project.features.employee.domain.repository.PermissionGroupRepository
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.deleteWhere
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.insertAndGetId
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.groupCapabilityResolver
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -46,38 +37,32 @@ import kotlin.test.assertTrue
  *    operator-created group outright, since that exists only as a row.
  */
 @DisplayName("The permission group is the authority")
+@Tag("testdb")
 class GroupIsTheAuthorityTest {
-    private fun idOf(username: String) =
-        transaction {
-            Employee
-                .find { EmployeeTable.username eq username }
-                .first()
-                .id.value
-                .toString()
-        }
+    private fun idOf(
+        db: TestDbScope,
+        username: String,
+    ) = db.seed
+        .employeeByUsername(username)
+        .id
+        .toString()
 
     private fun removeCapabilityFromGroup(
+        db: TestDbScope,
         code: String,
         capability: Capability,
-    ) = transaction {
-        val groupId =
-            PermissionGroupTable
-                .selectAll()
-                .where { PermissionGroupTable.code eq code }
-                .first()[PermissionGroupTable.id]
-        PermissionGroupCapabilityTable.deleteWhere {
-            (PermissionGroupCapabilityTable.group eq groupId) and
-                (PermissionGroupCapabilityTable.capability eq capability.name)
-        }
+    ) {
+        val groupId = db.sql.long("SELECT id FROM permission_group WHERE code = ?", code)
+        db.seed.rows.delete("permission_group_capability", mapOf("group_id" to groupId, "capability" to capability.name))
     }
 
     @Test
     fun `a station resolves through the group table, not the compiled bundle`() =
-        testApp(setupData = { TestData.createAdmin() }) { _ ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { _, db ->
             // Edit the row the way Stage 5's API will, then ask the resolver what TERMINAL_DEVICE
             // confers. Reading the bundle would still answer ORDER_WRITE, because the bundle is
             // compiled in and cannot change.
-            val resolver = GroupCapabilityResolver()
+            val resolver = db.groupCapabilityResolver()
             runBlocking {
                 assertTrue(
                     Capability.ORDER_WRITE in resolver.forGroupCode(EmployeeRole.TERMINAL_DEVICE.name)!!,
@@ -85,7 +70,7 @@ class GroupIsTheAuthorityTest {
                 )
             }
 
-            removeCapabilityFromGroup(EmployeeRole.TERMINAL_DEVICE.name, Capability.ORDER_WRITE)
+            removeCapabilityFromGroup(db, EmployeeRole.TERMINAL_DEVICE.name, Capability.ORDER_WRITE)
             resolver.invalidateAll()
 
             runBlocking {
@@ -98,14 +83,14 @@ class GroupIsTheAuthorityTest {
 
     @Test
     fun `invalidateAll clears the group cache as well as the employee cache`() =
-        testApp(setupData = { TestData.createAdmin() }) { _ ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { _, db ->
             // A version that cleared only the employee map would leave every station resolving the
             // OLD group after an edit — the same shape as the conditional eviction that once left
             // revoked stations working until restart.
-            val resolver = GroupCapabilityResolver()
+            val resolver = db.groupCapabilityResolver()
             runBlocking { resolver.forGroupCode(EmployeeRole.CASHIER.name) }
 
-            removeCapabilityFromGroup(EmployeeRole.CASHIER.name, Capability.BILL_WRITE)
+            removeCapabilityFromGroup(db, EmployeeRole.CASHIER.name, Capability.BILL_WRITE)
             runBlocking {
                 assertTrue(
                     Capability.BILL_WRITE in resolver.forGroupCode(EmployeeRole.CASHIER.name)!!,
@@ -121,53 +106,42 @@ class GroupIsTheAuthorityTest {
 
     @Test
     fun `an unknown group code resolves to null rather than to the bundle`() =
-        testApp(setupData = { TestData.createAdmin() }) { _ ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { _, db ->
             // Fails closed. A fallback to `CapabilityBundles` is exactly what let the two
             // authorities diverge, so a missing row must be a refusal and not a silent substitution.
-            val resolver = GroupCapabilityResolver()
+            val resolver = db.groupCapabilityResolver()
             runBlocking { assertEquals(null, resolver.forGroupCode("A_GROUP_NOBODY_SEEDED")) }
         }
 
     @Test
     fun `assignment validates against the row, so an operator-created group is assignable`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createManager(employeeNumber = "AUT001", username = "target")
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.manager(employeeNumber = "AUT001", username = "target")
             },
-        ) { client ->
+        ) { client, db ->
             // A group that exists ONLY as a row — no compiled definition. Before this change the
             // service looked it up in `CapabilityBundles.definitions()` and answered "Unknown
             // permission group", which would have made every Stage 5 group unusable the moment it
             // was created.
-            transaction {
-                val now =
-                    org.example.project.utils.formatter
-                        .currentTimeStamp()
-                val id =
-                    PermissionGroupTable.insertAndGetId {
-                        it[code] = "OPERATOR_MADE"
-                        it[name] = "Operator Made"
-                        it[description] = "created through the API, not seeded"
-                        it[isSystem] = false
-                        it[isDeletable] = true
-                        it[createdAt] = now
-                        it[updatedAt] = now
-                    }
-                // SELF_READ as well as DOCUMENT_READ. A group without SELF_READ cannot read its own
-                // profile — correct, and it made the first version of this test fail on
-                // `/api/auth/me` rather than on anything to do with the finding.
-                listOf(Capability.SELF_READ, Capability.DOCUMENT_READ).forEach { cap ->
-                    PermissionGroupCapabilityTable.insert {
-                        it[group] = id
-                        it[capability] = cap.name
-                    }
+            // SELF_READ as well as DOCUMENT_READ. A group without SELF_READ cannot read its own
+            // profile — correct, and it made the first version of this test fail on
+            // `/api/auth/me` rather than on anything to do with the finding.
+            val created =
+                db.seed.write {
+                    db.seed.repository<PermissionGroupRepository>().createGroup(
+                        code = "OPERATOR_MADE",
+                        name = "Operator Made",
+                        description = "created through the API, not seeded",
+                        capabilities = setOf(Capability.SELF_READ, Capability.DOCUMENT_READ),
+                    )
                 }
-            }
+            assertTrue(created)
 
             val token = TestAuthHelper.loginAsAdmin(client)
             val response =
-                client.put("/api/employees/${idOf("target")}/permission-group") {
+                client.put("/api/employees/${idOf(db, "target")}/permission-group") {
                     bearerAuth(token)
                     setBody(TextContent("""{"groupCode":"OPERATOR_MADE"}""", ContentType.Application.Json))
                 }

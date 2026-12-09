@@ -5,21 +5,27 @@ import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.atTime
 import org.example.project.banking.model.BankStatementFormat
 import org.example.project.banking.model.BankTransaction
-import org.example.project.features.document.domain.repository.DocumentRepository
+import org.example.project.core.locks.AccountingLocks
+import org.example.project.db.WriteLock
+import org.example.project.features.document.domain.models.BankStatementHeader
+import org.example.project.features.document.domain.models.NewBankStatement
+import org.example.project.features.document.domain.repository.BankStatementRecordRepository
+import org.example.project.features.document.domain.repository.BankTransactionRow
 import org.example.project.banking.model.BankStatement as ParsedBankStatement
-import org.example.project.features.document.domain.models.BankStatement as StoredBankStatement
 
 /**
  * Writes a parsed [ParsedBankStatement] into the normalized bank-statement model — the bridge
  * between the format-agnostic `:accounting-banking` parser and this project's persistence.
  *
  * The dependency runs one way only: this module may use `:accounting-banking`, never the reverse. The class
- * takes a repository and a model and nothing else — no Ktor, no Koin — so it can be exercised
+ * takes a repository, a lock and a model and nothing else — no Ktor, no Koin — so it can be exercised
  * directly from a test.
  *
- * The two `BankStatement` types share a simple name — the parsed model and the Exposed entity —
- * so both are imported under an alias here rather than one of them being spelled out fully at
- * every use.
+ * ### Ingest is serialised
+ * [write] takes [AccountingLocks.STATEMENT_INGEST] as its first statement, before any read. Two
+ * overlapping imports of one account running at the same time would otherwise each miss the other's
+ * uncommitted entries, neither would mark the repeats, and a payment would reach the allocation queue
+ * twice. Under READ COMMITTED every read after the lock sees what an earlier import committed.
  *
  * ### Amounts stay positive
  * Direction lives in the `credit_debit` column (`CREDIT` | `DEBIT`), matching ISO 20022's
@@ -27,7 +33,7 @@ import org.example.project.features.document.domain.models.BankStatement as Stor
  * subtract twice.
  *
  * ### Re-parsing replaces, it does not duplicate
- * Keyed on [DocumentRepository.getBankStatementBySourceDocument]: a statement already extracted
+ * Keyed on [BankStatementRecordRepository.firstBySourceDocument]: a statement already extracted
  * from the same source document is reused and its entries replaced. `source_document_id` is a
  * plain index, not unique, so without this a second parse of one upload would leave two statements
  * behind and every balance summed across them would double-count.
@@ -37,13 +43,13 @@ import org.example.project.features.document.domain.models.BankStatement as Stor
  * check above catches it. [StatementDuplicateMarker] runs last and records what repeats — it marks
  * and never removes, so a consumer must filter on `duplicate_of_transaction_id`.
  *
- * Requires an ambient transaction — it reads and writes entities directly, like the repository it
- * calls.
+ * Never opens a transaction; requires an ambient write transaction.
  */
 class ParsedStatementWriter(
-    private val repository: DocumentRepository,
+    private val statements: BankStatementRecordRepository,
+    private val writeLock: WriteLock,
 ) {
-    private val duplicateMarker = StatementDuplicateMarker(repository)
+    private val duplicateMarker = StatementDuplicateMarker(statements)
 
     /**
      * Persists [statement] against [sourceDocumentId]. Returns the statement id, whether it was
@@ -53,66 +59,38 @@ class ParsedStatementWriter(
         statement: ParsedBankStatement,
         sourceDocumentId: Long,
     ): Long {
-        val existing = repository.getBankStatementBySourceDocument(sourceDocumentId)
+        writeLock.lock(AccountingLocks.STATEMENT_INGEST)
+        val header = headerOf(statement)
         val statementId =
-            existing?.also { applyHeader(it, statement) }?.id?.value
-                ?: createHeader(statement, sourceDocumentId)
+            statements.firstBySourceDocument(sourceDocumentId)?.id?.also { statements.updateHeader(it, header) }
+                ?: statements.create(NewBankStatement(sourceDocumentId, header)).id
 
-        repository.replaceTransactions(statementId, statement.transactions.map(::toRow))
-        repository.getBankStatement(statementId)?.let { duplicateMarker.mark(it) }
+        statements.replaceTransactions(statementId, statement.transactions.map(::toRow))
+        duplicateMarker.mark(checkNotNull(statements.findById(statementId)) { "Written bank statement $statementId not found" })
         return statementId
     }
 
     /**
-     * Kept adjacent to [applyHeader] so a term added to one is visibly missing from the other.
-     * `sourceDocumentId` is identity rather than content and remains reachable only from here.
+     * Every parsed header field, the nulls included, for both the create and the update: the parse result
+     * is a complete picture of the statement, so a term absent from a re-issued export is cleared rather
+     * than left stale. `sourceDocumentId` is identity rather than content and is not part of it.
      */
-    private fun createHeader(
-        statement: ParsedBankStatement,
-        sourceDocumentId: Long,
-    ): Long =
-        repository
-            .createBankStatement(
-                sourceDocumentId = sourceDocumentId,
-                format = formatCode(statement.format),
-                accountIban = statement.accountIban,
-                accountBic = statement.accountBic,
-                bankName = statement.bankName,
-                accountNumber = statement.accountNumber,
-                statementNumber = statement.statementNumber,
-                legalSequenceNumber = statement.legalSequenceNumber,
-                statementDate = statement.statementDate?.atStartOfDay(),
-                periodStart = statement.periodStart?.atStartOfDay(),
-                periodEnd = statement.periodEnd?.atStartOfDay(),
-                openingBalance = statement.openingBalance,
-                closingBalance = statement.closingBalance,
-                currency = statement.currency,
-            ).id
-            .value
-
-    /**
-     * Replaces every parsed field on an existing row, including the nulls: the parse result is a
-     * complete picture of the statement, so a term absent from a re-issued export is cleared rather
-     * than left stale.
-     */
-    private fun applyHeader(
-        entity: StoredBankStatement,
-        statement: ParsedBankStatement,
-    ) {
-        entity.format = formatCode(statement.format)
-        entity.accountIban = statement.accountIban
-        entity.accountBic = statement.accountBic
-        entity.bankName = statement.bankName
-        entity.accountNumber = statement.accountNumber
-        entity.statementNumber = statement.statementNumber
-        entity.legalSequenceNumber = statement.legalSequenceNumber
-        entity.statementDate = statement.statementDate?.atStartOfDay()
-        entity.periodStart = statement.periodStart?.atStartOfDay()
-        entity.periodEnd = statement.periodEnd?.atStartOfDay()
-        entity.openingBalance = statement.openingBalance
-        entity.closingBalance = statement.closingBalance
-        entity.currency = statement.currency
-    }
+    private fun headerOf(statement: ParsedBankStatement) =
+        BankStatementHeader(
+            format = formatCode(statement.format),
+            accountIban = statement.accountIban,
+            accountBic = statement.accountBic,
+            bankName = statement.bankName,
+            accountNumber = statement.accountNumber,
+            statementNumber = statement.statementNumber,
+            legalSequenceNumber = statement.legalSequenceNumber,
+            statementDate = statement.statementDate?.atStartOfDay(),
+            periodStart = statement.periodStart?.atStartOfDay(),
+            periodEnd = statement.periodEnd?.atStartOfDay(),
+            openingBalance = statement.openingBalance,
+            closingBalance = statement.closingBalance,
+            currency = statement.currency,
+        )
 
     /** The column's vocabulary, which is lower-case and not the enum's name. */
     private fun formatCode(format: BankStatementFormat): String =
@@ -124,7 +102,7 @@ class ParsedStatementWriter(
         }
 
     private fun toRow(entry: BankTransaction) =
-        DocumentRepository.BankTransactionRow(
+        BankTransactionRow(
             bookingDate = entry.bookingDate.atStartOfDay(),
             valueDate = entry.valueDate.atStartOfDay(),
             amount = entry.amount,

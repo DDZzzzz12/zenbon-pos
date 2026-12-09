@@ -32,7 +32,7 @@ fun Application.configureCallId() {
         // varchar(64), and every audit write sits inside a swallow-and-log catch. Without this, a
         // client-supplied X-Request-ID of 65+ characters was accepted, echoed and published to MDC,
         // then failed the INSERT — losing the audit row with only a log line to show for it. In
-        // `cancelEntry` it was worse: that insert runs inside the ambient dbQuery, so aborting it
+        // `cancelEntry` it was worse: that insert runs inside the ambient transaction, so aborting it
         // leaves the surrounding transaction failed after the catch has already swallowed the cause.
         //
         // Rejecting here rather than truncating at the capture sites is deliberate: an oversized

@@ -20,11 +20,6 @@ interface FavouriteProductService {
     )
 
     /**
-     * Retrieves current favourite product IDs ordered by ranking.
-     */
-    suspend fun getFavourites(): List<Long>
-
-    /**
      * Retrieves favourite products with full analytics data.
      *
      * @param periodDays Number of days used in the calculation

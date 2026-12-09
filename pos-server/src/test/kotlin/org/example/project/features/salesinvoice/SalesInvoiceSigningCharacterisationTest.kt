@@ -9,7 +9,6 @@ import org.example.project.core.domain.dto.salesinvoice.SalesInvoiceDto
 import org.example.project.core.domain.dto.tse.TseConfigDto
 import org.example.project.core.domain.dto.tse.TseDto
 import org.example.project.core.domain.dto.tse.TseSigningQueueDto
-import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.domain.enums.tse.TseEntityType
 import org.example.project.core.domain.enums.tse.TseFailureBehavior
@@ -17,43 +16,39 @@ import org.example.project.core.domain.enums.tse.TseLateSigningReason
 import org.example.project.core.domain.enums.tse.TseSigningStatus
 import org.example.project.core.error.PosErrorCode
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.database.tables.BillTable
-import org.example.project.features.bill.domain.models.Bill
 import org.example.project.features.bill.domain.service.BillService
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.domain.models.PaymentType
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
 import org.example.project.features.salesinvoice.domain.service.InvoiceBuyer
 import org.example.project.features.salesinvoice.domain.service.SalesInvoiceService
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.tse.data.service.TseSigningQueueServiceImpl
 import org.example.project.features.tse.data.service.TseVorgangSigner
-import org.example.project.features.tse.database.tables.TseLateSigningTable
-import org.example.project.features.tse.database.tables.TseSigningQueueTable
 import org.example.project.features.tse.domain.factory.TseServiceFactory
 import org.example.project.features.tse.domain.provider.TseSignProvider
 import org.example.project.features.tse.domain.service.TseSigningQueueService
+import org.example.project.features.tse.findings.TseExplanationRepositoryImpl
 import org.example.project.infrastructure.di.httpClientModule
-import org.example.project.infrastructure.di.reposModule
+import org.example.project.infrastructure.di.reposModuleOn
 import org.example.project.infrastructure.di.serializationModule
 import org.example.project.infrastructure.di.servicesModule
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.invoicing.fiscalRegisteredTerminal
+import org.example.project.testutils.seed.invoicing.invoicingTestApp
+import org.example.project.testutils.seed.invoicing.salesInvoices
+import org.example.project.testutils.seed.sales.receivablePaymentType
+import org.example.project.testutils.testTseSigningQueueService
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.Koin
 import org.koin.dsl.koinApplication
 import org.koin.dsl.module
+import java.io.File
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Proxy
 import java.math.BigDecimal
+import java.nio.file.Files
 import java.util.Collections
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -71,7 +66,12 @@ import kotlin.test.assertTrue
  * resolved in an isolated application; only the TSE device, the config manager (a recorder over
  * [ShopConfigurationManager]) and the signing queue (a recorder over the production implementation)
  * are replaced underneath it. The device always reports the SIMULATION path to the signer.
+ *
+ * On TestDb since step 5 S4j: the isolated application is wired on the test's engine (`reposModuleOn`, the queue's
+ * late-signing store, audit rows and explanations on it too), the fixtures go through the repositories, every
+ * observation is a plain SQL read, and the recording config answers the document storage path with a temp directory.
  */
+@Tag("testdb")
 @DisplayName("Sales-invoice till clearing TSE signing (characterisation)")
 class SalesInvoiceSigningCharacterisationTest {
     private data class EnqueueCall(
@@ -99,6 +99,7 @@ class SalesInvoiceSigningCharacterisationTest {
     private class RecordingQueue(
         private val real: TseSigningQueueService,
         private val rig: Rig,
+        private val statusOfBill: (Long) -> TseSigningStatus?,
     ) : TseSigningQueueService by real {
         override suspend fun enqueue(
             referenceId: String,
@@ -111,7 +112,7 @@ class SalesInvoiceSigningCharacterisationTest {
             openTseTransactionNumber: Long?,
         ): TseSigningQueueDto.QueueEntryResponseDto {
             rig.events += "queue.enqueue"
-            val status = transaction { Bill.findById(referenceId.toLong())?.tseSigningStatus }
+            val status = statusOfBill(referenceId.toLong())
             rig.enqueued += EnqueueCall(referenceId, entityType, processType, processData, clientId, reason, reasonText, status)
             rig.enqueueFailure?.let { throw it }
             return real.enqueue(referenceId, entityType, processType, processData, clientId, reason, reasonText, openTseTransactionNumber)
@@ -166,11 +167,11 @@ class SalesInvoiceSigningCharacterisationTest {
             assertNull(run.error, "QUEUE mode must accept the clearing: ${run.error}")
             assertEquals(CONFIG_READS + OFFLINE_SIGN + "queue.enqueue", run.events)
             val call = run.enqueued.single()
-            assertEquals(clearingBill(run.invoiceId).id.value.toString(), call.referenceId)
+            assertEquals(clearingBillId(run.invoiceId).toString(), call.referenceId)
             assertEquals(TseEntityType.BILL, call.entityType)
             assertEquals("Kassenbeleg-V1", call.processType)
             assertEquals(CLIENT_ID, call.clientId)
-            assertTrue(call.processData.isNotBlank())
+            assertEquals("Beleg^0.00_0.00_0.00_0.00_0.00^80.00:Bar", call.processData, "no VAT detail, the cash tender as Bar")
             assertEquals(TseLateSigningReason.TSE_UNAVAILABLE, call.reason)
             assertEquals(UNREACHABLE_TEXT, call.reasonText)
             assertEquals(TseSigningStatus.QUEUED, call.statusAtCall, "the caller writes QUEUED before queueing")
@@ -180,7 +181,7 @@ class SalesInvoiceSigningCharacterisationTest {
             assertEquals(listOf(call.referenceId, "BILL", call.processType, call.processData, CLIENT_ID), row)
             assertEquals(listOf(call.referenceId, "BILL", "TSE_UNAVAILABLE", UNREACHABLE_TEXT), lateRows().single())
             assertEquals(TseSigningStatus.PENDING, statusOf(run.invoiceId), "the queue marks the bill PENDING")
-            assertEquals(0, BigDecimal.ZERO.compareTo(transaction { SalesInvoice.findById(run.invoiceId)!!.openAmount }))
+            assertEquals(0, BigDecimal.ZERO.compareTo(db.salesInvoices.findById(run.invoiceId)!!.openAmount))
         }
 
     @Test
@@ -189,7 +190,8 @@ class SalesInvoiceSigningCharacterisationTest {
             val error = assertIs<PosException>(run.error, "FAIL mode must reject the clearing")
             assertEquals(PosErrorCode.TSE_SIGNING_FAILED, error.code)
             assertEquals(HttpStatusCode.ServiceUnavailable, error.httpStatus)
-            assertEquals("TSE signing failed for clearing bill ${clearingBill(run.invoiceId).billNumber}", error.message)
+            // Re-pinned (slice 7 Task 8): BillSigner's FAIL message names a "bill", as for every other bill.
+            assertEquals("TSE signing failed for bill ${clearingBillNumber(run.invoiceId)}", error.message)
             assertNull(error.cause, "the rejection is a fresh exception, not the signing error")
             assertEquals(TseSigningStatus.FAILED, statusOf(run.invoiceId))
             assertTrue(!linked(run.invoiceId))
@@ -197,17 +199,20 @@ class SalesInvoiceSigningCharacterisationTest {
             assertEquals(CONFIG_READS + OFFLINE_SIGN, run.events)
         }
 
+    /**
+     * Re-pinned (slice 7 Task 8): the clearing bill signs through ecr's `BillSigner`, which logs a `PosException` from
+     * the queue and records the bill `PENDING` (the sweeper's pick-up state) instead of failing the committed clearing.
+     */
     @Test
-    fun `a PosException from enqueue propagates and leaves QUEUED`() =
+    fun `a PosException from enqueue is logged and leaves PENDING`() =
         scenario(
             TseMode.NORMAL,
             deviceUp = false,
             enqueueFailure = PosException(PosErrorCode.INTERNAL_ERROR, HttpStatusCode.InternalServerError, "queue down (test)"),
         ) { run ->
-            val error = assertIs<PosException>(run.error, "settleAtTill does not catch a queue failure")
-            assertEquals("queue down (test)", error.message)
+            assertNull(run.error, "the committed clearing is not failed by a queue failure: ${run.error}")
             assertEquals(1, run.enqueued.size)
-            assertEquals(TseSigningStatus.QUEUED, statusOf(run.invoiceId))
+            assertEquals(TseSigningStatus.PENDING, statusOf(run.invoiceId))
             assertTrue(queueRows().isEmpty())
             assertTrue(lateRows().isEmpty())
         }
@@ -269,7 +274,8 @@ class SalesInvoiceSigningCharacterisationTest {
      */
     @Test
     fun `no signature in NORMAL mode marks DISABLED and queues nothing`() =
-        testApp(setupData = { TestData.createShopInfo() }) { _ ->
+        invoicingTestApp(setupData = { it.seed.shop() }) { _, scope ->
+            db = scope
             val rig = Rig()
             val koin = isolatedKoin(rig)
             koin.loadModules(listOf(module { single<IShopConfigurationManager> { normalReadingConfig(rig) } }), allowOverride = true)
@@ -298,14 +304,15 @@ class SalesInvoiceSigningCharacterisationTest {
                         synchronized(rig.enqueued) { rig.enqueued.toList() },
                     )
                 assertNull(run.error, "${run.error}")
-                assertEquals(CONFIG_READS, run.events, "read once before Phase 1; the DISABLED service never asks the device")
+                assertEquals(CONFIG_READS, run.events, "the mode before Phase 1, both again in the signing; the DISABLED service never asks the device")
                 assertEquals(TseSigningStatus.DISABLED, statusOf(run.invoiceId))
                 assertTrue(!linked(run.invoiceId), "no TSE transaction exists to link")
                 assertNoQueueWork(run)
-                assertEquals(0, BigDecimal.ZERO.compareTo(transaction { SalesInvoice.findById(run.invoiceId)!!.openAmount }))
+                assertEquals(0, BigDecimal.ZERO.compareTo(db.salesInvoices.findById(run.invoiceId)!!.openAmount))
             } finally {
                 setConfig(TseMode.DISABLED, TseFailureBehavior.QUEUE)
                 koin.close()
+                storage.deleteRecursively()
             }
         }
 
@@ -318,7 +325,8 @@ class SalesInvoiceSigningCharacterisationTest {
         enqueueFailure: Throwable? = null,
         signFailure: Throwable? = null,
         check: suspend (Run) -> Unit,
-    ) = testApp(setupData = { TestData.createShopInfo() }) { _ ->
+    ) = invoicingTestApp(setupData = { it.seed.shop() }) { _, scope ->
+        db = scope
         val rig = Rig()
         val koin = isolatedKoin(rig)
         try {
@@ -344,11 +352,15 @@ class SalesInvoiceSigningCharacterisationTest {
                 }
             val events = synchronized(rig.events) { rig.events.toList() }
             val enqueued = synchronized(rig.enqueued) { rig.enqueued.toList() }
-            assertNotNull(transaction { Bill.find { BillTable.clearsSalesInvoiceId eq fixture.invoiceId }.firstOrNull() }, "Phase 1 committed")
+            assertNotNull(
+                db.sql.longs("SELECT id FROM bill WHERE clears_sales_invoice_id = ?", fixture.invoiceId).firstOrNull(),
+                "Phase 1 committed",
+            )
             check(Run(fixture.invoiceId, error, events, enqueued))
         } finally {
             setConfig(TseMode.DISABLED, TseFailureBehavior.QUEUE)
             koin.close()
+            storage.deleteRecursively()
         }
     }
 
@@ -360,71 +372,42 @@ class SalesInvoiceSigningCharacterisationTest {
 
     /** An ISSUED, fully-open 80.00 POS_RECEIVABLE invoice, built in DISABLED mode on the real path. */
     private suspend fun seedReceivable(koin: Koin): Fixture {
-        val admin = TestData.createAdmin(employeeNumber = "SISC_A", username = "sisc_a")
-        val transfer =
-            TestData.createPaymentType("Ueberweisung_SISC", isCash = false).also {
-                transaction { PaymentType.findById(it.id)!!.createsReceivable = true }
-            }
-        val cash = TestData.createPaymentType("Bar_SISC", isCash = true)
-        val vat19 = TestData.createDefaultVatRates().first()
-        val tws = TestData.createTableWithSession("SISC_1")
-        val category = TestData.createCategory("SISC Cat")
+        val seed = db.seed
+        val admin = seed.admin(employeeNumber = "SISC_A", username = "sisc_a")
+        val transfer = seed.receivablePaymentType("Ueberweisung_SISC")
+        val cash = seed.paymentType("Bar_SISC", isCash = true)
+        val vat19 = seed.defaultVatRates().first()
+        val tws = seed.tableWithSession("SISC_1", owner = admin.id)
+        val category = seed.category("SISC Cat")
         val product =
-            TestData.createProduct(
-                categoryId = category.id.value,
+            seed.createProduct(
+                categoryId = category.id,
                 productName = "SISC Product",
                 productNumber = "SISC_1",
                 price = BigDecimal("80.0000"),
             )
-        val itemId =
-            transaction {
-                val now = currentTimeStamp()
-                Terminal.new {
-                    this.deviceId = DEVICE_ID
-                    this.clientId = CLIENT_ID
-                    this.registeredAt = now
-                    this.lastSeenAt = now
-                    this.fiscal = true
-                    this.tseClientRegistered = true
-                    this.isActive = true
-                }
-                val session = TableSession.findById(tws.session.id)!!
-                session.employeeId = admin
-                OrderItem
-                    .new {
-                        this.session = session
-                        this.product = product
-                        this.unitPrice = BigDecimal("80.00")
-                        this.finalPrice = BigDecimal("80.00")
-                        this.itemStatus = ItemStatus.OPEN
-                        this.vat = vat19
-                        this.discount = BigDecimal.ONE
-                        this.customPrice = false
-                        this.takeAway = false
-                        this.transferred = false
-                        this.sideNotes = null
-                    }.id.value
-            }
+        seed.fiscalRegisteredTerminal(deviceId = DEVICE_ID, clientId = CLIENT_ID, role = "CASHIER")
+        val itemId = seed.orderItem(tws.sessionId, product.id, "80.00", vat19)
         val billId =
             koin
                 .get<BillService>()
                 .createBill(
-                    employeeId = admin.id.value.toString(),
+                    employeeId = admin.id.toString(),
                     deviceId = DEVICE_ID,
                     request =
                         BillDto.CreateBillRequestDto(
-                            tableSessionId = tws.session.id.value,
+                            tableSessionId = tws.sessionId,
                             orderItems = listOf(itemId),
                             billAmount = "80.00",
                             tips = "0.00",
-                            payments = listOf(PaymentDto.PaymentRequest("80.00", transfer.id.value)),
+                            payments = listOf(PaymentDto.PaymentRequest("80.00", transfer)),
                         ),
                 ).billId
         val invoices = koin.get<SalesInvoiceService>()
         val buyer = InvoiceBuyer(name = "Catering Nord GmbH", street = "Hafenweg 3", zip = "20457", city = "Hamburg")
-        val draftId = invoices.createFromBill(billId, buyer, createdBy = null).id.value
-        invoices.issue(draftId, issuedBy = admin.id.value)
-        return Fixture(draftId, admin.id.value, cash.id.value)
+        val draftId = invoices.createFromBill(billId, buyer, createdBy = null).id
+        invoices.issue(draftId, issuedBy = admin.id)
+        return Fixture(draftId, admin.id, cash.id)
     }
 
     private suspend fun setConfig(
@@ -436,11 +419,29 @@ class SalesInvoiceSigningCharacterisationTest {
 
     // ── observations ────────────────────────────────────────────────────────────────────────────
 
-    private fun clearingBill(invoiceId: Long): Bill = transaction { Bill.find { BillTable.clearsSalesInvoiceId eq invoiceId }.single() }
+    private lateinit var db: TestDbScope
 
-    private fun statusOf(invoiceId: Long): TseSigningStatus? = transaction { clearingBill(invoiceId).tseSigningStatus }
+    /** The document storage of this test's isolated application (the H2 version archived into the default one). */
+    private val storage: File by lazy { Files.createTempDirectory("sales-invoice-signing").toFile() }
 
-    private fun linked(invoiceId: Long): Boolean = transaction { clearingBill(invoiceId).tseTransaction != null }
+    private fun clearingBill(invoiceId: Long): Map<String, Any?> =
+        db.sql
+            .rows("SELECT id, bill_number, tse_signing_status, tse_transaction_id FROM bill WHERE clears_sales_invoice_id = ?", invoiceId)
+            .single()
+
+    private fun clearingBillId(invoiceId: Long): Long = (clearingBill(invoiceId)["id"] as Number).toLong()
+
+    private fun clearingBillNumber(invoiceId: Long): String? = clearingBill(invoiceId)["bill_number"] as String?
+
+    private fun statusOf(invoiceId: Long): TseSigningStatus? = (clearingBill(invoiceId)["tse_signing_status"] as String?)?.let(TseSigningStatus::valueOf)
+
+    private fun linked(invoiceId: Long): Boolean = clearingBill(invoiceId)["tse_transaction_id"] != null
+
+    private fun billStatus(billId: Long): TseSigningStatus? =
+        db.sql
+            .strings("SELECT tse_signing_status FROM bill WHERE id = ?", billId)
+            .firstOrNull()
+            ?.let(TseSigningStatus::valueOf)
 
     private fun assertNoQueueWork(run: Run) {
         assertTrue(run.enqueued.isEmpty(), "nothing may be queued: ${run.enqueued}")
@@ -449,28 +450,13 @@ class SalesInvoiceSigningCharacterisationTest {
     }
 
     private fun queueRows(): List<List<String>> =
-        transaction {
-            TseSigningQueueTable.selectAll().map {
-                listOf(
-                    it[TseSigningQueueTable.referenceId],
-                    it[TseSigningQueueTable.entityType].name,
-                    it[TseSigningQueueTable.processType],
-                    it[TseSigningQueueTable.processData],
-                    it[TseSigningQueueTable.clientId],
-                )
-            }
+        db.sql.rows("SELECT reference_id, entity_type, process_type, process_data, client_id FROM tse_signing_queue ORDER BY id").map {
+            listOf(it["reference_id"], it["entity_type"], it["process_type"], it["process_data"], it["client_id"]).map { v -> v as String }
         }
 
     private fun lateRows(): List<List<String>> =
-        transaction {
-            TseLateSigningTable.selectAll().map {
-                listOf(
-                    it[TseLateSigningTable.referenceId],
-                    it[TseLateSigningTable.entityType].name,
-                    it[TseLateSigningTable.reasonCode],
-                    it[TseLateSigningTable.reasonText],
-                )
-            }
+        db.sql.rows("SELECT reference_id, entity_type, reason_code, reason_text FROM tse_late_signing ORDER BY id").map {
+            listOf(it["reference_id"], it["entity_type"], it["reason_code"], it["reason_text"]).map { v -> v as String }
         }
 
     // ── replaced bindings ───────────────────────────────────────────────────────────────────────
@@ -481,23 +467,30 @@ class SalesInvoiceSigningCharacterisationTest {
             modules(
                 serializationModule,
                 httpClientModule,
-                reposModule,
+                reposModuleOn { db.engine },
                 servicesModule,
                 module {
                     single<TseSignProvider> { device(rig) }
-                    single { TseVorgangSigner(get(), get(), get()) }
-                    single<TseServiceFactory> { TseServiceFactory(get(), get(), get()) }
+                    single { TseVorgangSigner(get(), get(), get(), get(), get()) }
+                    single<TseServiceFactory> { TseServiceFactory(get(), get()) }
                     single<IShopConfigurationManager> { recordingConfig(rig) }
                     single<TseSigningQueueService> {
                         RecordingQueue(
-                            TseSigningQueueServiceImpl(
+                            testTseSigningQueueService(
                                 queueRepository = get(),
                                 tseTransactionRepository = get(),
                                 tseSignClient = get(),
                                 transactionAuditService = get(),
+                                statusWriter = get(),
+                                tx = get(),
+                                kassenbuch = get(),
+                                lateSigningRepository = get(),
                                 signer = get(),
+                                auditRows = get(),
+                                explanations = TseExplanationRepositoryImpl(db.engine, ::currentTimeStamp),
                             ),
                             rig,
+                            ::billStatus,
                         )
                     }
                 },
@@ -510,6 +503,7 @@ class SalesInvoiceSigningCharacterisationTest {
             arrayOf(IShopConfigurationManager::class.java),
         ) { _, method, args ->
             if (method.name == "getTseMode" || method.name == "getTseConfig") rig.events += "config.${method.name}"
+            if (method.name == "getDocumentStoragePath") return@newProxyInstance storage.absolutePath
             try {
                 method.invoke(ShopConfigurationManager, *(args ?: emptyArray()))
             } catch (e: InvocationTargetException) {
@@ -525,6 +519,7 @@ class SalesInvoiceSigningCharacterisationTest {
         ) { _, method, args ->
             if (method.name == "getTseMode" || method.name == "getTseConfig") rig.events += "config.${method.name}"
             if (method.name == "getTseMode") return@newProxyInstance TseMode.NORMAL
+            if (method.name == "getDocumentStoragePath") return@newProxyInstance storage.absolutePath
             try {
                 method.invoke(ShopConfigurationManager, *(args ?: emptyArray()))
             } catch (e: InvocationTargetException) {
@@ -576,8 +571,11 @@ class SalesInvoiceSigningCharacterisationTest {
         const val CLIENT_ID = "SISC-CLIENT"
         const val UNREACHABLE_TEXT = "TSE_UNREACHABLE: TSE Server is unavailable"
 
-        /** Both TSE reads happen once, before Phase 1, hoisted out of the transaction. */
-        val CONFIG_READS = listOf("config.getTseMode", "config.getTseConfig")
+        /**
+         * The TSE mode once before Phase 1 (the terminal guard), then the mode and the failure behaviour again inside
+         * the signing (re-pinned, slice 7 Task 8: `BillSigner` calls the one-argument `attempt`, which reads both).
+         */
+        val CONFIG_READS = listOf("config.getTseMode", "config.getTseMode", "config.getTseConfig")
 
         val ONLINE_SIGN =
             listOf(

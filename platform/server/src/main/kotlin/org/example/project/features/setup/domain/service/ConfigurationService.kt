@@ -1,8 +1,11 @@
 package org.example.project.features.setup.domain.service
 
+import kotlinx.serialization.json.JsonElement
 import org.example.project.core.domain.dto.backup.BackupRestoreDto
 import org.example.project.core.domain.dto.setup.ShopConfigurationDto
 import org.example.project.core.domain.enums.backup.BackupCopyStatus
+import org.example.project.core.domain.enums.setup.StartPageTarget
+import org.example.project.core.domain.enums.terminal.TerminalRole
 
 /**
  * Service contract for reading and writing shop configuration values.
@@ -38,5 +41,29 @@ interface ConfigurationService {
         at: String?,
         status: BackupCopyStatus,
         error: String?,
+    )
+
+    /** The stored browser-station setting, or null when none was saved yet (the route applies the default). */
+    suspend fun getBrowserStations(shopId: Long): JsonElement?
+
+    /**
+     * Replaces the browser-station roles, audited as `UPDATE_BROWSER_STATIONS`. Throws a 503
+     * `SERVICE_UNAVAILABLE` when the value is stored but the configuration cache could not be refreshed.
+     */
+    suspend fun updateBrowserStations(
+        shopId: Long,
+        employeeId: String,
+        roles: Set<TerminalRole>,
+    )
+
+    /**
+     * Saves the API-docs switch and the default start page, audited as `UPDATE_WEB_ACCESS`. Throws a 503
+     * `SERVICE_UNAVAILABLE` when the value is stored but the configuration cache could not be refreshed.
+     */
+    suspend fun updateWebAccess(
+        shopId: Long,
+        employeeId: String,
+        apiDocsEnabled: Boolean,
+        startPageDefault: StartPageTarget,
     )
 }

@@ -1,0 +1,84 @@
+-- The invoice list, AP-export and Storno reads (InvoiceRecordRepositoryImpl). Reads only; no identifier of
+-- invoice, documents or payment_allocation is quoted; money is never summed or ordered in SQL.
+--
+-- :reviewed is the three-state text flag: NULL = both, 'Y' = reviewed, 'N' = unreviewed. The review lists
+-- write Exposed's DESC NULLS LAST out as (invoice.issue_date IS NULL), so all three engines agree.
+--
+-- On SQLite the timestamp comparisons work on TEXT, chronological only because every writer stores
+-- LocalDateTimeTextAdapter's fixed-width form.
+
+selectByReviewState:
+SELECT invoice.id, invoice.source_document_id, invoice.supplier_id, invoice.contract_id,
+       invoice.e_invoice_format, invoice.extraction_source, invoice.invoice_number, invoice.issue_date,
+       invoice.due_date, invoice.delivery_date, invoice.currency, invoice.invoice_type_code,
+       invoice.preceding_invoice_reference, invoice.buyer_reference, invoice.seller_name, invoice.seller_vat_id,
+       invoice.seller_tax_number, invoice.seller_street, invoice.seller_zip, invoice.seller_city,
+       invoice.seller_country, invoice.seller_phone, invoice.seller_email, invoice.payment_iban,
+       invoice.payment_reference, invoice.payment_terms_text, invoice.line_net_total, invoice.tax_exclusive_total,
+       invoice.tax_total, invoice.tax_inclusive_total, invoice.amount_due, invoice.open_amount, invoice.created_at,
+       invoice.updated_at, invoice.reviewed_at
+FROM invoice
+WHERE (CAST(:reviewed AS TEXT) IS NULL
+       OR (CAST(:reviewed AS TEXT) = 'Y' AND invoice.reviewed_at IS NOT NULL)
+       OR (CAST(:reviewed AS TEXT) = 'N' AND invoice.reviewed_at IS NULL))
+ORDER BY (invoice.issue_date IS NULL), invoice.issue_date DESC, invoice.id DESC
+LIMIT :limit OFFSET :offset;
+
+countByReviewState:
+SELECT COUNT(invoice.id)
+FROM invoice
+WHERE (CAST(:reviewed AS TEXT) IS NULL
+       OR (CAST(:reviewed AS TEXT) = 'Y' AND invoice.reviewed_at IS NOT NULL)
+       OR (CAST(:reviewed AS TEXT) = 'N' AND invoice.reviewed_at IS NULL));
+
+-- NOT EXISTS rather than a join: source_document_id is non-unique (one scan may carry several invoices), so a
+-- join would return the document once per invoice.
+selectUncapturedDocuments:
+SELECT documents.id, documents.filename
+FROM documents
+WHERE documents.file_type = 'INVOICE'
+  AND documents.is_active = TRUE
+  AND NOT EXISTS (SELECT 1 FROM invoice WHERE invoice.source_document_id = documents.id)
+ORDER BY documents.uploaded_at DESC, documents.id DESC
+LIMIT :limit OFFSET :offset;
+
+countUncapturedDocuments:
+SELECT COUNT(documents.id)
+FROM documents
+WHERE documents.file_type = 'INVOICE'
+  AND documents.is_active = TRUE
+  AND NOT EXISTS (SELECT 1 FROM invoice WHERE invoice.source_document_id = documents.id);
+
+-- The DATEV AP export scope: both bounds included; the soft-delete check rides on a left join so a bare
+-- XRechnung (no Beleg) stays in. The Storno and Kassenbuch exclusions are applied in Kotlin.
+selectIssuedBetween:
+SELECT invoice.id, invoice.source_document_id, invoice.supplier_id, invoice.contract_id,
+       invoice.e_invoice_format, invoice.extraction_source, invoice.invoice_number, invoice.issue_date,
+       invoice.due_date, invoice.delivery_date, invoice.currency, invoice.invoice_type_code,
+       invoice.preceding_invoice_reference, invoice.buyer_reference, invoice.seller_name, invoice.seller_vat_id,
+       invoice.seller_tax_number, invoice.seller_street, invoice.seller_zip, invoice.seller_city,
+       invoice.seller_country, invoice.seller_phone, invoice.seller_email, invoice.payment_iban,
+       invoice.payment_reference, invoice.payment_terms_text, invoice.line_net_total, invoice.tax_exclusive_total,
+       invoice.tax_total, invoice.tax_inclusive_total, invoice.amount_due, invoice.open_amount, invoice.created_at,
+       invoice.updated_at, invoice.reviewed_at
+FROM invoice
+LEFT JOIN documents ON documents.id = invoice.source_document_id
+WHERE invoice.issue_date >= :from
+  AND invoice.issue_date <= :to
+  AND (invoice.source_document_id IS NULL OR documents.is_active = TRUE)
+ORDER BY invoice.id;
+
+-- The five columns InvoiceStornoRule pairs on, for every invoice on the documents.
+selectStornoKeysOnDocuments:
+SELECT invoice.id, invoice.source_document_id, invoice.extraction_source, invoice.invoice_number,
+       invoice.preceding_invoice_reference
+FROM invoice
+WHERE invoice.source_document_id IN ?
+ORDER BY invoice.id;
+
+-- A read of payment_allocation, whose writes stay with the allocation code (AllocationWriter): every row, of
+-- any source, counts.
+countAllocationsForInvoice:
+SELECT COUNT(payment_allocation.id)
+FROM payment_allocation
+WHERE payment_allocation.invoice_id = :id;

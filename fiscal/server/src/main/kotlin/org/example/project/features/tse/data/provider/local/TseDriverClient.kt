@@ -1,7 +1,7 @@
 package org.example.project.features.tse.data.provider.local
 
+import org.example.project.db.Transactor
 import org.example.project.features.terminal.domain.repository.TerminalRepository
-import org.example.project.utils.dbQuery
 
 /**
  * The register the in-process TSE driver runs its unattended work for: the first active terminal
@@ -23,13 +23,15 @@ import org.example.project.utils.dbQuery
  * for the self test, so null is a valid answer there.
  *
  * @param terminalRepository the terminals and their TSE registration flag.
+ * @param tx the read transaction the lookup runs in; never one the device call is made in.
  */
 class TseDriverClient(
     private val terminalRepository: TerminalRepository,
+    private val tx: Transactor,
 ) {
     /** @return the registered client id, or null when no active terminal is registered on the TSE. */
     suspend fun resolve(): String? =
-        dbQuery {
+        tx.run {
             terminalRepository.getActive().firstOrNull { it.tseClientRegistered }?.clientId
         }
 }

@@ -3,7 +3,8 @@ package org.example.project.features.kassenbuch.data.service
 import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchLineKind
-import org.example.project.features.kassenbuch.domain.service.KassenbuchDocuments
+import org.example.project.core.utils.truncateAtWordBoundary
+import org.example.project.features.kassenbuch.domain.models.EigenbelegContent
 import org.example.project.utils.formatter.formatGerman
 import java.math.BigDecimal
 import java.util.UUID
@@ -26,16 +27,15 @@ internal object EmployeeTipPayoutEntry {
 
     fun belegtext(recipientName: String): String = "TA:Trinkgeld-Auszahlung $recipientName".take(60)
 
-    /** The Eigenbeleg's document id; persists a Document row, so it needs an ambient transaction. */
-    suspend fun eigenbeleg(
-        documents: KassenbuchDocuments,
+    /** What the payout's Eigenbeleg says; the caller renders and records it (or creates it, inside a closing). */
+    fun eigenbeleg(
         belegNr: String,
         belegDatum: String,
         amount: BigDecimal,
         description: String,
         operatorId: UUID,
-    ): Long =
-        documents.createEigenbeleg(
+    ): EigenbelegContent =
+        EigenbelegContent(
             belegNr = belegNr,
             date = belegDatum,
             entryType = "Trinkgeld-Auszahlung",
@@ -44,12 +44,16 @@ internal object EmployeeTipPayoutEntry {
             employeeId = operatorId,
         )
 
+    /**
+     * The entry's request. [documentId] is null when its Eigenbeleg is prerendered and recorded in the entry's locked
+     * transaction (the standalone writer); the `nachricht` is the description cut at a word boundary to 120 characters.
+     */
     fun request(
         amount: BigDecimal,
         recipientName: String,
         belegDatum: String,
         description: String,
-        documentId: Long,
+        documentId: Long?,
     ): KassenbuchDto.CreateKassenbuchEntryRequestDto =
         KassenbuchDto.CreateKassenbuchEntryRequestDto(
             entryType = entryType,
@@ -64,7 +68,7 @@ internal object EmployeeTipPayoutEntry {
                 ),
             belegDatum = belegDatum,
             belegtext = belegtext(recipientName),
-            nachricht = description.take(120),
+            nachricht = description.truncateAtWordBoundary(120),
             documentId = documentId,
         )
 }

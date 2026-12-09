@@ -8,15 +8,16 @@ import io.ktor.http.HttpStatusCode
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.plus
 import org.example.project.core.domain.dto.document.InvoiceListDto
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
-import org.example.project.features.document.domain.models.Invoice
-import org.example.project.features.employee.domain.models.Employee
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.documents.createDocument
+import org.example.project.testutils.seed.documents.findInvoice
+import org.example.project.testutils.seed.documents.invoice
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import java.util.UUID
@@ -32,20 +33,20 @@ import kotlin.test.assertTrue
  * be satisfied by a 500 from a broken route, while the exact status proves the request reached the
  * service layer.
  */
+@Tag("testdb")
 @DisplayName("Invoice List Routes")
 class InvoiceListRoutesTest {
-    private val repo = DocumentRepositoryImpl()
+    private lateinit var repo: TestSeed
 
     /** uploadedBy is a real FK: a random UUID fails the write with "Employee not found". */
     private fun uploaderId(): UUID =
-        Employee
-            .all()
-            .first()
-            .id.value
+        repo
+            .employeeByUsername("manager")
+            .id
 
     private fun createDocument(filename: String = "scan.pdf"): Long =
         repo
-            .create(
+            .createDocument(
                 filename = filename,
                 fileType = "INVOICE",
                 filePath = "documents/$filename",
@@ -56,26 +57,27 @@ class InvoiceListRoutesTest {
                 metadataJson = null,
                 ocrText = null,
                 mediaType = "application/pdf",
-            ).id.value
+            ).id
 
-    private fun setup() {
-        TestData.createShopInfo()
-        TestData.createManager()
+    private fun setup(db: TestDbScope) {
+        repo = db.seed
+        db.seed.shop()
+        db.seed.manager()
     }
 
     private fun parse(body: String): InvoiceListDto.ListResponseDto = testJson.decodeFromString(body)
 
     @Test
     fun `listing without a token is 401`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, db ->
             assertEquals(HttpStatusCode.Unauthorized, client.get("/api/invoices").status)
         }
     }
 
     @Test
     fun `ZU_ERFASSEN carries the document id and no invoice id`() {
-        testApp(setupData = { setup() }) { client ->
-            val documentId = transaction { createDocument("erfassen.pdf") }
+        testDbApp(setupData = { setup(it) }) { client, db ->
+            val documentId = createDocument("erfassen.pdf")
 
             val token = TestAuthHelper.loginAsManager(client)
             val response = client.get("/api/invoices?bucket=ZU_ERFASSEN") { bearerAuth(token) }
@@ -93,15 +95,15 @@ class InvoiceListRoutesTest {
 
     @Test
     fun `ZU_PRUEFEN carries the invoice id and no document id`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, db ->
             val invoiceId =
-                transaction {
+                run {
                     repo
-                        .createInvoice(
+                        .invoice(
                             invoiceNumber = "RE-2026-1",
                             sellerName = "Lieferant GmbH",
                             taxInclusiveTotal = BigDecimal("238.00"),
-                        ).id.value
+                        ).id
                 }
 
             val token = TestAuthHelper.loginAsManager(client)
@@ -127,11 +129,11 @@ class InvoiceListRoutesTest {
      */
     @Test
     fun `an invoice extracted from a document carries both ids`() {
-        testApp(setupData = { setup() }) { client ->
-            val documentId = transaction { createDocument("scan.pdf") }
+        testDbApp(setupData = { setup(it) }) { client, db ->
+            val documentId = createDocument("scan.pdf")
             val invoiceId =
-                transaction {
-                    repo.createInvoice(sourceDocumentId = documentId, sellerName = "Metro AG").id.value
+                run {
+                    repo.invoice(sourceDocumentId = documentId, sellerName = "Metro AG").id
                 }
 
             val token = TestAuthHelper.loginAsManager(client)
@@ -146,10 +148,10 @@ class InvoiceListRoutesTest {
 
     @Test
     fun `reviewing moves an invoice from ZU_PRUEFEN to FERTIG`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, db ->
             val invoiceId =
-                transaction {
-                    repo.createInvoice(invoiceNumber = "RE-2026-2", sellerName = "Lieferant GmbH").id.value
+                run {
+                    repo.invoice(invoiceNumber = "RE-2026-2", sellerName = "Lieferant GmbH").id
                 }
 
             val token = TestAuthHelper.loginAsManager(client)
@@ -171,19 +173,19 @@ class InvoiceListRoutesTest {
 
     @Test
     fun `reviewing twice keeps the first stamp`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, db ->
             val invoiceId =
-                transaction {
-                    repo.createInvoice(invoiceNumber = "RE-2026-3", sellerName = "Lieferant GmbH").id.value
+                run {
+                    repo.invoice(invoiceNumber = "RE-2026-3", sellerName = "Lieferant GmbH").id
                 }
 
             val token = TestAuthHelper.loginAsManager(client)
             client.put("/api/invoices/$invoiceId/review") { bearerAuth(token) }
-            val first = transaction { repo.getInvoice(invoiceId)?.reviewedAt }
+            val first = repo.findInvoice(invoiceId)?.reviewedAt
             assertNotNull(first)
 
             client.put("/api/invoices/$invoiceId/review") { bearerAuth(token) }
-            val second = transaction { repo.getInvoice(invoiceId)?.reviewedAt }
+            val second = repo.findInvoice(invoiceId)?.reviewedAt
 
             assertEquals(first, second, "re-confirming must not overwrite the first confirmation")
         }
@@ -191,7 +193,7 @@ class InvoiceListRoutesTest {
 
     @Test
     fun `reviewing an unknown invoice is 404`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             assertEquals(
                 HttpStatusCode.NotFound,
@@ -202,14 +204,12 @@ class InvoiceListRoutesTest {
 
     @Test
     fun `an unpaid invoice appears in OFFEN with its residual`() {
-        testApp(setupData = { setup() }) { client ->
-            transaction {
-                repo.createInvoice(
-                    invoiceNumber = "RE-OFFEN",
-                    dueDate = LocalDateTime(2099, 1, 1, 0, 0),
-                    taxInclusiveTotal = BigDecimal("119.0000"),
-                )
-            }
+        testDbApp(setupData = { setup(it) }) { client, db ->
+            repo.invoice(
+                invoiceNumber = "RE-OFFEN",
+                dueDate = LocalDateTime(2099, 1, 1, 0, 0),
+                taxInclusiveTotal = BigDecimal("119.0000"),
+            )
 
             val token = TestAuthHelper.loginAsManager(client)
             val body = parse(client.get("/api/invoices?bucket=OFFEN") { bearerAuth(token) }.bodyAsText())
@@ -225,14 +225,12 @@ class InvoiceListRoutesTest {
 
     @Test
     fun `an invoice past its due date appears in UEBERFAELLIG as well as OFFEN`() {
-        testApp(setupData = { setup() }) { client ->
-            transaction {
-                repo.createInvoice(
-                    invoiceNumber = "RE-SPAET",
-                    dueDate = LocalDateTime(2020, 1, 1, 0, 0),
-                    taxInclusiveTotal = BigDecimal("50.0000"),
-                )
-            }
+        testDbApp(setupData = { setup(it) }) { client, db ->
+            repo.invoice(
+                invoiceNumber = "RE-SPAET",
+                dueDate = LocalDateTime(2020, 1, 1, 0, 0),
+                taxInclusiveTotal = BigDecimal("50.0000"),
+            )
 
             val token = TestAuthHelper.loginAsManager(client)
             val body = parse(client.get("/api/invoices?bucket=UEBERFAELLIG") { bearerAuth(token) }.bodyAsText())
@@ -246,17 +244,15 @@ class InvoiceListRoutesTest {
 
     @Test
     fun `a row is flagged overdue only after its due day, in any bucket`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, db ->
             val today =
                 org.example.project.utils.formatter
                     .currentTimeStamp()
                     .date
             val midnight = { days: Int -> LocalDateTime(today.plus(kotlinx.datetime.DatePeriod(days = days)), kotlinx.datetime.LocalTime(0, 0)) }
-            transaction {
-                repo.createInvoice(invoiceNumber = "RE-GESTERN", dueDate = midnight(-1), taxInclusiveTotal = BigDecimal("10.0000"))
-                repo.createInvoice(invoiceNumber = "RE-HEUTE", dueDate = midnight(0), taxInclusiveTotal = BigDecimal("10.0000"))
-                repo.createInvoice(invoiceNumber = "RE-MORGEN", dueDate = midnight(1), taxInclusiveTotal = BigDecimal("10.0000"))
-            }
+            repo.invoice(invoiceNumber = "RE-GESTERN", dueDate = midnight(-1), taxInclusiveTotal = BigDecimal("10.0000"))
+            repo.invoice(invoiceNumber = "RE-HEUTE", dueDate = midnight(0), taxInclusiveTotal = BigDecimal("10.0000"))
+            repo.invoice(invoiceNumber = "RE-MORGEN", dueDate = midnight(1), taxInclusiveTotal = BigDecimal("10.0000"))
 
             val token = TestAuthHelper.loginAsManager(client)
             // All three are unreviewed, so they are listed under Zu prüfen — the flag must still be set.
@@ -276,10 +272,8 @@ class InvoiceListRoutesTest {
 
     @Test
     fun `an unreviewed invoice counts in both its capture bucket and its payment bucket`() {
-        testApp(setupData = { setup() }) { client ->
-            transaction {
-                repo.createInvoice(invoiceNumber = "RE-BEIDES", taxInclusiveTotal = BigDecimal("10.0000"))
-            }
+        testDbApp(setupData = { setup(it) }) { client, db ->
+            repo.invoice(invoiceNumber = "RE-BEIDES", taxInclusiveTotal = BigDecimal("10.0000"))
 
             val token = TestAuthHelper.loginAsManager(client)
             val body = parse(client.get("/api/invoices") { bearerAuth(token) }.bodyAsText())
@@ -291,8 +285,8 @@ class InvoiceListRoutesTest {
 
     @Test
     fun `bucketCounts carries every bucket key even when a bucket is empty`() {
-        testApp(setupData = { setup() }) { client ->
-            transaction { createDocument("nur-erfassen.pdf") }
+        testDbApp(setupData = { setup(it) }) { client, db ->
+            createDocument("nur-erfassen.pdf")
 
             val token = TestAuthHelper.loginAsManager(client)
             val body = parse(client.get("/api/invoices?bucket=ZU_ERFASSEN") { bearerAuth(token) }.bodyAsText())
@@ -311,18 +305,16 @@ class InvoiceListRoutesTest {
 
     @Test
     fun `an overpaid invoice appears in UEBERZAHLT with its negative residual`() {
-        testApp(setupData = { setup() }) { client ->
-            transaction {
-                val invoice =
-                    repo.createInvoice(
-                        invoiceNumber = "RE-ZUVIEL",
-                        taxInclusiveTotal = BigDecimal("100.0000"),
-                    )
-                // Set directly rather than through an allocation: this test is about the bucket
-                // wiring, and AllocationQueueRepositoryTest already proves the real write path
-                // produces this value.
-                Invoice.findById(invoice.id.value)!!.openAmount = BigDecimal("-20.0000")
-            }
+        testDbApp(setupData = { setup(it) }) { client, db ->
+            val invoice =
+                repo.invoice(
+                    invoiceNumber = "RE-ZUVIEL",
+                    taxInclusiveTotal = BigDecimal("100.0000"),
+                )
+            // Set directly rather than through an allocation: this test is about the bucket
+            // wiring, and AllocationQueueRepositoryTest already proves the real write path
+            // produces this value.
+            repo.rows.update("invoice", mapOf("open_amount" to BigDecimal("-20.0000")), mapOf("id" to invoice.id))
 
             val token = TestAuthHelper.loginAsManager(client)
             val body = parse(client.get("/api/invoices?bucket=UEBERZAHLT") { bearerAuth(token) }.bodyAsText())
@@ -338,10 +330,8 @@ class InvoiceListRoutesTest {
 
     @Test
     fun `bucketCounts carries UEBERZAHLT even when nothing is overpaid`() {
-        testApp(setupData = { setup() }) { client ->
-            transaction {
-                repo.createInvoice(invoiceNumber = "RE-NORMAL", taxInclusiveTotal = BigDecimal("10.0000"))
-            }
+        testDbApp(setupData = { setup(it) }) { client, db ->
+            repo.invoice(invoiceNumber = "RE-NORMAL", taxInclusiveTotal = BigDecimal("10.0000"))
 
             val token = TestAuthHelper.loginAsManager(client)
             val body = parse(client.get("/api/invoices?bucket=OFFEN") { bearerAuth(token) }.bodyAsText())

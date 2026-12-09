@@ -7,20 +7,15 @@ import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchLineKind
 import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
-import org.example.project.testutils.testKassenbuchDocuments
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShopOrNull
+import org.example.project.testutils.seed.kassenbuchEntry
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -34,69 +29,68 @@ import kotlin.test.assertTrue
  * entry's `KB-<id>` BON_ID appears in NONE of the exported CSVs, while a manual entry's BON_ID
  * does. Pins the five-call-site wiring in `generateExport` against future regression.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K generateExport — aggregate exclusion (end-to-end)")
 class DsfinvkExportEndToEndExclusionTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
     fun `generateExport emits no KB- rows for the aggregate entry but keeps the manual entry`() {
-        val repository =
-            org.example.project.features.kassenbuch.data.repository
-                .KassenbuchRepositoryImpl(testKassenbuchDocuments())
-
         val ids =
-            transaction {
-                val admin = TestData.createAdmin()
-                val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
+            run {
+                val admin = db.seed.admin()
+                val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
                 val now = currentTimeStamp()
 
                 // generateExport requires at least one Z-Bon in the window (else noDataInRange).
-                Terminal.new {
-                    deviceId = "unknown"
-                    clientId = "TERM-TEST"
-                    registeredAt = now
-                    lastSeenAt = now
-                }
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
+                db.fiscal.terminal(
+                    deviceId = "unknown",
+                    clientId = "TERM-TEST",
+                    registeredAt = now,
+                    lastSeenAt = now,
+                )
+                db.fiscal.zBon(
+                    shopId = shop.shopId,
+                    employeeId = admin.id,
                     // Window must COVER the manual entry created below: since the closing-membership
                     // fix (audit H3/H4), Vorgänge outside every exported closing's window are
                     // excluded rather than exported with Z_NR=0. Use the full day so the entry's
                     // repo-stamped createdAt falls inside regardless of stamping precision.
-                    this.startTime = LocalDateTime(now.year, now.month, now.day, 0, 0, 0)
-                    this.endTime = LocalDateTime(now.year, now.month, now.day, 23, 59, 59)
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = 1L
-                }
+                    startTime = LocalDateTime(now.year, now.month, now.day, 0, 0, 0),
+                    endTime = LocalDateTime(now.year, now.month, now.day, 23, 59, 59),
+                    cancelledAmount = BigDecimal.ZERO,
+                    totalDiscounts = BigDecimal.ZERO,
+                    totalPosRevenue = BigDecimal.ZERO,
+                    adminTip = BigDecimal.ZERO,
+                    openingBalance = BigDecimal.ZERO,
+                    expenses = BigDecimal.ZERO,
+                    cashRevenue = BigDecimal.ZERO,
+                    closingBalance = BigDecimal.ZERO,
+                    createdAt = now,
+                    trainingRevenue = BigDecimal.ZERO,
+                    trainingBillCount = 0,
+                    refundAmount = BigDecimal.ZERO,
+                    stornoBillCount = 0,
+                    zbonNummer = 1L,
+                )
 
                 // The Z-Bon's own aggregate entry: a STANDARD + a NON_CASH_PAYMENT line, marked.
                 val aggregate =
-                    repository.createEntry(
-                        shop = shop,
-                        employee = admin,
+                    db.seed.kassenbuchEntry(
+                        shopId = shop.shopId,
+                        employeeId = admin.id,
                         headerData =
                             KassenbuchDto.KassenbuchData(
                                 entryType = KassenbuchEntryType.CASH_SALE,
@@ -115,9 +109,9 @@ class DsfinvkExportEndToEndExclusionTest {
 
                 // A manual cash-expense entry that MUST still be exported.
                 val manual =
-                    repository.createEntry(
-                        shop = shop,
-                        employee = admin,
+                    db.seed.kassenbuchEntry(
+                        shopId = shop.shopId,
+                        employeeId = admin.id,
                         headerData =
                             KassenbuchDto.KassenbuchData(
                                 entryType = KassenbuchEntryType.CASH_EXPENSE,
@@ -129,7 +123,7 @@ class DsfinvkExportEndToEndExclusionTest {
                         lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = "-10.0", ustSatz = "19")),
                     )
 
-                aggregate.id.value to manual.id.value
+                aggregate to manual
             }
 
         val (aggregateId, manualId) = ids

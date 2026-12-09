@@ -13,19 +13,21 @@ import org.example.project.core.domain.dto.auth.AuthDto
 import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.features.auth.data.TemporarySessionStore
-import org.example.project.features.order.database.tables.ItemTransferTable
-import org.example.project.features.order.domain.models.OrderItem
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscalTerminal
+import org.example.project.testutils.seed.orderItemInSession
+import org.example.project.testutils.seed.setTseMode
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 
+/** On TestDb (step 5 S4e): seeded through the repositories, read with plain SQL. */
+@Tag("testdb")
 @DisplayName("Transfer items — a reason is required and persisted")
 class TransferItemsReasonTest {
     private val deviceId = "transfer-reason-device"
@@ -49,83 +51,68 @@ class TransferItemsReasonTest {
         )
     }
 
-    private fun transferRows() = transaction { ItemTransferTable.selectAll().map { it[ItemTransferTable.reason] } }
+    private fun TestDbScope.transferRows(): List<String?> = sql.strings("SELECT reason FROM item_transfer ORDER BY id")
+
+    /** An admin, SIMULATION, the fiscal till [clientId], and a cashier `cashier` when [cashierNumber] is given. */
+    private fun TestDbScope.base(
+        clientId: String,
+        cashierNumber: String? = null,
+    ) {
+        seed.admin()
+        cashierNumber?.let { seed.cashier(employeeNumber = it, username = "cashier") }
+        seed.setTseMode(TseMode.SIMULATION)
+        seed.fiscalTerminal(deviceId, clientId)
+    }
 
     @Test
     fun `a transfer without a reason is refused with 400 and moves nothing`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.setTseMode(TseMode.SIMULATION)
-                TestData.createFiscalRegisteredTerminal(deviceId = deviceId, clientId = "TER-TR1")
-            },
-        ) { client ->
+        testDbApp(setupData = { it.base("TER-TR1") }) { client, db ->
             val admin = TestAuthHelper.loginAs(client, "admin", deviceId = deviceId)
-            val source = TestData.createTableWithSession(tableNumber = "TR1_A")
-            val target = TestData.createTable(tableNumber = "TR1_B")
-            val item = TestData.createOrderItemInSession(source.session, ItemStatus.OPEN)
+            val source = db.seed.tableWithSession("TR1_A")
+            val target = db.seed.table("TR1_B")
+            val item = db.seed.orderItemInSession(source.sessionId, ItemStatus.OPEN)
 
             val response =
-                client.post("/api/items/transfer/${source.table.id.value}") {
+                client.post("/api/items/transfer/${source.tableId}") {
                     bearerAuth(admin)
-                    setBody(body(item.id.value, target.id.value, reason = null))
+                    setBody(body(item, target.id, reason = null))
                 }
 
             assertEquals(HttpStatusCode.BadRequest, response.status, response.bodyAsText())
-            assertEquals(emptyList(), transferRows(), "no transfer may be recorded")
-            assertEquals(
-                source.session.id.value,
-                transaction {
-                    OrderItem
-                        .findById(item.id)!!
-                        .session.id.value
-                },
-            )
+            assertEquals(emptyList(), db.transferRows(), "no transfer may be recorded")
+            assertEquals(source.sessionId, db.sql.long("SELECT table_session_id FROM t_order_item WHERE id = ?", item))
         }
 
     @Test
     fun `a transfer with a reason stores it on the item_transfer row`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.setTseMode(TseMode.SIMULATION)
-                TestData.createFiscalRegisteredTerminal(deviceId = deviceId, clientId = "TER-TR2")
-            },
-        ) { client ->
+        testDbApp(setupData = { it.base("TER-TR2") }) { client, db ->
             val admin = TestAuthHelper.loginAs(client, "admin", deviceId = deviceId)
-            val source = TestData.createTableWithSession(tableNumber = "TR2_A")
-            val target = TestData.createTable(tableNumber = "TR2_B")
-            val item = TestData.createOrderItemInSession(source.session, ItemStatus.OPEN)
+            val source = db.seed.tableWithSession("TR2_A")
+            val target = db.seed.table("TR2_B")
+            val item = db.seed.orderItemInSession(source.sessionId, ItemStatus.OPEN)
 
             val response =
-                client.post("/api/items/transfer/${source.table.id.value}") {
+                client.post("/api/items/transfer/${source.tableId}") {
                     bearerAuth(admin)
-                    setBody(body(item.id.value, target.id.value, reason = "Gast hat Platz gewechselt"))
+                    setBody(body(item, target.id, reason = "Gast hat Platz gewechselt"))
                 }
 
             assertEquals(HttpStatusCode.OK, response.status, response.bodyAsText())
-            assertEquals(listOf<String?>("Gast hat Platz gewechselt"), transferRows())
+            assertEquals(listOf<String?>("Gast hat Platz gewechselt"), db.transferRows())
         }
 
     @Test
     fun `a transfer that needs approval is refused before parking when the reason is missing`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createCashier(employeeNumber = "CSH-TR3", username = "cashier")
-                TestData.setTseMode(TseMode.SIMULATION)
-                TestData.createFiscalRegisteredTerminal(deviceId = deviceId, clientId = "TER-TR3")
-            },
-        ) { client ->
+        testDbApp(setupData = { it.base("TER-TR3", cashierNumber = "CSH-TR3") }) { client, db ->
             val cashier = TestAuthHelper.loginAs(client, "cashier", deviceId = deviceId)
-            val source = TestData.createTableWithSession(tableNumber = "TR3_A")
-            val target = TestData.createTable(tableNumber = "TR3_B")
-            val item = TestData.createOrderItemInSession(source.session, ItemStatus.OPEN)
+            val source = db.seed.tableWithSession("TR3_A")
+            val target = db.seed.table("TR3_B")
+            val item = db.seed.orderItemInSession(source.sessionId, ItemStatus.OPEN)
 
             val response =
-                client.post("/api/items/transfer/${source.table.id.value}") {
+                client.post("/api/items/transfer/${source.tableId}") {
                     bearerAuth(cashier)
-                    setBody(body(item.id.value, target.id.value, reason = null))
+                    setBody(body(item, target.id, reason = null))
                 }
 
             assertEquals(HttpStatusCode.BadRequest, response.status, response.bodyAsText())
@@ -133,23 +120,16 @@ class TransferItemsReasonTest {
 
     @Test
     fun `the parked approval request shows the reason to the manager`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createCashier(employeeNumber = "CSH-TR4", username = "cashier")
-                TestData.setTseMode(TseMode.SIMULATION)
-                TestData.createFiscalRegisteredTerminal(deviceId = deviceId, clientId = "TER-TR4")
-            },
-        ) { client ->
+        testDbApp(setupData = { it.base("TER-TR4", cashierNumber = "CSH-TR4") }) { client, db ->
             val cashier = TestAuthHelper.loginAs(client, "cashier", deviceId = deviceId)
-            val source = TestData.createTableWithSession(tableNumber = "TR4_A")
-            val target = TestData.createTable(tableNumber = "TR4_B")
-            val item = TestData.createOrderItemInSession(source.session, ItemStatus.OPEN)
+            val source = db.seed.tableWithSession("TR4_A")
+            val target = db.seed.table("TR4_B")
+            val item = db.seed.orderItemInSession(source.sessionId, ItemStatus.OPEN)
 
             val deferred =
-                client.post("/api/items/transfer/${source.table.id.value}") {
+                client.post("/api/items/transfer/${source.tableId}") {
                     bearerAuth(cashier)
-                    setBody(body(item.id.value, target.id.value, reason = "Kellnerwechsel"))
+                    setBody(body(item, target.id, reason = "Kellnerwechsel"))
                 }
             assertEquals(HttpStatusCode.Accepted, deferred.status, deferred.bodyAsText())
             val requestId =

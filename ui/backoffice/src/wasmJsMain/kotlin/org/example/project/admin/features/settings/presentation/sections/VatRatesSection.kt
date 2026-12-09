@@ -136,6 +136,15 @@ fun VatRatesSection(viewModel: VatViewModel = koinViewModel()) {
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
+                                // A referenced rate cannot be deleted and its rate cannot change; the server
+                                // refuses both with 409, so the delete control is disabled and says why.
+                                if (rate.isReferenced) {
+                                    Text(
+                                        text = str(AdminStringKeys.SettingsVatReferencedNote),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
                             }
                         },
                     ) {
@@ -146,6 +155,7 @@ fun VatRatesSection(viewModel: VatViewModel = koinViewModel()) {
                         PosButton(
                             text = str(CommonKeys.delete),
                             onClick = { pendingDelete = rate },
+                            enabled = !rate.isReferenced,
                         )
                     }
                 }
@@ -193,6 +203,10 @@ private fun VatRateForm(
     var vatClass by remember { mutableStateOf(existing?.vatClass ?: "") }
     var selected by remember { mutableStateOf(existing?.vatRate?.toGermanVatRate()) }
 
+    // Order items, bills or closings reference this rate: the server refuses another rate (409), so it cannot be
+    // picked here either (rule 8, both levels).
+    val referenced = existing?.isReferenced == true
+
     // Transient validation state (not part of `dirty`): set by a refused Save, cleared per field on edit.
     var fieldErrors by remember { mutableStateOf<Map<VatRateField, StringKey>>(emptyMap()) }
     var validationAttempt by remember { mutableStateOf(0) }
@@ -208,13 +222,18 @@ private fun VatRateForm(
         title = str(if (existing == null) SettingsKeys.addVatRate else SettingsKeys.editVatRate),
         onDismiss = onDismiss,
         onConfirm = {
-            val errors = validateVatRateInput(vatId, vatClass, selected)
-            val rate = selected
+            val frozenRate = existing?.takeIf { it.isReferenced }?.vatRate?.toGermanVatRate()
+            // A referenced rate outside the German list has no picker row; it is kept as stored, never re-picked.
+            val keepsUnlistedRate = referenced && selected == null
+            val errors =
+                validateVatRateInput(vatId, vatClass, selected, frozenRate)
+                    .let { if (keepsUnlistedRate) it - VatRateField.RATE else it }
+            val rate = selected?.rate ?: existing?.vatRate?.takeIf { keepsUnlistedRate }
             if (errors.isNotEmpty() || rate == null) {
                 fieldErrors = errors
                 validationAttempt++
             } else {
-                onConfirm(vatId.trim(), vatClass.trim(), rate.rate)
+                onConfirm(vatId.trim(), vatClass.trim(), rate)
             }
         },
         confirmText = str(CommonKeys.save),
@@ -258,6 +277,7 @@ private fun VatRateForm(
             },
             historicalNote = str(AdminStringKeys.SettingsVatHistoricalNote),
             modifier = anchor(VatRateField.RATE),
+            enabled = !referenced,
         )
         errorText[VatRateField.RATE]?.let { msg ->
             Text(msg, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)

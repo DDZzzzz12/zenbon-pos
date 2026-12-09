@@ -1018,7 +1018,7 @@ object DocumentDto {
      * one wholesale.
      *
      * **This is a full write, not a patch.** Every supplier field the normalized model holds is
-     * here, and an omitted field is written as `null` — `DocumentRepository.updateInvoice` is a
+     * here, and an omitted field is written as `null` — `InvoiceRecordRepository.updateHeader` is a
      * documented full replace, and the capture form loads the whole aggregate and posts the whole
      * header back, so full-replace is the honest shape. A caller that sends a partial body will
      * null the columns it left out.
@@ -1113,31 +1113,6 @@ object DocumentDto {
     @Serializable
     data class UpdateDocumentStatusRequestDto(
         val status: ProcessingStatus,
-    )
-
-    /**
-     * Date fields ([statementDate], [periodStart], [periodEnd]) are ISO-8601 local date-time
-     * strings (`kotlinx.datetime.LocalDateTime.toString()`), matching this file's existing date
-     * convention. Seconds are elided when zero: `"2024-01-15T00:00"`, `"2024-01-15T14:30:15"`.
-     */
-    @Serializable
-    data class BankStatementDto(
-        val id: Long,
-        val sourceDocumentId: Long? = null,
-        val format: String,
-        val accountIban: String? = null,
-        val accountBic: String? = null,
-        val bankName: String? = null,
-        val accountNumber: String? = null,
-        val statementNumber: String? = null,
-        val legalSequenceNumber: String? = null,
-        val statementDate: String? = null,
-        val periodStart: String? = null,
-        val periodEnd: String? = null,
-        val openingBalance: String? = null,
-        val closingBalance: String? = null,
-        val currency: String,
-        val transactions: List<BankStatementTransactionDto> = emptyList(),
     )
 
     /**

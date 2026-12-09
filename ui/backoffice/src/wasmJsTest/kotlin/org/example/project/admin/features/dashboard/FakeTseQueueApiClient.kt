@@ -15,12 +15,12 @@ class FakeTseQueueApiClient(
         offset: Int,
     ): List<TseSigningQueueDto.QueueEntryResponseDto> = throw NotImplementedError()
 
-    override suspend fun retryEntry(entryId: Long): TseSigningQueueDto.EntryOperationResponseDto = throw NotImplementedError()
+    override suspend fun retryEntry(entryId: Long): TseSigningQueueDto.QueueEntryResponseDto = throw NotImplementedError()
 
     override suspend fun cancelEntry(
         entryId: Long,
         reason: String,
-    ): TseSigningQueueDto.EntryOperationResponseDto = throw NotImplementedError()
+    ): TseSigningQueueDto.QueueEntryResponseDto = throw NotImplementedError()
 
     override suspend fun pauseService(): TseSigningQueueDto.ServiceControlResponseDto = throw NotImplementedError()
 

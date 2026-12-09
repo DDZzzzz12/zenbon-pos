@@ -1,20 +1,15 @@
 package org.example.project.utils.builder
 
-import org.example.project.core.domain.enums.bill.PaymentStatus
-import org.example.project.core.domain.enums.tse.BonType
-import org.example.project.core.domain.enums.tse.ProcessType
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.bill.domain.models.BillVatDetail
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.payment.domain.models.Vat
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
+import org.example.project.features.bill.mapper.forSale
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscal.billRow
+import org.example.project.testutils.seed.fiscal.paymentRow
+import org.example.project.testutils.seed.sales.billRepositories
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -27,17 +22,24 @@ import kotlin.test.assertEquals
  * sharing a rate — e.g. a 0%-rated ITEM group AND a non-taxable employee tip, both on the 0% slot —
  * collided last-write-wins, silently dropping one row from the SIGNED brutto and unbalancing the
  * Kassenbeleg (Σ Umsatz ≠ Σ Zahlung). The fix accumulates rows into their slot.
+ *
+ * On TestDb since step 5 S4j: the rows are written as rows (a chosen bill with two 0 % VAT rows, which no service
+ * writes) and the Beleg is built the way production builds it, `buildKassenbeleg(KassenbelegInput.forSale(records))`,
+ * instead of through the entity overload of `ProcessDataBuilder.build`, which no main code calls with VAT rows.
  */
+@Tag("testdb")
 @DisplayName("ProcessDataBuilder — brutto slot accumulation (H3c)")
 class ProcessDataBuilderVatCollisionTest {
+    private lateinit var db: TestDbScope
+
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     /** Sums the 5 brutto slots and the payment tenders of a Kassenbeleg-V1 processData string. */
@@ -60,64 +62,49 @@ class ProcessDataBuilderVatCollisionTest {
 
     @Test
     fun `two 0pct rows (item + tip) accumulate into the 0pct slot instead of colliding`() {
+        val seed = db.seed
+        val admin = seed.admin()
+        val tws = seed.tableWithSession("PDBVC1")
+        val now = currentTimeStamp()
+
+        // A 0% ("Nicht steuerbar") VAT rate shared by BOTH a 0%-rated item and the employee tip.
+        val vat0 = seed.vat("C", "Zero", "0.0000")
+        val cash = seed.paymentType(name = "PDBVC-Cash", isCash = true)
+
+        // Item 10.00 @0% + a 3.00 non-taxable employee tip -> paid 13.00. BOTH BillVatDetail
+        // rows carry the 0% rate, so they must SUM in the 0% slot (=13.00), not overwrite.
+        val bill =
+            seed.billRow(
+                employeeId = admin.id,
+                sessionId = tws.sessionId,
+                billNumber = "PDBVC-A",
+                billAmount = "10.00",
+                paidAmount = "13.00",
+                tips = "3.00",
+                startTime = now,
+            )
+        // 0%-rated item group row, then the non-taxable employee-tip row (also 0%).
+        for (amount in listOf("10.00", "3.00")) {
+            seed.rows.insert(
+                "bill_vat_detail",
+                "bill_id" to bill,
+                "vat_id" to vat0,
+                "total_amount" to BigDecimal(amount),
+                "net_amount" to BigDecimal(amount),
+                "vat_amount" to BigDecimal.ZERO,
+            )
+        }
+        seed.paymentRow(billId = bill, paymentTypeId = cash.id, amount = "13.00", paymentTime = now)
+
+        val repositories = seed.billRepositories()
         val processData =
-            transaction {
-                val admin = TestData.createAdmin()
-                val tws = TestData.createTableWithSession("PDBVC1")
-                val session = TableSession.findById(tws.session.id)!!
-                val now = currentTimeStamp()
-
-                // A 0% ("Nicht steuerbar") VAT rate shared by BOTH a 0%-rated item and the employee tip.
-                val vat0 =
-                    Vat.findById("C") ?: Vat.new("C") {
-                        this.vatClass = "Zero"
-                        this.vatRate = BigDecimal("0.0000")
-                    }
-                val cash = TestData.createPaymentType(name = "PDBVC-Cash", isCash = true)
-
-                // Item 10.00 @0% + a 3.00 non-taxable employee tip -> paid 13.00. BOTH BillVatDetail
-                // rows carry the 0% rate, so they must SUM in the 0% slot (=13.00), not overwrite.
-                val bill =
-                    Bill.new {
-                        this.employeeId = admin
-                        this.tableSession = session
-                        this.billNumber = "PDBVC-A"
-                        this.billAmount = BigDecimal("10.00")
-                        this.paidAmount = BigDecimal("13.00")
-                        this.tips = BigDecimal("3.00")
-                        this.startTime = now
-                        this.endTime = now
-                    }
-                // 0%-rated item group row.
-                BillVatDetail.new {
-                    this.bill = bill
-                    this.vat = vat0
-                    this.totalAmount = BigDecimal("10.00")
-                    this.netAmount = BigDecimal("10.00")
-                    this.vatAmount = BigDecimal.ZERO
-                }
-                // Non-taxable employee-tip row (also 0%).
-                BillVatDetail.new {
-                    this.bill = bill
-                    this.vat = vat0
-                    this.totalAmount = BigDecimal("3.00")
-                    this.netAmount = BigDecimal("3.00")
-                    this.vatAmount = BigDecimal.ZERO
-                }
-                Payment.new {
-                    this.bill = bill
-                    this.paymentType = cash
-                    this.amount = BigDecimal("13.00")
-                    this.currency = "EUR"
-                    this.paymentStatus = PaymentStatus.COMPLETED
-                    this.paymentTime = now
-                }
-
-                ProcessDataBuilder.build(
-                    processType = ProcessType.KASSENBELEG_V1,
-                    bonType = BonType.BELEG,
-                    vatDetail = bill.vatDetails.toList(),
-                    payments = bill.payments.toList(),
+            seed.read {
+                ProcessDataBuilder.buildKassenbeleg(
+                    KassenbelegInput.forSale(
+                        repositories.bills.findRecord(bill)!!,
+                        repositories.vatDetails.byBill(bill),
+                        repositories.payments.byBill(bill),
+                    ),
                 )
             }
 

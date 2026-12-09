@@ -1,0 +1,17 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- The options captured on order lines, by id. An empty IN list is guarded in Kotlin.
+
+selectByItems:
+SELECT item_extras.id, item_extras.order_item_id, item_extras.product_extras_id, item_extras.option_name_snapshot,
+       item_extras.price_delta_snapshot, item_extras.group_name_snapshot, item_extras.group_id, item_extras.quantity
+FROM item_extras
+WHERE item_extras.order_item_id IN ?
+ORDER BY item_extras.id;
+
+-- One option captured on a line, with its sale-time snapshots.
+insert:
+INSERT INTO item_extras(order_item_id, product_extras_id, option_name_snapshot, price_delta_snapshot,
+                        group_name_snapshot, quantity, group_id)
+VALUES (:orderItemId, :productExtrasId, :optionName, :priceDelta, :groupName, :quantity, :groupId);

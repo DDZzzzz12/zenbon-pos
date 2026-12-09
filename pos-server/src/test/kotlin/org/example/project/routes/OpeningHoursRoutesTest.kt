@@ -8,16 +8,19 @@ import kotlinx.datetime.LocalDate
 import kotlinx.datetime.LocalTime
 import kotlinx.serialization.json.*
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
 import org.example.project.testutils.assertStatus
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.platform.openingHours
+import org.example.project.testutils.seed.platform.openingHoursOverride
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
+@Tag("testdb")
 @DisplayName("Opening Hours Routes")
 class OpeningHoursRoutesTest {
     @Nested
@@ -25,12 +28,12 @@ class OpeningHoursRoutesTest {
     inner class GetAll {
         @Test
         fun `returns 200 with empty list when no hours configured`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/opening-hours") {
@@ -43,18 +46,18 @@ class OpeningHoursRoutesTest {
 
         @Test
         fun `returns 200 with all 7 days when configured`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createOpeningHours(0, LocalTime(10, 0), LocalTime(22, 0))
-                    TestData.createOpeningHours(1, LocalTime(10, 0), LocalTime(22, 0))
-                    TestData.createOpeningHours(2, LocalTime(10, 0), LocalTime(22, 0))
-                    TestData.createOpeningHours(3, LocalTime(10, 0), LocalTime(22, 0))
-                    TestData.createOpeningHours(4, LocalTime(10, 0), LocalTime(22, 0))
-                    TestData.createOpeningHours(5, LocalTime(10, 0), LocalTime(22, 0))
-                    TestData.createOpeningHours(6, LocalTime(10, 0), LocalTime(22, 0))
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.openingHours(0, LocalTime(10, 0), LocalTime(22, 0))
+                    db.seed.openingHours(1, LocalTime(10, 0), LocalTime(22, 0))
+                    db.seed.openingHours(2, LocalTime(10, 0), LocalTime(22, 0))
+                    db.seed.openingHours(3, LocalTime(10, 0), LocalTime(22, 0))
+                    db.seed.openingHours(4, LocalTime(10, 0), LocalTime(22, 0))
+                    db.seed.openingHours(5, LocalTime(10, 0), LocalTime(22, 0))
+                    db.seed.openingHours(6, LocalTime(10, 0), LocalTime(22, 0))
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/opening-hours") {
@@ -67,7 +70,7 @@ class OpeningHoursRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/opening-hours")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -78,12 +81,12 @@ class OpeningHoursRoutesTest {
     inner class BulkUpdate {
         @Test
         fun `returns 200 when manager updates all days`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val body =
                     """
@@ -111,12 +114,12 @@ class OpeningHoursRoutesTest {
 
         @Test
         fun `returns 403 when cashier attempts update`() =
-            testApp(
-                setupData = {
-                    TestData.createCashier()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.cashier()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val body =
                     """
@@ -136,12 +139,12 @@ class OpeningHoursRoutesTest {
 
         @Test
         fun `returns 400 with invalid request format`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response =
                     client.put("/api/opening-hours") {
@@ -153,12 +156,12 @@ class OpeningHoursRoutesTest {
 
         @Test
         fun `upserts correctly — updates existing and inserts new`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    TestData.createOpeningHours(0, LocalTime(9, 0), LocalTime(21, 0))
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    db.seed.openingHours(0, LocalTime(9, 0), LocalTime(21, 0))
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val body =
                     """
@@ -190,7 +193,7 @@ class OpeningHoursRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.put("/api/opening-hours") {
                         setBody(TextContent("{\"days\":[]}", ContentType.Application.Json))
@@ -204,15 +207,15 @@ class OpeningHoursRoutesTest {
     inner class GetOverrides {
         @Test
         fun `returns 200 with overrides in date range`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createOpeningHoursOverride(
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.openingHoursOverride(
                         date = LocalDate(2026, 4, 1),
                         isClosed = true,
                         reason = "Easter Monday",
                     )
-                    TestData.createOpeningHoursOverride(
+                    db.seed.openingHoursOverride(
                         date = LocalDate(2026, 4, 5),
                         openTime = LocalTime(12, 0),
                         closeTime = LocalTime(18, 0),
@@ -220,7 +223,7 @@ class OpeningHoursRoutesTest {
                         reason = "Short Sunday",
                     )
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/opening-hours/overrides?startDate=2026-04-01&endDate=2026-04-30") {
@@ -233,16 +236,16 @@ class OpeningHoursRoutesTest {
 
         @Test
         fun `returns empty list when no overrides in range`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createOpeningHoursOverride(
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.openingHoursOverride(
                         date = LocalDate(2026, 12, 25),
                         isClosed = true,
                         reason = "Christmas",
                     )
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/opening-hours/overrides?startDate=2026-04-01&endDate=2026-04-30") {
@@ -255,12 +258,12 @@ class OpeningHoursRoutesTest {
 
         @Test
         fun `returns 400 when missing startDate`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/opening-hours/overrides?endDate=2026-04-30") {
@@ -271,12 +274,12 @@ class OpeningHoursRoutesTest {
 
         @Test
         fun `returns 400 when missing endDate`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/opening-hours/overrides?startDate=2026-04-01") {
@@ -287,12 +290,12 @@ class OpeningHoursRoutesTest {
 
         @Test
         fun `returns 400 when both startDate and endDate missing`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/opening-hours/overrides") {
@@ -303,7 +306,7 @@ class OpeningHoursRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/opening-hours/overrides?startDate=2026-04-01&endDate=2026-04-30")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -314,12 +317,12 @@ class OpeningHoursRoutesTest {
     inner class CreateOverride {
         @Test
         fun `returns 201 when manager creates override`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val body =
                     """
@@ -343,12 +346,12 @@ class OpeningHoursRoutesTest {
 
         @Test
         fun `returns 201 when manager creates non-closed override with times`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val body =
                     """
@@ -373,12 +376,12 @@ class OpeningHoursRoutesTest {
 
         @Test
         fun `returns 403 when cashier attempts create`() =
-            testApp(
-                setupData = {
-                    TestData.createCashier()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.cashier()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val body =
                     """
@@ -397,17 +400,17 @@ class OpeningHoursRoutesTest {
 
         @Test
         fun `returns error when duplicate date`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    TestData.createShopInfo()
-                    TestData.createOpeningHoursOverride(
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    db.seed.shop()
+                    db.seed.openingHoursOverride(
                         date = LocalDate(2026, 5, 1),
                         isClosed = true,
                         reason = "Existing override",
                     )
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val body =
                     """
@@ -427,12 +430,12 @@ class OpeningHoursRoutesTest {
 
         @Test
         fun `returns 400 with invalid request format`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response =
                     client.post("/api/opening-hours/overrides") {
@@ -444,7 +447,7 @@ class OpeningHoursRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/opening-hours/overrides") {
                         setBody(TextContent("{\"overrideDate\":\"2026-05-01\",\"isClosed\":true}", ContentType.Application.Json))
@@ -458,16 +461,16 @@ class OpeningHoursRoutesTest {
     inner class UpdateOverride {
         @Test
         fun `returns 200 when manager updates override`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    TestData.createOpeningHoursOverride(
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    db.seed.openingHoursOverride(
                         date = LocalDate(2026, 6, 1),
                         isClosed = true,
                         reason = "Original reason",
                     )
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
 
                 val listResponse =
@@ -504,12 +507,12 @@ class OpeningHoursRoutesTest {
 
         @Test
         fun `returns error for non-existent id`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val body =
                     """
@@ -530,12 +533,12 @@ class OpeningHoursRoutesTest {
 
         @Test
         fun `returns 400 for invalid id format`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val body =
                     """
@@ -553,15 +556,15 @@ class OpeningHoursRoutesTest {
 
         @Test
         fun `returns 403 when cashier attempts update`() =
-            testApp(
-                setupData = {
-                    TestData.createCashier()
-                    TestData.createOpeningHoursOverride(
+            testDbApp(
+                setupData = { db ->
+                    db.seed.cashier()
+                    db.seed.openingHoursOverride(
                         date = LocalDate(2026, 6, 10),
                         isClosed = true,
                     )
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val body =
                     """
@@ -579,7 +582,7 @@ class OpeningHoursRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.put("/api/opening-hours/overrides/1") {
                         setBody(TextContent("{\"isClosed\":true}", ContentType.Application.Json))
@@ -593,16 +596,16 @@ class OpeningHoursRoutesTest {
     inner class DeleteOverride {
         @Test
         fun `returns 204 when manager deletes override`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    TestData.createOpeningHoursOverride(
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    db.seed.openingHoursOverride(
                         date = LocalDate(2026, 7, 4),
                         isClosed = true,
                         reason = "Holiday",
                     )
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
 
                 val listResponse =
@@ -633,15 +636,15 @@ class OpeningHoursRoutesTest {
 
         @Test
         fun `returns 403 when cashier attempts delete`() =
-            testApp(
-                setupData = {
-                    TestData.createCashier()
-                    TestData.createOpeningHoursOverride(
+            testDbApp(
+                setupData = { db ->
+                    db.seed.cashier()
+                    db.seed.openingHoursOverride(
                         date = LocalDate(2026, 7, 10),
                         isClosed = true,
                     )
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response =
                     client.delete("/api/opening-hours/overrides/1") {
@@ -652,12 +655,12 @@ class OpeningHoursRoutesTest {
 
         @Test
         fun `returns error for non-existent id`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response =
                     client.delete("/api/opening-hours/overrides/99999") {
@@ -671,12 +674,12 @@ class OpeningHoursRoutesTest {
 
         @Test
         fun `returns 400 for invalid id format`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response =
                     client.delete("/api/opening-hours/overrides/not-a-number") {
@@ -687,7 +690,7 @@ class OpeningHoursRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.delete("/api/opening-hours/overrides/1")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }

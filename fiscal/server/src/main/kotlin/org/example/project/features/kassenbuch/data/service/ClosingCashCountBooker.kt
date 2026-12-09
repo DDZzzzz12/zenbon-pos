@@ -1,7 +1,7 @@
 package org.example.project.features.kassenbuch.data.service
 
-import org.example.project.features.kassenbuch.domain.repository.KassenbuchRepository
-import org.example.project.features.kassenbuch.domain.service.KassenbuchDocuments
+import org.example.project.features.kassenbuch.domain.repository.CashBookRecordRepository
+import org.example.project.features.kassenbuch.domain.repository.KassenbuchRecordRepository
 import org.example.project.utils.formatter.formatGerman
 import java.math.BigDecimal
 
@@ -14,10 +14,17 @@ import java.math.BigDecimal
  * Kassendifferenz can only ever assume payouts that are booked in the same transaction — and a
  * closing refused or failing anywhere rolls the difference back with everything else. The entry is
  * the standalone count's ([CashCountDifference]); a matching drawer books nothing.
+ *
+ * On records, inside the closing's write transaction: the balance through [records] (it sees the aggregate, the
+ * top-up and the payouts written earlier in the closing), the number through [writer], the entry and its link
+ * through [InClosingEntryWriter]. The Eigenbeleg was rendered before the closing's transaction, from the closing's
+ * forecast (lead ruling 6, (A″)); the count takes its document from the [InClosingEigenbelege] port.
  */
 internal class ClosingCashCountBooker(
-    private val kassenbuchRepository: KassenbuchRepository,
-    private val documents: KassenbuchDocuments,
+    private val writer: KassenbuchEntryWriter,
+    private val links: KassenbuchDocumentLinks,
+    private val books: CashBookRecordRepository,
+    private val records: KassenbuchRecordRepository,
 ) {
     /** The difference entry, PENDING until phase 2 signs it. */
     data class Booked(
@@ -40,43 +47,57 @@ internal class ClosingCashCountBooker(
     )
 
     /** Requires the closing's ambient transaction; returns null for a matching drawer. */
-    suspend fun book(
+    fun book(
         count: Count,
         closing: ClosingTipPayoutBooker.Closing,
+        eigenbelege: InClosingEigenbelege,
     ): Booked? {
-        val expected = kassenbuchRepository.getCurrentBalance(closing.shop, closing.fiscalBookId)
+        val expected = records.currentBalance(closing.shopId, closing.fiscalBookId)
         val difference = count.counted - expected
         if (difference.signum() == 0) return null
 
-        val bookBefore = expected - count.takings - count.topUp + count.tipPayouts
-        val description =
-            "Kassenzählung zum ${closing.belegDatum}: gezählt ${formatGerman(count.counted)} EUR, " +
-                "Soll ${formatGerman(expected)} EUR (Buch ${formatGerman(bookBefore)} + " +
-                "Bareinnahmen ${formatGerman(count.takings)}" +
-                (if (count.topUp.signum() > 0) " + Einlage ${formatGerman(count.topUp)}" else "") +
-                (if (count.tipPayouts.signum() > 0) " - Trinkgeld-Auszahlung ${formatGerman(count.tipPayouts)}" else "") +
-                ")"
-        val belegNr = kassenbuchRepository.getNextBelegNr(closing.shop, closing.fiscalBookId)
+        val description = descriptionOf(count, expected, closing.belegDatum)
+        val belegNr = writer.nextBelegNr(closing.fiscalBookId, closing.at)
         val eigenbeleg =
-            CashCountDifference.eigenbeleg(
-                documents = documents,
-                belegNr = belegNr,
-                belegDatum = closing.belegDatum,
-                difference = difference,
-                description = description,
-                operatorId = closing.operator.id.value,
-            )
+            CashCountDifference
+                .eigenbeleg(
+                    belegNr = belegNr,
+                    belegDatum = closing.belegDatum,
+                    difference = difference,
+                    description = description,
+                    operatorId = closing.operatorId,
+                ).let(eigenbelege::documentFor)
         val request =
             CashCountDifference
                 .request(difference, closing.belegDatum, description, eigenbeleg)
                 .copy(cashBookId = closing.fiscalBookId)
-        val written = InClosingEntryWriter.write(kassenbuchRepository, closing.shop, closing.operator, request, belegNr)
+        val written = InClosingEntryWriter.write(writer, links, books, closing.shopId, closing.operatorId, request, belegNr)
         return Booked(
-            headerId = written.header.id.value,
+            headerId = written.header.id,
             belegNr = belegNr,
             difference = difference,
             processType = written.payload.processType,
             processData = written.payload.processData,
         )
+    }
+
+    companion object {
+        /**
+         * The count's Eigenbeleg description (and, cut to 120, its `nachricht`) for a drawer the book [expected] to hold:
+         * one spelling for the booker and the forecast.
+         */
+        fun descriptionOf(
+            count: Count,
+            expected: BigDecimal,
+            belegDatum: String,
+        ): String {
+            val bookBefore = expected - count.takings - count.topUp + count.tipPayouts
+            return "Kassenzählung zum $belegDatum: gezählt ${formatGerman(count.counted)} EUR, " +
+                "Soll ${formatGerman(expected)} EUR (Buch ${formatGerman(bookBefore)} + " +
+                "Bareinnahmen ${formatGerman(count.takings)}" +
+                (if (count.topUp.signum() > 0) " + Einlage ${formatGerman(count.topUp)}" else "") +
+                (if (count.tipPayouts.signum() > 0) " - Trinkgeld-Auszahlung ${formatGerman(count.tipPayouts)}" else "") +
+                ")"
+        }
     }
 }

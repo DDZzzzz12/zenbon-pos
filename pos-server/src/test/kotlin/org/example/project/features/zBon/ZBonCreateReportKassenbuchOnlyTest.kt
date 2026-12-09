@@ -4,25 +4,23 @@ import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.post
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
-import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
-import org.example.project.core.domain.enums.rTable.TableStatus
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.table.domain.models.RTable
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
 import org.example.project.features.zBon.domain.CashScope
 import org.example.project.features.zBon.domain.OpenBusinessCheck
-import org.example.project.features.zBon.domain.models.ZBon
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.adminOrNew
+import org.example.project.testutils.seed.closing.headers
+import org.example.project.testutils.seed.firstShopOrNull
+import org.example.project.testutils.seed.fiscal.count
+import org.example.project.testutils.seed.openBusinessCheck
+import org.example.project.testutils.seed.testDbApp
+import org.example.project.testutils.seed.zbon.HeaderSpec
+import org.example.project.testutils.seed.zbon.headerRow
+import org.example.project.testutils.seed.zbon.unknownDeviceTerminal
+import org.example.project.testutils.seed.zbon.zBons
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -41,7 +39,7 @@ import kotlin.test.assertTrue
  * gates must agree on what "nothing to close" means.
  *
  * The deadlock has a **second level**, which the first version of this fix moved rather than
- * removed and a reviewer caught: `ZBonRepositoryImpl.createReport` derives the period start from
+ * removed and a reviewer caught: `ZBonPeriods.startOf` derives the period start from
  * the first `TableSession` when no closing exists yet. `BillTable.tableSession` is a non-nullable
  * reference, so before the widening "open business" implied a bill implied a session and that
  * throw was structurally unreachable. Kassenbuch has no `TableSession` coupling at all, so a
@@ -49,10 +47,11 @@ import kotlin.test.assertTrue
  * the 409 tells the operator to call. Hence `a Kassenbuch-only shop with NO TableSession …` below.
  */
 @DisplayName("Z-Bon createReport — a Kassenbuch-only day is closable (C9)")
+@Tag("testdb")
 class ZBonCreateReportKassenbuchOnlyTest {
     @Test
     fun `a day with a Kassenbuch entry but no bills can be closed`() =
-        testAppWithKbOnlyDay { client ->
+        testAppWithKbOnlyDay { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response = client.post("/api/z-bon") { bearerAuth(token) }
 
@@ -62,20 +61,16 @@ class ZBonCreateReportKassenbuchOnlyTest {
                 "a booked Kassenbuch Vorgang is business that must be closable: ${response.bodyAsText()}",
             )
 
-            transaction {
-                val report = ZBon.all().first()
+            run {
+                val report = db.seed.zBons().first()
+                val headers = db.headers()
                 assertTrue(
-                    KassenbuchHeader.all().all { it.isLocked },
+                    headers.all { it.isLocked },
                     "the closing must sweep and lock the Kassenbuch entry it was created for",
                 )
                 assertEquals(
-                    report.id.value,
-                    KassenbuchHeader
-                        .all()
-                        .first { !it.isZbonAggregate }
-                        .zBon
-                        ?.id
-                        ?.value,
+                    report.id,
+                    headers.first { !it.isZbonAggregate }.zBonId,
                     "the entry must be assigned to the closing that swept it",
                 )
             }
@@ -90,7 +85,7 @@ class ZBonCreateReportKassenbuchOnlyTest {
      */
     @Test
     fun `a Kassenbuch-only shop with NO TableSession can still close and then edit its Stammdaten`() =
-        testAppWithKbOnlyDayAndNoSession { client ->
+        testAppWithKbOnlyDayAndNoSession { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response = client.post("/api/z-bon") { bearerAuth(token) }
 
@@ -106,13 +101,14 @@ class ZBonCreateReportKassenbuchOnlyTest {
             )
 
             // The whole point of clearing it: the Tz. 3.2 closing duty must now be satisfied.
-            transaction {
+            run {
                 assertTrue(
-                    KassenbuchHeader.all().all { it.isLocked },
+                    db.headers().all { it.isLocked },
                     "the closing must sweep the entry that was blocking the shop edit",
                 )
+                val check: OpenBusinessCheck = db.seed.openBusinessCheck()
                 assertFalse(
-                    OpenBusinessCheck.hasOpenBusiness(CashScope.ALL_BOOKS),
+                    db.seed.read { check.hasOpenBusiness(CashScope.ALL_BOOKS) },
                     "after the closing the fiscal shop edit must be possible again",
                 )
             }
@@ -120,7 +116,7 @@ class ZBonCreateReportKassenbuchOnlyTest {
 
     @Test
     fun `a day with nothing open at all is still refused`() =
-        testAppWithEmptyDay { client ->
+        testAppWithEmptyDay { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response = client.post("/api/z-bon") { bearerAuth(token) }
 
@@ -136,113 +132,63 @@ class ZBonCreateReportKassenbuchOnlyTest {
                 response.bodyAsText().contains("ZBON_NOTHING_TO_CLOSE"),
                 "the refusal must be the OpenBusinessCheck gate, with its own code: ${response.bodyAsText()}",
             )
-            assertEquals(0, transaction { ZBon.all().count() })
+            assertEquals(0L, db.count("zbon"))
         }
 
     // ---------------------------------------------------------------- fixtures
 
-    private companion object {
-        /** H2 stand-in for the Postgres advisory lock `createReport` takes before anything else. */
-        const val ADVISORY_LOCK_ALIAS =
-            "CREATE ALIAS IF NOT EXISTS PG_ADVISORY_XACT_LOCK AS " +
-                "'long pgAdvisoryXactLock(long key) { return key; }'"
+    /** The open Privateinlage of 100.00 in the first shop's fiscal book that makes a Kassenbuch-only day. */
+    private fun privateinlage(db: TestDbScope) {
+        val admin = db.seed.adminOrNew().id
+        val shop = db.seed.shop().shopId
+        db.headerRow(
+            shop,
+            db.seed.fiscalBook(shop).id,
+            admin,
+            HeaderSpec(
+                belegNr = "2026-07-0001",
+                belegDatum = "19.07.2026",
+                belegtext = "Privateinlage",
+                totalAmount = BigDecimal("100.00"),
+                currentBalance = BigDecimal("100.00"),
+                createdAt = currentTimeStamp(),
+            ),
+        )
     }
 
-    private fun testAppWithKbOnlyDay(block: suspend (io.ktor.client.HttpClient) -> Unit) =
-        org.example.project.testutils.testApp(
-            setupData = {
-                // A shop that has traded before: `repository.createReport` derives the period start
+    private fun testAppWithKbOnlyDay(block: suspend (io.ktor.client.HttpClient, TestDbScope) -> Unit) =
+        testDbApp(
+            setupData = { db ->
+                // A shop that has traded before: `ZBonPeriods.startOf` derives the period start
                 // from the first TableSession when no previous closing exists. Closed and freed, so
                 // it is not itself open business.
-                val tws = TestData.createTableWithSession("KB1")
-                transaction {
-                    // H2 stand-in for the Postgres advisory lock used to serialize Z-Bon creation.
-                    exec(ADVISORY_LOCK_ALIAS)
-                    val now = currentTimeStamp()
+                val tws = db.seed.tableWithSession("KB1")
 
-                    // Terminal for the token's deviceId (no X-Device-ID header at login => "unknown")
-                    Terminal.new {
-                        deviceId = "unknown"
-                        clientId = "TERM-TEST"
-                        registeredAt = now
-                        lastSeenAt = now
-                    }
-
-                    val session = TableSession.findById(tws.session.id)!!
-                    val table = RTable.findById(tws.table.id)!!
-                    session.completed = true
-                    session.endTime = now
-                    table.currentSession = null
-                    table.tableStatus = TableStatus.FREE
-
-                    val admin =
-                        Employee.find { EmployeeTable.username eq "admin" }.firstOrNull()
-                            ?: TestData.createAdmin()
-                    val shop = TestData.createShopInfo()
-                    KassenbuchHeader.new {
-                        this.shop = shop
-                        this.cashBook = CashBookRepositoryImpl().fiscalBookFor(shop)
-                        this.employee = admin
-                        this.entryType = KassenbuchEntryType.CASH_DEPOSIT
-                        this.belegNr = "2026-07-0001"
-                        this.belegDatum = "19.07.2026"
-                        this.belegtext = "Privateinlage"
-                        this.waehrung = "EUR"
-                        this.totalAmount = BigDecimal("100.00")
-                        this.currentBalance = BigDecimal("100.00")
-                        this.createdAt = currentTimeStamp()
-                    }
-                }
+                // Terminal for the token's deviceId (no X-Device-ID header at login => "unknown")
+                db.unknownDeviceTerminal()
+                db.seed.completeAndFree(tws)
+                privateinlage(db)
             },
-        ) { client -> block(client) }
+        ) { client, db -> block(client, db) }
 
     /**
      * A shop that has NEVER opened a table: zero `TableSession` rows, one unlocked Kassenbuch
-     * entry. Deliberately does not call `createTableWithSession` — seeding one would recreate the
+     * entry. Deliberately does not call `tableWithSession` — seeding one would recreate the
      * coupling this test exists to prove is gone.
      */
-    private fun testAppWithKbOnlyDayAndNoSession(block: suspend (io.ktor.client.HttpClient) -> Unit) =
-        org.example.project.testutils.testApp(
-            setupData = {
-                transaction {
-                    exec(ADVISORY_LOCK_ALIAS)
-                    val now = currentTimeStamp()
-                    Terminal.new {
-                        deviceId = "unknown"
-                        clientId = "TERM-TEST"
-                        registeredAt = now
-                        lastSeenAt = now
-                    }
-                    val admin =
-                        Employee.find { EmployeeTable.username eq "admin" }.firstOrNull()
-                            ?: TestData.createAdmin()
-                    val shop = TestData.createShopInfo()
-                    KassenbuchHeader.new {
-                        this.shop = shop
-                        this.cashBook = CashBookRepositoryImpl().fiscalBookFor(shop)
-                        this.employee = admin
-                        this.entryType = KassenbuchEntryType.CASH_DEPOSIT
-                        this.belegNr = "2026-07-0001"
-                        this.belegDatum = "19.07.2026"
-                        this.belegtext = "Privateinlage"
-                        this.waehrung = "EUR"
-                        this.totalAmount = BigDecimal("100.00")
-                        this.currentBalance = BigDecimal("100.00")
-                        this.createdAt = now
-                    }
-                }
+    private fun testAppWithKbOnlyDayAndNoSession(block: suspend (io.ktor.client.HttpClient, TestDbScope) -> Unit) =
+        testDbApp(
+            setupData = { db ->
+                db.unknownDeviceTerminal()
+                privateinlage(db)
             },
-        ) { client -> block(client) }
+        ) { client, db -> block(client, db) }
 
-    private fun testAppWithEmptyDay(block: suspend (io.ktor.client.HttpClient) -> Unit) =
-        org.example.project.testutils.testApp(
-            setupData = {
-                transaction {
-                    exec(ADVISORY_LOCK_ALIAS)
-                    Employee.find { EmployeeTable.username eq "admin" }.firstOrNull()
-                        ?: TestData.createAdmin()
-                    if (ShopInfo.all().empty()) TestData.createShopInfo()
-                }
+    private fun testAppWithEmptyDay(block: suspend (io.ktor.client.HttpClient, TestDbScope) -> Unit) =
+        testDbApp(
+            setupData = { db ->
+                db.seed.adminOrNew()
+                if (db.seed.firstShopOrNull() == null) db.seed.shop()
             },
-        ) { client -> block(client) }
+        ) { client, db -> block(client, db) }
 }

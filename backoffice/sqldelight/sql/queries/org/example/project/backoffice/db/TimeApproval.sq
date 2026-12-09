@@ -1,0 +1,40 @@
+-- time_approval (TimeApprovalTable). Shared SQL: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). On H2,
+-- Exposed does not quote status (stored upper-case), so it is written unquoted. Pending approvals are ordered by
+-- submitted_at, id (deterministic where the Exposed version had no ORDER BY). updateStatus keeps the stored
+-- approver, approval time and reason for a NULL parameter; the repository passes the approver only on APPROVED.
+
+selectById:
+SELECT time_approval.id, time_approval.employee_id, time_approval.approved_by, time_approval.period_year,
+       time_approval.period_month, time_approval.submitted_at, time_approval.approved_at, time_approval.status,
+       time_approval.rejection_reason
+FROM time_approval
+WHERE time_approval.id = :id;
+
+selectByEmployeeAndPeriod:
+SELECT time_approval.id, time_approval.employee_id, time_approval.approved_by, time_approval.period_year,
+       time_approval.period_month, time_approval.submitted_at, time_approval.approved_at, time_approval.status,
+       time_approval.rejection_reason
+FROM time_approval
+WHERE time_approval.employee_id = :employeeId
+  AND time_approval.period_year = :periodYear
+  AND time_approval.period_month = :periodMonth;
+
+selectByStatus:
+SELECT time_approval.id, time_approval.employee_id, time_approval.approved_by, time_approval.period_year,
+       time_approval.period_month, time_approval.submitted_at, time_approval.approved_at, time_approval.status,
+       time_approval.rejection_reason
+FROM time_approval
+WHERE time_approval.status = :status
+ORDER BY time_approval.submitted_at ASC, time_approval.id ASC;
+
+insert:
+INSERT INTO time_approval (id, employee_id, period_year, period_month, submitted_at, status)
+VALUES (:id, :employeeId, :periodYear, :periodMonth, :submittedAt, :status);
+
+updateStatus:
+UPDATE time_approval
+SET status = :status,
+    approved_by = COALESCE(:approvedBy, time_approval.approved_by),
+    approved_at = COALESCE(:approvedAt, time_approval.approved_at),
+    rejection_reason = COALESCE(CAST(:rejectionReason AS TEXT), time_approval.rejection_reason)
+WHERE time_approval.id = :id;

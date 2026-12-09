@@ -1,5 +1,8 @@
 package org.example.project.routes
 
+import ch.qos.logback.classic.Logger
+import ch.qos.logback.classic.spi.ILoggingEvent
+import ch.qos.logback.core.read.ListAppender
 import io.ktor.client.HttpClient
 import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.delete
@@ -18,30 +21,25 @@ import org.example.project.core.domain.enums.auth.Capability
 import org.example.project.core.domain.enums.employee.EmployeeRole
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.audit.database.tables.TransactionAuditLogTable
 import org.example.project.features.auth.data.TemporarySessionStore
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.order.database.tables.ItemTransferTable
-import org.example.project.features.order.database.tables.OrderItemTable
-import org.example.project.features.order.domain.models.ItemTransfer
-import org.example.project.features.order.domain.models.OrderItem
 import org.example.project.features.terminal.data.service.PairAttemptLimiter
-import org.example.project.features.terminal.domain.TerminalEmployee
 import org.example.project.features.tse.domain.session.TseAdminSession
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.fiscal.transactionAuditRows
+import org.example.project.testutils.seed.platform.setPin
+import org.example.project.testutils.seed.platform.terminalDeviceEmployee
+import org.example.project.testutils.seed.setTseMode
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.example.project.utils.formatter.currentInstant
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
+import org.slf4j.LoggerFactory
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
@@ -72,6 +70,7 @@ import kotlin.time.ExperimentalTime
  */
 @OptIn(ExperimentalTime::class)
 @DisplayName("Manager sign-in on a station")
+@Tag("testdb")
 class StationStepUpTest {
     private val deviceId = "station-stepup-device"
 
@@ -91,12 +90,12 @@ class StationStepUpTest {
         TemporarySessionStore.getSessionByDevice(deviceId)?.let { TemporarySessionStore.removeSession(it.sessionId) }
     }
 
-    private fun seed() {
-        TestData.createAdmin()
-        TestData.createManager()
-        TestData.createTerminalDeviceEmployee()
-        TestData.createDefaultVatRates()
-        TestData.setTseMode(TseMode.SIMULATION)
+    private fun seed(db: TestDbScope) {
+        db.seed.admin()
+        db.seed.manager()
+        db.seed.terminalDeviceEmployee()
+        db.seed.defaultVatRates()
+        db.seed.setTseMode(TseMode.SIMULATION)
     }
 
     /** Pairs an ORDER_STATION to [deviceId] and exchanges its device token for a station JWT. */
@@ -126,28 +125,34 @@ class StationStepUpTest {
         return testJson.decodeFromString<TerminalDto.StationSessionResponseDto>(session.bodyAsText())
     }
 
-    private fun idOf(username: String): String =
-        transaction {
-            Employee
-                .find { EmployeeTable.username eq username }
-                .first()
-                .id.value
-                .toString()
-        }
+    private fun idOf(
+        db: TestDbScope,
+        username: String,
+    ) = db.seed
+        .employeeByUsername(username)
+        .id
+        .toString()
 
-    private fun terminalEmployeeId(): String =
-        transaction {
-            TerminalEmployee
-                .requireRow()
-                .id.value
-                .toString()
-        }
+    private fun terminalEmployeeId(db: TestDbScope): String =
+        db.seed
+            .terminalDeviceEmployee()
+            .id
+            .toString()
 
     /** The fixtures create no PIN, and a manager signs in on the station by number + PIN. */
-    private fun setManagerPin() =
-        transaction {
-            Employee.find { EmployeeTable.username eq "manager" }.first().pin = "4321"
-        }
+    private fun setManagerPin(db: TestDbScope) = db.seed.setPin(db.seed.employeeByUsername("manager").id, "4321")
+
+    /** Who cancelled line [itemId] (`cancellation.user_mapping_id`), null when it is not cancelled. */
+    private fun cancellationOf(
+        db: TestDbScope,
+        itemId: Long,
+    ): String? = db.sql.strings("SELECT user_mapping_id::text FROM cancellation WHERE order_item_id = ?", itemId).singleOrNull()
+
+    /** The newest `transaction_audit_log` row of [operation]. */
+    private fun lastAudit(
+        db: TestDbScope,
+        operation: String,
+    ) = db.transactionAuditRows().last { it.operation == operation }
 
     /** The manager's temporary sign-in, sent the shipped way: under the station's own JWT. */
     private suspend fun managerSignsIn(
@@ -169,35 +174,36 @@ class StationStepUpTest {
 
     /** Books one item on a fresh table under the station JWT; returns (tableId, itemIds). */
     private suspend fun stationBooks(
+        db: TestDbScope,
         client: HttpClient,
         station: String,
         tableNumber: String,
     ): Pair<Long, List<Long>> {
-        val category = TestData.createCategory(name = "${tableNumber}_Cat")
+        val category = db.seed.category(name = "${tableNumber}_Cat")
         val product =
-            TestData.createProduct(
-                categoryId = category.id.value,
+            db.seed.createProduct(
+                categoryId = category.id,
                 productName = "${tableNumber}_Prod",
                 productNumber = "${tableNumber}_P",
             )
-        val tws = TestData.createTableWithSession(tableNumber = tableNumber)
+        val tws = db.seed.tableWithSession(tableNumber = tableNumber)
         val created =
             client.post("/api/orders") {
                 bearerAuth(station)
                 setBody(
                     TextContent(
-                        """{"tableInfoId": ${tws.session.id.value}, "orderItems": [""" +
-                            """{"productId": ${product.id.value}, "unitPrice": "9.99", "quantity": 1}, """ +
-                            """{"productId": ${product.id.value}, "unitPrice": "4.50", "quantity": 1}]}""",
+                        """{"tableInfoId": ${tws.sessionId}, "orderItems": [""" +
+                            """{"productId": ${product.id}, "unitPrice": "9.99", "quantity": 1}, """ +
+                            """{"productId": ${product.id}, "unitPrice": "4.50", "quantity": 1}]}""",
                         ContentType.Application.Json,
                     ),
                 )
             }
         assertEquals(HttpStatusCode.Created, created.status, created.bodyAsText())
         // Scoped to THIS session's items: `POST /api/orders` answers 201 with an empty body.
-        val itemIds = transaction { OrderItem.find { OrderItemTable.sessionId eq tws.session.id }.map { it.id.value } }
+        val itemIds = db.sql.longs("SELECT id FROM t_order_item WHERE table_session_id = ? ORDER BY id", tws.sessionId)
         assertTrue(itemIds.size >= 2, "the order must have produced two items, got $itemIds")
-        return tws.table.id.value to itemIds.sorted()
+        return tws.tableId to itemIds.sorted()
     }
 
     private suspend fun cancel(
@@ -221,22 +227,22 @@ class StationStepUpTest {
 
     @Test
     fun `a Storno from the station is refused and nothing is queued`() =
-        testApp(setupData = { seed() }) { client ->
+        testDbApp(setupData = { db -> seed(db) }) { client, db ->
             val session = stationSession(client, TestAuthHelper.loginAsAdmin(client))
             assertFalse(
                 Capability.ORDER_ITEM_CANCEL.name in session.capabilities,
                 "the premise: the station mask does not hold ORDER_ITEM_CANCEL",
             )
-            val (tableId, itemIds) = stationBooks(client, session.accessToken, "SS_T1")
+            val (tableId, itemIds) = stationBooks(db, client, session.accessToken, "SS_T1")
             val pendingBefore = pendingRequestCount()
 
             assertStornoRefused(cancel(client, session.accessToken, tableId, itemIds.first()))
             assertEquals(pendingBefore, pendingRequestCount(), "a refused station Storno must not queue an approval request")
-            assertNull(transaction { OrderItem.findById(itemIds.first())!!.cancellation }, "the item is untouched")
+            assertNull(cancellationOf(db, itemIds.first()), "the item is untouched")
 
             // A step-up on the SAME device granted to somebody else — the manager's own id — must not
             // elevate the station. A server matching on the device alone would; the cancel stays refused.
-            val managerId = idOf("manager")
+            val managerId = idOf(db, "manager")
             TemporarySessionStore.addSession(
                 TemporarySessionStore.SessionInfo(
                     sessionId = otherEmployeeSessionId,
@@ -252,66 +258,63 @@ class StationStepUpTest {
                 ),
             )
             assertStornoRefused(cancel(client, session.accessToken, tableId, itemIds.first()))
-            assertNull(transaction { OrderItem.findById(itemIds.first())!!.cancellation }, "still untouched")
+            assertNull(cancellationOf(db, itemIds.first()), "still untouched")
             assertEquals(pendingBefore, pendingRequestCount())
         }
 
     @Test
     fun `a manager signed in on the station performs the Storno, attributed to the manager, until the sign-in ends`() =
-        testApp(setupData = { seed() }) { client ->
-            setManagerPin()
+        testDbApp(setupData = { db -> seed(db) }) { client, db ->
+            setManagerPin(db)
             val station = stationSession(client, TestAuthHelper.loginAsAdmin(client)).accessToken
-            val (tableId, itemIds) = stationBooks(client, station, "SS_T2")
-            val managerId = idOf("manager")
+            val (tableId, itemIds) = stationBooks(db, client, station, "SS_T2")
+            val managerId = idOf(db, "manager")
 
             val signIn = managerSignsIn(client, station)
             assertEquals(HttpStatusCode.Created, signIn.status, signIn.bodyAsText())
             val stepUp = testJson.decodeFromString<AuthDto.TemporarySessionResponseDto>(signIn.bodyAsText())
-            assertEquals(terminalEmployeeId(), stepUp.requestingEmployeeId, "lent to the station account on this device")
+            assertEquals(terminalEmployeeId(db), stepUp.requestingEmployeeId, "lent to the station account on this device")
             val stored = assertNotNull(TemporarySessionStore.getSessionByDevice(deviceId))
             assertEquals(ElevationScope.STATION_OVERRIDES, stored.grantedCapabilities, "a station sign-in lends Storno + transfer only")
             assertTrue(stored.onStation)
 
-            val executed = cancel(client, station, tableId, itemIds[0])
+            val routeLog = ListAppender<ILoggingEvent>().also { it.start() }
+            val routeLogger = LoggerFactory.getLogger("OrderItemRoutes") as Logger
+            routeLogger.addAppender(routeLog)
+            val executed =
+                try {
+                    cancel(client, station, tableId, itemIds[0])
+                } finally {
+                    routeLogger.detachAppender(routeLog)
+                }
             assertEquals(HttpStatusCode.OK, executed.status, executed.bodyAsText())
-            val cancelledBy =
-                transaction {
-                    OrderItem
-                        .findById(itemIds[0])!!
-                        .cancellation
-                        ?.employeeId
-                        ?.id
-                        ?.value
-                        ?.toString()
-                }
+            // The result names the manager by employee number too, resolved from the lending manager's id.
+            assertTrue(
+                routeLog.list.any { it.formattedMessage.startsWith("POST /api/items/cancel - Employee MGR001 ") },
+                "the cancel is logged under the manager's employee number: ${routeLog.list.map { it.formattedMessage }}",
+            )
+            val cancelledBy = cancellationOf(db, itemIds[0])
             assertEquals(managerId, cancelledBy, "the Storno is the manager's, not the station account's")
-            val audit =
-                transaction {
-                    TransactionAuditLogTable
-                        .selectAll()
-                        .where { TransactionAuditLogTable.operation eq "CANCEL_ORDER_ITEMS" }
-                        .orderBy(TransactionAuditLogTable.id to SortOrder.DESC)
-                        .first()
-                }
-            assertEquals(managerId, audit[TransactionAuditLogTable.employeeId], "the audit actor is the manager")
-            assertEquals("TEMPORARY_SESSION", audit[TransactionAuditLogTable.authorizationType])
-            assertEquals(managerId, audit[TransactionAuditLogTable.authorizingManagerId])
+            val audit = lastAudit(db, "CANCEL_ORDER_ITEMS")
+            assertEquals(managerId, audit.employeeId, "the audit actor is the manager")
+            assertEquals("TEMPORARY_SESSION", audit.authorizationType)
+            assertEquals(managerId, audit.authorizingManagerId)
 
             // The station ends the sign-in: back to station rights, and refused again — not queued.
             val ended = client.delete("/api/auth/temporary-session/${stepUp.sessionId}") { bearerAuth(station) }
             assertEquals(HttpStatusCode.NoContent, ended.status, ended.bodyAsText())
             val pendingBefore = pendingRequestCount()
             assertStornoRefused(cancel(client, station, tableId, itemIds[1]))
-            assertNull(transaction { OrderItem.findById(itemIds[1])!!.cancellation })
+            assertNull(cancellationOf(db, itemIds[1]))
             assertEquals(pendingBefore, pendingRequestCount())
         }
 
     @Test
     fun `after the sign-in expires the station is refused again`() =
-        testApp(setupData = { seed() }) { client ->
-            setManagerPin()
+        testDbApp(setupData = { db -> seed(db) }) { client, db ->
+            setManagerPin(db)
             val station = stationSession(client, TestAuthHelper.loginAsAdmin(client)).accessToken
-            val (tableId, itemIds) = stationBooks(client, station, "SS_T3")
+            val (tableId, itemIds) = stationBooks(db, client, station, "SS_T3")
 
             assertEquals(HttpStatusCode.Created, managerSignsIn(client, station).status)
             val live = assertNotNull(TemporarySessionStore.getSessionByDevice(deviceId))
@@ -319,17 +322,17 @@ class StationStepUpTest {
             TemporarySessionStore.addSession(live.copy(expiresAt = currentInstant().minus(1.seconds)))
 
             assertStornoRefused(cancel(client, station, tableId, itemIds.first()))
-            assertNull(transaction { OrderItem.findById(itemIds.first())!!.cancellation })
+            assertNull(cancellationOf(db, itemIds.first()))
         }
 
     @Test
     fun `a manager signed in on the station transfers items, attributed to the manager`() =
-        testApp(setupData = { seed() }) { client ->
-            setManagerPin()
+        testDbApp(setupData = { db -> seed(db) }) { client, db ->
+            setManagerPin(db)
             val station = stationSession(client, TestAuthHelper.loginAsAdmin(client)).accessToken
-            val (sourceTableId, itemIds) = stationBooks(client, station, "SS_T4")
-            val target = TestData.createTableWithSession(tableNumber = "SS_T5")
-            val managerId = idOf("manager")
+            val (sourceTableId, itemIds) = stationBooks(db, client, station, "SS_T4")
+            val target = db.seed.tableWithSession(tableNumber = "SS_T5")
+            val managerId = idOf(db, "manager")
 
             assertEquals(HttpStatusCode.Created, managerSignsIn(client, station).status)
             val moved =
@@ -337,33 +340,25 @@ class StationStepUpTest {
                     bearerAuth(station)
                     setBody(
                         TextContent(
-                            """{"itemIds":[${itemIds.first()}],"targetTableId":${target.table.id.value},"reason":"Test"}""",
+                            """{"itemIds":[${itemIds.first()}],"targetTableId":${target.tableId},"reason":"Test"}""",
                             ContentType.Application.Json,
                         ),
                     )
                 }
             assertEquals(HttpStatusCode.OK, moved.status, moved.bodyAsText())
-            val movedBy =
-                transaction {
-                    ItemTransfer
-                        .all()
-                        .orderBy(ItemTransferTable.id to SortOrder.DESC)
-                        .first()
-                        .employee.id.value
-                        .toString()
-                }
+            val movedBy = db.sql.strings("SELECT employee_id::text FROM item_transfer ORDER BY id DESC LIMIT 1").single()
             assertEquals(managerId, movedBy, "the transfer is the manager's, not the station account's")
         }
 
     @Test
     fun `a manager signed in on the station moves a whole table and the audit row names the sign-in`() =
-        testApp(setupData = { seed() }) { client ->
-            setManagerPin()
+        testDbApp(setupData = { db -> seed(db) }) { client, db ->
+            setManagerPin(db)
             val station = stationSession(client, TestAuthHelper.loginAsAdmin(client)).accessToken
-            val (sourceTableId, _) = stationBooks(client, station, "SS_T6")
-            val target = TestData.createTable(tableNumber = "SS_T7")
-            val owner = TestData.createCashier(employeeNumber = "SS_OWN", username = "ss_own")
-            val managerId = idOf("manager")
+            val (sourceTableId, _) = stationBooks(db, client, station, "SS_T6")
+            val target = db.seed.table(tableNumber = "SS_T7")
+            val owner = db.seed.cashier(employeeNumber = "SS_OWN", username = "ss_own")
+            val managerId = idOf(db, "manager")
 
             assertEquals(HttpStatusCode.Created, managerSignsIn(client, station).status)
             val moved =
@@ -371,29 +366,22 @@ class StationStepUpTest {
                     bearerAuth(station)
                     setBody(
                         TextContent(
-                            """{"targetTableId":${target.id.value},"targetEmployeeNumber":"${owner.employeeNumber}","reason":"Test"}""",
+                            """{"targetTableId":${target.id},"targetEmployeeNumber":"${owner.employeeNumber}","reason":"Test"}""",
                             ContentType.Application.Json,
                         ),
                     )
                 }
             assertEquals(HttpStatusCode.OK, moved.status, moved.bodyAsText())
-            val audit =
-                transaction {
-                    TransactionAuditLogTable
-                        .selectAll()
-                        .where { TransactionAuditLogTable.operation eq "TRANSFER_TABLE" }
-                        .orderBy(TransactionAuditLogTable.id to SortOrder.DESC)
-                        .first()
-                }
-            assertEquals(managerId, audit[TransactionAuditLogTable.employeeId], "the move is the manager's")
-            assertEquals("TEMPORARY_SESSION", audit[TransactionAuditLogTable.authorizationType])
-            assertEquals(managerId, audit[TransactionAuditLogTable.authorizingManagerId])
+            val audit = lastAudit(db, "TRANSFER_TABLE")
+            assertEquals(managerId, audit.employeeId, "the move is the manager's")
+            assertEquals("TEMPORARY_SESSION", audit.authorizationType)
+            assertEquals(managerId, audit.authorizingManagerId)
         }
 
     @Test
     fun `a station sign-in cannot be asked for anything beyond Storno and transfer`() =
-        testApp(setupData = { seed() }) { client ->
-            setManagerPin()
+        testDbApp(setupData = { db -> seed(db) }) { client, db ->
+            setManagerPin(db)
             val station = stationSession(client, TestAuthHelper.loginAsAdmin(client)).accessToken
 
             val voidAsked = managerSignsIn(client, station, requestedCapability = Capability.BILL_VOID.name)

@@ -325,7 +325,7 @@
     <h3 id="kap-15-operationen">Protokollierte Operationen</h3>
 
     <p>
-        Die Geschäftsvorgänge der Kasse werden über <code>ExceptionConverter.shouldAuditOperation</code>
+        Die Geschäftsvorgänge der Kasse werden über <code>OperationAuditor.shouldAuditOperation</code>
         protokolliert – bei Erfolg wie bei Fehlschlag, aber nur, wenn ihre Operation in der folgenden
         Liste steht. Gruppiert nach Bereich:
     </p>
@@ -376,8 +376,9 @@
         <strong>Zusätzlich</strong> schreiben einige Stellen ihre Einträge direkt, ohne diese Liste:
         <ul>
             <li><code>TSE_QUEUE_SIGNED</code> – ein Vorgang wurde aus der Warteschlange nachsigniert (Autorisierung <code>AUTOMATIC</code>)</li>
-            <li><code>TSE_POSSIBLE_DOUBLE_SIGN</code> – die TSE-Antwort ging verloren, der Vorgang wurde beim Nachsignieren unter neuer TANR erneut signiert (<code>AUTOMATIC</code>)</li>
+            <li><code>TSE_POSSIBLE_DOUBLE_SIGN</code> – die TSE-Antwort ging verloren, nachdem die Anfrage die TSE erreicht hatte (beim Verkauf oder beim Nachsignieren); die TSE kann f&uuml;r den Vorgang bereits eine Signatur halten, und ein erneuter Versuch unter neuer TANR kann eine zweite erzeugen (<code>AUTOMATIC</code>)</li>
             <li><code>TSE_QUEUE_CANCELLED</code> – ein Bediener hat das Nachsignieren eines Vorgangs mit Begründung abgebrochen (<code>MANUAL</code>)</li>
+            <li><code>TSE_QUEUE_FAILED</code> – das Nachsignieren eines Vorgangs ist nach dem letzten Versuch fehlgeschlagen; Begründung ist der Fehlertext (<code>AUTOMATIC</code>)</li>
             <li><code>TSE_TRANSACTION_SUPERSEDED</code> – eine begonnene TSE-Transaktion ließ sich nicht wie erfasst abschließen und wurde durch eine neue TANR ersetzt (<code>AUTOMATIC</code>)</li>
             <li><code>TSE_EXPLANATION_CREATED</code> – eine Erläuterung zu TSE-Befunden wurde erfasst (Web-Backoffice, <em>Geräte &rarr; TSE-Befunde</em>)</li>
             <li><code>MERGE_BUSINESS_PARTNER</code> – zwei Geschäftspartner wurden zusammengeführt</li>

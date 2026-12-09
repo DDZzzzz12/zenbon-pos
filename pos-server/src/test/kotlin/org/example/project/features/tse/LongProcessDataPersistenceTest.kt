@@ -1,12 +1,13 @@
 package org.example.project.features.tse
 
 import org.example.project.core.domain.enums.setup.TseMode
-import org.example.project.features.tse.domain.models.TseTransaction
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscal.tseTransactionRow
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 
@@ -23,10 +24,20 @@ import kotlin.test.assertEquals
  * A Kassennachschau comparing the TSE TAR export against the DSFinV-K data sees an unmatched
  * signed transaction plus a Vorgang the export claims is unsigned.
  */
+@Tag("testdb")
 @DisplayName("TSE processData persistence — long Bestellung payloads (B1)")
 class LongProcessDataPersistenceTest {
+    private lateinit var db: TestDbScope
+
     @BeforeEach
-    fun setup() = TestDatabase.setup()
+    fun setup() {
+        db = TestDbScope.open()
+    }
+
+    @AfterEach
+    fun teardown() = db.close()
+
+    private fun processData(id: Long): String? = db.sql.string("SELECT process_data_hash FROM tse_transaction WHERE id = ?", id)
 
     @Test
     fun `a 40-line Bestellung payload persists byte-for-byte`() {
@@ -36,23 +47,20 @@ class LongProcessDataPersistenceTest {
         }
 
         val id =
-            transaction {
-                TseTransaction
-                    .new {
-                        this.tseSerialNumber = "SN-B1"
-                        this.transactionNumber = 4242L
-                        this.processType = "Bestellung-V1"
-                        this.processDataHash = payload
-                        this.startTime = currentTimeStamp()
-                        this.clientId = "TERM-B1"
-                        this.tseMode = TseMode.SIMULATION
-                    }.id.value
-            }
+            db.seed.tseTransactionRow(
+                serial = "SN-B1",
+                transactionNumber = 4242L,
+                processType = "Bestellung-V1",
+                processDataHash = payload,
+                startTime = currentTimeStamp(),
+                clientId = "TERM-B1",
+                tseMode = TseMode.SIMULATION,
+            )
 
-        transaction {
+        run {
             assertEquals(
                 payload,
-                TseTransaction.findById(id)!!.processDataHash,
+                processData(id),
                 "the signed payload must round-trip byte-for-byte — truncating it would make the " +
                     "exported TSE_VORGANGSDATEN disagree with what the TSE actually signed",
             )
@@ -68,21 +76,16 @@ class LongProcessDataPersistenceTest {
         check(payload.length > 500)
 
         val id =
-            transaction {
-                TseTransaction
-                    .new {
-                        this.tseSerialNumber = "SN-B1b"
-                        this.transactionNumber = 4243L
-                        this.processType = "Kassenbeleg-V1"
-                        this.processDataHash = payload
-                        this.startTime = currentTimeStamp()
-                        this.clientId = "TERM-B1"
-                        this.tseMode = TseMode.SIMULATION
-                    }.id.value
-            }
+            db.seed.tseTransactionRow(
+                serial = "SN-B1b",
+                transactionNumber = 4243L,
+                processType = "Kassenbeleg-V1",
+                processDataHash = payload,
+                startTime = currentTimeStamp(),
+                clientId = "TERM-B1",
+                tseMode = TseMode.SIMULATION,
+            )
 
-        transaction {
-            assertEquals(payload, TseTransaction.findById(id)!!.processDataHash)
-        }
+        assertEquals(payload, processData(id))
     }
 }

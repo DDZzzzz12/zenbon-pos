@@ -1,197 +1,97 @@
 package org.example.project.features.table.data.repository
 
 import kotlinx.datetime.LocalDateTime
-import org.example.project.core.domain.dto.table.RoomElementDto
 import org.example.project.core.domain.enums.room.RoomElementType
-import org.example.project.features.table.database.tables.RoomElementTable
-import org.example.project.features.table.domain.models.LocationType
-import org.example.project.features.table.domain.models.RoomElement
+import org.example.project.db.DatabaseEngine
+import org.example.project.ecr.db.EcrDatabases
+import org.example.project.ecr.db.Room_element
+import org.example.project.features.table.domain.models.RoomElementFilter
+import org.example.project.features.table.domain.models.RoomElementRecord
+import org.example.project.features.table.domain.models.RoomElementValues
 import org.example.project.features.table.domain.repository.RoomElementRepository
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.core.and
-import org.slf4j.LoggerFactory
 
-class RoomElementRepositoryImpl : RoomElementRepository {
-    private val logger = LoggerFactory.getLogger(RoomElementRepositoryImpl::class.java)
+/**
+ * [RoomElementRepository] on any [DatabaseEngine] (SQLite or PostgreSQL): one
+ * set of queries (`RoomElement.sq`). Never opens a transaction; the calling service owns it.
+ *
+ * [now] supplies `created_at`/`updated_at`; the column adapter truncates it to the microsecond the column keeps.
+ */
+class RoomElementRepositoryImpl(
+    private val engine: DatabaseEngine,
+    private val now: () -> LocalDateTime = ::currentTimeStamp,
+) : RoomElementRepository {
+    private val queries = EcrDatabases.create(engine.driver).roomElementQueries
 
-    override fun getAllElements(
+    override fun list(
+        filter: RoomElementFilter,
         limit: Int?,
         offset: Int?,
-        elementType: RoomElementType?,
-        locationTypeId: Long?,
-    ): List<RoomElement> {
-        var query = RoomElement.Companion.all()
+    ): List<RoomElementRecord> {
+        val page = ListPage.of(limit, offset)
+        return queries
+            .selectList(filter.elementType?.name, filter.locationTypeId, page.limit, page.offset)
+            .executeAsList()
+            .map { it.toRecord() }
+    }
 
-        // Apply element type filter if provided
-        elementType?.let {
-            query = RoomElement.Companion.find { RoomElementTable.elementType eq elementType }
-        }
+    override fun findById(id: Long): RoomElementRecord? = queries.selectById(id).executeAsOneOrNull()?.toRecord()
 
-        // Apply location type filter if provided
-        locationTypeId?.let {
-            query =
-                if (elementType != null) {
-                    RoomElement.Companion.find {
-                        (RoomElementTable.elementType eq elementType) and (RoomElementTable.locationTypeId eq locationTypeId)
-                    }
-                } else {
-                    RoomElement.Companion.find { RoomElementTable.locationTypeId eq locationTypeId }
-                }
-        }
-
-        if (offset != null) {
-            if (offset > 0) {
-                query = query.limit(count = limit ?: Int.MAX_VALUE).offset(start = offset.toLong())
-            }
-        } else if (limit != null) {
-            query = query.limit(limit)
-        }
-
-        val elements = query.toList()
-        logger.debug(
-            "Retrieved ${elements.size} room elements with limit=$limit, offset=$offset, type=$elementType, locationTypeId=$locationTypeId",
+    override fun create(values: RoomElementValues): RoomElementRecord {
+        val stamp = now()
+        queries.insert(
+            values.elementType.name,
+            values.positionX.toDouble(),
+            values.positionY.toDouble(),
+            values.width.toDouble(),
+            values.height.toDouble(),
+            values.rotation.toDouble(),
+            values.locationTypeId,
+            values.metadata,
+            stamp,
+            stamp,
         )
-        return elements
+        return reread(engine.sql.lastInsertId())
     }
 
-    override fun getElementById(id: Long): RoomElement? {
-        val element = RoomElement.Companion.findById(id)
-        if (element != null) {
-            logger.debug("Found room element with id: $id")
-        } else {
-            logger.warn("Room element not found with id: $id")
-        }
-        return element
-    }
-
-    override fun createElement(request: RoomElementDto.CreateRoomElementRequestDto): RoomElement {
-        // Validate request
-        request.validate()
-
-        val locationType =
-            LocationType.findById(request.locationTypeId)
-                ?: throw NoSuchElementException("LocationType not found: ${request.locationTypeId}")
-
-        val element =
-            RoomElement.Companion.new {
-                elementType = request.getElementType()
-                positionX = request.positionX
-                positionY = request.positionY
-                width = request.width
-                height = request.height
-                rotation = request.rotation
-                locationTypeRef = locationType
-                metadata = request.metadata
-                createdAt = currentTimeStamp()
-                updatedAt = currentTimeStamp()
-            }
-
-        logger.info("Created new room element: ${element.elementType} at (${element.positionX}, ${element.positionY})")
-        return element
-    }
-
-    override fun updateElement(
+    override fun update(
         id: Long,
-        request: RoomElementDto.UpdateRoomElementRequestDto,
-    ): RoomElement? {
-        // Validate request
-        request.validate()
-
-        val element = RoomElement.Companion.findById(id)
-        if (element == null) {
-            logger.warn("Room element not found for update with id: $id")
-            return null
-        }
-
-        // Update fields if provided
-        request.getElementType()?.let { element.elementType = it }
-        request.positionX?.let { element.positionX = it }
-        request.positionY?.let { element.positionY = it }
-        request.width?.let { element.width = it }
-        request.height?.let { element.height = it }
-        request.rotation?.let { element.rotation = it }
-        request.locationTypeId?.let { ltId ->
-            val locationType =
-                LocationType.findById(ltId)
-                    ?: throw NoSuchElementException("LocationType not found: $ltId")
-            element.locationTypeRef = locationType
-        }
-        request.metadata?.let { element.metadata = it }
-        element.updatedAt = currentTimeStamp()
-
-        logger.info("Updated room element: ${element.id.value}")
-        return element
+        values: RoomElementValues,
+    ): RoomElementRecord? {
+        if (findById(id) == null) return null
+        queries.update(
+            elementType = values.elementType.name,
+            positionX = values.positionX.toDouble(),
+            positionY = values.positionY.toDouble(),
+            width = values.width.toDouble(),
+            height = values.height.toDouble(),
+            rotation = values.rotation.toDouble(),
+            locationTypeId = values.locationTypeId,
+            metadata = values.metadata,
+            updatedAt = now(),
+            id = id,
+        )
+        return reread(id)
     }
 
-    override fun updateElementPosition(
-        id: Long,
-        request: RoomElementDto.UpdateRoomElementPositionRequestDto,
-    ): RoomElement? {
-        // Validate request
-        request.validate()
+    override fun delete(id: Long): Boolean = queries.deleteById(id).value > 0
 
-        val element = RoomElement.Companion.findById(id)
-        if (element == null) {
-            logger.warn("Room element not found for position update with id: $id")
-            return null
-        }
+    override fun updatedAfter(since: LocalDateTime): List<RoomElementRecord> = queries.selectUpdatedAfter(since).executeAsList().map { it.toRecord() }
 
-        // Use the entity's updatePosition method
-        element.updatePosition(request.positionX, request.positionY)
-        request.rotation?.let { element.rotation = it }
+    private fun reread(id: Long): RoomElementRecord = checkNotNull(findById(id)) { "Room element $id vanished after its write" }
 
-        logger.info("Updated room element position: ${element.id.value} to (${request.positionX}, ${request.positionY})")
-        return element
-    }
-
-    override fun updateElementDimensions(
-        id: Long,
-        request: RoomElementDto.UpdateRoomElementDimensionsRequestDto,
-    ): RoomElement? {
-        // Validate request
-        request.validate()
-
-        val element = RoomElement.Companion.findById(id)
-        if (element == null) {
-            logger.warn("Room element not found for dimensions update with id: $id")
-            return null
-        }
-
-        // Use the entity's updateDimensions method
-        element.updateDimensions(request.width, request.height)
-
-        logger.info("Updated room element dimensions: ${element.id.value} to ${request.width}x${request.height}")
-        return element
-    }
-
-    override fun deleteElement(id: Long) {
-        val element =
-            RoomElement.Companion.findById(id)
-                ?: throw NoSuchElementException("Room element not found: $id")
-
-        element.delete()
-    }
-
-    override fun getElementsByType(elementType: RoomElementType): List<RoomElement> {
-        val elements = RoomElement.Companion.find { RoomElementTable.elementType eq elementType }.toList()
-        logger.debug("Found ${elements.size} room elements with type: $elementType")
-        return elements
-    }
-
-    override fun getElementsByLocationTypeId(locationTypeId: Long): List<RoomElement> {
-        val elements = RoomElement.find { RoomElementTable.locationTypeId eq locationTypeId }.toList()
-        logger.debug("Found ${elements.size} room elements for locationTypeId: $locationTypeId")
-        return elements
-    }
-
-    override fun getElementsUpdatedAfter(lastSyncTime: LocalDateTime): List<RoomElement> {
-        val elements =
-            RoomElement.Companion
-                .find { RoomElementTable.updatedAt greater lastSyncTime }
-                .toList()
-
-        logger.debug("Found ${elements.size} room elements updated after $lastSyncTime")
-        return elements
-    }
+    private fun Room_element.toRecord() =
+        RoomElementRecord(
+            id = element_id,
+            elementType = RoomElementType.valueOf(element_type),
+            positionX = position_x.toFloat(),
+            positionY = position_y.toFloat(),
+            width = width.toFloat(),
+            height = height.toFloat(),
+            rotation = rotation.toFloat(),
+            locationTypeId = location_type_id,
+            metadata = metadata,
+            createdAt = created_at,
+            updatedAt = updated_at,
+        )
 }

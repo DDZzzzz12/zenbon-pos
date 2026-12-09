@@ -13,13 +13,15 @@ import org.example.project.core.domain.enums.auth.Capability
 import org.example.project.core.domain.enums.employee.EmployeeRole
 import org.example.project.core.security.JwtConfig
 import org.example.project.features.auth.data.TemporarySessionStore
-import org.example.project.testutils.TestData
 import org.example.project.testutils.assertStatus
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.terminalDeviceEmployee
+import org.example.project.testutils.seed.routes.fiscalTerminalAs
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentInstant
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertNotEquals
 import kotlin.time.Duration.Companion.minutes
@@ -32,6 +34,7 @@ import kotlin.time.ExperimentalTime
  */
 @OptIn(ExperimentalTime::class)
 @DisplayName("Station claim masking")
+@Tag("testdb")
 class StationClaimMaskingTest {
     private val deviceId = "STATION-CLAIM-X"
     private val sessionId = "SESSION-station-claim-test"
@@ -42,8 +45,8 @@ class StationClaimMaskingTest {
     }
 
     /** Seeds a fiscal, TSE-registered, active ORDER_STATION bound to [deviceId]. */
-    private fun seedStation() {
-        TestData.createFiscalRegisteredTerminal(
+    private fun seedStation(db: TestDbScope) {
+        db.seed.fiscalTerminalAs(
             deviceId = deviceId,
             clientId = "TER-STATION-CLAIM",
             role = "ORDER_STATION",
@@ -51,14 +54,11 @@ class StationClaimMaskingTest {
     }
 
     /** (employeeId, employeeNumber) of the shared terminal-employee. Idempotent — never a second row. */
-    private fun terminalEmployee(): Pair<String, String> =
-        transaction {
-            val employee = TestData.createTerminalDeviceEmployee()
-            employee.id.value.toString() to employee.employeeNumber
-        }
+    private fun terminalEmployee(db: TestDbScope): Pair<String, String> =
+        db.seed.terminalDeviceEmployee().let { employee -> employee.id.toString() to employee.employeeNumber }
 
-    private fun stationToken(): String {
-        val (id, number) = terminalEmployee()
+    private fun stationToken(db: TestDbScope): String {
+        val (id, number) = terminalEmployee(db)
         return JwtConfig.generateStationAccessToken(
             employeeId = id,
             employeeNumber = number,
@@ -67,8 +67,8 @@ class StationClaimMaskingTest {
         )
     }
 
-    private fun personToken(): String {
-        val (id, number) = terminalEmployee()
+    private fun personToken(db: TestDbScope): String {
+        val (id, number) = terminalEmployee(db)
         return JwtConfig.generateAccessToken(
             employeeId = id,
             employeeNumber = number,
@@ -79,14 +79,14 @@ class StationClaimMaskingTest {
 
     @Test
     fun `a station token cannot read bills but can read reservations`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createTerminalDeviceEmployee()
-                seedStation()
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.terminalDeviceEmployee()
+                seedStation(db)
             },
-        ) { client ->
-            val token = stationToken()
+        ) { client, db ->
+            val token = stationToken(db)
 
             // BILL_READ is in the TERMINAL_DEVICE group and NOT in the order-station mask.
             assertStatus(HttpStatusCode.Forbidden) {
@@ -100,14 +100,14 @@ class StationClaimMaskingTest {
 
     @Test
     fun `a station token cannot create a bill either`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createTerminalDeviceEmployee()
-                seedStation()
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.terminalDeviceEmployee()
+                seedStation(db)
             },
-        ) { client ->
-            val token = stationToken()
+        ) { client, db ->
+            val token = stationToken(db)
 
             // BILL_WRITE, like BILL_READ, is not in the order-station mask (station shell design,
             // 2026-09-06: "No BILL_*: billing does not happen at an order station at all"). The
@@ -124,28 +124,28 @@ class StationClaimMaskingTest {
 
     @Test
     fun `the same employee without the claim is not masked`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createTerminalDeviceEmployee()
-                seedStation()
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.terminalDeviceEmployee()
+                seedStation(db)
             },
-        ) { client ->
-            val bills = client.get("/api/v1/bills") { bearerAuth(personToken()) }
+        ) { client, db ->
+            val bills = client.get("/api/v1/bills") { bearerAuth(personToken(db)) }
             assertNotEquals(HttpStatusCode.Forbidden, bills.status, "a JWT without the claim passes as UNBOUND")
         }
 
     @Test
     fun `a step-up lends past the mask`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createTerminalDeviceEmployee()
-                seedStation()
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.terminalDeviceEmployee()
+                seedStation(db)
             },
-        ) { client ->
-            val token = stationToken()
-            val (employeeId, _) = terminalEmployee()
+        ) { client, db ->
+            val token = stationToken(db)
+            val (employeeId, _) = terminalEmployee(db)
 
             // TABLE_SESSION_OVERRIDE is outside both the group and the mask.
             assertStatus(HttpStatusCode.Forbidden) {
@@ -155,11 +155,11 @@ class StationClaimMaskingTest {
                 }
             }
 
-            val manager = TestData.createManager()
+            val manager = db.seed.manager()
             TemporarySessionStore.addSession(
                 TemporarySessionStore.SessionInfo(
                     sessionId = sessionId,
-                    managerId = transaction { manager.id.value.toString() },
+                    managerId = manager.id.toString(),
                     managerName = "Test Manager",
                     managerRole = EmployeeRole.MANAGER,
                     deviceId = deviceId,

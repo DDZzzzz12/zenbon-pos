@@ -3,18 +3,14 @@ package org.example.project.features.dsfinvk
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.dto.tse.TseDto
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.features.tse.domain.provider.TseAdminProvider
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.dsfinvkExportService
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.File
 import kotlin.test.assertFailsWith
@@ -26,24 +22,25 @@ import kotlin.test.assertTrue
  * loudly — silently shipping a DSFinV-K package without TSE data made operators believe
  * the export was complete. `allowMissingTseTar=true` is the explicit opt-out.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K TSE TAR failure policy (H10)")
 class DsfinvkTseTarPolicyTest {
+    private lateinit var db: FiscalTestDb
+
     // No TseAdminProvider injected — every TAR fetch fails, like an unreachable TSE.
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            TestData.createZBonFullDay(shop, admin, nummer = 1L)
-        }
+        db = FiscalTestDb.open()
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
@@ -116,7 +113,7 @@ class DsfinvkTseTarPolicyTest {
                     error("must not be called")
                 }
             }
-        val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink(), tseAdminProvider = provider)
+        val service = db.seed.dsfinvkExportService(tseAdminProvider = provider)
         runBlocking {
             service.generateExport(
                 DsfinvkExportDto.ExportRequestDto(

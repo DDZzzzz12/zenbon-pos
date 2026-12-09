@@ -4,34 +4,24 @@ import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.post
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
-import kotlinx.coroutines.runBlocking
-import org.example.project.core.domain.dto.bill.BillDto
-import org.example.project.core.domain.dto.payment.PaymentDto
 import org.example.project.core.domain.dto.report.ZBonDto
 import org.example.project.core.domain.enums.bill.TipRecipient
-import org.example.project.core.domain.enums.order.ItemStatus
-import org.example.project.core.domain.enums.rTable.TableStatus
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.bill.domain.service.BillService
-import org.example.project.features.kassenbuch.database.tables.KassenbuchHeaderTable
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.table.domain.models.RTable
-import org.example.project.features.table.domain.models.TableSession
+import org.example.project.features.kassenbuch.domain.models.KassenbuchHeaderRecord
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.SeededTippedDay
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.linesOf
+import org.example.project.testutils.seed.testDbApp
+import org.example.project.testutils.seed.zbon.BilledSale
+import org.example.project.testutils.seed.zbon.billAndFree
+import org.example.project.testutils.seed.zbon.headersWhere
 import org.example.project.testutils.testJson
 import org.example.project.utils.NonTaxableTipCarrier
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -42,7 +32,7 @@ import kotlin.test.assertTrue
  * E2E-2026-09-15 N1 / plan 2026-09-16 P1.3: the Z-Bon leg of the non-taxable-tip change.
  *
  * An EMPLOYEE tip (TrinkgeldAN) is non-taxable and is NOT turnover, so P1.1 stopped storing it as a
- * 0 % [org.example.project.features.bill.domain.models.BillVatDetail] row. Three consequences meet
+ * 0 % `bill_vat_detail` row. Three consequences meet
  * here, and they pull in opposite directions:
  *
  *  1. `DrawerCashDerivation.revenueGross` sums `BillVatDetail.totalAmount`, so it drops by the tip —
@@ -54,7 +44,7 @@ import kotlin.test.assertTrue
  *     therefore vanishes, so the aggregate entry's lines would no longer sum to its own header.
  *     It is replaced by an explicit Trinkgeld line.
  *
- * **The bill is closed through the real [BillService], not hand-seeded.** Every other tipped-bill
+ * **The bill is closed through the real `BillService`, not hand-seeded.** Every other tipped-bill
  * fixture in this repo builds `Bill.new { ... }` (and its VAT rows) by hand, which is exactly why
  * the suite stayed green through this whole class of break: a hand-seeded bill can carry any VAT
  * shape the author imagines, including the 0 %-tip-row shape production can no longer produce.
@@ -65,7 +55,9 @@ import kotlin.test.assertTrue
  * created by the admin, which is a separate concern from who closed the bill.
  */
 @DisplayName("Z-Bon — a non-taxable employee tip stays in the drawer (E2E-2026-09-15 N1)")
+@Tag("testdb")
 class ZBonEmployeeTipLineTest {
+    private lateinit var db: TestDbScope
     private val deviceId = "zbon-employee-tip-device"
 
     /** Ids produced by [setupTippedCashDay], read inside the test bodies. */
@@ -87,7 +79,10 @@ class ZBonEmployeeTipLineTest {
      */
     @Test
     fun `a cash employee tip stays in the drawer and in the closing balance`() =
-        testApp(setupData = { setupTippedCashDay() }) { client ->
+        testDbApp(setupData = {
+            db = it
+            setupTippedCashDay()
+        }) { client, _ ->
             assertFixtureIsPostP11()
 
             val dto = createClosing(client)
@@ -98,13 +93,11 @@ class ZBonEmployeeTipLineTest {
                 "the drawer physically holds 23.00 (20.00 item + 3.00 cash tip); 20.00 here is the " +
                     "tip going missing from the till with the 0 % VAT row P1.1 removed",
             )
-            transaction {
-                assertEquals(
-                    0,
-                    BigDecimal("23.00").compareTo(aggregateEntry().totalAmount),
-                    "the aggregate CASH_SALE entry books the full takings including the tip",
-                )
-            }
+            assertEquals(
+                0,
+                BigDecimal("23.00").compareTo(aggregateEntry().totalAmount),
+                "the aggregate CASH_SALE entry books the full takings including the tip",
+            )
         }
 
     /**
@@ -113,7 +106,10 @@ class ZBonEmployeeTipLineTest {
      */
     @Test
     fun `an employee tip produces no ZERO-rate VAT group on the report`() =
-        testApp(setupData = { setupTippedCashDay() }) { client ->
+        testDbApp(setupData = {
+            db = it
+            setupTippedCashDay()
+        }) { client, _ ->
             assertFixtureIsPostP11()
 
             val dto = createClosing(client)
@@ -138,14 +134,17 @@ class ZBonEmployeeTipLineTest {
      */
     @Test
     fun `the Kassenbuch aggregate carries a Trinkgeld line and no TE0pct line`() =
-        testApp(setupData = { setupTippedCashDay() }) { client ->
+        testDbApp(setupData = {
+            db = it
+            setupTippedCashDay()
+        }) { client, _ ->
             assertFixtureIsPostP11()
 
             createClosing(client)
 
-            transaction {
+            run {
                 val entry = aggregateEntry()
-                val lines = entry.lineItems.sortedBy { it.lineNumber }
+                val lines = db.seed.linesOf(entry.id)
                 val texts = lines.map { it.belegtext }
 
                 assertFalse(
@@ -194,9 +193,12 @@ class ZBonEmployeeTipLineTest {
      */
     @Test
     fun `an owner tip is inside the VAT breakdown and the drawer still holds the full tender`() =
-        testApp(setupData = { setupOwnerTippedCashDay() }) { client ->
-            transaction {
-                val bill = Bill.findById(assertNotNull(fixture).billId)!!
+        testDbApp(setupData = {
+            db = it
+            setupOwnerTippedCashDay()
+        }) { client, _ ->
+            run {
+                val bill = storedBill(assertNotNull(fixture).billId)
                 assertEquals(
                     TipRecipient.OWNER,
                     bill.tipRecipient,
@@ -204,12 +206,12 @@ class ZBonEmployeeTipLineTest {
                 )
                 assertEquals(
                     0,
-                    BigDecimal.ZERO.compareTo(NonTaxableTipCarrier.outsideVatDetails(bill)),
+                    BigDecimal.ZERO.compareTo(bill.outsideVatDetails()),
                     "an owner tip already sits in vatDetails; carrying it again would double the tip",
                 )
                 assertEquals(
                     0,
-                    bill.vatDetails.sumOf { it.totalAmount }.compareTo(BigDecimal("23.00")),
+                    bill.vatRows.sumOf { it.second }.compareTo(BigDecimal("23.00")),
                     "the owner tip is folded into the item rates, so the VAT rows carry the full tender",
                 )
             }
@@ -241,8 +243,8 @@ class ZBonEmployeeTipLineTest {
      */
     private fun assertFixtureIsPostP11() {
         val f = assertNotNull(fixture)
-        transaction {
-            val bill = Bill.findById(f.billId)!!
+        run {
+            val bill = storedBill(f.billId)
             assertEquals(
                 TipRecipient.EMPLOYEE,
                 bill.tipRecipient,
@@ -250,13 +252,12 @@ class ZBonEmployeeTipLineTest {
             )
             assertEquals(0, BigDecimal("3.00").compareTo(bill.tips), "fixture sanity: the bill carries a 3.00 tip")
             assertTrue(
-                bill.vatDetails.none { it.vat.vatRate.compareTo(BigDecimal.ZERO) == 0 },
-                "fixture sanity: after P1.1 the employee tip is NOT a 0 % VAT row; got " +
-                    "${bill.vatDetails.map { it.vat.vatRate to it.totalAmount }}",
+                bill.vatRows.none { it.first.compareTo(BigDecimal.ZERO) == 0 },
+                "fixture sanity: after P1.1 the employee tip is NOT a 0 % VAT row; got ${bill.vatRows}",
             )
             assertEquals(
                 0,
-                bill.vatDetails.sumOf { it.totalAmount }.compareTo(BigDecimal("20.00")),
+                bill.vatRows.sumOf { it.second }.compareTo(BigDecimal("20.00")),
                 "fixture sanity: vatDetails carry the taxable turnover only (20.00), not the 23.00 tendered",
             )
         }
@@ -274,18 +275,40 @@ class ZBonEmployeeTipLineTest {
     }
 
     /** The takings booked into the fiscal cash book — the aggregate CASH_SALE entry. */
-    private fun aggregateEntry(): KassenbuchHeader =
+    private fun aggregateEntry(): KassenbuchHeaderRecord =
         assertNotNull(
-            KassenbuchHeader
-                .find { KassenbuchHeaderTable.isZbonAggregate eq true }
-                .orderBy(KassenbuchHeaderTable.id to SortOrder.DESC)
-                .firstOrNull(),
+            db.headersWhere("is_zbon_aggregate = TRUE").maxByOrNull { it.id },
             "the Z-Bon should have booked its aggregate cash entry",
         )
 
+    /** Bill [id]'s tip columns and its VAT rows (rate, gross), as stored — what the H2 test read off the `Bill` entity. */
+    private data class StoredBill(
+        val tipRecipient: TipRecipient,
+        val tips: BigDecimal,
+        val paidAmount: BigDecimal,
+        val vatRows: List<Pair<BigDecimal, BigDecimal>>,
+    ) {
+        /** [NonTaxableTipCarrier.outsideVatDetails] over this bill (the record form production reads). */
+        fun outsideVatDetails(): BigDecimal = NonTaxableTipCarrier.outsideVatDetails(tipRecipient, tips, paidAmount, vatRows.map { it.second })
+    }
+
+    private fun storedBill(id: Long): StoredBill {
+        val row = db.sql.rows("SELECT tip_recipient, tips, paid_amount FROM bill WHERE id = ?", id).single()
+        val vats =
+            db.sql.rows("SELECT v.vat_rate, d.total_amount FROM bill_vat_detail d JOIN vat v ON v.id = d.vat_id WHERE d.bill_id = ? ORDER BY d.id", id).map {
+                (it["vat_rate"] as BigDecimal) to (it["total_amount"] as BigDecimal)
+            }
+        return StoredBill(
+            tipRecipient = TipRecipient.valueOf(row["tip_recipient"] as String),
+            tips = row["tips"] as BigDecimal,
+            paidAmount = row["paid_amount"] as BigDecimal,
+            vatRows = vats,
+        )
+    }
+
     /**
      * One 20.00 item closed by a MANAGER with a 3.00 tip, fully tendered in cash, through the real
-     * [BillService]. The session is then closed and the table freed so the closing's
+     * `BillService`. The session is then closed and the table freed so the closing's
      * `validateSessionAndTableStatus` passes.
      */
     private fun setupTippedCashDay() = setupTippedDay(closeAsAdmin = false)
@@ -301,73 +324,20 @@ class ZBonEmployeeTipLineTest {
      *   the bill.
      */
     private fun setupTippedDay(closeAsAdmin: Boolean) {
-        TestData.createShopInfo()
-        val admin = TestData.createAdmin(employeeNumber = "ZET_ADM", username = "admin")
+        val seed = db.seed
+        seed.shop()
+        val admin = seed.admin(employeeNumber = "ZET_ADM", username = "admin").id
         val closer =
-            if (closeAsAdmin) admin else TestData.createManager(employeeNumber = "ZET_MGR", username = "zet_mgr")
-        val vat19 = TestData.createDefaultVatRates().first()
-        val cash = TestData.createPaymentType("Cash_ZET", isCash = true)
-        val tws = TestData.createTableWithSession("ZET1")
-        val category = TestData.createCategory("ZET Cat")
-        val product = TestData.createProduct(category.id.value, "ZET Product", "ZET_P", BigDecimal("20.0000"))
-        TestData.createFiscalRegisteredTerminal(deviceId = deviceId, clientId = "TERM-ZET")
+            if (closeAsAdmin) admin else seed.manager(employeeNumber = "ZET_MGR", username = "zet_mgr").id
+        val vat19 = seed.defaultVatRates().first()
+        val cash = seed.paymentType("Cash_ZET", isCash = true)
+        val tws = seed.tableWithSession("ZET1")
+        val category = seed.category("ZET Cat")
+        val product = seed.product(category.id, "ZET Product", "ZET_P", "20.0000")
+        SeededTippedDay.fiscalTerminal(seed, deviceId = deviceId, clientId = "TERM-ZET")
 
-        val itemId =
-            transaction {
-                // H2 stand-in for the Postgres advisory lock used to serialize Z-Bon creation.
-                exec("CREATE ALIAS IF NOT EXISTS PG_ADVISORY_XACT_LOCK AS 'long pgAdvisoryXactLock(long key) { return key; }'")
+        val billId = seed.billAndFree(tws, BilledSale(closer, product.id, vat19, cash.id, deviceId, tip = "3.00"))
 
-                val session = TableSession.findById(tws.session.id)!!
-                // Authorize the closer as the session owner.
-                session.employeeId = closer
-                OrderItem
-                    .new {
-                        this.session = session
-                        this.product = product
-                        this.unitPrice = BigDecimal("20.00")
-                        this.finalPrice = BigDecimal("20.00")
-                        this.itemStatus = ItemStatus.OPEN
-                        this.vat = vat19
-                        this.discount = BigDecimal.ONE
-                        this.customPrice = false
-                        this.takeAway = false
-                        this.transferred = false
-                        this.sideNotes = null
-                    }.id.value
-            }
-
-        val billId =
-            runBlocking {
-                GlobalContext
-                    .get()
-                    .get<BillService>()
-                    .createBill(
-                        employeeId = closer.id.value.toString(),
-                        deviceId = deviceId,
-                        request =
-                            BillDto.CreateBillRequestDto(
-                                tableSessionId = tws.session.id.value,
-                                orderItems = listOf(itemId),
-                                billAmount = "20.00",
-                                tips = "3.00",
-                                payments =
-                                    listOf(
-                                        PaymentDto.PaymentRequest(amount = "23.00", paymentTypeId = cash.id.value),
-                                    ),
-                            ),
-                    ).billId
-            }
-
-        transaction {
-            val now = currentTimeStamp()
-            val session = TableSession.findById(tws.session.id)!!
-            val table = RTable.findById(tws.table.id)!!
-            session.completed = true
-            session.endTime = now
-            table.currentSession = null
-            table.tableStatus = TableStatus.FREE
-        }
-
-        fixture = Fixture(billId = billId, sessionId = tws.session.id.value, tableId = tws.table.id.value)
+        fixture = Fixture(billId = billId, sessionId = tws.sessionId, tableId = tws.tableId)
     }
 }

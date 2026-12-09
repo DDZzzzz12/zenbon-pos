@@ -1,0 +1,140 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *. t_order_item."timestamp" is never named.
+--
+-- Line reads carry the product's number, names and type and the VAT class and rate (JOIN product JOIN vat);
+-- product."name" is quoted (an H2 keyword, see Product.sq). Lists come by id. The optional status filter is
+-- (CAST(:status AS TEXT) IS NULL OR predicate), see RTable.sq. An empty IN list is guarded in Kotlin.
+
+selectById:
+SELECT t_order_item.id, t_order_item.orders_id, t_order_item.table_session_id, t_order_item.bill_id,
+       t_order_item.product_id, product.product_number, product."name", product.en_name, product.ch_name,
+       product.product_type, t_order_item.unit_price, t_order_item.final_price, t_order_item.item_status,
+       t_order_item.vat_id, vat.vat_class, vat.vat_rate, t_order_item.discount, t_order_item.custom_price,
+       t_order_item.take_away, t_order_item.transferred, t_order_item.side_notes,
+       t_order_item.duplicated_from_bill_id
+FROM t_order_item
+JOIN product ON product.id = t_order_item.product_id
+JOIN vat ON vat.id = t_order_item.vat_id
+WHERE t_order_item.id = ?;
+
+selectByIds:
+SELECT t_order_item.id, t_order_item.orders_id, t_order_item.table_session_id, t_order_item.bill_id,
+       t_order_item.product_id, product.product_number, product."name", product.en_name, product.ch_name,
+       product.product_type, t_order_item.unit_price, t_order_item.final_price, t_order_item.item_status,
+       t_order_item.vat_id, vat.vat_class, vat.vat_rate, t_order_item.discount, t_order_item.custom_price,
+       t_order_item.take_away, t_order_item.transferred, t_order_item.side_notes,
+       t_order_item.duplicated_from_bill_id
+FROM t_order_item
+JOIN product ON product.id = t_order_item.product_id
+JOIN vat ON vat.id = t_order_item.vat_id
+WHERE t_order_item.id IN ?
+ORDER BY t_order_item.id;
+
+-- How many lines sit on the session, whatever their status (the statistics session summary's itemCount).
+countBySession:
+SELECT COUNT(*) FROM t_order_item WHERE table_session_id = ?;
+
+selectBySession:
+SELECT t_order_item.id, t_order_item.orders_id, t_order_item.table_session_id, t_order_item.bill_id,
+       t_order_item.product_id, product.product_number, product."name", product.en_name, product.ch_name,
+       product.product_type, t_order_item.unit_price, t_order_item.final_price, t_order_item.item_status,
+       t_order_item.vat_id, vat.vat_class, vat.vat_rate, t_order_item.discount, t_order_item.custom_price,
+       t_order_item.take_away, t_order_item.transferred, t_order_item.side_notes,
+       t_order_item.duplicated_from_bill_id
+FROM t_order_item
+JOIN product ON product.id = t_order_item.product_id
+JOIN vat ON vat.id = t_order_item.vat_id
+WHERE t_order_item.table_session_id = :sessionId
+  AND (CAST(:status AS TEXT) IS NULL OR t_order_item.item_status = CAST(:status AS TEXT))
+ORDER BY t_order_item.id;
+
+selectByOrders:
+SELECT t_order_item.id, t_order_item.orders_id, t_order_item.table_session_id, t_order_item.bill_id,
+       t_order_item.product_id, product.product_number, product."name", product.en_name, product.ch_name,
+       product.product_type, t_order_item.unit_price, t_order_item.final_price, t_order_item.item_status,
+       t_order_item.vat_id, vat.vat_class, vat.vat_rate, t_order_item.discount, t_order_item.custom_price,
+       t_order_item.take_away, t_order_item.transferred, t_order_item.side_notes,
+       t_order_item.duplicated_from_bill_id
+FROM t_order_item
+JOIN product ON product.id = t_order_item.product_id
+JOIN vat ON vat.id = t_order_item.vat_id
+WHERE t_order_item.orders_id IN ?
+ORDER BY t_order_item.id;
+
+-- The lines billed on the given bills (bill_id), by id.
+selectByBills:
+SELECT t_order_item.id, t_order_item.orders_id, t_order_item.table_session_id, t_order_item.bill_id,
+       t_order_item.product_id, product.product_number, product."name", product.en_name, product.ch_name,
+       product.product_type, t_order_item.unit_price, t_order_item.final_price, t_order_item.item_status,
+       t_order_item.vat_id, vat.vat_class, vat.vat_rate, t_order_item.discount, t_order_item.custom_price,
+       t_order_item.take_away, t_order_item.transferred, t_order_item.side_notes,
+       t_order_item.duplicated_from_bill_id
+FROM t_order_item
+JOIN product ON product.id = t_order_item.product_id
+JOIN vat ON vat.id = t_order_item.vat_id
+WHERE t_order_item.bill_id IN ?
+ORDER BY t_order_item.id;
+
+-- Per bill, the distinct duplicated_from_bill_id values of its lines (NULL for a line no Storno handed back): the
+-- source of a bill's re-billed originals (BillRelationLoader).
+selectBillSources:
+SELECT DISTINCT t_order_item.bill_id, t_order_item.duplicated_from_bill_id
+FROM t_order_item
+WHERE t_order_item.bill_id IN ?;
+
+-- A new line is OPEN; "timestamp" takes its column default. A Storno's re-billable copy names the bill it was
+-- duplicated from and keeps the original's transferred flag; every other line passes NULL and FALSE. The generated
+-- id is read back with EngineSql.lastInsertId().
+insert:
+INSERT INTO t_order_item(orders_id, table_session_id, product_id, unit_price, final_price, item_status, vat_id,
+                         discount, custom_price, take_away, transferred, side_notes, duplicated_from_bill_id)
+VALUES (:orderId, :sessionId, :productId, :unitPrice, :finalPrice, 'OPEN', :vatId, :discount, :customPrice,
+        :takeAway, :transferred, :sideNotes, :duplicatedFromBillId);
+
+-- Moves the named lines to session :sessionId (the table transfer, the session repair). moveToSessionTransferred
+-- also marks them transferred; moveToSession leaves the flag as it is.
+moveToSession:
+UPDATE t_order_item
+SET table_session_id = :sessionId
+WHERE t_order_item.id IN :ids;
+
+moveToSessionTransferred:
+UPDATE t_order_item
+SET table_session_id = :sessionId,
+    transferred = TRUE
+WHERE t_order_item.id IN :ids;
+
+-- Moves the named orders to session :sessionId (the session repair moves an order with its OPEN lines).
+moveOrdersToSession:
+UPDATE t_order
+SET table_session_id = :sessionId
+WHERE t_order.id IN :ids;
+
+-- The cancel sets the named lines that are still OPEN to CANCELLED (cancelOpen; the caller compares the count); its
+-- FAIL-mode revert sets them OPEN again (setStatus).
+cancelOpen:
+UPDATE t_order_item
+SET item_status = 'CANCELLED'
+WHERE t_order_item.id IN :ids
+  AND t_order_item.item_status = 'OPEN';
+
+setStatus:
+UPDATE t_order_item
+SET item_status = :status
+WHERE t_order_item.id IN :ids;
+
+-- The bill's row lock on its lines: a value-neutral UPDATE of the named lines of session :sessionId (one statement,
+-- the ids distinct). It serialises against every writer of those rows, as a FOR UPDATE would; the count tells the
+-- caller how many of the ids belong to the session.
+lockForBill:
+UPDATE t_order_item
+SET item_status = item_status
+WHERE t_order_item.id IN :ids
+  AND t_order_item.table_session_id = :sessionId;
+
+-- The bill pays the named lines: PAID, linked to bill :billId.
+markPaid:
+UPDATE t_order_item
+SET item_status = 'PAID',
+    bill_id = :billId
+WHERE t_order_item.id IN :ids;

@@ -9,33 +9,23 @@ import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.runBlocking
 import org.apache.pdfbox.Loader
 import org.apache.pdfbox.text.PDFTextStripper
-import org.example.project.core.domain.dto.bill.BillDto
-import org.example.project.core.domain.dto.payment.PaymentDto
 import org.example.project.core.domain.dto.report.ZBonDto
 import org.example.project.core.domain.enums.employee.EmployeeRole
-import org.example.project.core.domain.enums.order.ItemStatus
-import org.example.project.core.domain.enums.rTable.TableStatus
 import org.example.project.core.domain.enums.setup.Language
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.domain.service.BillService
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.table.domain.models.RTable
-import org.example.project.features.table.domain.models.TableSession
 import org.example.project.features.zBon.domain.service.ZBonService
 import org.example.project.pdf.generator.generateZBonReportPdfBytes
 import org.example.project.printer.core.formatter.ZBonFormatter
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.testDbApp
+import org.example.project.testutils.seed.zbon.ZBonPaidDay
 import org.example.project.testutils.testJson
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
-import java.math.BigDecimal
 import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -50,6 +40,7 @@ import kotlin.test.assertTrue
  * the DTO's rendered fields are identical before and after the employee's role AND name change.
  */
 @DisplayName("Z-Bon — a closed Z-Bon renders identically after the employee's role and name change")
+@Tag("testdb")
 class ZBonClosedRenderStableTest {
     private val deviceId = "zbon-render-stable-device"
     private lateinit var sellerId: UUID
@@ -59,7 +50,7 @@ class ZBonClosedRenderStableTest {
 
     @Test
     fun `reprint, PDF and DTO of a closed Z-Bon do not follow a later role or name change`() =
-        testApp(setupData = { setupDay() }) { client ->
+        testDbApp(setupData = { setupDay(it.seed) }) { client, db ->
             val created = createClosing(client)
             val before = getClosing(client, created.id)
             val paperBefore = paper(before)
@@ -67,11 +58,12 @@ class ZBonClosedRenderStableTest {
 
             assertTrue(paperBefore.any { it.startsWith(SELLER) && it.trimEnd().endsWith("20,00 EUR") }, "fixture sanity: ${paperBefore.joinToString("\n")}")
 
-            transaction {
-                val seller = Employee.findById(sellerId)!!
-                seller.role = EmployeeRole.ADMIN
-                seller.username = "renamed_seller"
-            }
+            // The H2 test assigned role and username on the entity; the row builder writes the same two columns.
+            db.seed.rows.update(
+                "employees",
+                mapOf("role" to EmployeeRole.ADMIN, "username" to "renamed_seller"),
+                mapOf("employee_id" to sellerId),
+            )
 
             val after = getClosing(client, created.id)
             assertEquals(before.employeeNumber, after.employeeNumber, "the closer's number is stored, not joined")
@@ -130,66 +122,8 @@ class ZBonClosedRenderStableTest {
     }
 
     /** One 20.00 item with a 3.00 tip sold and closed by the MANAGER [SELLER]; an admin closes the day. */
-    private fun setupDay() {
-        TestData.createShopInfo()
-        TestData.createAdmin(employeeNumber = "ZRS_ADM", username = "admin")
-        val seller = TestData.createManager(employeeNumber = SELLER, username = "zrs_seller")
-        sellerId = seller.id.value
-        val vat19 = TestData.createDefaultVatRates().first()
-        val cash = TestData.createPaymentType("Cash_ZRS", isCash = true)
-        val tws = TestData.createTableWithSession("ZRS1")
-        val category = TestData.createCategory("ZRS Cat")
-        val product = TestData.createProduct(category.id.value, "ZRS Product", "ZRS_P", BigDecimal("20.0000"))
-        TestData.createFiscalRegisteredTerminal(deviceId = deviceId, clientId = "TERM-ZRS")
-
-        val itemId =
-            transaction {
-                // H2 stand-in for the Postgres advisory lock used to serialize Z-Bon creation.
-                exec("CREATE ALIAS IF NOT EXISTS PG_ADVISORY_XACT_LOCK AS 'long pgAdvisoryXactLock(long key) { return key; }'")
-                val session = TableSession.findById(tws.session.id)!!
-                session.employeeId = seller
-                OrderItem
-                    .new {
-                        this.session = session
-                        this.product = product
-                        this.unitPrice = BigDecimal("20.00")
-                        this.finalPrice = BigDecimal("20.00")
-                        this.itemStatus = ItemStatus.OPEN
-                        this.vat = vat19
-                        this.discount = BigDecimal.ONE
-                        this.customPrice = false
-                        this.takeAway = false
-                        this.transferred = false
-                        this.sideNotes = null
-                    }.id.value
-            }
-
-        runBlocking {
-            GlobalContext
-                .get()
-                .get<BillService>()
-                .createBill(
-                    employeeId = seller.id.value.toString(),
-                    deviceId = deviceId,
-                    request =
-                        BillDto.CreateBillRequestDto(
-                            tableSessionId = tws.session.id.value,
-                            orderItems = listOf(itemId),
-                            billAmount = "20.00",
-                            tips = "3.00",
-                            payments = listOf(PaymentDto.PaymentRequest(amount = "23.00", paymentTypeId = cash.id.value)),
-                        ),
-                )
-        }
-
-        transaction {
-            val session = TableSession.findById(tws.session.id)!!
-            val table = RTable.findById(tws.table.id)!!
-            session.completed = true
-            session.endTime = currentTimeStamp()
-            table.currentSession = null
-            table.tableStatus = TableStatus.FREE
-        }
+    private fun setupDay(seed: TestSeed) {
+        sellerId = ZBonPaidDay(seed, deviceId, "ZRS").seed(tips = "3.00", closerNumber = SELLER, closerUsername = "zrs_seller").closer
     }
 
     private companion object {

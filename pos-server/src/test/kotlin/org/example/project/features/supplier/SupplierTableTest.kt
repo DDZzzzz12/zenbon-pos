@@ -1,51 +1,39 @@
 package org.example.project.features.supplier
 
-import org.example.project.features.partner.domain.models.BusinessPartner
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.supplier.domain.models.Supplier
-import org.example.project.features.supplier.domain.models.SupplierBankAccount
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.exceptions.ExposedSQLException
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.accounting.AccountingScopeTest
+import org.example.project.testutils.seed.accounting.DbPartner
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
+import java.sql.SQLException
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
-class SupplierTableTest {
+@Tag("testdb")
+class SupplierTableTest : AccountingScopeTest() {
     @Test
     fun `a supplier persists with its known bank accounts`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            transaction {
-                val supplier =
-                    Supplier.new {
-                        partner = party("Metro AG", vatId = "DE123456789")
-                        creditorNo = "70001"
-                        isProvisional = false
-                    }
-                SupplierBankAccount.new {
-                    this.partner = supplier.partner
-                    iban = "DE89370400440532013000"
-                    verified = true
+        tx {
+            val supplier =
+                fx.suppliers.insert {
+                    this.partnerId = party("Metro AG", vatId = "DE123456789").id
+                    creditorNo = "70001"
+                    isProvisional = false
                 }
+            fx.insertRow("supplier_bank_account", "partner_id" to supplier.partner.id, "iban" to "DE89370400440532013000", "verified" to true)
 
-                val reloaded = Supplier.findById(supplier.id.value)!!
-                // Identity is read off the party: the creditor role has no name or VAT ID of its
-                // own any more. The intent of the assertion is unchanged — the values written are
-                // the values that come back — only their home has moved.
-                assertEquals("Metro AG", reloaded.partner.name)
-                assertEquals("DE123456789", reloaded.partner.vatId)
-                assertEquals("70001", reloaded.creditorNo)
-                assertFalse(reloaded.isProvisional)
-                assertEquals(1, reloaded.partner.bankAccounts.count())
-                assertTrue(
-                    reloaded.partner.bankAccounts
-                        .first()
-                        .verified,
-                )
-            }
+            val reloaded = fx.suppliers.findById(supplier.id)!!
+            // Identity is read off the party: the creditor role has no name or VAT ID of its
+            // own any more. The intent of the assertion is unchanged — the values written are
+            // the values that come back — only their home has moved.
+            assertEquals("Metro AG", reloaded.partner.name)
+            assertEquals("DE123456789", reloaded.partner.vatId)
+            assertEquals("70001", reloaded.creditorNo)
+            assertFalse(reloaded.isProvisional)
+            val accounts = fx.rowsOf("supplier_bank_account", "partner_id" to reloaded.partner.id)
+            assertEquals(1, accounts.size)
+            assertTrue(accounts.first()["verified"] as Boolean)
         }
     }
 
@@ -63,55 +51,57 @@ class SupplierTableTest {
      */
     @Test
     fun `a company carries at most one creditor role, yet any number may have no VAT ID`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            transaction {
-                Supplier.new {
-                    partner = party("Bäckerei Nord")
-                    isProvisional = true
-                }
-                Supplier.new {
-                    partner = party("Bäckerei Süd")
-                    isProvisional = true
-                }
+        tx {
+            fx.suppliers.insert {
+                this.partnerId = party("Bäckerei Nord").id
+                isProvisional = true
             }
-            transaction {
-                assertEquals(2, Supplier.all().toList().count { it.partner.vatId == null })
+            fx.suppliers.insert {
+                this.partnerId = party("Bäckerei Süd").id
+                isProvisional = true
             }
+        }
+        tx {
+            assertEquals(
+                2,
+                fx.suppliers
+                    .all()
+                    .toList()
+                    .count { it.partner.vatId == null },
+            )
+        }
 
-            val metro = transaction { party("Metro AG", vatId = "DE111111111").id.value }
-            transaction { Supplier.new { partner = BusinessPartner.findById(metro)!! } }
-            assertFailsWith<ExposedSQLException> {
-                transaction {
-                    Supplier.new { partner = BusinessPartner.findById(metro)!! }
-                }
+        val metro = tx { party("Metro AG", vatId = "DE111111111").id }
+        tx { fx.suppliers.insert { this.partnerId = fx.partners.findById(metro)!!.id } }
+        assertFailsWith<SQLException> {
+            tx {
+                fx.suppliers.insert { this.partnerId = fx.partners.findById(metro)!!.id }
             }
         }
     }
 
     @Test
     fun `is_provisional defaults to false and active defaults to true`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            transaction {
-                val supplier =
-                    Supplier.new {
-                        partner = party("Getränke Müller GmbH")
-                    }
-                assertFalse(supplier.isProvisional)
-                assertTrue(supplier.isActive)
-            }
+        tx {
+            val supplier =
+                fx.suppliers.insert {
+                    this.partnerId = party("Getränke Müller GmbH").id
+                }
+            assertFalse(supplier.isProvisional)
+            assertTrue(supplier.isActive)
         }
     }
 
     /**
      * The party a role row points at, and now the only place its identity lives. `partner_id` is
-     * non-null, so no `Supplier.new` here can stand on its own.
+     * non-null, so no `fx.suppliers.insert` here can stand on its own.
      */
     private fun party(
         name: String,
         vatId: String? = null,
-    ): BusinessPartner =
-        BusinessPartner.new {
-            this.shop = ShopInfo.all().first()
+    ): DbPartner =
+        fx.partners.insert {
+            this.shopId = seededShopId
             this.name = name
             this.vatId = vatId
         }

@@ -1,27 +1,17 @@
 package org.example.project.features.customexport
 
-import kotlinx.coroutines.runBlocking
-import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.customexport.CustomExportDto
 import org.example.project.core.domain.enums.auth.Capability
-import org.example.project.core.domain.enums.salesinvoice.RevenueOrigin
 import org.example.project.core.domain.enums.salesinvoice.SalesInvoiceStatus
-import org.example.project.features.customexport.data.service.CustomExportServiceImpl
 import org.example.project.features.customexport.domain.catalogue.Cardinality
 import org.example.project.features.customexport.domain.catalogue.ExportCatalogue
-import org.example.project.features.debtor.database.tables.DebtorTable
-import org.example.project.features.partner.database.tables.BusinessPartnerTable
-import org.example.project.features.salesinvoice.database.tables.SalesInvoiceBookingTable
-import org.example.project.features.salesinvoice.database.tables.SalesInvoiceTable
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.dao.id.EntityID
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.documents.debtorRow
+import org.example.project.testutils.seed.documents.partnerRow
+import org.example.project.testutils.seed.documents.salesInvoiceRow
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import java.math.BigDecimal
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -34,10 +24,9 @@ import kotlin.test.assertTrue
  * code uses would agree with whatever that code emitted, including a changed key that silently breaks
  * every stored export, and these strings are exactly what an `export_definition_field` row holds.
  */
+@Tag("testdb")
 @DisplayName("Sales invoice export subject")
 class SalesInvoiceSubjectTest {
-    private val service = CustomExportServiceImpl()
-
     /** Everything this subject's own fields require; the partner hops cost the two role reads too. */
     private val held = setOf(Capability.INVOICE_READ, Capability.CREDITOR_READ, Capability.DEBTOR_READ)
 
@@ -54,9 +43,9 @@ class SalesInvoiceSubjectTest {
         val subject = assertNotNull(ExportCatalogue.subject("sales_invoice"))
 
         assertEquals("Ausgangsrechnungen", subject.label)
-        assertEquals(SalesInvoiceTable, subject.root)
-        assertEquals(SalesInvoiceTable.issueDate, subject.dateColumn)
-        assertEquals(SalesInvoiceTable.shopId, subject.shopColumn)
+        assertEquals("sales_invoice", subject.root)
+        assertEquals("issue_date", subject.dateColumn)
+        assertEquals("shop_id", subject.shopColumn)
     }
 
     /**
@@ -123,7 +112,7 @@ class SalesInvoiceSubjectTest {
     @Test
     fun `the booking path is to-one and its columns are grouped under the booking heading`() {
         val subject = assertNotNull(ExportCatalogue.subject("sales_invoice"))
-        val booking = assertNotNull(subject.paths.firstOrNull { it.target == SalesInvoiceBookingTable })
+        val booking = assertNotNull(subject.paths.firstOrNull { it.target == "sales_invoice_booking" })
 
         assertEquals("sales_invoice_booking:by:sales_invoice_id", booking.key)
         assertEquals(Cardinality.ONE, booking.cardinality)
@@ -172,56 +161,50 @@ class SalesInvoiceSubjectTest {
      */
     @Test
     fun `the company name is resolved through the join, not read off the invoice`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                val shop = firstShop()
-                val debtor = debtor(shop, partnerName = "Muster Handels GmbH")
-                salesInvoice(shop, number = "AR-1001", debtor = debtor, buyerName = "Muster Handel (Filiale Nord)")
-                // No debtor at all: a one-off guest gets a typed address, not a master-data record,
-                // and the LEFT join has to keep that row with an empty company column rather than
-                // dropping it.
-                salesInvoice(shop, number = "AR-1002", debtor = null, buyerName = "Laufkundschaft")
+        exportTest { shop ->
+            val debtor = debtor(shop, partnerName = "Muster Handels GmbH")
+            salesInvoice(shop, number = "AR-1001", debtor = debtor, buyerName = "Muster Handel (Filiale Nord)")
+            // No debtor at all: a one-off guest gets a typed address, not a master-data record,
+            // and the LEFT join has to keep that row with an empty company column rather than
+            // dropping it.
+            salesInvoice(shop, number = "AR-1002", debtor = null, buyerName = "Laufkundschaft")
 
-                val rows = runDefinition(numberAndCustomerName())
+            val rows = runDefinition(numberAndCustomerName())
 
-                assertEquals(
-                    listOf("AR-1001;Muster Handels GmbH", "AR-1002;"),
-                    rows.sorted(),
-                    "the company comes from business_partner.name through the debtor role, and the " +
-                        "invoice without a debtor is present with a blank cell, never absent",
-                )
-            }
+            assertEquals(
+                listOf("AR-1001;Muster Handels GmbH", "AR-1002;"),
+                rows.sorted(),
+                "the company comes from business_partner.name through the debtor role, and the " +
+                    "invoice without a debtor is present with a blank cell, never absent",
+            )
         }
     }
 
     /** The toggles filter on the one column they name, and are applied rather than merely stored. */
     @Test
     fun `the status toggles narrow the file, and nothing is dropped without one`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                val shop = firstShop()
-                salesInvoice(shop, number = "ENTWURF", status = SalesInvoiceStatus.DRAFT)
-                salesInvoice(shop, number = "GESTELLT", status = SalesInvoiceStatus.ISSUED)
-                salesInvoice(shop, number = "STORNIERT", status = SalesInvoiceStatus.CANCELLED)
+        exportTest { shop ->
+            salesInvoice(shop, number = "ENTWURF", status = SalesInvoiceStatus.DRAFT)
+            salesInvoice(shop, number = "GESTELLT", status = SalesInvoiceStatus.ISSUED)
+            salesInvoice(shop, number = "STORNIERT", status = SalesInvoiceStatus.CANCELLED)
 
-                assertEquals(
-                    listOf("ENTWURF;", "GESTELLT;", "STORNIERT;"),
-                    runDefinition(numberAndCustomerName()).sorted(),
-                    "with no toggle every invoice is exported, the cancellation included",
-                )
-                assertEquals(
-                    listOf("GESTELLT;"),
-                    runDefinition(
-                        numberAndCustomerName().copy(enabledToggles = listOf("sales_invoice.issued_only")),
-                    ),
-                )
-                assertEquals(
-                    listOf("ENTWURF;", "GESTELLT;"),
-                    runDefinition(
-                        numberAndCustomerName().copy(enabledToggles = listOf("sales_invoice.exclude_cancelled")),
-                    ).sorted(),
-                )
-            }
+            assertEquals(
+                listOf("ENTWURF;", "GESTELLT;", "STORNIERT;"),
+                runDefinition(numberAndCustomerName()).sorted(),
+                "with no toggle every invoice is exported, the cancellation included",
+            )
+            assertEquals(
+                listOf("GESTELLT;"),
+                runDefinition(
+                    numberAndCustomerName().copy(enabledToggles = listOf("sales_invoice.issued_only")),
+                ),
+            )
+            assertEquals(
+                listOf("ENTWURF;", "GESTELLT;"),
+                runDefinition(
+                    numberAndCustomerName().copy(enabledToggles = listOf("sales_invoice.exclude_cancelled")),
+                ).sorted(),
+            )
         }
     }
 
@@ -236,29 +219,26 @@ class SalesInvoiceSubjectTest {
      */
     @Test
     fun `the Nur offene toggle keeps the open invoices and drops the settled and the drafts`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                val shop = firstShop()
-                salesInvoice(shop, number = "OFFEN-TEIL", openAmount = "40.00")
-                salesInvoice(shop, number = "OFFEN-UNBERUEHRT", openAmount = null)
-                salesInvoice(shop, number = "BEZAHLT", openAmount = "0.00")
-                salesInvoice(shop, number = "ENTWURF", status = SalesInvoiceStatus.DRAFT, openAmount = "119.00")
-                salesInvoice(shop, number = "STORNIERT", status = SalesInvoiceStatus.CANCELLED, openAmount = "119.00")
+        exportTest { shop ->
+            salesInvoice(shop, number = "OFFEN-TEIL", openAmount = "40.00")
+            salesInvoice(shop, number = "OFFEN-UNBERUEHRT", openAmount = null)
+            salesInvoice(shop, number = "BEZAHLT", openAmount = "0.00")
+            salesInvoice(shop, number = "ENTWURF", status = SalesInvoiceStatus.DRAFT, openAmount = "119.00")
+            salesInvoice(shop, number = "STORNIERT", status = SalesInvoiceStatus.CANCELLED, openAmount = "119.00")
 
-                assertEquals(
-                    listOf("BEZAHLT;", "ENTWURF;", "OFFEN-TEIL;", "OFFEN-UNBERUEHRT;", "STORNIERT;"),
-                    runDefinition(numberAndCustomerName()).sorted(),
-                    "without the toggle nothing is filtered, or the toggle proves nothing",
-                )
-                assertEquals(
-                    listOf("OFFEN-TEIL;", "OFFEN-UNBERUEHRT;"),
-                    runDefinition(
-                        numberAndCustomerName().copy(enabledToggles = listOf("sales_invoice.open_only")),
-                    ).sorted(),
-                    "a settled invoice is closed, a draft is not open but a draft, and an untouched " +
-                        "residual falls back to the gross",
-                )
-            }
+            assertEquals(
+                listOf("BEZAHLT;", "ENTWURF;", "OFFEN-TEIL;", "OFFEN-UNBERUEHRT;", "STORNIERT;"),
+                runDefinition(numberAndCustomerName()).sorted(),
+                "without the toggle nothing is filtered, or the toggle proves nothing",
+            )
+            assertEquals(
+                listOf("OFFEN-TEIL;", "OFFEN-UNBERUEHRT;"),
+                runDefinition(
+                    numberAndCustomerName().copy(enabledToggles = listOf("sales_invoice.open_only")),
+                ).sorted(),
+                "a settled invoice is closed, a draft is not open but a draft, and an untouched " +
+                    "residual falls back to the gross",
+            )
         }
     }
 
@@ -274,7 +254,8 @@ class SalesInvoiceSubjectTest {
         )
 
     /** Save, run, and hand back the data rows — the heading row is [CustomExportRunTest]'s business. */
-    private suspend fun runDefinition(request: CustomExportDto.SaveDefinitionRequestDto): List<String> {
+    private suspend fun TestDbScope.runDefinition(request: CustomExportDto.SaveDefinitionRequestDto): List<String> {
+        val service = customExportService()
         val saved = service.save(request, held, "admin")
         return service
             .run(saved.id, held)
@@ -283,55 +264,23 @@ class SalesInvoiceSubjectTest {
             .drop(1)
     }
 
-    private fun firstShop(): ShopInfo = transaction { ShopInfo.all().first() }
-
     /** A company with a debtor role — the middle table the two-hop name is resolved through. */
-    private fun debtor(
-        shop: ShopInfo,
+    private fun TestDbScope.debtor(
+        shop: Long,
         partnerName: String,
-    ): EntityID<Long> =
-        transaction {
-            val partner =
-                BusinessPartnerTable
-                    .insert {
-                        it[BusinessPartnerTable.shopId] = shop.id
-                        it[BusinessPartnerTable.name] = partnerName
-                        it[BusinessPartnerTable.isActive] = true
-                        it[BusinessPartnerTable.createdAt] = LocalDateTime.parse("2026-03-01T10:00")
-                    }[BusinessPartnerTable.id]
-            DebtorTable
-                .insert {
-                    it[DebtorTable.shopId] = shop.id
-                    it[DebtorTable.partnerId] = partner
-                }[DebtorTable.id]
-        }
+    ): Long = seed.debtorRow(shop, seed.partnerRow(shop, partnerName))
 
-    /** Inserted through the table so every date is ours rather than the clientDefault's. */
-    private fun salesInvoice(
-        shop: ShopInfo,
+    /** Inserted as a row so every date is ours rather than the clock's. */
+    private fun TestDbScope.salesInvoice(
+        shop: Long,
         number: String,
-        debtor: EntityID<Long>? = null,
+        debtor: Long? = null,
         buyerName: String = "Laufkundschaft",
         status: SalesInvoiceStatus = SalesInvoiceStatus.ISSUED,
         openAmount: String? = null,
     ) {
-        val stamp = LocalDateTime.parse("2026-03-01T10:00")
-        transaction {
-            SalesInvoiceTable.insert {
-                it[SalesInvoiceTable.shopId] = shop.id
-                it[SalesInvoiceTable.invoiceNumber] = number
-                it[SalesInvoiceTable.status] = status
-                it[SalesInvoiceTable.revenueOrigin] = RevenueOrigin.STANDALONE
-                it[SalesInvoiceTable.debtorId] = debtor
-                it[SalesInvoiceTable.buyerName] = buyerName
-                it[SalesInvoiceTable.issueDate] = stamp
-                it[SalesInvoiceTable.serviceDate] = stamp
-                it[SalesInvoiceTable.taxInclusiveTotal] = BigDecimal("119.00")
-                // Left NULL by default, which is the state of every invoice the allocation writer
-                // has not touched — and the one a bare `open_amount > 0` filter would drop.
-                it[SalesInvoiceTable.openAmount] = openAmount?.let(::BigDecimal)
-                it[SalesInvoiceTable.createdAt] = stamp
-            }
-        }
+        // `open_amount` left NULL by default, which is the state of every invoice the allocation writer
+        // has not touched — and the one a bare `open_amount > 0` filter would drop.
+        seed.salesInvoiceRow(shop, number, status = status.name, debtorId = debtor, buyerName = buyerName, openAmount = openAmount)
     }
 }

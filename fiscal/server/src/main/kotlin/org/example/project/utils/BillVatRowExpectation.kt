@@ -1,6 +1,6 @@
 package org.example.project.utils
 
-import org.example.project.features.bill.domain.models.Bill
+import org.example.project.features.bill.domain.models.BillRecord
 
 /**
  * Whether a Beleg must carry `bill_vat_detail` rows of its own — the one definition the DSFinV-K
@@ -14,13 +14,23 @@ import org.example.project.features.bill.domain.models.Bill
  * - a **storno** (`deletedBill` set) whose sale carried none: `deleteBill` copies the negated rows
  *   of the original, so it expects rows iff the original did.
  *
- * Every other Beleg is a sale and must carry rows. Requires an ambient transaction (the storno leg
- * reads the original).
+ * Every other Beleg is a sale and must carry rows. A Storno's original is read through `originalOf`.
  */
 object BillVatRowExpectation {
-    fun requiresVatRows(bill: Bill): Boolean {
-        if (bill.clearsSalesInvoiceId != null) return false
-        val original = bill.deletedBill ?: return true
-        return requiresVatRows(original)
+    /**
+     * A clearing carries none; a sale (no `deleted_bill_id`) carries rows; a Storno expects rows iff the bill it
+     * reverses does, followed until a clearing or a sale is reached. [originalOf] names the bill a Storno reverses (its
+     * `deleted_bill_id`).
+     */
+    fun requiresVatRows(
+        bill: BillRecord,
+        originalOf: (BillRecord) -> BillRecord,
+    ): Boolean {
+        var current = bill
+        while (true) {
+            if (current.clearsSalesInvoiceId != null) return false
+            if (current.deletedBillId == null) return true
+            current = originalOf(current)
+        }
     }
 }

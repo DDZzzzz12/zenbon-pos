@@ -8,17 +8,21 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.order.OrderDto
 import org.example.project.core.domain.dto.order.OrderItemDto
 import org.example.project.core.domain.enums.rTable.TableStatus
-import org.example.project.features.order.domain.models.Orders
 import org.example.project.features.order.domain.service.OrderService
-import org.example.project.features.table.domain.models.RTable
-import org.example.project.features.table.domain.models.TableSession
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.bool
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.fiscalTerminal
+import org.example.project.testutils.seed.long
+import org.example.project.testutils.seed.routes.endTableSession
+import org.example.project.testutils.seed.tableRecord
+import org.example.project.testutils.seed.terminal
+import org.example.project.testutils.seed.testDbApp
+import org.example.project.testutils.testJson
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import kotlin.test.assertEquals
@@ -26,18 +30,19 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 
 @DisplayName("Order Routes")
+@Tag("testdb")
 class OrderRoutesTest {
     @Nested
     @DisplayName("GET /api/orders/by-table-session/{tableSessionId}")
     inner class GetOrdersByTableSession {
         @Test
         fun `returns 200 with orders for valid table session`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createTableWithSession()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.tableWithSession("T1")
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/orders/by-table-session/1") {
@@ -48,9 +53,9 @@ class OrderRoutesTest {
 
         @Test
         fun `returns 400 for invalid table session ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/orders/by-table-session/abc") {
@@ -61,9 +66,9 @@ class OrderRoutesTest {
 
         @Test
         fun `returns 400 for negative table session ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 // Distinct branch from `abc`: -1 parses as a Long, so this exercises the handler's
                 // `tableSessionId <= 0` guard rather than the toLongOrNull() null path.
@@ -76,7 +81,7 @@ class OrderRoutesTest {
 
         @Test
         fun `returns 401 without auth token`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/orders/by-table-session/1")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -89,12 +94,12 @@ class OrderRoutesTest {
 
         @Test
         fun `invalid table ID returns 400`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createFiscalRegisteredTerminal(deviceId = deviceId, clientId = "TER-ORDER-ROUTES-1")
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.fiscalTerminal(deviceId = deviceId, clientId = "TER-ORDER-ROUTES-1")
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAs(client, "admin", deviceId = deviceId)
 
                 val orderJson = """{"tableInfoId": -1, "orderItems": [{"productId": 1, "unitPrice": 9.99, "quantity": 1}]}"""
@@ -107,15 +112,56 @@ class OrderRoutesTest {
                 assertEquals(HttpStatusCode.BadRequest, response.status)
             }
 
+        /**
+         * The counter row is created by `OrderNumberAllocator.ensureSeeded` before the order transaction; an order
+         * transaction that found no row would throw "order_number_sequence not seeded" and answer 500.
+         */
+        @Test
+        fun `the first order on an empty counter is created and numbered 1`() =
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.fiscalTerminal(deviceId = deviceId, clientId = "TER-ORDER-ROUTES-FIRST")
+                    db.seed.defaultVatRates()
+                },
+            ) { client, db ->
+                val category = db.seed.category(name = "FIRST_Cat")
+                val product = db.seed.createProduct(categoryId = category.id, productName = "FIRST_Prod", productNumber = "FIRST_P")
+                val table = db.seed.table(tableNumber = "FIRST_T1").id
+                assertEquals(0L, db.sql.long("SELECT count(*) FROM order_number_sequence"), "the counter starts empty")
+                val token = TestAuthHelper.loginAs(client, "admin", deviceId = deviceId)
+
+                val response =
+                    client.post("/api/orders") {
+                        bearerAuth(token)
+                        setBody(
+                            TextContent(
+                                """{"tableInfoId": 0, "tableId": $table, "orderItems": [""" +
+                                    """{"productId": ${product.id}, "unitPrice": "9.99", "quantity": 1}]}""",
+                                ContentType.Application.Json,
+                            ),
+                        )
+                    }
+
+                assertEquals(HttpStatusCode.Created, response.status, response.bodyAsText())
+                val created = testJson.decodeFromString<OrderDto.OrderResponseDto>(response.bodyAsText())
+                assertTrue(Regex("ORD-\\d{8}-1").matches(created.orderNumber), created.orderNumber)
+                assertEquals(
+                    listOf(2L),
+                    db.sql.longs("SELECT next_value FROM order_number_sequence"),
+                    "one counter row, past the number just issued",
+                )
+            }
+
         @Test
         fun `empty items returns 400`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createTableWithSession()
-                    TestData.createFiscalRegisteredTerminal(deviceId = deviceId, clientId = "TER-ORDER-ROUTES-2")
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.tableWithSession("T1")
+                    db.seed.fiscalTerminal(deviceId = deviceId, clientId = "TER-ORDER-ROUTES-2")
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAs(client, "admin", deviceId = deviceId)
 
                 val orderJson = """{"tableInfoId": 1, "orderItems": []}"""
@@ -135,7 +181,7 @@ class OrderRoutesTest {
         // (401). This is the new, intended ordering for this exact route.
         @Test
         fun `returns 409 without auth (ceiling runs before authentication)`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response =
                     client.post("/api/orders") {
                         contentType(ContentType.Application.Json)
@@ -152,17 +198,15 @@ class OrderRoutesTest {
 
         @Test
         fun `returns 409 when creating an order for a completed session`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    val tws = TestData.createTableWithSession()
-                    TestData.createFiscalRegisteredTerminal(deviceId = deviceId, clientId = "TER-ORDER-COMPLETED-1")
-                    transaction {
-                        // End the session normally: completed=true, table freed
-                        TableSession.findById(tws.session.id.value)!!.end()
-                    }
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    val tws = db.seed.tableWithSession("T1")
+                    db.seed.fiscalTerminal(deviceId = deviceId, clientId = "TER-ORDER-COMPLETED-1")
+                    // End the session normally: completed=true, table freed
+                    db.seed.endTableSession(tws.sessionId)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAs(client, "admin", deviceId = deviceId)
                 val orderJson = """{"tableInfoId":1,"orderItems":[{"productId":1,"unitPrice":9.99,"quantity":1}]}"""
                 val response =
@@ -175,14 +219,14 @@ class OrderRoutesTest {
 
         @Test
         fun `does not re-occupy table when creating order for completed session`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    val tws = TestData.createTableWithSession()
-                    TestData.createFiscalRegisteredTerminal(deviceId = deviceId, clientId = "TER-ORDER-COMPLETED-2")
-                    transaction { TableSession.findById(tws.session.id.value)!!.end() } // table freed
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    val tws = db.seed.tableWithSession("T1")
+                    db.seed.fiscalTerminal(deviceId = deviceId, clientId = "TER-ORDER-COMPLETED-2")
+                    db.seed.endTableSession(tws.sessionId) // table freed
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAs(client, "admin", deviceId = deviceId)
                 val orderJson = """{"tableInfoId":1,"orderItems":[{"productId":1,"unitPrice":9.99,"quantity":1}]}"""
                 client.post("/api/orders") {
@@ -190,11 +234,13 @@ class OrderRoutesTest {
                     setBody(TextContent(orderJson, ContentType.Application.Json))
                 }
                 // Verify the table stayed FREE and currentSession stayed null.
-                val stillFree =
-                    transaction {
-                        val t = TableSession.findById(1)!!.table
-                        t.tableStatus == TableStatus.FREE && t.currentSession == null
-                    }
+                val table =
+                    db.sql
+                        .rows(
+                            "SELECT t.table_status, t.current_table_session_id FROM r_table t " +
+                                "JOIN table_session s ON s.table_id = t.table_id WHERE s.table_session_id = 1",
+                        ).single()
+                val stillFree = table["table_status"] == TableStatus.FREE.name && table["current_table_session_id"] == null
                 assertEquals(true, stillFree)
             }
     }
@@ -216,16 +262,7 @@ class OrderRoutesTest {
     inner class CreateOrderByTableId {
         private val deviceId = "tableid-resolution-device"
 
-        private fun createTerminal() =
-            transaction {
-                org.example.project.features.terminal.domain.models.Terminal.new {
-                    this.deviceId = this@CreateOrderByTableId.deviceId
-                    this.clientId = "TID-CLIENT"
-                    this.isActive = true
-                    this.registeredAt = currentTimeStamp()
-                    this.lastSeenAt = currentTimeStamp()
-                }
-            }
+        private fun createTerminal(db: TestDbScope) = db.seed.terminal(this@CreateOrderByTableId.deviceId, "TID-CLIENT")
 
         private fun oneItem(productId: Long) =
             listOf(
@@ -238,23 +275,23 @@ class OrderRoutesTest {
 
         @Test
         fun `order with tableId attaches to the table's current active session`() =
-            testApp(
-                setupData = {
-                    val manager = TestData.createManager(employeeNumber = "TID_MGR", username = "tid_mgr")
-                    val category = TestData.createCategory(name = "TID_Cat")
+            testDbApp(
+                setupData = { db ->
+                    val manager = db.seed.manager(employeeNumber = "TID_MGR", username = "tid_mgr")
+                    val category = db.seed.category(name = "TID_Cat")
                     val product =
-                        TestData.createProduct(
-                            categoryId = category.id.value,
+                        db.seed.createProduct(
+                            categoryId = category.id,
                             productName = "TID_Prod",
                             productNumber = "TID_P",
                         )
-                    TestData.createDefaultVatRates()
-                    val tws = TestData.createTableWithSession(tableNumber = "TID_ACTIVE")
-                    createTerminal()
+                    db.seed.defaultVatRates()
+                    val tws = db.seed.tableWithSession(tableNumber = "TID_ACTIVE")
+                    createTerminal(db)
 
                     val service = GlobalContext.get().get<OrderService>()
-                    val existingSessionId = tws.session.id.value
-                    val tableId = tws.table.id.value
+                    val existingSessionId = tws.sessionId
+                    val tableId = tws.tableId
 
                     val response =
                         runBlocking {
@@ -263,49 +300,39 @@ class OrderRoutesTest {
                                     OrderDto.CreateOrderRequestDto(
                                         tableInfoId = existingSessionId,
                                         tableId = tableId,
-                                        orderItems = oneItem(product.id.value),
+                                        orderItems = oneItem(product.id),
                                     ),
-                                employeeId = manager.id.value.toString(),
+                                employeeId = manager.id.toString(),
                                 deviceId = deviceId,
                                 actorCapabilities = emptySet(),
                             )
                         }
 
                     // The order attached to the table's already-active session, not a new one.
-                    val attachedSessionId =
-                        transaction {
-                            Orders
-                                .findById(response.orderId)!!
-                                .tableSession.id.value
-                        }
+                    val attachedSessionId = db.sql.long("SELECT table_session_id FROM t_order WHERE id = ?", response.orderId)
                     assertEquals(existingSessionId, attachedSessionId)
                 },
-            ) { _ -> }
+            ) { _, db -> }
 
         @Test
         fun `order with tableId opens a fresh session when the table has none`() =
-            testApp(
-                setupData = {
-                    val manager = TestData.createManager(employeeNumber = "TID_MGR", username = "tid_mgr")
-                    val category = TestData.createCategory(name = "TID_Cat")
+            testDbApp(
+                setupData = { db ->
+                    val manager = db.seed.manager(employeeNumber = "TID_MGR", username = "tid_mgr")
+                    val category = db.seed.category(name = "TID_Cat")
                     val product =
-                        TestData.createProduct(
-                            categoryId = category.id.value,
+                        db.seed.createProduct(
+                            categoryId = category.id,
                             productName = "TID_Prod",
                             productNumber = "TID_P",
                         )
-                    TestData.createDefaultVatRates()
+                    db.seed.defaultVatRates()
                     // A FREE table with NO active session.
-                    val table = TestData.createTable(tableNumber = "TID_FREE")
-                    createTerminal()
+                    val table = db.seed.table(tableNumber = "TID_FREE")
+                    createTerminal(db)
 
-                    val tableId = table.id.value
-                    val sessionsBefore =
-                        transaction {
-                            org.example.project.features.table.domain.models.TableSession
-                                .all()
-                                .count()
-                        }
+                    val tableId = table.id
+                    val sessionsBefore = db.sql.long("SELECT count(*) FROM table_session")
 
                     val service = GlobalContext.get().get<OrderService>()
                     val response =
@@ -317,62 +344,52 @@ class OrderRoutesTest {
                                         // server must ignore in favour of tableId.
                                         tableInfoId = 999_999L,
                                         tableId = tableId,
-                                        orderItems = oneItem(product.id.value),
+                                        orderItems = oneItem(product.id),
                                     ),
-                                employeeId = manager.id.value.toString(),
+                                employeeId = manager.id.toString(),
                                 deviceId = deviceId,
                                 actorCapabilities = emptySet(),
                             )
                         }
 
                     // A brand-new active session was opened and the table is now OCCUPIED.
-                    val (occupied, hasActiveSession, sessionsAfter) =
-                        transaction {
-                            val t = RTable.findById(tableId)!!
-                            val open = t.currentSession
-                            Triple(
-                                t.tableStatus == TableStatus.OCCUPIED,
-                                open != null && !open.completed,
-                                org.example.project.features.table.domain.models.TableSession
-                                    .all()
-                                    .count(),
-                            )
-                        }
+                    val t = db.seed.tableRecord(tableId)
+                    val openId = t.currentSession?.id
+                    val occupied = t.tableStatus == TableStatus.OCCUPIED
+                    val hasActiveSession = openId != null && !sessionCompleted(db, openId)
+                    val sessionsAfter = db.sql.long("SELECT count(*) FROM table_session")
                     assertTrue(occupied, "table should be OCCUPIED after opening a session")
                     assertTrue(hasActiveSession, "table should reference a fresh non-completed session")
                     assertEquals(sessionsBefore + 1, sessionsAfter, "exactly one new session opened")
 
                     // Order attached to that fresh session.
-                    val attachedCompleted =
-                        transaction {
-                            Orders.findById(response.orderId)!!.tableSession.completed
-                        }
+                    val attachedCompleted = sessionCompleted(db, db.sql.long("SELECT table_session_id FROM t_order WHERE id = ?", response.orderId))
                     assertEquals(false, attachedCompleted)
                 },
-            ) { _ -> }
+            ) { _, db -> }
 
         @Test
         fun `stale completed tableInfoId is ignored when a valid tableId is present`() =
-            testApp(
-                setupData = {
-                    val manager = TestData.createManager(employeeNumber = "TID_MGR", username = "tid_mgr")
-                    val category = TestData.createCategory(name = "TID_Cat")
+            testDbApp(
+                setupData = { db ->
+                    val manager = db.seed.manager(employeeNumber = "TID_MGR", username = "tid_mgr")
+                    val category = db.seed.category(name = "TID_Cat")
                     val product =
-                        TestData.createProduct(
-                            categoryId = category.id.value,
+                        db.seed.createProduct(
+                            categoryId = category.id,
                             productName = "TID_Prod",
                             productNumber = "TID_P",
                         )
-                    TestData.createDefaultVatRates()
-                    val tws = TestData.createTableWithSession(tableNumber = "TID_STALE")
-                    createTerminal()
+                    db.seed.defaultVatRates()
+                    val tws = db.seed.tableWithSession(tableNumber = "TID_STALE")
+                    createTerminal(db)
 
-                    val staleSessionId = tws.session.id.value
-                    val tableId = tws.table.id.value
+                    val staleSessionId = tws.sessionId
+                    val tableId = tws.tableId
 
                     // Complete (bill) the session: completed=true, table freed. The client
                     // still holds the now-stale session id in tableInfoId.
-                    transaction { TableSession.findById(staleSessionId)!!.end() }
+                    db.seed.endTableSession(staleSessionId)
 
                     val service = GlobalContext.get().get<OrderService>()
                     // With the OLD behaviour this would attach to the completed session (or 409);
@@ -384,28 +401,29 @@ class OrderRoutesTest {
                                     OrderDto.CreateOrderRequestDto(
                                         tableInfoId = staleSessionId, // STALE — points at completed session
                                         tableId = tableId, // valid — wins
-                                        orderItems = oneItem(product.id.value),
+                                        orderItems = oneItem(product.id),
                                     ),
-                                employeeId = manager.id.value.toString(),
+                                employeeId = manager.id.toString(),
                                 deviceId = deviceId,
                                 actorCapabilities = emptySet(),
                             )
                         }
 
-                    val attachedSessionId =
-                        transaction {
-                            Orders
-                                .findById(response.orderId)!!
-                                .tableSession.id.value
-                        }
-                    val attachedCompleted =
-                        transaction {
-                            TableSession.findById(attachedSessionId)!!.completed
-                        }
+                    val attachedSessionId = db.sql.long("SELECT table_session_id FROM t_order WHERE id = ?", response.orderId)
+                    val attachedCompleted = sessionCompleted(db, attachedSessionId)
                     // The order did NOT attach to the stale completed session, and its session is live.
                     assertNotEquals(staleSessionId, attachedSessionId)
                     assertEquals(false, attachedCompleted, "order must attach to a live (non-completed) session")
                 },
-            ) { _ -> }
+            ) { _, db -> }
     }
+
+    private fun sessionCompleted(
+        db: TestDbScope,
+        sessionId: Long,
+    ): Boolean =
+        db.sql
+            .rows("SELECT completed FROM table_session WHERE table_session_id = ?", sessionId)
+            .single()
+            .bool("completed")
 }

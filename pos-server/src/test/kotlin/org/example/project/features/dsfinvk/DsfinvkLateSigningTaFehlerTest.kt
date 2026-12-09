@@ -9,29 +9,20 @@ import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.domain.enums.tse.TseEntityType
 import org.example.project.core.domain.enums.tse.TseLateSigningReason
 import org.example.project.core.domain.enums.tse.TseSigningStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.order.domain.models.Cancellation
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.payment.domain.models.PaymentType
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.tse.data.repository.TseLateSigningRepositoryImpl
-import org.example.project.features.tse.domain.models.TseTransaction
+import org.example.project.features.employee.domain.models.EmployeeRecord
+import org.example.project.features.payment.domain.models.PaymentTypeRecord
 import org.example.project.features.tse.domain.models.TseTransactionState
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.features.tse.domain.repository.TseLateSigningRepository
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShopOrNull
+import org.example.project.testutils.seed.orderItemInSession
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -46,9 +37,12 @@ import kotlin.test.assertTrue
  * Aufzeichnungssystem und TSE") for exactly that. A Vorgang signed late must therefore say so even
  * though it now carries a valid signature, and a still-pending one must name the cause and start.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K transactions_tse.csv — TSE_TA_FEHLER documents the Nachsignierung")
 class DsfinvkLateSigningTaFehlerTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
     private val queuedAt = LocalDateTime(2026, 9, 19, 18, 23, 49)
 
     /** The TSE that was replaced; its serial must still reach tse.csv. */
@@ -61,12 +55,12 @@ class DsfinvkLateSigningTaFehlerTest {
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
@@ -75,35 +69,34 @@ class DsfinvkLateSigningTaFehlerTest {
         lateinit var pendingBonId: String
         lateinit var onTimeBonId: String
 
-        transaction {
-            val fixture = Fixture.create()
-            val lateSigning = TseLateSigningRepositoryImpl()
+        val fixture = fixture()
+        val lateSigning = db.seed.repository<TseLateSigningRepository>()
 
-            val late = fixture.bill("LATE-A", signedTse(fixture.now, 11L), TseSigningStatus.SIGNED)
-            lateSigning.recordQueued(
-                TseEntityType.BILL,
-                late.id.value.toString(),
-                queuedAt,
-                TseLateSigningReason.TSE_UNAVAILABLE,
-                "TSE_UNREACHABLE: mount point missing",
-            )
-            lateSigning.markSigned(TseEntityType.BILL, late.id.value.toString(), signedAt, late.tseTransaction?.id?.value)
+        val lateTse = signedTse(fixture.now, 11L)
+        val late = fixture.bill("LATE-A", lateTse, TseSigningStatus.SIGNED)
+        lateSigning.recordQueued(
+            TseEntityType.BILL,
+            late.toString(),
+            queuedAt,
+            TseLateSigningReason.TSE_UNAVAILABLE,
+            "TSE_UNREACHABLE: mount point missing",
+        )
+        lateSigning.markSigned(TseEntityType.BILL, late.toString(), signedAt, lateTse)
 
-            val pending = fixture.bill("PEND-A", null, TseSigningStatus.QUEUED)
-            lateSigning.recordQueued(
-                TseEntityType.BILL,
-                pending.id.value.toString(),
-                queuedAt,
-                TseLateSigningReason.TSE_UNAVAILABLE,
-                "TSE_UNREACHABLE: mount point missing",
-            )
+        val pending = fixture.bill("PEND-A", null, TseSigningStatus.QUEUED)
+        lateSigning.recordQueued(
+            TseEntityType.BILL,
+            pending.toString(),
+            queuedAt,
+            TseLateSigningReason.TSE_UNAVAILABLE,
+            "TSE_UNREACHABLE: mount point missing",
+        )
 
-            val onTime = fixture.bill("OK-A", signedTse(fixture.now, 12L), TseSigningStatus.SIGNED)
+        val onTime = fixture.bill("OK-A", signedTse(fixture.now, 12L), TseSigningStatus.SIGNED)
 
-            lateBonId = "B-${late.id.value}"
-            pendingBonId = "B-${pending.id.value}"
-            onTimeBonId = "B-${onTime.id.value}"
-        }
+        lateBonId = "B-$late"
+        pendingBonId = "B-$pending"
+        onTimeBonId = "B-$onTime"
 
         val csv = exportTransactionsTse()
 
@@ -123,10 +116,8 @@ class DsfinvkLateSigningTaFehlerTest {
     @Test
     fun `a pending bill without a record keeps the plain text`() {
         lateinit var bonId: String
-        transaction {
-            val fixture = Fixture.create()
-            bonId = "B-${fixture.bill("PEND-B", null, TseSigningStatus.QUEUED).id.value}"
-        }
+        val fixture = fixture()
+        bonId = "B-${fixture.bill("PEND-B", null, TseSigningStatus.QUEUED)}"
 
         assertEquals("TSE-Signierung ausstehend (Nachsignierung)", taFehler(exportTransactionsTse(), bonId))
     }
@@ -134,18 +125,16 @@ class DsfinvkLateSigningTaFehlerTest {
     @Test
     fun `an overlong failure text is cut to the field's 200 characters`() {
         lateinit var bonId: String
-        transaction {
-            val fixture = Fixture.create()
-            val bill = fixture.bill("PEND-C", null, TseSigningStatus.QUEUED)
-            TseLateSigningRepositoryImpl().recordQueued(
-                TseEntityType.BILL,
-                bill.id.value.toString(),
-                queuedAt,
-                TseLateSigningReason.TSE_ERROR,
-                "x".repeat(500),
-            )
-            bonId = "B-${bill.id.value}"
-        }
+        val fixture = fixture()
+        val bill = fixture.bill("PEND-C", null, TseSigningStatus.QUEUED)
+        db.seed.repository<TseLateSigningRepository>().recordQueued(
+            TseEntityType.BILL,
+            bill.toString(),
+            queuedAt,
+            TseLateSigningReason.TSE_ERROR,
+            "x".repeat(500),
+        )
+        bonId = "B-$bill"
 
         val text = taFehler(exportTransactionsTse(), bonId)
         assertEquals(200, text.length)
@@ -155,28 +144,25 @@ class DsfinvkLateSigningTaFehlerTest {
     @Test
     fun `a superseded TANR is an extra unsigned row on the same paid Bon, never a Belegabbruch`() {
         lateinit var bonId: String
-        transaction {
-            val fixture = Fixture.create()
-            val replacement = signedTse(fixture.now, 12L)
-            val bill = fixture.bill("SUPER-A", replacement, TseSigningStatus.SIGNED)
-            replacement.referenceId = bill.id.value.toString()
-            replacement.entityType = TseEntityType.BILL.name
-            // The superseded TANR was signed on the PREVIOUS device: a TSE swap is the likeliest
-            // reason a recorded transaction number stopped being open.
-            TseTransaction.new {
-                tseSerialNumber = OLD_DEVICE_SERIAL
-                transactionNumber = 11L
-                processType = "Kassenbeleg-V1"
-                startTime = fixture.now
-                tseStartTimestamp = 1_790_000_000L
-                tseMode = TseMode.NORMAL
-                referenceId = bill.id.value.toString()
-                entityType = TseEntityType.BILL.name
-                state = TseTransactionState.SUPERSEDED
-                supersededById = replacement.id.value
-            }
-            bonId = "B-${bill.id.value}"
-        }
+        val fixture = fixture()
+        val replacement = signedTse(fixture.now, 12L)
+        val bill = fixture.bill("SUPER-A", replacement, TseSigningStatus.SIGNED)
+        db.fiscal.updateTseTransaction(replacement, "reference_id" to bill.toString(), "entity_type" to TseEntityType.BILL.name)
+        // The superseded TANR was signed on the PREVIOUS device: a TSE swap is the likeliest
+        // reason a recorded transaction number stopped being open.
+        db.fiscal.tseTransaction(
+            tseSerialNumber = OLD_DEVICE_SERIAL,
+            transactionNumber = 11L,
+            processType = "Kassenbeleg-V1",
+            startTime = fixture.now,
+            tseStartTimestamp = 1_790_000_000L,
+            tseMode = TseMode.NORMAL,
+            referenceId = bill.toString(),
+            entityType = TseEntityType.BILL.name,
+            state = TseTransactionState.SUPERSEDED,
+            supersededById = replacement,
+        )
+        bonId = "B-$bill"
 
         val rows =
             exportTransactionsTse()
@@ -190,15 +176,15 @@ class DsfinvkLateSigningTaFehlerTest {
         val superseded = rows.single { it[5] == "11" }
         assertEquals("", superseded[10], "no signature for the superseded TANR")
         assertEquals("", superseded[8], "no processType: the till never received the finish")
-        assertEquals("TSE-Transaktion 11 abgeschlossen, Antwort nicht erhalten – ersetzt durch TANR 12", superseded[11])
+        assertEquals("TSE-Transaktion 11 ersetzt durch TANR 12", superseded[11])
 
         // Built only from the bills' LINKED transactions, the replaced device was missing from the
         // export: the superseded row carried an EMPTY TSE_ID pointing at nothing, and tse.csv named
         // one device. TSE_ID is column 4.
-        val replacement = rows.single { it[5] == "12" }
+        val replacementRow = rows.single { it[5] == "12" }
         assertTrue(superseded[4].isNotBlank(), "a superseded row must name the device that signed it")
-        assertTrue(replacement[4].isNotBlank())
-        assertTrue(superseded[4] != replacement[4], "the two TANRs were signed by different devices")
+        assertTrue(replacementRow[4].isNotBlank())
+        assertTrue(superseded[4] != replacementRow[4], "the two TANRs were signed by different devices")
 
         val stammTse = assertNotNull(readZipEntry(exportZip(), "tse.csv"))
         val serials =
@@ -210,33 +196,30 @@ class DsfinvkLateSigningTaFehlerTest {
                 .associate { it[3] to it[4] }
         assertEquals(2, serials.size, "both devices must appear in tse.csv, or the TSE_IDs dangle")
         assertEquals(OLD_DEVICE_SERIAL, serials[superseded[4]])
-        assertEquals("TSE-TEST-SERIAL", serials[replacement[4]])
+        assertEquals("TSE-TEST-SERIAL", serials[replacementRow[4]])
     }
 
     @Test
     fun `a cancellation's superseded TANR names its device too, with no replacement link to follow`() {
-        transaction {
-            val fixture = Fixture.create()
-            val replacement = signedTse(fixture.now, 22L)
-            fixture.cancellation(CANCELLATION_BATCH, replacement)
-            replacement.referenceId = CANCELLATION_BATCH
-            replacement.entityType = TseEntityType.CANCELLATION.name
-            // A cancellation's TSE reference is its BATCH id, and this superseded row carries NO
-            // supersededById — the link is exactly what is missing when the write that would have
-            // set it is the one that failed. Collecting by link alone therefore misses it, and its
-            // TSE_ID came out empty while the device was absent from tse.csv.
-            TseTransaction.new {
-                tseSerialNumber = OLD_DEVICE_SERIAL
-                transactionNumber = 21L
-                processType = "AVStorno"
-                startTime = fixture.now
-                tseStartTimestamp = 1_790_000_000L
-                tseMode = TseMode.NORMAL
-                referenceId = CANCELLATION_BATCH
-                entityType = TseEntityType.CANCELLATION.name
-                state = TseTransactionState.SUPERSEDED
-            }
-        }
+        val fixture = fixture()
+        val replacement = signedTse(fixture.now, 22L)
+        fixture.cancellation(CANCELLATION_BATCH, replacement)
+        db.fiscal.updateTseTransaction(replacement, "reference_id" to CANCELLATION_BATCH, "entity_type" to TseEntityType.CANCELLATION.name)
+        // A cancellation's TSE reference is its BATCH id, and this superseded row carries NO
+        // supersededById — the link is exactly what is missing when the write that would have
+        // set it is the one that failed. Collecting by link alone therefore misses it, and its
+        // TSE_ID came out empty while the device was absent from tse.csv.
+        db.fiscal.tseTransaction(
+            tseSerialNumber = OLD_DEVICE_SERIAL,
+            transactionNumber = 21L,
+            processType = "AVStorno",
+            startTime = fixture.now,
+            tseStartTimestamp = 1_790_000_000L,
+            tseMode = TseMode.NORMAL,
+            referenceId = CANCELLATION_BATCH,
+            entityType = TseEntityType.CANCELLATION.name,
+            state = TseTransactionState.SUPERSEDED,
+        )
 
         val rows =
             exportTransactionsTse()
@@ -289,22 +272,77 @@ class DsfinvkLateSigningTaFehlerTest {
             .orEmpty()
     }
 
+    @Test
+    fun `an unsigned Bon names the TANR its TSE opened and never finished, with no signature`() {
+        lateinit var abandonedBonId: String
+        lateinit var plainBonId: String
+        val fixture = fixture()
+        // The TSE that signed the period's other Vorgänge, so the device has a TSE_ID.
+        fixture.bill("OK-B", signedTse(fixture.now, 21L), TseSigningStatus.SIGNED)
+        val abandoned = fixture.bill("ABAN-A", null, TseSigningStatus.CANCELLED)
+        db.seed.repository<TseLateSigningRepository>().recordQueued(
+            TseEntityType.BILL,
+            abandoned.toString(),
+            queuedAt,
+            TseLateSigningReason.TSE_UNAVAILABLE,
+            "TSE_CONNECTION_FAILED",
+        )
+        // The start reached the device, the finish never did (follow-up 6(b)): a STARTED row the bill does not link.
+        db.fiscal.tseTransaction(
+            tseSerialNumber = "TSE-TEST-SERIAL",
+            transactionNumber = 22L,
+            processType = "Kassenbeleg-V1",
+            startTime = fixture.now,
+            tseStartTimestamp = 1_790_000_000L,
+            tseMode = TseMode.NORMAL,
+            referenceId = abandoned.toString(),
+            entityType = TseEntityType.BILL.name,
+            state = TseTransactionState.STARTED,
+        )
+        abandonedBonId = "B-$abandoned"
+        plainBonId = "B-${fixture.bill("FAIL-A", null, TseSigningStatus.FAILED)}"
+
+        val rows =
+            exportTransactionsTse()
+                .lineSequence()
+                .drop(1)
+                .map { line -> line.trimEnd().split(";").map { it.trim('"') } }
+                .toList()
+        val abandonedRow = rows.single { it.getOrNull(3) == abandonedBonId }
+        assertTrue(abandonedRow[4].isNotBlank(), "TSE_ID names the device that opened the TANR")
+        assertEquals("22", abandonedRow[5], "TSE_TANR")
+        assertTrue(abandonedRow[6].isNotBlank(), "TSE_TA_START")
+        assertEquals("", abandonedRow[7], "no TSE_TA_ENDE: never finished")
+        assertEquals("", abandonedRow[10], "no signature")
+        assertEquals(
+            "TSE-Signierung abgebrochen, TSE-Transaktion 22 gestartet, nicht abgeschlossen – TSE nicht erreichbar seit " +
+                "19.09.2026 18:23:49 (TSE_CONNECTION_FAILED)",
+            abandonedRow[11],
+        )
+        assertEquals(1, rows.count { it.getOrNull(3) == abandonedBonId }, "one row: the open TANR is not an extra row")
+
+        // A FAILED Bon whose start never reached the device has no TANR to name.
+        val plain = rows.single { it.getOrNull(3) == plainBonId }
+        assertEquals("", plain[5])
+        assertEquals("TSE-Ausfall: Signierung fehlgeschlagen", plain[11])
+    }
+
     private fun signedTse(
         now: LocalDateTime,
         number: Long,
-    ): TseTransaction =
-        TseTransaction.new {
-            this.tseSerialNumber = "TSE-TEST-SERIAL"
-            this.transactionNumber = number
-            this.processType = "Kassenbeleg-V1"
-            this.processDataHash = "hash"
-            this.signature = "signature-bytes"
-            this.signatureCounter = number
-            this.signatureAlgorithm = "ecdsa-plain-SHA384"
-            this.startTime = now
-            this.endTime = now
-            this.tseMode = TseMode.NORMAL
-        }
+    ): Long =
+        db.fiscal.tseTransaction(
+            tseSerialNumber = "TSE-TEST-SERIAL",
+            transactionNumber = number,
+            processType = "Kassenbeleg-V1",
+            processDataHash = "hash",
+            signature = "signature-bytes",
+            signatureCounter = number,
+            signatureAlgorithm = "ecdsa-plain-SHA384",
+            startTime = now,
+            endTime = now,
+            tseMode = TseMode.NORMAL,
+        )
 
     private fun readZipEntry(
         zip: ByteArray,
@@ -320,98 +358,96 @@ class DsfinvkLateSigningTaFehlerTest {
         return null
     }
 
-    private class Fixture(
+    private inner class Fixture(
         val now: LocalDateTime,
-        private val admin: Employee,
-        private val cash: PaymentType,
-        private val session: TableSession,
-        private val zBon: ZBon,
+        private val admin: EmployeeRecord,
+        private val cash: PaymentTypeRecord,
+        private val session: Long,
+        private val zBon: Long,
     ) {
         fun bill(
             number: String,
-            tse: TseTransaction?,
+            tse: Long?,
             status: TseSigningStatus,
-        ): Bill {
+        ): Long {
             val bill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = number
-                    this.billAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = this@Fixture.zBon
-                    this.tseTransaction = tse
-                    this.tseSigningStatus = status
-                }
-            Payment.new {
-                this.bill = bill
-                this.paymentType = cash
-                this.amount = BigDecimal("10.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
+                db.fiscal.bill(
+                    employeeId = admin.id,
+                    tableSessionId = session,
+                    billNumber = number,
+                    billAmount = BigDecimal("10.00"),
+                    paidAmount = BigDecimal("10.00"),
+                    tips = BigDecimal.ZERO,
+                    startTime = now,
+                    endTime = now,
+                    zBonId = this@Fixture.zBon,
+                    tseTransactionId = tse,
+                    tseSigningStatus = status,
+                )
+            db.fiscal.payment(
+                billId = bill,
+                paymentTypeId = cash.id,
+                amount = BigDecimal("10.00"),
+                currency = "EUR",
+                paymentStatus = PaymentStatus.COMPLETED,
+                paymentTime = now,
+            )
             return bill
         }
 
         /** One cancel action, signed as a batch — the batch id is its TSE reference, not the row id. */
         fun cancellation(
             batch: String,
-            tse: TseTransaction?,
-        ): Cancellation {
-            val item = TestData.createOrderItemInSession(session, ItemStatus.CANCELLED)
-            return Cancellation.new {
-                this.orderItem = item
-                this.batchId = batch
-                this.reason = "test storno"
-                this.employeeId = admin
-                this.createdAt = now
-                this.zBon = this@Fixture.zBon
-                this.tseTransaction = tse
-                this.tseSigningStatus = TseSigningStatus.SIGNED
-                this.isTraining = false
-            }
+            tse: Long?,
+        ): Long {
+            val item = db.seed.orderItemInSession(session, ItemStatus.CANCELLED)
+            return db.fiscal.cancellation(
+                orderItemId = item,
+                batchId = batch,
+                reason = "test storno",
+                employeeId = admin.id,
+                createdAt = now,
+                zBonId = this@Fixture.zBon,
+                tseTransactionId = tse,
+                tseSigningStatus = TseSigningStatus.SIGNED,
+                isTraining = false,
+            )
         }
+    }
 
-        companion object {
-            fun create(): Fixture {
-                val admin = TestData.createAdmin()
-                val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
-                val cash = TestData.createPaymentType("Cash", isCash = true)
-                val tws = TestData.createTableWithSession("TSELATE1")
-                val now = currentTimeStamp()
-                Terminal.new {
-                    deviceId = "unknown"
-                    clientId = "TERM-TSE-LATE-TEST"
-                    registeredAt = now
-                    lastSeenAt = now
-                }
-                val zBon =
-                    ZBon.new {
-                        this.shopInfo = shop
-                        this.employee = admin
-                        this.startTime = now
-                        this.endTime = now
-                        this.cancelledAmount = BigDecimal.ZERO
-                        this.totalDiscounts = BigDecimal.ZERO
-                        this.totalPosRevenue = BigDecimal.ZERO
-                        this.adminTip = BigDecimal.ZERO
-                        this.openingBalance = BigDecimal.ZERO
-                        this.expenses = BigDecimal.ZERO
-                        this.cashRevenue = BigDecimal.ZERO
-                        this.closingBalance = BigDecimal.ZERO
-                        this.createdAt = now
-                        this.trainingRevenue = BigDecimal.ZERO
-                        this.trainingBillCount = 0
-                        this.refundAmount = BigDecimal.ZERO
-                        this.stornoBillCount = 0
-                        this.zbonNummer = 1L
-                    }
-                return Fixture(now, admin, cash, TableSession.findById(tws.session.id)!!, zBon)
-            }
-        }
+    private fun fixture(): Fixture {
+        val admin = db.seed.admin()
+        val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
+        val cash = db.seed.paymentType("Cash", isCash = true)
+        val tws = db.seed.tableSession("TSELATE1")
+        val now = currentTimeStamp()
+        db.fiscal.terminal(
+            deviceId = "unknown",
+            clientId = "TERM-TSE-LATE-TEST",
+            registeredAt = now,
+            lastSeenAt = now,
+        )
+        val zBon =
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = now,
+                endTime = now,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = now,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = 1L,
+            )
+        return Fixture(now, admin, cash, tws.sessionId, zBon)
     }
 }

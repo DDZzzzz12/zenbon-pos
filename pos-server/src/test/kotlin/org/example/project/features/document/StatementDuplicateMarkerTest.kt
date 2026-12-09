@@ -4,12 +4,13 @@ import kotlinx.datetime.LocalDate
 import org.example.project.banking.model.BankStatementFormat
 import org.example.project.banking.model.BankTransaction
 import org.example.project.banking.model.CreditDebit
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
 import org.example.project.features.document.data.service.ParsedStatementWriter
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.features.document.domain.repository.BankStatementRecordRepository
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.documents.createDocument
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import java.util.UUID
@@ -25,20 +26,21 @@ import org.example.project.banking.model.BankStatement as ParsedBankStatement
  * a statement is never compared against itself (a re-parse replaces its own rows, so comparing
  * against them would mark every entry a duplicate of itself).
  *
- * Writes and reads sit in separate transactions for the same reason as [ParsedStatementWriterTest]:
- * within one transaction Exposed's identity map can serve back what was just written rather than
- * what the columns stored.
+ * Writes and reads sit in separate transactions, as in [ParsedStatementWriterTest], so a read sees what the
+ * columns stored.
  */
+@Tag("testdb")
 class StatementDuplicateMarkerTest {
-    private val repo = DocumentRepositoryImpl()
-    private val writer = ParsedStatementWriter(repo)
+    private lateinit var repo: TestSeed
+    private lateinit var statementRecords: BankStatementRecordRepository
+    private lateinit var writer: ParsedStatementWriter
 
     private val iban = "DE02120300000000202051"
 
     /** Creates a document row for a statement to hang off. */
     private fun sourceDocument(uploadedBy: UUID): Long =
         repo
-            .create(
+            .createDocument(
                 filename = "Kontoauszug.xml",
                 fileType = "BANK_STATEMENT",
                 filePath = "/tmp/statement-${System.nanoTime()}.xml",
@@ -47,7 +49,6 @@ class StatementDuplicateMarkerTest {
                 uploadedBy = uploadedBy,
                 contentHash = "hash-${System.nanoTime()}",
             ).id
-            .value
 
     private fun entry(
         amount: String,
@@ -99,18 +100,20 @@ class StatementDuplicateMarkerTest {
         entries: List<BankTransaction>,
         format: BankStatementFormat = BankStatementFormat.CAMT053,
     ): Long {
-        val documentId = transaction { sourceDocument(admin) }
-        return transaction {
+        val documentId = sourceDocument(admin)
+        return repo.write {
             writer.write(statementModel(account, from, to, entries, format), sourceDocumentId = documentId)
         }
     }
 
     private fun withApp(block: (UUID) -> Unit) {
         var admin: UUID? = null
-        testApp(setupData = {
-            TestData.createShopInfo()
-            admin = TestData.createAdmin().id.value
-        }) { _ ->
+        TestDbScope.open().use { db ->
+            repo = db.seed
+            statementRecords = db.seed.repository()
+            writer = ParsedStatementWriter(statementRecords, db.engine.writeLock)
+            db.seed.shop()
+            admin = db.seed.admin().id
             block(admin!!)
         }
     }
@@ -121,9 +124,9 @@ class StatementDuplicateMarkerTest {
             val januaryId = uploadStatement(admin, iban, "2026-01-01", "2026-01-31", listOf(entry("50.00", "2026-01-10")))
             val quarterId = uploadStatement(admin, iban, "2026-01-01", "2026-03-31", listOf(entry("50.00", "2026-01-10")))
 
-            transaction {
-                val quarter = assertNotNull(repo.getBankStatement(quarterId))
-                assertEquals(januaryId, quarter.overlappingStatement?.id?.value)
+            repo.read {
+                val quarter = assertNotNull(statementRecords.findById(quarterId))
+                assertEquals(januaryId, quarter.overlappingStatementId)
             }
         }
     }
@@ -134,8 +137,8 @@ class StatementDuplicateMarkerTest {
             uploadStatement(admin, iban, "2026-01-01", "2026-01-31", listOf(entry("50.00", "2026-01-10")))
             val februaryId = uploadStatement(admin, iban, "2026-02-01", "2026-02-28", listOf(entry("20.00", "2026-02-10")))
 
-            transaction {
-                assertNull(assertNotNull(repo.getBankStatement(februaryId)).overlappingStatement)
+            repo.read {
+                assertNull(assertNotNull(statementRecords.findById(februaryId)).overlappingStatementId)
             }
         }
     }
@@ -153,8 +156,8 @@ class StatementDuplicateMarkerTest {
                     listOf(entry("50.00", "2026-01-10")),
                 )
 
-            transaction {
-                assertNull(assertNotNull(repo.getBankStatement(otherId)).overlappingStatement)
+            repo.read {
+                assertNull(assertNotNull(statementRecords.findById(otherId)).overlappingStatementId)
             }
         }
     }
@@ -173,19 +176,15 @@ class StatementDuplicateMarkerTest {
                     listOf(entry("50.00", "2026-01-10", ref = "REF-1"), entry("75.00", "2026-02-05", ref = "REF-2")),
                 )
 
-            transaction {
-                val original = repo.getTransactions(firstId).single()
-                val reimported = repo.getTransactions(secondId)
+            repo.read {
+                val original = statementRecords.transactionsOf(firstId).single()
+                val reimported = statementRecords.transactionsOf(secondId)
                 assertEquals(2, reimported.size, "nothing may be dropped")
                 assertEquals(
-                    original.id.value,
-                    reimported
-                        .first()
-                        .duplicateOfTransaction
-                        ?.id
-                        ?.value,
+                    original.id,
+                    reimported.first().duplicateOfTransactionId,
                 )
-                assertNull(reimported[1].duplicateOfTransaction, "the February entry is new")
+                assertNull(reimported[1].duplicateOfTransactionId, "the February entry is new")
             }
         }
     }
@@ -216,12 +215,12 @@ class StatementDuplicateMarkerTest {
                     format = BankStatementFormat.MT940,
                 )
 
-            transaction {
-                val rows = repo.getTransactions(quarterId)
+            repo.read {
+                val rows = statementRecords.transactionsOf(quarterId)
                 assertEquals(2, rows.size, "nothing may be dropped")
-                assertNotNull(rows[0].duplicateOfTransaction, "the first copy repeats January's entry")
+                assertNotNull(rows[0].duplicateOfTransactionId, "the first copy repeats January's entry")
                 assertNull(
-                    rows[1].duplicateOfTransaction,
+                    rows[1].duplicateOfTransactionId,
                     "the second is a genuinely additional payment and must stay visible to reconciliation",
                 )
             }
@@ -249,9 +248,9 @@ class StatementDuplicateMarkerTest {
                     format = BankStatementFormat.MT940,
                 )
 
-            transaction {
+            repo.read {
                 assertNotNull(
-                    repo.getTransactions(secondId).single().duplicateOfTransaction,
+                    statementRecords.transactionsOf(secondId).single().duplicateOfTransactionId,
                     "with no AcctSvcrRef the composite key must still recognise the repeat",
                 )
             }
@@ -275,17 +274,17 @@ class StatementDuplicateMarkerTest {
                     listOf(entry("50.00", "2026-01-10", ref = "REF-1"), entry("75.00", "2026-01-20", ref = "REF-2")),
                 )
 
-            transaction {
-                val reExport = assertNotNull(repo.getBankStatement(reExportId))
+            repo.read {
+                val reExport = assertNotNull(statementRecords.findById(reExportId))
                 assertEquals(
                     januaryId,
-                    reExport.overlappingStatement?.id?.value,
+                    reExport.overlappingStatementId,
                     "with no stated period the entry dates must decide the overlap",
                 )
-                val rows = repo.getTransactions(reExportId)
+                val rows = statementRecords.transactionsOf(reExportId)
                 assertEquals(2, rows.size, "nothing may be dropped")
-                assertNotNull(rows[0].duplicateOfTransaction, "the repeated entry must be marked")
-                assertNull(rows[1].duplicateOfTransaction, "the second entry is genuinely new")
+                assertNotNull(rows[0].duplicateOfTransactionId, "the repeated entry must be marked")
+                assertNull(rows[1].duplicateOfTransactionId, "the second entry is genuinely new")
             }
         }
     }
@@ -298,14 +297,14 @@ class StatementDuplicateMarkerTest {
             val undatedId =
                 uploadStatement(admin, iban, null, null, listOf(entry("50.00", "2026-01-10", ref = "REF-1")))
 
-            transaction {
+            repo.read {
                 assertEquals(
                     januaryId,
-                    assertNotNull(repo.getBankStatement(undatedId)).overlappingStatement?.id?.value,
+                    assertNotNull(statementRecords.findById(undatedId)).overlappingStatementId,
                     "the fallback must apply on either side of the comparison",
                 )
                 assertNotNull(
-                    repo.getTransactions(undatedId).single().duplicateOfTransaction,
+                    statementRecords.transactionsOf(undatedId).single().duplicateOfTransactionId,
                     "the repeat must still be marked when only one side states a period",
                 )
             }
@@ -318,12 +317,12 @@ class StatementDuplicateMarkerTest {
             uploadStatement(admin, iban, null, null, listOf(entry("50.00", "2026-01-10", ref = "REF-1")))
             val marchId = uploadStatement(admin, iban, null, null, listOf(entry("20.00", "2026-03-10", ref = "REF-9")))
 
-            transaction {
+            repo.read {
                 assertNull(
-                    assertNotNull(repo.getBankStatement(marchId)).overlappingStatement,
+                    assertNotNull(statementRecords.findById(marchId)).overlappingStatementId,
                     "deriving a period must not make every undated statement overlap",
                 )
-                assertNull(repo.getTransactions(marchId).single().duplicateOfTransaction)
+                assertNull(statementRecords.transactionsOf(marchId).single().duplicateOfTransactionId)
             }
         }
     }
@@ -339,14 +338,14 @@ class StatementDuplicateMarkerTest {
                 uploadStatement(admin, iban, "2026-01-01", "2026-01-31", listOf(entry("50.00", "2026-01-05", ref = "REF-1")))
             val lateId = uploadStatement(admin, iban, null, null, listOf(entry("31.00", "2026-01-25", ref = "REF-7")))
 
-            transaction {
+            repo.read {
                 assertEquals(
                     januaryId,
-                    assertNotNull(repo.getBankStatement(lateId)).overlappingStatement?.id?.value,
+                    assertNotNull(statementRecords.findById(lateId)).overlappingStatementId,
                     "the stated period must win over the narrower span of its own entries",
                 )
                 assertNull(
-                    repo.getTransactions(lateId).single().duplicateOfTransaction,
+                    statementRecords.transactionsOf(lateId).single().duplicateOfTransactionId,
                     "an overlapping period alone must not mark an entry the other statement never held",
                 )
             }
@@ -359,12 +358,12 @@ class StatementDuplicateMarkerTest {
             uploadStatement(admin, iban, null, null, listOf(entry("50.00", "2026-01-10", ref = "REF-1")))
             val emptyId = uploadStatement(admin, iban, null, null, entries = emptyList())
 
-            transaction {
+            repo.read {
                 assertNull(
-                    assertNotNull(repo.getBankStatement(emptyId)).overlappingStatement,
+                    assertNotNull(statementRecords.findById(emptyId)).overlappingStatementId,
                     "with nothing to derive a period from there is nothing to compare",
                 )
-                assertEquals(0, repo.getTransactions(emptyId).size)
+                assertEquals(0, statementRecords.transactionsOf(emptyId).size)
             }
         }
     }
@@ -372,15 +371,15 @@ class StatementDuplicateMarkerTest {
     @Test
     fun `re-parsing one document does not mark its own entries as duplicates of themselves`() {
         withApp { admin ->
-            val documentId = transaction { sourceDocument(admin) }
+            val documentId = sourceDocument(admin)
             val statement = statementModel(iban, "2026-01-01", "2026-01-31", listOf(entry("50.00", "2026-01-10", ref = "REF-1")))
 
-            val id = transaction { writer.write(statement, sourceDocumentId = documentId) }
-            transaction { writer.write(statement, sourceDocumentId = documentId) }
+            val id = repo.write { writer.write(statement, sourceDocumentId = documentId) }
+            repo.write { writer.write(statement, sourceDocumentId = documentId) }
 
-            transaction {
+            repo.read {
                 assertNull(
-                    repo.getTransactions(id).single().duplicateOfTransaction,
+                    statementRecords.transactionsOf(id).single().duplicateOfTransactionId,
                     "a replaced statement must not be compared against the rows it replaced",
                 )
             }

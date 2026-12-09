@@ -4,40 +4,39 @@ import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.get
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
-import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.rotation.RotationDto
 import org.example.project.features.employee.data.service.GroupCapabilityResolver
-import org.example.project.features.employee.database.tables.EmployeePermissionGroupTable
-import org.example.project.features.employee.domain.models.Employee
+import org.example.project.features.employee.domain.repository.EmployeeRepository
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.setRoundRobinAssignment
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.deleteWhere
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
+import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 
+@Tag("testdb")
 class RotationNextRouteTest {
-    private fun seedPoolEmployee(number: String) {
-        val emp = TestData.createCashier(employeeNumber = number, username = "u_$number")
-        transaction { Employee.findById(emp.id)!!.inRotationPool = true }
+    private fun TestSeed.seedPoolEmployee(number: String) {
+        val emp = cashier(employeeNumber = number, username = "u_$number")
+        write { repository<EmployeeRepository>().setRotationPool(emp.id, true) }
     }
 
     @Test
     fun returnsNextAndVersion() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                seedPoolEmployee("001")
-                seedPoolEmployee("002")
-                runBlocking { TestData.setRoundRobinAssignment(true) }
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.seedPoolEmployee("001")
+                db.seed.seedPoolEmployee("002")
+                db.seed.setRoundRobinAssignment(true)
             },
-        ) { client ->
+        ) { client, _ ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response = client.get("/api/tables/rotation/next") { bearerAuth(token) }
             assertEquals(HttpStatusCode.OK, response.status, response.bodyAsText())
@@ -47,14 +46,14 @@ class RotationNextRouteTest {
 
     @Test
     fun returnsNullNextWhenToggleOff() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                seedPoolEmployee("001")
-                runBlocking { TestData.setRoundRobinAssignment(false) }
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.seedPoolEmployee("001")
+                db.seed.setRoundRobinAssignment(false)
             },
-        ) { client ->
+        ) { client, _ ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response = client.get("/api/tables/rotation/next") { bearerAuth(token) }
             assertEquals(HttpStatusCode.OK, response.status, response.bodyAsText())
@@ -64,28 +63,27 @@ class RotationNextRouteTest {
 
     @Test
     fun unauthenticatedIs401() =
-        testApp { client ->
+        testDbApp { client, _ ->
             assertEquals(HttpStatusCode.Unauthorized, client.get("/api/tables/rotation/next").status)
         }
 
     @Test
     fun employeeWithoutTableReadIs403() {
-        lateinit var cashier: Employee
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                cashier = TestData.createCashier()
+        lateinit var cashier: UUID
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                cashier = db.seed.cashier().id
             },
-        ) { client ->
+        ) { client, db ->
             // Sign-in is refused for a user without a permission group, so the group is taken away
-            // after the login: the token outlives it and the route must still say 403.
+            // after the login: the token outlives it and the route must still say 403. No repository
+            // un-assigns a group (an employee always has one), so the row builder deletes it.
             val token = TestAuthHelper.loginAsCashier(client)
-            transaction {
-                EmployeePermissionGroupTable.deleteWhere { EmployeePermissionGroupTable.employee eq cashier.id }
-            }
+            db.seed.rows.delete("employee_permission_group", mapOf("employee_id" to cashier))
             // The login cached the capabilities; a raw delete does not evict them, the service paths do.
-            GlobalContext.get().get<GroupCapabilityResolver>().invalidate(cashier.id.value)
+            GlobalContext.get().get<GroupCapabilityResolver>().invalidate(cashier)
             val response = client.get("/api/tables/rotation/next") { bearerAuth(token) }
             assertEquals(HttpStatusCode.Forbidden, response.status, response.bodyAsText())
         }

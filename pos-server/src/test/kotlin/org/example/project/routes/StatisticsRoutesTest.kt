@@ -4,13 +4,14 @@ import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 
+@Tag("testdb")
 @DisplayName("Statistics Routes")
 class StatisticsRoutesTest {
     private val validStartDate = "2026-01-01T00:00:00"
@@ -21,9 +22,9 @@ class StatisticsRoutesTest {
     inner class SalesOverview {
         @Test
         fun `returns 200 with valid params`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/statistics/sales/overview?start_date=$validStartDate&end_date=$validEndDate") {
@@ -34,9 +35,9 @@ class StatisticsRoutesTest {
 
         @Test
         fun `returns 400 when start_date missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/statistics/sales/overview?end_date=$validEndDate") {
@@ -47,9 +48,9 @@ class StatisticsRoutesTest {
 
         @Test
         fun `returns 400 when end_date missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/statistics/sales/overview?start_date=$validStartDate") {
@@ -60,9 +61,9 @@ class StatisticsRoutesTest {
 
         @Test
         fun `returns 400 for invalid date format`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/statistics/sales/overview?start_date=bad-date&end_date=$validEndDate") {
@@ -73,16 +74,16 @@ class StatisticsRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/statistics/sales/overview?start_date=$validStartDate&end_date=$validEndDate")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 403 when cashier filters by employee_id`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response =
                     client.get("/api/statistics/sales/overview?start_date=$validStartDate&end_date=$validEndDate&employee_id=some-id") {
@@ -93,9 +94,9 @@ class StatisticsRoutesTest {
 
         @Test
         fun `returns 403 when cashier requests training_only`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response =
                     client.get("/api/statistics/sales/overview?start_date=$validStartDate&end_date=$validEndDate&training_only=true") {
@@ -110,9 +111,9 @@ class StatisticsRoutesTest {
     inner class SalesBills {
         @Test
         fun `returns 200 with valid params`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/statistics/sales/bills?start_date=$validStartDate&end_date=$validEndDate") {
@@ -123,9 +124,9 @@ class StatisticsRoutesTest {
 
         @Test
         fun `returns 400 when dates missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/statistics/sales/bills") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -133,7 +134,7 @@ class StatisticsRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/statistics/sales/bills?start_date=$validStartDate&end_date=$validEndDate")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -144,9 +145,9 @@ class StatisticsRoutesTest {
     inner class SalesByTable {
         @Test
         fun `returns 200 with valid params`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/statistics/sales/by-table?start_date=$validStartDate&end_date=$validEndDate") {
@@ -157,7 +158,7 @@ class StatisticsRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/statistics/sales/by-table?start_date=$validStartDate&end_date=$validEndDate")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -168,9 +169,9 @@ class StatisticsRoutesTest {
     inner class SalesByEmployee {
         @Test
         fun `returns 200 with valid params`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/statistics/sales/by-employee?start_date=$validStartDate&end_date=$validEndDate") {
@@ -181,7 +182,7 @@ class StatisticsRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/statistics/sales/by-employee?start_date=$validStartDate&end_date=$validEndDate")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -192,9 +193,9 @@ class StatisticsRoutesTest {
     inner class SalesPayments {
         @Test
         fun `returns 200 with valid params`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/statistics/sales/payments?start_date=$validStartDate&end_date=$validEndDate") {
@@ -205,7 +206,7 @@ class StatisticsRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/statistics/sales/payments?start_date=$validStartDate&end_date=$validEndDate")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -216,9 +217,9 @@ class StatisticsRoutesTest {
     inner class SalesSessions {
         @Test
         fun `returns 200 with valid params`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/statistics/sales/sessions?start_date=$validStartDate&end_date=$validEndDate") {
@@ -229,7 +230,7 @@ class StatisticsRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/statistics/sales/sessions?start_date=$validStartDate&end_date=$validEndDate")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -240,9 +241,9 @@ class StatisticsRoutesTest {
     inner class CanceledItems {
         @Test
         fun `returns 200 with valid params`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/statistics/sales/canceled-items?start_date=$validStartDate&end_date=$validEndDate") {
@@ -253,7 +254,7 @@ class StatisticsRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/statistics/sales/canceled-items?start_date=$validStartDate&end_date=$validEndDate")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }

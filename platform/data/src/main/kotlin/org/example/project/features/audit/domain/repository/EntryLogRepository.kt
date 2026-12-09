@@ -2,13 +2,14 @@ package org.example.project.features.audit.domain.repository
 
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.setup.EntryLogDto
-import org.example.project.features.audit.domain.models.EntryLog
+import org.example.project.features.audit.domain.models.EntryLogRecord
+import java.util.UUID
 
 /**
  * Repository interface for EntryLog operations.
  *
  * Provides data access methods for querying operation logs.
- * Returns plain entities; services wrap calls in dbQuery.
+ * Returns plain records; services call it inside `Transactor.run`.
  *
  * Note: the legacy [getLogsAfter] timestamp-based method was removed in Phase 9 of the
  * change-feed redesign. The authoritative feed is [getChangesSince] (by sequence id).
@@ -23,7 +24,7 @@ interface EntryLogRepository {
      * @param entityId The ID of the entity
      * @return List of entry logs for the entity
      */
-    fun getLogsByEntityId(entityId: String): List<EntryLog>
+    fun getLogsByEntityId(entityId: String): List<EntryLogRecord>
 
     /**
      * Find entry logs with pagination and filtering.
@@ -53,13 +54,13 @@ interface EntryLogRepository {
         query: EntryLogDto.EntryLogQueryDto,
         cursorCreatedAt: LocalDateTime? = null,
         cursorId: Long? = null,
-    ): Pair<Long, List<EntryLog>>
+    ): Pair<Long, List<EntryLogRecord>>
 
     /** Client-synced change-feed rows with id > [sinceSeq], ascending by id, capped at [limit]. */
     fun getChangesSince(
         sinceSeq: Long,
         limit: Int,
-    ): List<EntryLog>
+    ): List<EntryLogRecord>
 
     /** Oldest retained entry_log id, or null if empty. */
     fun minSeq(): Long?
@@ -69,6 +70,9 @@ interface EntryLogRepository {
 
     /** Newest entry_log id among client-synced, non-ERROR rows, or null if none. */
     fun maxClientSyncedSeq(): Long?
+
+    /** Employee numbers of the given employees; ids without an employee are absent from the map. */
+    fun employeeNumbers(ids: Collection<UUID>): Map<UUID, String>
 
     /** Delete rows older than [cutoff]; returns rows removed. Retention. */
     fun deleteOlderThan(cutoff: LocalDateTime): Int

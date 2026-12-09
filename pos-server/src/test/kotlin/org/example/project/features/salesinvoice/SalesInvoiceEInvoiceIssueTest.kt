@@ -7,20 +7,14 @@ import org.example.project.core.domain.enums.salesinvoice.SalesInvoiceStatus
 import org.example.project.core.error.PosErrorCode
 import org.example.project.einvoice.DefaultEInvoiceParser
 import org.example.project.einvoice.EInvoiceParseResult
-import org.example.project.features.debtor.domain.models.Debtor
-import org.example.project.features.partner.domain.models.BusinessPartner
-import org.example.project.features.salesinvoice.data.repository.ArNumberSequenceRepositoryImpl
-import org.example.project.features.salesinvoice.data.repository.SalesInvoiceRepositoryImpl
-import org.example.project.features.salesinvoice.data.service.BillInvoiceFactsGatherer
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceServiceImpl
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
-import org.example.project.features.setup.domain.models.ShopInfo
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.invoicing.appSalesInvoiceService
+import org.example.project.testutils.seed.invoicing.debtorWithPartner
+import org.example.project.testutils.seed.invoicing.invoicingTestApp
+import org.example.project.testutils.seed.invoicing.salesInvoices
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import org.koin.core.context.GlobalContext
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
@@ -31,44 +25,33 @@ import kotlin.test.assertTrue
  * archived at issue; a debtor on NONE keeps the plain PDF; and a ZUGFeRD invoice missing an EN 16931
  * required field is blocked with a 422 **before** the §14 number is consumed, so a refused issue
  * leaves no gap in the sequence.
+ *
+ * On TestDb since step 5 S4j: debtors are rows, reads are plain SQL, the archive goes to a temp storage directory.
  */
+@Tag("testdb")
 class SalesInvoiceEInvoiceIssueTest {
-    private fun service() =
-        SalesInvoiceServiceImpl(
-            repository = SalesInvoiceRepositoryImpl(),
-            numbers = ArNumberSequenceRepositoryImpl(),
-            facts = BillInvoiceFactsGatherer(),
-            pdf = GlobalContext.get().get(),
-            billRepository = GlobalContext.get().get(),
-            terminalRepository = GlobalContext.get().get(),
-            saleSigning = GlobalContext.get().get(),
-            configManager = GlobalContext.get().get(),
-            allocationWriter = GlobalContext.get().get(),
-        )
+    private lateinit var db: TestDbScope
+
+    private fun service() = appSalesInvoiceService()
 
     private var cachedIssuer: java.util.UUID? = null
 
     private fun issuer(): java.util.UUID =
-        cachedIssuer ?: transaction {
-            TestData.createAdmin(employeeNumber = "EIV01", username = "einvoiceissuer").id.value
-        }.also { cachedIssuer = it }
+        cachedIssuer ?: db.seed
+            .admin(employeeNumber = "EIV01", username = "einvoiceissuer")
+            .id
+            .also { cachedIssuer = it }
 
-    /** A debtor with the given e-invoice preference. */
-    private fun debtorWith(format: EInvoiceFormatPreference): Long =
-        transaction {
-            Debtor
-                .new {
-                    // `partner_id` is non-null: the debtor role row needs a party.
-                    this.partner =
-                        BusinessPartner.new {
-                            this.shop = ShopInfo.all().first()
-                            this.name = "Musterfirma GmbH"
-                        }
-                    this.shop = ShopInfo.all().first()
-                    this.defaultRevenueAccountNo = "8400"
-                    this.einvoiceFormat = format
-                }.id.value
-        }
+    /** A debtor with the given e-invoice preference (`partner_id` is non-null: the debtor role row needs a party). */
+    private fun debtorWith(format: EInvoiceFormatPreference): Long = db.seed.debtorWithPartner(defaultRevenueAccountNo = "8400", einvoiceFormat = format)
+
+    private fun scenario(
+        shopCountry: String = "DE",
+        block: () -> Unit,
+    ) = invoicingTestApp(setupData = { it.seed.shop(shopCountry = shopCountry) }) { _, scope ->
+        db = scope
+        block()
+    }
 
     /** A standalone request with a full buyer address (a valid EN 16931 buyer). */
     private fun fullAddressRequest(debtorId: Long) =
@@ -97,14 +80,14 @@ class SalesInvoiceEInvoiceIssueTest {
 
     @Test
     fun `a ZUGFERD debtor gets a hybrid e-invoice archived at issue`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        scenario {
             val svc = service()
             val debtorId = debtorWith(EInvoiceFormatPreference.ZUGFERD)
             val created = runBlocking { svc.createStandaloneAsDto(fullAddressRequest(debtorId), createdBy = issuer()) }
 
             runBlocking { svc.issue(created.id, issuedBy = issuer()) }
 
-            val number = transaction { SalesInvoice.findById(created.id)!!.invoiceNumber!! }
+            val number = run { db.salesInvoices.findById(created.id)!!.invoiceNumber!! }
             val bytes = runBlocking { svc.reprint(created.id) }
 
             val result = DefaultEInvoiceParser().parse(bytes, "application/pdf")
@@ -119,7 +102,7 @@ class SalesInvoiceEInvoiceIssueTest {
     @Test
     fun `a free-text shop country and four-decimal storage still produce a valid EN 16931 payload`() {
         // The setup wizard's default is the English word; sales_invoice stores money at DECIMAL(19,4).
-        testApp(setupData = { TestData.createShopInfo(shopCountry = "Germany") }) {
+        scenario(shopCountry = "Germany") {
             val svc = service()
             val debtorId = debtorWith(EInvoiceFormatPreference.ZUGFERD)
             val created = runBlocking { svc.createStandaloneAsDto(fullAddressRequest(debtorId), createdBy = issuer()) }
@@ -145,7 +128,7 @@ class SalesInvoiceEInvoiceIssueTest {
 
     @Test
     fun `an unrecognised shop country blocks the ZUGFeRD issue and consumes no number`() {
-        testApp(setupData = { TestData.createShopInfo(shopCountry = "Atlantis") }) {
+        scenario(shopCountry = "Atlantis") {
             val svc = service()
             val debtorId = debtorWith(EInvoiceFormatPreference.ZUGFERD)
             val created = runBlocking { svc.createStandaloneAsDto(fullAddressRequest(debtorId), createdBy = issuer()) }
@@ -154,13 +137,13 @@ class SalesInvoiceEInvoiceIssueTest {
 
             assertEquals(PosErrorCode.SALES_INVOICE_EINVOICE_INVALID, error.code)
             assertTrue(error.message!!.contains("BT-40") && error.message!!.contains("Atlantis"), "message was: ${error.message}")
-            transaction { assertNull(SalesInvoice.findById(created.id)!!.invoiceNumber, "a blocked issue consumes no number") }
+            run { assertNull(db.salesInvoices.findById(created.id)!!.invoiceNumber, "a blocked issue consumes no number") }
         }
     }
 
     @Test
     fun `a NONE debtor keeps a plain PDF with no embedded e-invoice`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        scenario {
             val svc = service()
             val debtorId = debtorWith(EInvoiceFormatPreference.NONE)
             val created = runBlocking { svc.createStandaloneAsDto(fullAddressRequest(debtorId), createdBy = issuer()) }
@@ -178,14 +161,14 @@ class SalesInvoiceEInvoiceIssueTest {
 
     @Test
     fun `a ZUGFERD invoice missing a required EN 16931 field is blocked and consumes no number`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        scenario {
             val svc = service()
             val zugferdDebtor = debtorWith(EInvoiceFormatPreference.ZUGFERD)
 
             // A valid invoice first, so we can prove the sequence is consecutive across the block.
             val valid1 = runBlocking { svc.createStandaloneAsDto(fullAddressRequest(zugferdDebtor), createdBy = issuer()) }
             runBlocking { svc.issue(valid1.id, issuedBy = issuer()) }
-            val n1 = transaction { SalesInvoice.findById(valid1.id)!!.invoiceNumber!! }
+            val n1 = run { db.salesInvoices.findById(valid1.id)!!.invoiceNumber!! }
 
             // A ZUGFeRD invoice with no buyer address — an EN 16931 required field (BG-8) is missing.
             val noAddress =
@@ -207,8 +190,8 @@ class SalesInvoiceEInvoiceIssueTest {
             )
 
             // The blocked invoice never became ISSUED and took no number.
-            transaction {
-                val stillDraft = SalesInvoice.findById(invalid.id)!!
+            run {
+                val stillDraft = db.salesInvoices.findById(invalid.id)!!
                 assertEquals(SalesInvoiceStatus.DRAFT, stillDraft.status, "a blocked issue must leave the draft a draft")
                 assertNull(stillDraft.invoiceNumber, "a blocked issue must consume no §14 number")
             }
@@ -216,7 +199,7 @@ class SalesInvoiceEInvoiceIssueTest {
             // A subsequent valid issue is consecutive to n1 — the failed one left no gap.
             val valid2 = runBlocking { svc.createStandaloneAsDto(fullAddressRequest(zugferdDebtor), createdBy = issuer()) }
             runBlocking { svc.issue(valid2.id, issuedBy = issuer()) }
-            val n2 = transaction { SalesInvoice.findById(valid2.id)!!.invoiceNumber!! }
+            val n2 = run { db.salesInvoices.findById(valid2.id)!!.invoiceNumber!! }
 
             assertEquals(
                 numberSuffix(n1) + 1,

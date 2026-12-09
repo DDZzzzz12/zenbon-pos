@@ -11,16 +11,23 @@ import kotlinx.serialization.json.jsonPrimitive
 import org.example.project.core.domain.constants.WellKnownLocationTypes
 import org.example.project.core.domain.enums.reservation.ReservationStatus
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.platform.openingHours
+import org.example.project.testutils.seed.platform.openingHoursOverride
+import org.example.project.testutils.seed.routesrest.combinablePair
+import org.example.project.testutils.seed.routesrest.deactivateTable
+import org.example.project.testutils.seed.routesrest.reservation
+import org.example.project.testutils.seed.routesrest.tableAssignment
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
+@Tag("testdb")
 @DisplayName("Reservation Availability Routes")
 class ReservationAvailabilityRoutesTest {
     @Nested
@@ -28,15 +35,15 @@ class ReservationAvailabilityRoutesTest {
     inner class BasicAvailability {
         @Test
         fun `returns 200 with table counts when tables exist and no reservations`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
-                    TestData.createTable("T1", 4)
-                    TestData.createTable("T2", 4)
-                    TestData.createTable("T3", 6)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
+                    db.seed.table("T1", 4)
+                    db.seed.table("T2", 4)
+                    db.seed.table("T3", 6)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/availability?date=2026-03-20") {
@@ -51,19 +58,19 @@ class ReservationAvailabilityRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/reservations/availability?date=2026-03-20")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 when date parameter missing`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/availability") {
@@ -74,14 +81,14 @@ class ReservationAvailabilityRoutesTest {
 
         @Test
         fun `excludes virtual tables TAKEAWAY from counts`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
-                    TestData.createTable("T1", 4, WellKnownLocationTypes.INDOOR)
-                    TestData.createTable("TAKEAWAY", 0, WellKnownLocationTypes.TAKEAWAY)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
+                    db.seed.table("T1", 4, WellKnownLocationTypes.INDOOR)
+                    db.seed.table("TAKEAWAY", 0, WellKnownLocationTypes.TAKEAWAY)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/availability?date=2026-03-20") {
@@ -94,14 +101,14 @@ class ReservationAvailabilityRoutesTest {
 
         @Test
         fun `excludes virtual tables VOUCHER from counts`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
-                    TestData.createTable("T1", 4, WellKnownLocationTypes.INDOOR)
-                    TestData.createTable("VOUCHER", 0, WellKnownLocationTypes.VOUCHER)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
+                    db.seed.table("T1", 4, WellKnownLocationTypes.INDOOR)
+                    db.seed.table("VOUCHER", 0, WellKnownLocationTypes.VOUCHER)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/availability?date=2026-03-20") {
@@ -114,14 +121,14 @@ class ReservationAvailabilityRoutesTest {
 
         @Test
         fun `excludes virtual tables QUICK_SALE from counts`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
-                    TestData.createTable("T1", 4, WellKnownLocationTypes.INDOOR)
-                    TestData.createTable("QS", 0, WellKnownLocationTypes.QUICK_SALE)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
+                    db.seed.table("T1", 4, WellKnownLocationTypes.INDOOR)
+                    db.seed.table("QS", 0, WellKnownLocationTypes.QUICK_SALE)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/availability?date=2026-03-20") {
@@ -134,14 +141,14 @@ class ReservationAvailabilityRoutesTest {
 
         @Test
         fun `excludes inactive tables from counts`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
-                    TestData.createTable("T1", 4, isActive = true)
-                    TestData.createTable("T2", 4, isActive = false)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
+                    db.seed.table("T1", 4)
+                    db.seed.deactivateTable(db.seed.table("T2", 4).id)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/availability?date=2026-03-20") {
@@ -154,14 +161,14 @@ class ReservationAvailabilityRoutesTest {
 
         @Test
         fun `excludes tables with null seats from counts`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
-                    TestData.createTable("T1", 4)
-                    TestData.createTable("T2", null)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
+                    db.seed.table("T1", 4)
+                    db.seed.table("T2", null)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/availability?date=2026-03-20") {
@@ -178,15 +185,15 @@ class ReservationAvailabilityRoutesTest {
     inner class OpeningHoursIntegration {
         @Test
         fun `returns isOpen=false when restaurant is closed on weekly schedule`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                     // Monday = ordinal 0 (dayOfWeek ordinal in this system)
-                    TestData.createOpeningHours(dayOfWeek = 0, isClosed = true)
-                    TestData.createTable("T1", 4)
+                    db.seed.openingHours(dayOfWeek = 0, isClosed = true)
+                    db.seed.table("T1", 4)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 // 2026-03-23 is a Monday
                 val response =
@@ -200,18 +207,18 @@ class ReservationAvailabilityRoutesTest {
 
         @Test
         fun `returns isOpen=false when date has closed override`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
-                    TestData.createOpeningHoursOverride(
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
+                    db.seed.openingHoursOverride(
                         date = LocalDate(2026, 3, 20),
                         isClosed = true,
                         reason = "Public Holiday",
                     )
-                    TestData.createTable("T1", 4)
+                    db.seed.table("T1", 4)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/availability?date=2026-03-20") {
@@ -224,20 +231,20 @@ class ReservationAvailabilityRoutesTest {
 
         @Test
         fun `returns isOpen=true with openTime and closeTime when hours configured`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                     // Friday = dayOfWeek ordinal 4
-                    TestData.createOpeningHours(
+                    db.seed.openingHours(
                         dayOfWeek = 4,
                         openTime = LocalTime(10, 0),
                         closeTime = LocalTime(22, 0),
                         isClosed = false,
                     )
-                    TestData.createTable("T1", 4)
+                    db.seed.table("T1", 4)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 // 2026-03-20 is a Friday
                 val response =
@@ -253,14 +260,14 @@ class ReservationAvailabilityRoutesTest {
 
         @Test
         fun `returns isOpen=true when no hours configured (always open default)`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                     // No opening hours created — should default to open
-                    TestData.createTable("T1", 4)
+                    db.seed.table("T1", 4)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/availability?date=2026-03-20") {
@@ -277,24 +284,24 @@ class ReservationAvailabilityRoutesTest {
     inner class OccupiedTables {
         @Test
         fun `tables assigned to overlapping reservations are excluded from available count`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val admin = TestData.createAdmin()
-                    val t1 = TestData.createTable("T1", 4)
-                    TestData.createTable("T2", 4)
-                    TestData.createTable("T3", 6)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val admin = db.seed.admin()
+                    val t1 = db.seed.table("T1", 4)
+                    db.seed.table("T2", 4)
+                    db.seed.table("T3", 6)
                     val res =
-                        TestData.createReservation(
+                        db.seed.reservation(
                             employee = admin,
                             partySize = 3,
                             reservationDate = LocalDate(2026, 3, 20),
                             reservationTime = LocalTime(18, 0),
                             durationMinutes = 120,
                         )
-                    TestData.createTableAssignment(res.id.value, t1.id.value, 1, admin)
+                    db.seed.tableAssignment(res.id, t1.id, 1, admin)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/availability?date=2026-03-20&time=18:00") {
@@ -308,24 +315,24 @@ class ReservationAvailabilityRoutesTest {
 
         @Test
         fun `tables assigned to non-overlapping reservations are still available`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val admin = TestData.createAdmin()
-                    val t1 = TestData.createTable("T1", 4)
-                    TestData.createTable("T2", 4)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val admin = db.seed.admin()
+                    val t1 = db.seed.table("T1", 4)
+                    db.seed.table("T2", 4)
                     // Reservation from 12:00 to 14:00
                     val res =
-                        TestData.createReservation(
+                        db.seed.reservation(
                             employee = admin,
                             partySize = 3,
                             reservationDate = LocalDate(2026, 3, 20),
                             reservationTime = LocalTime(12, 0),
                             durationMinutes = 120,
                         )
-                    TestData.createTableAssignment(res.id.value, t1.id.value, 1, admin)
+                    db.seed.tableAssignment(res.id, t1.id, 1, admin)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 // Querying at 18:00, which doesn't overlap with 12:00-14:00
                 val response =
@@ -340,13 +347,13 @@ class ReservationAvailabilityRoutesTest {
 
         @Test
         fun `cancelled reservations do not block tables`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val admin = TestData.createAdmin()
-                    val t1 = TestData.createTable("T1", 4)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val admin = db.seed.admin()
+                    val t1 = db.seed.table("T1", 4)
                     val res =
-                        TestData.createReservation(
+                        db.seed.reservation(
                             employee = admin,
                             partySize = 3,
                             reservationDate = LocalDate(2026, 3, 20),
@@ -354,9 +361,9 @@ class ReservationAvailabilityRoutesTest {
                             durationMinutes = 120,
                             status = ReservationStatus.CANCELLED,
                         )
-                    TestData.createTableAssignment(res.id.value, t1.id.value, 1, admin)
+                    db.seed.tableAssignment(res.id, t1.id, 1, admin)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/availability?date=2026-03-20&time=18:00") {
@@ -370,13 +377,13 @@ class ReservationAvailabilityRoutesTest {
 
         @Test
         fun `no-show reservations do not block tables`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val admin = TestData.createAdmin()
-                    val t1 = TestData.createTable("T1", 4)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val admin = db.seed.admin()
+                    val t1 = db.seed.table("T1", 4)
                     val res =
-                        TestData.createReservation(
+                        db.seed.reservation(
                             employee = admin,
                             partySize = 3,
                             reservationDate = LocalDate(2026, 3, 20),
@@ -384,9 +391,9 @@ class ReservationAvailabilityRoutesTest {
                             durationMinutes = 120,
                             status = ReservationStatus.NO_SHOW,
                         )
-                    TestData.createTableAssignment(res.id.value, t1.id.value, 1, admin)
+                    db.seed.tableAssignment(res.id, t1.id, 1, admin)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/availability?date=2026-03-20&time=18:00") {
@@ -399,13 +406,13 @@ class ReservationAvailabilityRoutesTest {
 
         @Test
         fun `completed reservations do not block tables`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val admin = TestData.createAdmin()
-                    val t1 = TestData.createTable("T1", 4)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val admin = db.seed.admin()
+                    val t1 = db.seed.table("T1", 4)
                     val res =
-                        TestData.createReservation(
+                        db.seed.reservation(
                             employee = admin,
                             partySize = 3,
                             reservationDate = LocalDate(2026, 3, 20),
@@ -413,9 +420,9 @@ class ReservationAvailabilityRoutesTest {
                             durationMinutes = 120,
                             status = ReservationStatus.COMPLETED,
                         )
-                    TestData.createTableAssignment(res.id.value, t1.id.value, 1, admin)
+                    db.seed.tableAssignment(res.id, t1.id, 1, admin)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/availability?date=2026-03-20&time=18:00") {
@@ -428,15 +435,15 @@ class ReservationAvailabilityRoutesTest {
 
         @Test
         fun `tables with active walk-in sessions on today are excluded`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                     // createTableWithSession creates a table with an active session
-                    TestData.createTableWithSession("T1", 4)
-                    TestData.createTable("T2", 4)
+                    db.seed.tableWithSession("T1")
+                    db.seed.table("T2", 4)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 // Use today's date so the walk-in session exclusion logic applies
                 val today =
@@ -460,13 +467,13 @@ class ReservationAvailabilityRoutesTest {
     inner class PartySizeAccommodation {
         @Test
         fun `canAccommodate=true when single table fits party`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
-                    TestData.createTable("T1", 6)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
+                    db.seed.table("T1", 6)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/availability?date=2026-03-20&partySize=4") {
@@ -479,14 +486,14 @@ class ReservationAvailabilityRoutesTest {
 
         @Test
         fun `canAccommodate=false when no table has enough seats`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
-                    TestData.createTable("T1", 2)
-                    TestData.createTable("T2", 2)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
+                    db.seed.table("T1", 2)
+                    db.seed.table("T2", 2)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/availability?date=2026-03-20&partySize=8") {
@@ -499,13 +506,13 @@ class ReservationAvailabilityRoutesTest {
 
         @Test
         fun `canAccommodate=null when partySize not provided`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
-                    TestData.createTable("T1", 4)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
+                    db.seed.table("T1", 4)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/availability?date=2026-03-20") {
@@ -520,16 +527,16 @@ class ReservationAvailabilityRoutesTest {
 
         @Test
         fun `canAccommodate=true when combinable tables can seat party`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
-                    val t1 = TestData.createTable("T1", 3)
-                    val t2 = TestData.createTable("T2", 3)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
+                    val t1 = db.seed.table("T1", 3)
+                    val t2 = db.seed.table("T2", 3)
                     // Create combinable pair — combined they seat 6
-                    TestData.createCombinablePair(t1.id.value, t2.id.value)
+                    db.seed.combinablePair(t1.id, t2.id)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/availability?date=2026-03-20&partySize=5") {
@@ -546,13 +553,13 @@ class ReservationAvailabilityRoutesTest {
     inner class AvailableTableDetails {
         @Test
         fun `response includes availableTableDetails with correct fields`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
-                    TestData.createTable("T1", 4, WellKnownLocationTypes.INDOOR)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
+                    db.seed.table("T1", 4, WellKnownLocationTypes.INDOOR)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/availability?date=2026-03-20") {
@@ -573,28 +580,28 @@ class ReservationAvailabilityRoutesTest {
 
         @Test
         fun `combinableWith lists only IDs from available tables`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val admin = TestData.createAdmin()
-                    val t1 = TestData.createTable("T1", 4)
-                    val t2 = TestData.createTable("T2", 4)
-                    val t3 = TestData.createTable("T3", 4)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val admin = db.seed.admin()
+                    val t1 = db.seed.table("T1", 4)
+                    val t2 = db.seed.table("T2", 4)
+                    val t3 = db.seed.table("T3", 4)
                     // T1 is combinable with T2 and T3
-                    TestData.createCombinablePair(t1.id.value, t2.id.value)
-                    TestData.createCombinablePair(t1.id.value, t3.id.value)
+                    db.seed.combinablePair(t1.id, t2.id)
+                    db.seed.combinablePair(t1.id, t3.id)
                     // Make T3 occupied by a reservation at 18:00
                     val res =
-                        TestData.createReservation(
+                        db.seed.reservation(
                             employee = admin,
                             partySize = 2,
                             reservationDate = LocalDate(2026, 3, 20),
                             reservationTime = LocalTime(18, 0),
                             durationMinutes = 120,
                         )
-                    TestData.createTableAssignment(res.id.value, t3.id.value, 1, admin)
+                    db.seed.tableAssignment(res.id, t3.id, 1, admin)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/availability?date=2026-03-20&time=18:00") {
@@ -602,11 +609,11 @@ class ReservationAvailabilityRoutesTest {
                     }
                 assertEquals(HttpStatusCode.OK, response.status)
                 val body = testJson.parseToJsonElement(response.bodyAsText()).jsonObject
-                val details = body["availableTableDetails"]?.jsonArray ?: return@testApp
+                val details = body["availableTableDetails"]?.jsonArray ?: return@testDbApp
                 // Find T1 in the details
                 val t1Detail = details.map { it.jsonObject }.find { it["tableNumber"]?.jsonPrimitive?.content == "T1" }
                 assertNotNull(t1Detail)
-                val combinableWith = t1Detail["combinableWith"]?.jsonArray ?: return@testApp
+                val combinableWith = t1Detail["combinableWith"]?.jsonArray ?: return@testDbApp
                 // T3 is occupied so should NOT be listed in combinableWith for T1
                 val combinableIds = combinableWith.map { it.jsonPrimitive.content }
                 assertTrue(

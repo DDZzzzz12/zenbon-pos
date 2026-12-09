@@ -1,6 +1,6 @@
 package org.example.project.features.table.domain.service
 
-import org.example.project.features.employee.domain.models.Employee
+import org.example.project.features.employee.domain.models.EmployeeRecord
 
 /**
  * Who owns a new table session, and how that was decided.
@@ -12,7 +12,7 @@ import org.example.project.features.employee.domain.models.Employee
  *   is not the one the pick handed the table to. Never a reason to refuse the open.
  */
 data class OwnerDecision(
-    val employee: Employee,
+    val employee: EmployeeRecord,
     val rotated: Boolean,
     val rotationShifted: Boolean,
 )

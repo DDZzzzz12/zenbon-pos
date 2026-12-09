@@ -2,7 +2,7 @@
  * Repository interface for TerminalPairingCode entity operations.
  *
  * Defines the contract for pairing-code data access operations.
- * Returns plain entities; services wrap calls in dbQuery with Result.
+ * Returns plain records; services own the transaction.
  *
  * @since 1.0.0
  * @author Generated with Claude Code
@@ -10,8 +10,7 @@
 package org.example.project.features.terminal.domain.repository
 
 import kotlinx.datetime.LocalDateTime
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.terminal.domain.models.TerminalPairingCode
+import org.example.project.features.terminal.domain.models.TerminalPairingCodeRecord
 
 /**
  * Interface defining terminal pairing-code repository operations.
@@ -21,25 +20,25 @@ import org.example.project.features.terminal.domain.models.TerminalPairingCode
  */
 interface TerminalPairingCodeRepository {
     /**
-     * Creates a new pairing-code row for [terminal].
+     * Creates a new pairing-code row for the terminal with id [terminalId].
      *
-     * @param terminal Terminal this code will bind a device to
+     * @param terminalId Id of the terminal this code will bind a device to
      * @param code The pairing code shown/entered on the device
      * @param expiresAt When this code expires and can no longer be used
      * @param adminSessionEpoch Non-null only when pairing must register a client the TSE does not list
      * @param registerTseClient Whether pairing with this code registers the terminal's TSE client
-     * @return Created TerminalPairingCode entity
+     * @return The created row
      */
     fun create(
-        terminal: Terminal,
+        terminalId: Long,
         code: String,
         expiresAt: LocalDateTime,
         adminSessionEpoch: Long?,
         registerTseClient: Boolean = false,
-    ): TerminalPairingCode
+    ): TerminalPairingCodeRecord
 
-    /** Newest unconsumed code row for [code]; expiry/epoch are checked by the service. */
-    fun findUnconsumedByCode(code: String): TerminalPairingCode?
+    /** Newest unconsumed code row for [code] (latest `created_at`, then highest id); expiry/epoch are checked by the service. */
+    fun findUnconsumedByCode(code: String): TerminalPairingCodeRecord?
 
     /**
      * The expiry of each terminal's live (unconsumed, unexpired) pairing code.
@@ -67,19 +66,23 @@ interface TerminalPairingCodeRepository {
     ): Boolean
 
     /**
-     * Marks [entity] as consumed at [consumedAt].
+     * Marks the code [id] as consumed at [consumedAt], only if it is still unconsumed.
      *
-     * @param entity TerminalPairingCode entity to consume
-     * @param consumedAt Timestamp of consumption
+     * @return true if this call consumed it; false if it was already consumed (or does not exist), so
+     *   two concurrent redemptions of one code cannot both succeed
      */
     fun markConsumed(
-        entity: TerminalPairingCode,
+        id: Long,
         consumedAt: LocalDateTime,
-    )
+    ): Boolean
 
-    /** Invalidate any outstanding codes for a terminal (called on regenerate + revoke). */
+    /**
+     * Invalidates any outstanding codes for a terminal (called on regenerate + revoke).
+     *
+     * @return how many codes were consumed
+     */
     fun consumeAllForTerminal(
-        terminal: Terminal,
+        terminalId: Long,
         consumedAt: LocalDateTime,
-    )
+    ): Int
 }

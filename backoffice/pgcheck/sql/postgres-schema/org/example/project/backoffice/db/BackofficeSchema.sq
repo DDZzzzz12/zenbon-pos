@@ -1,0 +1,105 @@
+import kotlin.uuid.Uuid;
+import kotlinx.datetime.LocalDate;
+import kotlinx.datetime.LocalDateTime;
+
+-- PostgreSQL schema of the backoffice tables, as Exposed creates them on a fresh install
+-- (SchemaUtils.createStatements of ExportDefinitionTable, ExportDefinitionFieldTable, TimeEntryTable,
+-- TimeBreakTable, TimeApprovalTable, WageTypeTable): same types, lengths, defaults and constraint/index
+-- names. Only used to validate the shared queries against PostgreSQL and as the scratch schema of the
+-- Postgres contract legs; no code runs against it. Columns Exposed fills client-side (clientDefault
+-- timestamps, the UUID primary keys) have no default.
+
+-- STUB (ShopInfoTable): only the key export_definition references. Production has many more columns.
+CREATE TABLE shop_info (
+    shop_id BIGSERIAL PRIMARY KEY
+);
+
+-- STUB (EmployeeTable): only the key the time-tracking tables reference.
+CREATE TABLE employees (
+    employee_id UUID AS Uuid PRIMARY KEY
+);
+
+-- STUB (CostCenterTable): only the key time_entry references.
+CREATE TABLE cost_center (
+    id UUID AS Uuid PRIMARY KEY
+);
+
+-- Exposed quotes "name"; shared queries must quote it too.
+CREATE TABLE export_definition (
+    id BIGSERIAL PRIMARY KEY,
+    shop_id BIGINT NOT NULL,
+    "name" VARCHAR(100) NOT NULL,
+    subject_key VARCHAR(100) NOT NULL,
+    created_by_employee_id VARCHAR(100) NULL,
+    date_from TIMESTAMP AS LocalDateTime NULL,
+    date_to TIMESTAMP AS LocalDateTime NULL,
+    enabled_toggles TEXT NULL,
+    created_at TIMESTAMP AS LocalDateTime NOT NULL,
+    updated_at TIMESTAMP AS LocalDateTime NULL,
+    CONSTRAINT fk_export_definition_shop_id__shop_id FOREIGN KEY (shop_id) REFERENCES shop_info(shop_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_export_definition_shop ON export_definition (shop_id);
+
+CREATE TABLE export_definition_field (
+    id BIGSERIAL PRIMARY KEY,
+    definition_id BIGINT NOT NULL,
+    field_key VARCHAR(100) NOT NULL,
+    "position" INT NOT NULL,
+    heading VARCHAR(100) NOT NULL,
+    CONSTRAINT fk_export_definition_field_definition_id__id FOREIGN KEY (definition_id) REFERENCES export_definition(id) ON DELETE CASCADE ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_export_definition_field_definition ON export_definition_field (definition_id);
+
+-- status: enumerationByName(TimeEntryStatus), VARCHAR(20).
+CREATE TABLE time_entry (
+    id UUID AS Uuid PRIMARY KEY,
+    employee_id UUID AS Uuid NOT NULL,
+    "date" DATE AS LocalDate NOT NULL,
+    clock_in TIMESTAMP AS LocalDateTime NOT NULL,
+    clock_out TIMESTAMP AS LocalDateTime NULL,
+    manual_entry BOOLEAN DEFAULT FALSE NOT NULL,
+    cost_center_id UUID AS Uuid NULL,
+    "comment" TEXT NULL,
+    "status" VARCHAR(20) DEFAULT 'DRAFT' NOT NULL,
+    created_at TIMESTAMP AS LocalDateTime NOT NULL,
+    updated_at TIMESTAMP AS LocalDateTime NOT NULL,
+    CONSTRAINT fk_time_entry_employee_id__employee_id FOREIGN KEY (employee_id) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_time_entry_cost_center_id__id FOREIGN KEY (cost_center_id) REFERENCES cost_center(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE TABLE time_break (
+    id UUID AS Uuid PRIMARY KEY,
+    time_entry_id UUID AS Uuid NOT NULL,
+    break_start TIMESTAMP AS LocalDateTime NOT NULL,
+    break_end TIMESTAMP AS LocalDateTime NULL,
+    CONSTRAINT fk_time_break_time_entry_id__id FOREIGN KEY (time_entry_id) REFERENCES time_entry(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+-- status: enumerationByName(ApprovalStatus), VARCHAR(20).
+CREATE TABLE time_approval (
+    id UUID AS Uuid PRIMARY KEY,
+    employee_id UUID AS Uuid NOT NULL,
+    approved_by UUID AS Uuid NULL,
+    period_year INT NOT NULL,
+    period_month INT NOT NULL,
+    submitted_at TIMESTAMP AS LocalDateTime NOT NULL,
+    approved_at TIMESTAMP AS LocalDateTime NULL,
+    "status" VARCHAR(20) DEFAULT 'SUBMITTED' NOT NULL,
+    rejection_reason TEXT NULL,
+    CONSTRAINT fk_time_approval_employee_id__employee_id FOREIGN KEY (employee_id) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_time_approval_approved_by__employee_id FOREIGN KEY (approved_by) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE UNIQUE INDEX uq_approval_employee_period ON time_approval (employee_id, period_year, period_month);
+
+-- Exposed quotes "name" (an H2 keyword), not code; queries leave code unquoted.
+CREATE TABLE wage_type (
+    id UUID AS Uuid PRIMARY KEY,
+    "code" INT NOT NULL,
+    "name" VARCHAR(100) NOT NULL,
+    description VARCHAR(255) NULL,
+    is_default BOOLEAN DEFAULT FALSE NOT NULL,
+    CONSTRAINT wage_type_code_unique UNIQUE (code)
+);

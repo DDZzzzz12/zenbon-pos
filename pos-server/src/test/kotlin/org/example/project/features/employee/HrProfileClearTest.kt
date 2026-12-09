@@ -2,19 +2,14 @@ package org.example.project.features.employee
 
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.employee.EmployeeInfoDto
-import org.example.project.features.audit.database.tables.TransactionAuditLogTable
-import org.example.project.features.employee.data.repository.EmployeeInfoRepositoryImpl
-import org.example.project.features.employee.data.repository.EmployeeRepositoryImpl
 import org.example.project.features.employee.data.service.EmployeeInfoServiceImpl
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.utils.dbQuery
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.selectAll
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.employeeInfoService
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.util.UUID
 import kotlin.test.assertEquals
@@ -22,18 +17,21 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-/** FO-77 (GDPR): `""` in an HR profile update clears the stored value, and the clear is audited. */
+/** FO-77 (GDPR): `""` in an HR profile update clears the stored value, and the clear is audited. On TestDb. */
+@Tag("testdb")
 @DisplayName("HR profile: a blank value clears the field")
 class HrProfileClearTest {
-    private val service = EmployeeInfoServiceImpl(EmployeeInfoRepositoryImpl(), EmployeeRepositoryImpl())
+    private lateinit var db: TestDbScope
+    private lateinit var service: EmployeeInfoServiceImpl
     private lateinit var actor: UUID
     private lateinit var target: UUID
 
     @BeforeEach
     fun setUp() {
-        TestDatabase.setup()
-        actor = TestData.createAdmin().id.value
-        target = TestData.createCashier().id.value
+        db = TestDbScope.open()
+        service = db.employeeInfoService()
+        actor = db.seed.admin().id
+        target = db.seed.cashier().id
         runBlocking {
             service.createEmployeeInfo(
                 EmployeeInfoDto.CreateEmployeeInfoRequestDto(
@@ -58,7 +56,7 @@ class HrProfileClearTest {
     }
 
     @AfterEach
-    fun tearDown() = TestDatabase.teardown()
+    fun tearDown() = db.close()
 
     private fun update(dto: EmployeeInfoDto.UpdateEmployeeInfoRequestDto) =
         runBlocking {
@@ -114,7 +112,7 @@ class HrProfileClearTest {
 
     @Test
     fun `two profiles can both clear their email - blank is stored as null, not as a duplicate empty string`() {
-        val second = TestData.createCashier(employeeNumber = "CSH002", username = "cashier2").id.value
+        val second = db.seed.cashier(employeeNumber = "CSH002", username = "cashier2").id
         runBlocking {
             service.createEmployeeInfo(
                 EmployeeInfoDto.CreateEmployeeInfoRequestDto(second.toString(), "Max", "Mann", email = "max@example.com"),
@@ -134,16 +132,7 @@ class HrProfileClearTest {
     fun `a clearing update writes an UPDATE_EMPLOYEE audit row naming the cleared fields but not their values`() {
         update(EmployeeInfoDto.UpdateEmployeeInfoRequestDto(phoneNumber = "", city = "Hamburg"))
 
-        val row =
-            runBlocking {
-                dbQuery {
-                    TransactionAuditLogTable
-                        .selectAll()
-                        .where { TransactionAuditLogTable.operation eq "UPDATE_EMPLOYEE" }
-                        .single()
-                }
-            }
-        val state = row[TransactionAuditLogTable.afterState].orEmpty()
+        val state = db.sql.string("SELECT after_state FROM transaction_audit_log WHERE operation = ?", "UPDATE_EMPLOYEE").orEmpty()
         assertTrue("\"clearedFields\":[\"phoneNumber\"]" in state, state)
         assertTrue("\"updatedFields\":[\"city\"]" in state, state)
         assertTrue("0151234" !in state && "Hamburg" !in state, "personnel values must stay out of the audit row: $state")

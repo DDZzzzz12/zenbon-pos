@@ -7,28 +7,32 @@ import org.example.project.features.auth.data.TemporarySessionStore
 import org.example.project.features.auth.data.service.ApprovalRequestServiceImpl
 import org.example.project.features.auth.domain.service.ApprovalDetailsResolver
 import org.example.project.features.order.data.service.OrderApprovalDetailsResolver
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.orderItemInSession
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 
+/** On TestDb. */
+@Tag("testdb")
 @DisplayName("Approval request details are rendered through the resolver list")
 class ApprovalDetailsResolverTest {
     private val raised = mutableListOf<String>()
+    private lateinit var db: TestDbScope
 
     @BeforeEach
-    fun setUp() = TestDatabase.setup()
+    fun setUp() {
+        db = TestDbScope.open()
+    }
 
     @AfterEach
     fun tearDown() {
         raised.forEach { TemporarySessionStore.removeRequest(it) }
-        TestDatabase.teardown()
+        db.close()
     }
 
     private fun pendingDetails(
@@ -51,14 +55,23 @@ class ApprovalDetailsResolverTest {
 
     @Test
     fun `test_approval_details_resolved_via_resolver_list`() {
-        val table = TestData.createTable(tableNumber = "ADR_T")
-        val session = TestData.createTableWithSession(tableNumber = "ADR_S").session
-        val item = TestData.createOrderItemInSession(session, ItemStatus.OPEN)
-        val itemId = item.id.value
-        val expectedItem = transaction { OrderItem.findById(item.id)!!.product.let { "${it.productNumber}-${it.name}" } }
-        val service = ApprovalRequestServiceImpl(listOf(OrderApprovalDetailsResolver()))
+        val table = db.seed.table(tableNumber = "ADR_T")
+        val session = db.seed.tableWithSession(tableNumber = "ADR_S")
+        val itemId = db.seed.orderItemInSession(session.sessionId, ItemStatus.OPEN)
+        val expectedItem =
+            db.sql.string(
+                "SELECT p.product_number || '-' || p.\"name\" FROM t_order_item i JOIN product p ON p.id = i.product_id WHERE i.id = ?",
+                itemId,
+            )
+        val service =
+            ApprovalRequestServiceImpl(
+                listOf(orderDetailsResolver()),
+                db.seed.repository(),
+                db.seed.repository(),
+                db.engine.transactor,
+            )
 
-        val details = pendingDetails(service, mapOf("itemIds" to "$itemId", "targetTableId" to "${table.id.value}", "reason" to "r"))
+        val details = pendingDetails(service, mapOf("itemIds" to "$itemId", "targetTableId" to "${table.id}", "reason" to "r"))
 
         assertEquals(expectedItem, details["items"])
         assertEquals("ADR_T", details["targetTable"])
@@ -73,8 +86,11 @@ class ApprovalDetailsResolverTest {
                 listOf(
                     ApprovalDetailsResolver { it + ("a" to "1") },
                     ApprovalDetailsResolver { it + ("b" to (it["a"] + "2")) },
-                    OrderApprovalDetailsResolver(),
+                    orderDetailsResolver(),
                 ),
+                db.seed.repository(),
+                db.seed.repository(),
+                db.engine.transactor,
             )
 
         val details = pendingDetails(service, mapOf("itemIds" to "999999", "targetTableId" to "999999"))
@@ -83,4 +99,6 @@ class ApprovalDetailsResolverTest {
         assertEquals("", details["items"])
         assertFalse("targetTable" in details)
     }
+
+    private fun orderDetailsResolver() = OrderApprovalDetailsResolver(db.seed.repository(), db.seed.repository(), db.engine.transactor)
 }

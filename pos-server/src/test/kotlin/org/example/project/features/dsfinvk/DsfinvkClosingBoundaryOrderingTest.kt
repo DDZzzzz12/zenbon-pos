@@ -6,24 +6,18 @@ import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchLineKind
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
-import org.example.project.testutils.testKassenbuchDocuments
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.features.employee.domain.models.EmployeeRecord
+import org.example.project.features.kassenbuch.domain.repository.KassenbuchRecordRepository
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.adminOrNew
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShop
+import org.example.project.testutils.seed.firstShopOrNull
+import org.example.project.testutils.seed.kassenbuchEntry
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -50,7 +44,7 @@ import kotlin.test.assertEquals
  * **How this test defeats list order, and its limit.** It seeds the LATER closing (Z_NR 2) FIRST, so
  * insertion order is the reverse of Z-number order; an unsorted query then hands Z2 back first and
  * the boundary entry lands under Z_NR 2. That reversed insertion is a STAND-IN for a Postgres plan
- * change — the tests run on H2, which returns insertion order for a simple scan, so reversing it is
+ * change — the tests ran on H2, which returned insertion order for a simple scan, so reversing it is
  * the only lever available to reproduce the failure mode here. It is not a reproduction of the
  * production trigger, and it deliberately seeds a Z-number order that `createReport` (zbonNummer =
  * max + 1) would never produce on its own.
@@ -62,18 +56,21 @@ import kotlin.test.assertEquals
  * The mutation this guard catches (rule R13): drop the `orderBy(zbonNummer ASC)` in
  * `generateExport` and this test goes RED with `Z_NR=2`.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K closing boundary — a boundary Vorgang resolves to the earlier closing, deterministically")
 class DsfinvkClosingBoundaryOrderingTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
@@ -118,11 +115,9 @@ class DsfinvkClosingBoundaryOrderingTest {
 
         // Guards the fixture: if the repository ever re-stamps createdAt, or the entry acquires a
         // zbon_id, this stops testing the boundary path and starts passing vacuously.
-        transaction {
-            val reread = KassenbuchHeader.findById(entryId)!!
-            assertEquals(null, reread.zBon?.id?.value, "fixture: the entry must stay UNLINKED")
-            assertEquals(BOUNDARY, reread.createdAt, "fixture: the entry must stay stamped on the boundary")
-        }
+        val reread = db.seed.read { db.seed.repository<KassenbuchRecordRepository>().findHeader(entryId) }!!
+        assertEquals(null, reread.zBonId, "fixture: the entry must stay UNLINKED")
+        assertEquals(BOUNDARY, reread.createdAt, "fixture: the entry must stay stamped on the boundary")
     }
 
     // ---------------------------------------------------------------- fixtures
@@ -132,49 +127,46 @@ class DsfinvkClosingBoundaryOrderingTest {
         val BOUNDARY = LocalDateTime(2026, 7, 13, 12, 0)
     }
 
-    private fun admin(): Employee =
-        transaction {
-            Employee.find { EmployeeTable.username eq "admin" }.firstOrNull() ?: TestData.createAdmin()
-        }
+    private fun admin(): EmployeeRecord = db.seed.adminOrNew()
 
     private fun seedZBon(
         start: LocalDateTime,
         end: LocalDateTime,
         created: LocalDateTime,
         nummer: Long,
-    ): ZBon =
-        transaction {
+    ): Long =
+        run {
             val adminEmployee = admin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
-            ZBon.new {
-                this.shopInfo = shop
-                this.employee = adminEmployee
-                this.startTime = start
-                this.endTime = end
-                this.cancelledAmount = BigDecimal.ZERO
-                this.totalDiscounts = BigDecimal.ZERO
-                this.totalPosRevenue = BigDecimal.ZERO
-                this.adminTip = BigDecimal.ZERO
-                this.openingBalance = BigDecimal.ZERO
-                this.expenses = BigDecimal.ZERO
-                this.cashRevenue = BigDecimal.ZERO
-                this.closingBalance = BigDecimal.ZERO
-                this.createdAt = created
-                this.trainingRevenue = BigDecimal.ZERO
-                this.trainingBillCount = 0
-                this.refundAmount = BigDecimal.ZERO
-                this.stornoBillCount = 0
-                this.zbonNummer = nummer
-            }
+            val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = adminEmployee.id,
+                startTime = start,
+                endTime = end,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = created,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = nummer,
+            )
         }
 
     /** A Kassenbuch entry with NO `zbon_id` — the only shape that reaches `closingFor`. */
     private fun seedUnlinkedEntryAt(at: LocalDateTime): Long =
-        transaction {
+        run {
             val entry =
-                KassenbuchRepositoryImpl(testKassenbuchDocuments()).createEntry(
-                    shop = ShopInfo.all().first(),
-                    employee = admin(),
+                db.seed.kassenbuchEntry(
+                    shopId = db.seed.firstShop().shopId,
+                    employeeId = admin().id,
                     headerData =
                         KassenbuchDto.KassenbuchData(
                             entryType = KassenbuchEntryType.CASH_SALE,
@@ -192,9 +184,9 @@ class DsfinvkClosingBoundaryOrderingTest {
                             ),
                         ),
                 )
-            entry.zBon = null
-            entry.createdAt = at
-            entry.id.value
+            db.fiscal.update("kassenbuch_header", "id", entry, arrayOf("zbon_id" to null))
+            db.fiscal.update("kassenbuch_header", "id", entry, arrayOf("created_at" to at))
+            entry
         }
 
     private fun export(date: String): ByteArray =

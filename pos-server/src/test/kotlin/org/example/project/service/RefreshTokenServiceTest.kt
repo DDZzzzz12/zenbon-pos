@@ -7,12 +7,12 @@ import kotlinx.datetime.toLocalDateTime
 import org.example.project.features.auth.data.repository.RefreshTokenRepositoryImpl
 import org.example.project.features.auth.data.service.RefreshTokenServiceImpl
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.TestDbScope
 import org.example.project.utils.formatter.TimeProvider
 import org.example.project.utils.formatter.registerTimeProvider
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertFailsWith
 import kotlin.time.Clock
@@ -21,8 +21,11 @@ import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.ExperimentalTime
 
+/** The refresh-token service on TestDb. */
+@Tag("testdb")
 @OptIn(ExperimentalTime::class)
 class RefreshTokenServiceTest {
+    private lateinit var db: TestDbScope
     private lateinit var service: RefreshTokenServiceImpl
     private lateinit var employeeId: String
 
@@ -38,18 +41,21 @@ class RefreshTokenServiceTest {
 
     @BeforeEach
     fun setup() {
-        // TestDatabase.setup() -> initDB() calls TimezoneConfig.registerAsTimeProvider(), which would
-        // silently clobber a provider registered before it. Register ours AFTER the DB is up.
-        TestDatabase.setup()
+        // Registered after the database is up, as on H2 (where initDB registered the shop clock).
+        db = TestDbScope.open()
         registerTimeProvider(shiftedClock)
-        service = RefreshTokenServiceImpl(RefreshTokenRepositoryImpl()) { 0L }
-        employeeId = TestData.createAdmin().id.toString()
+        service = RefreshTokenServiceImpl(RefreshTokenRepositoryImpl(db.engine), db.engine.transactor) { 0L }
+        employeeId =
+            db.seed
+                .admin()
+                .id
+                .toString()
     }
 
     @AfterEach
     fun tearDown() {
         registerTimeProvider(TimeProvider.SYSTEM_DEFAULT)
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
@@ -122,7 +128,7 @@ class RefreshTokenServiceTest {
     fun `pre-cutoff token is rejected`() =
         runBlocking {
             val now = Clock.System.now()
-            val strict = RefreshTokenServiceImpl(RefreshTokenRepositoryImpl()) { now.plus(1.days).epochSeconds }
+            val strict = RefreshTokenServiceImpl(RefreshTokenRepositoryImpl(db.engine), db.engine.transactor) { now.plus(1.days).epochSeconds }
             strict.recordIssued("c", "raw-c", employeeId, "dev-A", now, now.plus(30.days))
             assertFailsWith<PosException> { strict.assertRefreshable("c", "raw-c", "dev-A", employeeId) }
             Unit

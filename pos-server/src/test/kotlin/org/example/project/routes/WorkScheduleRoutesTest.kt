@@ -5,31 +5,31 @@ import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.http.content.*
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 
 @DisplayName("WorkSchedule Routes")
+@Tag("testdb")
 class WorkScheduleRoutesTest {
     @Nested
     @DisplayName("GET /api/employees/{employeeId}/schedule")
     inner class GetWeeklySchedule {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/employees/00000000-0000-0000-0000-000000000001/schedule")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 for invalid employee ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/employees/invalid-uuid/schedule") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -37,18 +37,13 @@ class WorkScheduleRoutesTest {
 
         @Test
         fun `returns 200 for valid employee`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 // Get admin's ID from the created employee
                 val adminId =
-                    transaction {
-                        org.example.project.features.employee.domain.models.Employee
-                            .all()
-                            .first()
-                            .id.value
-                    }
+                    db.seed.employeeByUsername("admin").id
                 val response = client.get("/api/employees/$adminId/schedule") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
             }
@@ -59,7 +54,7 @@ class WorkScheduleRoutesTest {
     inner class UpdateDaySchedule {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response =
                     client.put("/api/employees/00000000-0000-0000-0000-000000000001/schedule/day") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -69,9 +64,9 @@ class WorkScheduleRoutesTest {
 
         @Test
         fun `returns 400 for invalid employee ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val body = """{"dayOfWeek":1,"shifts":[]}"""
                 val response =
@@ -84,17 +79,12 @@ class WorkScheduleRoutesTest {
 
         @Test
         fun `returns 400 for invalid request body`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val adminId =
-                    transaction {
-                        org.example.project.features.employee.domain.models.Employee
-                            .all()
-                            .first()
-                            .id.value
-                    }
+                    db.seed.employeeByUsername("admin").id
                 val response =
                     client.put("/api/employees/$adminId/schedule/day") {
                         bearerAuth(token)
@@ -105,17 +95,12 @@ class WorkScheduleRoutesTest {
 
         @Test
         fun `returns 200 for valid day update`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val adminId =
-                    transaction {
-                        org.example.project.features.employee.domain.models.Employee
-                            .all()
-                            .first()
-                            .id.value
-                    }
+                    db.seed.employeeByUsername("admin").id
                 val body =
                     """
                     {
@@ -143,7 +128,7 @@ class WorkScheduleRoutesTest {
     inner class UpdateWeekSchedule {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response =
                     client.put("/api/employees/00000000-0000-0000-0000-000000000001/schedule") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -153,9 +138,9 @@ class WorkScheduleRoutesTest {
 
         @Test
         fun `returns 400 for invalid employee ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val body = """{"days":[]}"""
                 val response =
@@ -168,17 +153,12 @@ class WorkScheduleRoutesTest {
 
         @Test
         fun `returns 400 for invalid request body`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val adminId =
-                    transaction {
-                        org.example.project.features.employee.domain.models.Employee
-                            .all()
-                            .first()
-                            .id.value
-                    }
+                    db.seed.employeeByUsername("admin").id
                 val response =
                     client.put("/api/employees/$adminId/schedule") {
                         bearerAuth(token)
@@ -189,17 +169,12 @@ class WorkScheduleRoutesTest {
 
         @Test
         fun `returns 200 for valid week update`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val adminId =
-                    transaction {
-                        org.example.project.features.employee.domain.models.Employee
-                            .all()
-                            .first()
-                            .id.value
-                    }
+                    db.seed.employeeByUsername("admin").id
                 val body =
                     """
                     {

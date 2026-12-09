@@ -17,19 +17,19 @@ import org.example.project.utils.formatter.currentTimeStamp
  * - **corrections** (`createCorrection` calls `createSignedEntry` directly): a Storno of an entry
  *   inside a closed period is exactly what must stay possible, and `CashBookTransferServiceImpl`
  *   already states the same rule for transfer legs — "a locked leg MUST still be reversible";
- * - **the Z-Bon sweep**, which writes through `kassenbuchRepository.createEntry` and is the thing
+ * - **the Z-Bon sweep**, which writes through `KassenbuchEntryWriter.create` and is the thing
  *   that *performs* the close;
  * - **transfers**, which use `createLeg` and already carry their own balance guard.
  *
  * The Kassenminus guard (F59) is NOT here: it lives in [KassenminusGuard], because unlike these date
  * checks it applies to every withdrawal — corrections' re-entries, tip payouts, transfers and the
- * Z-Bon's in-closing payouts included — and needs the book's balance under the advisory lock.
+ * Z-Bon's in-closing payouts included — and needs the book's balance under `FiscalLocks.CASH_LEDGER`.
  */
 object KassenbuchEntryGuards {
     /**
      * Parses the stored `DD.MM.YYYY` Beleg date, or null when it is absent or malformed — see
      * [KassenbuchBelegDateRule.parseGermanDate], which both entry forms use too. Null means "no date
-     * check": `KassenbuchRepositoryImpl` rejects a malformed value moments later with its own message.
+     * check": `KassenbuchEntryWriter.create` rejects a malformed value moments later with its own message.
      */
     fun parseBelegDatum(ddMmYyyy: String?): LocalDate? = KassenbuchBelegDateRule.parseGermanDate(ddMmYyyy)
 
@@ -43,7 +43,7 @@ object KassenbuchEntryGuards {
      * or a receipt from yesterday handed in this morning, could not be booked at all
      * (E2E-2026-09-20 round 2). The period an entry belongs to is its booking time — `created_at`,
      * the TSE-attested moment — which is how the Z-Bon sweep, the Kassensturz lock, DSFinV-K and
-     * the DATEV exports already select entries (`KassenbuchRepositoryImpl.getEntriesByDateRange`).
+     * the DATEV exports already select entries (`KassenbuchEntryFilter`).
      * A late receipt therefore keeps its real date and lands in the open period; a closed period
      * is never touched.
      *

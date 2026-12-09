@@ -1,22 +1,15 @@
 package org.example.project.features.allocation
 
 import kotlinx.coroutines.runBlocking
-import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.dto.allocation.AllocationDto
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.allocation.data.repository.AllocationQueueRepositoryImpl
-import org.example.project.features.allocation.data.repository.AllocationRepositoryImpl
-import org.example.project.features.allocation.data.service.AllocationServiceImpl
-import org.example.project.features.allocation.data.service.AllocationWriter
-import org.example.project.features.contract.data.repository.ContractRepositoryImpl
-import org.example.project.features.contract.domain.models.ContractInstalment
-import org.example.project.features.finance.data.service.BookkeepingStartServiceImpl
-import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.accounting.AccountingScopeTest
+import org.example.project.testutils.seed.accounting.allocation
+import org.example.project.testutils.seed.accounting.allocationService
+import org.example.project.testutils.seed.accounting.instalment
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -29,24 +22,18 @@ import kotlin.test.assertNull
  * adjusted by a delta — so `ResidualInvariantTest`'s guarantee extends to it rather than being
  * duplicated beside it.
  *
- * Every reload reads in its own transaction: within one, Exposed's identity map can serve back the
+ * Every reload reads in its own transaction: within one, the former Exposed identity map could serve back the
  * instance just written rather than what the column actually stored.
  */
+@Tag("testdb")
 @DisplayName("Instalment allocation")
-class InstalmentAllocationTest {
-    private val service =
-        AllocationServiceImpl(
-            queueRepository = AllocationQueueRepositoryImpl(),
-            writer = AllocationWriter(AllocationRepositoryImpl()),
-            allocationRepository = AllocationRepositoryImpl(),
-            contractRepository = ContractRepositoryImpl(),
-            bookkeepingStart = BookkeepingStartServiceImpl(ConfigurationRepository()),
-            configManager = ShopConfigurationManager,
-        )
+class InstalmentAllocationTest : AccountingScopeTest() {
+    private val service by lazy {
+        seed.allocationService()
+    }
 
     private fun setup() {
-        TestData.createShopInfo()
-        TestData.createManager()
+        seed.manager()
     }
 
     private fun request(
@@ -63,51 +50,48 @@ class InstalmentAllocationTest {
 
     @Test
     fun `assigning part of a payment to an instalment leaves the rest open`() {
-        testApp(setupData = { setup() }) { _ ->
-            val (tx, instalment) =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value to
-                        ContractFixtures.newInstalment(expected = BigDecimal("100.0000")).id.value
-                }
+        setup()
+        val (tx, instalment) =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id to
+                    alloc.newInstalment(expected = BigDecimal("100.0000")).id
+            }
 
-            val response = runBlocking { service.create(request(tx, instalment, "60.00"), "tester") }
+        val response = runBlocking { service.create(request(tx, instalment, "60.00"), "tester") }
 
-            assertEquals(0, BigDecimal("40.0000").compareTo(BigDecimal(response.sourceOpenAmount!!)))
-            assertEquals(0, BigDecimal("40.0000").compareTo(BigDecimal(response.targetOpenAmount!!)))
-        }
+        assertEquals(0, BigDecimal("40.0000").compareTo(BigDecimal(response.sourceOpenAmount!!)))
+        assertEquals(0, BigDecimal("40.0000").compareTo(BigDecimal(response.targetOpenAmount!!)))
     }
 
     @Test
     fun `assigning the full amount settles the instalment`() {
-        testApp(setupData = { setup() }) { _ ->
-            val (tx, instalment) =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value to
-                        ContractFixtures.newInstalment(expected = BigDecimal("100.0000")).id.value
-                }
+        setup()
+        val (tx, instalment) =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id to
+                    alloc.newInstalment(expected = BigDecimal("100.0000")).id
+            }
 
-            val response = runBlocking { service.create(request(tx, instalment, "100.00"), "tester") }
+        val response = runBlocking { service.create(request(tx, instalment, "100.00"), "tester") }
 
-            assertEquals(0, BigDecimal.ZERO.compareTo(BigDecimal(response.targetOpenAmount!!)))
-        }
+        assertEquals(0, BigDecimal.ZERO.compareTo(BigDecimal(response.targetOpenAmount!!)))
     }
 
     @Test
     fun `reversing restores the instalment's residual`() {
-        testApp(setupData = { setup() }) { _ ->
-            val (tx, instalment) =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value to
-                        ContractFixtures.newInstalment(expected = BigDecimal("100.0000")).id.value
-                }
-            val created = runBlocking { service.create(request(tx, instalment, "60.00"), "tester") }
-
-            runBlocking { service.reverse(created.allocation.id, null) }
-
-            transaction {
-                val reloaded = ContractInstalment.findById(instalment)!!
-                assertEquals(0, BigDecimal("100.0000").compareTo(reloaded.openAmount!!))
+        setup()
+        val (tx, instalment) =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id to
+                    alloc.newInstalment(expected = BigDecimal("100.0000")).id
             }
+        val created = runBlocking { service.create(request(tx, instalment, "60.00"), "tester") }
+
+        runBlocking { service.reverse(created.allocation.id, null) }
+
+        tx {
+            val reloaded = fx.instalments.findById(instalment)!!
+            assertEquals(0, BigDecimal("100.0000").compareTo(reloaded.openAmount!!))
         }
     }
 
@@ -118,17 +102,16 @@ class InstalmentAllocationTest {
      */
     @Test
     fun `paying more than expected is allowed and shows as a negative residual`() {
-        testApp(setupData = { setup() }) { _ ->
-            val (tx, instalment) =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("200.0000")).id.value to
-                        ContractFixtures.newInstalment(expected = BigDecimal("100.0000")).id.value
-                }
+        setup()
+        val (tx, instalment) =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("200.0000")).id to
+                    alloc.newInstalment(expected = BigDecimal("100.0000")).id
+            }
 
-            val response = runBlocking { service.create(request(tx, instalment, "150.00"), "tester") }
+        val response = runBlocking { service.create(request(tx, instalment, "150.00"), "tester") }
 
-            assertEquals(0, BigDecimal("-50.0000").compareTo(BigDecimal(response.targetOpenAmount!!)))
-        }
+        assertEquals(0, BigDecimal("-50.0000").compareTo(BigDecimal(response.targetOpenAmount!!)))
     }
 
     /**
@@ -137,45 +120,42 @@ class InstalmentAllocationTest {
      */
     @Test
     fun `an instalment with no expected amount keeps a null residual`() {
-        testApp(setupData = { setup() }) { _ ->
-            val (tx, instalment) =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value to
-                        ContractFixtures.newInstalment(expected = null).id.value
-                }
+        setup()
+        val (tx, instalment) =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id to
+                    alloc.newInstalment(expected = null).id
+            }
 
-            val response = runBlocking { service.create(request(tx, instalment, "60.00"), "tester") }
+        val response = runBlocking { service.create(request(tx, instalment, "60.00"), "tester") }
 
-            assertNull(response.targetOpenAmount)
-            transaction { assertNull(ContractInstalment.findById(instalment)!!.openAmount) }
-        }
+        assertNull(response.targetOpenAmount)
+        tx { assertNull(fx.instalments.findById(instalment)!!.openAmount) }
     }
 
     @Test
     fun `an unknown instalment id is a 404`() {
-        testApp(setupData = { setup() }) { _ ->
-            val tx =
-                transaction { AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value }
+        setup()
+        val tx =
+            tx { alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id }
 
-            val error =
-                assertFailsWith<PosException> {
-                    runBlocking { service.create(request(tx, 999_999, "10.00"), "tester") }
-                }
-            assertEquals(PosErrorCode.RESOURCE_NOT_FOUND, error.code)
-        }
+        val error =
+            assertFailsWith<PosException> {
+                runBlocking { service.create(request(tx, 999_999, "10.00"), "tester") }
+            }
+        assertEquals(PosErrorCode.RESOURCE_NOT_FOUND, error.code)
     }
 
     @Test
     fun `CONTRACT_INSTALMENT without an id is a 400`() {
-        testApp(setupData = { setup() }) { _ ->
-            val tx =
-                transaction { AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value }
+        setup()
+        val tx =
+            tx { alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id }
 
-            val error =
-                assertFailsWith<PosException> {
-                    runBlocking { service.create(request(tx, instalmentId = null, amount = "10.00"), "tester") }
-                }
-            assertEquals(PosErrorCode.INVALID_REQUEST, error.code)
-        }
+        val error =
+            assertFailsWith<PosException> {
+                runBlocking { service.create(request(tx, instalmentId = null, amount = "10.00"), "tester") }
+            }
+        assertEquals(PosErrorCode.INVALID_REQUEST, error.code)
     }
 }

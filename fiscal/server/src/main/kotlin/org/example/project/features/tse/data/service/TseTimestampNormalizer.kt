@@ -17,8 +17,8 @@ package org.example.project.features.tse.data.service
  * down; a genuine epoch-seconds value (~1.7e9 today) is left untouched.
  *
  * Every write site that persists a TSE-provided timestamp (`tseTimestamp` /
- * `tseStartTimestamp`) — across both the synchronous TSE service
- * ([RealTseTransactionServiceImpl]) and the Nachsignieren queue worker
+ * `tseStartTimestamp`) — across both the synchronous signer
+ * ([TseVorgangSigner]) and the Nachsignieren queue worker
  * ([TseSigningQueueServiceImpl]) — must route through [toEpochSeconds] so a single
  * heuristic governs the whole system.
  */

@@ -12,6 +12,9 @@ Credentials come from the environment only:
   QA_DEVICE_ID             optional X-Device-ID for the login (default: qa-release-checks)
   QA_PG_USER, QA_PG_PASSWORD, QA_PG_HOST, QA_PG_DB   optional, for the SQL checks (--pg-port)
   QA_PGJDBC_JAR            optional pgjdbc jar, used with rig/PgQuery.java when psql is absent
+  QA_ENGINE=sqlite, QA_SQLITE_PATH   a rig started with `rig.sh up ... --engine sqlite` (rig.env sets both): the SQL
+                           checks that are plain SQL run read-only through python's sqlite3; the Postgres-dialect
+                           ones report `SKIP (sqlite)` - never PASS
 
 The checks only read fiscal data. Two calls have side effects outside the fiscal tables: the
 DSFinV-K export may write an export-log row, and fetching a Z-Bon PDF whose stored file is missing
@@ -241,6 +244,13 @@ class Sql:
         self.port = port
         self.reason = ""
         self.mode = None
+        self.sqlite_path = os.environ.get("QA_SQLITE_PATH", "") if os.environ.get("QA_ENGINE") == "sqlite" else ""
+        if os.environ.get("QA_ENGINE") == "sqlite":
+            if self.sqlite_path and Path(self.sqlite_path).is_file():
+                self.mode = "sqlite"
+            else:
+                self.reason = f"engine sqlite but QA_SQLITE_PATH is unset or missing ({self.sqlite_path!r})"
+            return
         if port is None:
             self.reason = "no --pg-port given"
             return
@@ -258,7 +268,21 @@ class Sql:
     def available(self) -> bool:
         return self.mode is not None
 
+    @property
+    def is_sqlite(self) -> bool:
+        return self.mode == "sqlite"
+
     def rows(self, query: str) -> list[list[str]]:
+        if self.mode == "sqlite":
+            import sqlite3
+            uri = Path(self.sqlite_path).resolve().as_uri() + "?mode=ro"
+            con = sqlite3.connect(uri, uri=True, timeout=30)
+            try:
+                return [["" if v is None else str(v) for v in row] for row in con.execute(query)]
+            except sqlite3.Error as exc:
+                raise RuntimeError(f"sqlite: {exc}") from exc
+            finally:
+                con.close()
         env = dict(os.environ)
         env["QA_PG_PORT"] = str(self.port)
         if self.mode == "psql":
@@ -387,6 +411,10 @@ def check_restored_paths(ctx: Ctx) -> None:
 
 
 def check_restore_sql(ctx: Ctx) -> None:
+    if ctx.sql.is_sqlite:
+        ctx.res.add("restore-sql", SKIP, "SKIP (sqlite): these SQL checks use PostgreSQL syntax (::text, pg_database) "
+                    "and were not run; check the same facts by hand with the sqlite3 CLI")
+        return
     if not ctx.sql.available:
         ctx.res.add("restore-sql", SKIP, f"SQL checks skipped: {ctx.sql.reason}")
         return

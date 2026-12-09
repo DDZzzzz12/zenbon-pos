@@ -1,0 +1,21 @@
+-- Who and where an audit row names: the employee (with the personnel name, joined over info_id as
+-- Employee.employeeInfo is) and the TSE client id of a paired device. Shared SQL: valid on SQLite,
+-- PostgreSQL and H2 (PostgreSQL mode). The id and the number are two lookups (the id must be a UUID,
+-- the number need not be), so the repository tries the id first, then the number.
+
+employeeById:
+SELECT employees.employee_id, employees.employee_number, employees.username, employee_info.first_name, employee_info.last_name
+FROM employees
+LEFT JOIN employee_info ON employee_info.employee_info_id = employees.info_id
+WHERE employees.employee_id = :id;
+
+employeeByNumber:
+SELECT employees.employee_id, employees.employee_number, employees.username, employee_info.first_name, employee_info.last_name
+FROM employees
+LEFT JOIN employee_info ON employee_info.employee_info_id = employees.info_id
+WHERE employees.employee_number = :number;
+
+terminalClientIdForDevice:
+SELECT terminals.terminal_id
+FROM terminals
+WHERE terminals.device_id = :deviceId;

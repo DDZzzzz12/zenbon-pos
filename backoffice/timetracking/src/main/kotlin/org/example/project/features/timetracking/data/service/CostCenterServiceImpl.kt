@@ -3,27 +3,28 @@ package org.example.project.features.timetracking.data.service
 import io.ktor.http.HttpStatusCode
 import org.example.project.core.domain.dto.timetracking.CostCenterDto
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
 import org.example.project.features.timetracking.domain.repository.CostCenterRepository
 import org.example.project.features.timetracking.domain.service.CostCenterService
 import org.example.project.features.timetracking.mapper.toListResponse
 import org.example.project.features.timetracking.mapper.toResponse
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 import org.slf4j.LoggerFactory
 import java.util.UUID
 
 class CostCenterServiceImpl(
     private val costCenterRepository: CostCenterRepository,
+    private val tx: Transactor,
 ) : CostCenterService {
     private val logger = LoggerFactory.getLogger(CostCenterServiceImpl::class.java)
 
     override suspend fun getAll(includeInactive: Boolean): CostCenterDto.CostCenterListResponseDto =
-        dbQuery {
+        tx.run {
             costCenterRepository.findAll(includeInactive).toListResponse()
         }
 
     override suspend fun getById(id: String): CostCenterDto.CostCenterResponseDto =
-        dbQuery {
+        tx.run {
             val costCenter =
                 costCenterRepository.findById(UUID.fromString(id))
                     ?: throw notFound()
@@ -36,7 +37,7 @@ class CostCenterServiceImpl(
         } catch (e: IllegalArgumentException) {
             throw validationFailed(e.message ?: "Invalid request")
         }
-        return dbQuery {
+        return tx.run(write = true) {
             val existing = costCenterRepository.findByCode(request.code)
             if (existing != null) {
                 throw PosException(
@@ -55,7 +56,7 @@ class CostCenterServiceImpl(
         id: String,
         request: CostCenterDto.UpdateCostCenterRequestDto,
     ): CostCenterDto.CostCenterResponseDto =
-        dbQuery {
+        tx.run(write = true) {
             val updated =
                 costCenterRepository.update(UUID.fromString(id), request.code, request.name, request.isActive)
                     ?: throw notFound()
@@ -63,7 +64,7 @@ class CostCenterServiceImpl(
         }
 
     override suspend fun delete(id: String) {
-        dbQuery {
+        tx.run(write = true) {
             val deleted = costCenterRepository.delete(UUID.fromString(id))
             if (!deleted) throw notFound()
         }

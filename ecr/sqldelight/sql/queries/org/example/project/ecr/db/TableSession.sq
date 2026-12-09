@@ -1,0 +1,175 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- Session reads carry the table's number (JOIN r_table). An optional filter is (CAST(:x AS TEXT) IS NULL OR
+-- predicate), see RTable.sq; the start-time window is inclusive on both ends. The employee and completion
+-- filters use a flag instead (:anyEmployee = TRUE ignores :employeeId, as Customer.sq's allStatuses), because
+-- SQLDelight rewrites `= :x` to `IS ?` for a nullable parameter, which PostgreSQL rejects. Lists are newest
+-- first (table_session_id DESC), paged by LIMIT :limit OFFSET :offset.
+
+selectById:
+SELECT table_session.table_session_id, table_session.table_id, r_table.table_number, table_session.employee_id,
+       table_session.start_time, table_session.end_time, table_session.completed, table_session.zbon_id,
+       table_session.note, table_session.session_type, table_session.is_training, table_session.delivery,
+       table_session.customer_id, table_session.delivery_address_id, table_session.delivery_phone_number
+FROM table_session
+JOIN r_table ON r_table.table_id = table_session.table_id
+WHERE table_session.table_session_id = ?;
+
+-- The sessions among the given ids, by id.
+selectByIds:
+SELECT table_session.table_session_id, table_session.table_id, r_table.table_number, table_session.employee_id,
+       table_session.start_time, table_session.end_time, table_session.completed, table_session.zbon_id,
+       table_session.note, table_session.session_type, table_session.is_training, table_session.delivery,
+       table_session.customer_id, table_session.delivery_address_id, table_session.delivery_phone_number
+FROM table_session
+JOIN r_table ON r_table.table_id = table_session.table_id
+WHERE table_session.table_session_id IN ?
+ORDER BY table_session.table_session_id;
+
+selectList:
+SELECT table_session.table_session_id, table_session.table_id, r_table.table_number, table_session.employee_id,
+       table_session.start_time, table_session.end_time, table_session.completed, table_session.zbon_id,
+       table_session.note, table_session.session_type, table_session.is_training, table_session.delivery,
+       table_session.customer_id, table_session.delivery_address_id, table_session.delivery_phone_number
+FROM table_session
+JOIN r_table ON r_table.table_id = table_session.table_id
+WHERE (CAST(:tableId AS INTEGER) IS NULL OR table_session.table_id = CAST(:tableId AS INTEGER))
+  AND (:anyEmployee OR table_session.employee_id = :employeeId)
+  AND (:anyCompletion OR table_session.completed = :completed)
+  AND (CAST(:startDate AS TEXT) IS NULL OR table_session.start_time >= :startDate)
+  AND (CAST(:endDate AS TEXT) IS NULL OR table_session.start_time <= :endDate)
+ORDER BY table_session.table_session_id DESC
+LIMIT :limit OFFSET :offset;
+
+-- The session's OPEN order lines, by id.
+selectOpenItemIds:
+SELECT t_order_item.id
+FROM t_order_item
+WHERE t_order_item.table_session_id = ?
+  AND t_order_item.item_status = 'OPEN'
+ORDER BY t_order_item.id;
+
+-- The customer assignment. assignCustomer leaves delivery_address_id alone; setDeliveryAddress writes it.
+assignCustomer:
+UPDATE table_session
+SET customer_id = :customerId,
+    delivery = :delivery,
+    delivery_phone_number = :deliveryPhoneNumber
+WHERE table_session_id = :id;
+
+setDeliveryAddress:
+UPDATE table_session
+SET delivery_address_id = :addressId
+WHERE table_session_id = :id;
+
+clearCustomer:
+UPDATE table_session
+SET customer_id = NULL,
+    delivery_address_id = NULL,
+    delivery = FALSE,
+    delivery_phone_number = NULL
+WHERE table_session_id = :id;
+
+-- The session row lock: a write that changes no value (slice-5's table lockRow, applied to sessions). Every
+-- writer of the row, the bill's and the fiscal Z-Bon's SELECT ... FOR UPDATE included, has to wait for this
+-- transaction; on SQLite writers are serialised at BEGIN. One row affected <=> the session exists.
+lockRow:
+UPDATE table_session
+SET completed = completed
+WHERE table_session_id = :id;
+
+-- The table's open (not completed) session with the lowest id.
+selectActiveByTable:
+SELECT table_session.table_session_id, table_session.table_id, r_table.table_number, table_session.employee_id,
+       table_session.start_time, table_session.end_time, table_session.completed, table_session.zbon_id,
+       table_session.note, table_session.session_type, table_session.is_training, table_session.delivery,
+       table_session.customer_id, table_session.delivery_address_id, table_session.delivery_phone_number
+FROM table_session
+JOIN r_table ON r_table.table_id = table_session.table_id
+WHERE table_session.table_id = :tableId
+  AND table_session.completed = FALSE
+ORDER BY table_session.table_session_id
+LIMIT 1;
+
+-- The session lifecycle. A new session is a dine-in one ('DINING'), not completed, no customer; the generated
+-- id is read back with EngineSql.lastInsertId().
+insert:
+INSERT INTO table_session(table_id, employee_id, start_time, completed, session_type, is_training, delivery)
+VALUES (:tableId, :employeeId, :startTime, FALSE, 'DINING', :isTraining, FALSE);
+
+-- Ends the session; a null :note leaves the note as it was.
+complete:
+UPDATE table_session
+SET completed = TRUE,
+    end_time = :endTime,
+    note = COALESCE(CAST(:note AS TEXT), table_session.note)
+WHERE table_session_id = :id;
+
+-- Re-opens a completed session (the Storno that hands its lines back for re-billing): not completed, no end time.
+reopen:
+UPDATE table_session
+SET completed = FALSE,
+    end_time = NULL
+WHERE table_session_id = :id;
+
+setNote:
+UPDATE table_session
+SET note = :note
+WHERE table_session_id = :id;
+
+-- Moves the session to another table and owner (the table transfer).
+moveToTable:
+UPDATE table_session
+SET table_id = :tableId,
+    employee_id = :employeeId
+WHERE table_session_id = :id;
+
+-- The session's type (the counter voucher sale types its session after the VOUCHER table's location type).
+setSessionType:
+UPDATE table_session
+SET session_type = :sessionType
+WHERE table_session_id = :id;
+
+-- The Z-Bon closing's open sessions: not completed or without an end time, and not training (a training session
+-- never blocks a closing); by id.
+selectOpenNonTraining:
+SELECT table_session.table_session_id, table_session.table_id, r_table.table_number, table_session.employee_id,
+       table_session.start_time, table_session.end_time, table_session.completed, table_session.zbon_id,
+       table_session.note, table_session.session_type, table_session.is_training, table_session.delivery,
+       table_session.customer_id, table_session.delivery_address_id, table_session.delivery_phone_number
+FROM table_session
+JOIN r_table ON r_table.table_id = table_session.table_id
+WHERE (table_session.completed = FALSE OR table_session.end_time IS NULL)
+  AND table_session.is_training = FALSE
+ORDER BY table_session.table_session_id;
+
+-- The completed sessions in no closing yet, training included; by id.
+selectCompletedUnclosedIds:
+SELECT table_session.table_session_id
+FROM table_session
+WHERE table_session.completed = TRUE
+  AND table_session.zbon_id IS NULL
+ORDER BY table_session.table_session_id;
+
+-- The closing's stamp: writes zbon_id of exactly the given sessions and nothing else.
+stampZBon:
+UPDATE table_session
+SET zbon_id = :zBonId
+WHERE table_session_id IN :ids;
+
+-- The session with the lowest id (the first closing's period starts on its day).
+selectFirst:
+SELECT table_session.table_session_id, table_session.table_id, r_table.table_number, table_session.employee_id,
+       table_session.start_time, table_session.end_time, table_session.completed, table_session.zbon_id,
+       table_session.note, table_session.session_type, table_session.is_training, table_session.delivery,
+       table_session.customer_id, table_session.delivery_address_id, table_session.delivery_phone_number
+FROM table_session
+JOIN r_table ON r_table.table_id = table_session.table_id
+ORDER BY table_session.table_session_id
+LIMIT 1;
+
+-- The update preflight's open sessions: every session not completed, training and virtual tables included (the
+-- predicate the preflight has always used).
+countOpen:
+SELECT COUNT(*) FROM table_session WHERE completed = FALSE;

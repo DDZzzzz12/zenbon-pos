@@ -7,9 +7,13 @@ import ch.qos.logback.core.read.ListAppender
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.error.PosErrorCode
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.services.closeAudited
+import org.example.project.testutils.seed.services.openAuditedScope
 import org.example.project.utils.errorHandling.ExceptionConverter
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.slf4j.LoggerFactory
 import kotlin.test.assertEquals
@@ -25,12 +29,16 @@ import kotlin.test.assertTrue
  *
  * operation = null keeps the audit write (which needs a database) out of the test.
  */
+@Tag("testdb")
 class ExceptionConverterLogLevelTest {
+    private lateinit var scope: TestDbScope
     private val logger = LoggerFactory.getLogger(ExceptionConverter::class.java) as Logger
     private val appender = ListAppender<ILoggingEvent>()
 
     @BeforeEach
     fun attach() {
+        // The helper needs an installed audit engine; with operation = null it never writes through it.
+        scope = openAuditedScope()
         appender.start()
         logger.addAppender(appender)
     }
@@ -39,6 +47,7 @@ class ExceptionConverterLogLevelTest {
     fun detach() {
         logger.detachAppender(appender)
         appender.stop()
+        scope.closeAudited()
     }
 
     private fun throwThrough(error: Throwable) {

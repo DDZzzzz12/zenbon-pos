@@ -13,11 +13,13 @@ import kotlinx.datetime.LocalDateTime
 import kotlinx.serialization.builtins.ListSerializer
 import org.example.project.core.domain.dto.allocation.AllocationDto
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.accounting.alloc
+import org.example.project.testutils.seed.accounting.allocation
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -30,24 +32,32 @@ import kotlin.test.assertTrue
  * also be satisfied by a 500 from a broken route, while the exact status proves the request reached
  * the service.
  */
+@Tag("testdb")
 @DisplayName("Allocation Routes")
 class AllocationRoutesTest {
-    private fun setup() {
-        TestData.createShopInfo()
-        TestData.createManager()
-        TestData.createCashier()
+    private lateinit var db: TestDbScope
+
+    private fun bind(scope: TestDbScope) {
+        db = scope
+    }
+
+    private fun setup(scope: TestDbScope) {
+        db = scope
+        scope.seed.shop()
+        scope.seed.manager()
+        scope.seed.cashier()
     }
 
     @Test
     fun `the queue without a token is 401`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             assertEquals(HttpStatusCode.Unauthorized, client.get("/api/allocations/queue").status)
         }
     }
 
     @Test
     fun `the queue as a cashier is 403`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsCashier(client)
             assertEquals(
                 HttpStatusCode.Forbidden,
@@ -58,8 +68,8 @@ class AllocationRoutesTest {
 
     @Test
     fun `a manager sees a resolved transaction in the queue`() {
-        testApp(setupData = { setup() }) { client ->
-            transaction { AllocationFixtures.newResolvedBankTransaction(BigDecimal("120.5000")) }
+        testDbApp(setupData = { setup(it) }) { client, _ ->
+            db.seed.write { db.alloc.newResolvedBankTransaction(BigDecimal("120.5000")) }
 
             val token = TestAuthHelper.loginAsManager(client)
             val response = client.get("/api/allocations/queue") { bearerAuth(token) }
@@ -73,7 +83,7 @@ class AllocationRoutesTest {
 
     @Test
     fun `an unknown filter is 400`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             assertEquals(
                 HttpStatusCode.BadRequest,
@@ -84,8 +94,8 @@ class AllocationRoutesTest {
 
     @Test
     fun `open invoices are listed for a manager`() {
-        testApp(setupData = { setup() }) { client ->
-            transaction { AllocationFixtures.newInvoice(BigDecimal("250.0000")) }
+        testDbApp(setupData = { setup(it) }) { client, _ ->
+            db.seed.write { db.alloc.newInvoice(BigDecimal("250.0000")) }
 
             val token = TestAuthHelper.loginAsManager(client)
             val response = client.get("/api/allocations/open-invoices") { bearerAuth(token) }
@@ -99,11 +109,11 @@ class AllocationRoutesTest {
 
     @Test
     fun `open instalments are listed for a manager`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             // Due well after the Buchungsbeginn, which defaults to the first of the current month:
             // the fixture's own default due date is in the past and would be filtered out here.
-            transaction {
-                ContractFixtures.newInstalment(
+            db.seed.write {
+                db.alloc.newInstalment(
                     expected = BigDecimal("450.0000"),
                     dueDate = LocalDateTime(2099, 6, 1, 0, 0),
                 )
@@ -122,14 +132,14 @@ class AllocationRoutesTest {
 
     @Test
     fun `open instalments without a token is 401`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             assertEquals(HttpStatusCode.Unauthorized, client.get("/api/allocations/open-instalments").status)
         }
     }
 
     @Test
     fun `open instalments as a cashier is 403`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsCashier(client)
             assertEquals(
                 HttpStatusCode.Forbidden,
@@ -140,11 +150,11 @@ class AllocationRoutesTest {
 
     @Test
     fun `posting an allocation assigns it and returns both residuals`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val (tx, invoice) =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value to
-                        AllocationFixtures.newInvoice(BigDecimal("80.0000")).id.value
+                db.seed.write {
+                    db.alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id to
+                        db.alloc.newInvoice(BigDecimal("80.0000")).id
                 }
 
             val token = TestAuthHelper.loginAsManager(client)
@@ -175,11 +185,11 @@ class AllocationRoutesTest {
 
     @Test
     fun `over-allocating is 409`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val (tx, invoice) =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value to
-                        AllocationFixtures.newInvoice(BigDecimal("500.0000")).id.value
+                db.seed.write {
+                    db.alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id to
+                        db.alloc.newInvoice(BigDecimal("500.0000")).id
                 }
 
             val token = TestAuthHelper.loginAsManager(client)
@@ -208,11 +218,11 @@ class AllocationRoutesTest {
 
     @Test
     fun `deleting an allocation is 204 and deleting a missing one is 404`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val (tx, invoice) =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value to
-                        AllocationFixtures.newInvoice(BigDecimal("80.0000")).id.value
+                db.seed.write {
+                    db.alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id to
+                        db.alloc.newInvoice(BigDecimal("80.0000")).id
                 }
 
             val token = TestAuthHelper.loginAsManager(client)
@@ -248,7 +258,7 @@ class AllocationRoutesTest {
 
     @Test
     fun `the batch endpoint without a token is 401`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             assertEquals(
                 HttpStatusCode.Unauthorized,
                 client
@@ -262,7 +272,7 @@ class AllocationRoutesTest {
 
     @Test
     fun `the batch endpoint as a cashier is 403`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsCashier(client)
             assertEquals(
                 HttpStatusCode.Forbidden,
@@ -278,13 +288,13 @@ class AllocationRoutesTest {
 
     @Test
     fun `posting a pair of allocations is 201 and returns both`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val (tx, invoices) =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value to
+                db.seed.write {
+                    db.alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id to
                         listOf(
-                            AllocationFixtures.newInvoice(BigDecimal("80.0000"), "RE-A").id.value,
-                            AllocationFixtures.newInvoice(BigDecimal("50.0000"), "RE-B").id.value,
+                            db.alloc.newInvoice(BigDecimal("80.0000"), "RE-A").id,
+                            db.alloc.newInvoice(BigDecimal("50.0000"), "RE-B").id,
                         )
                 }
 
@@ -306,13 +316,13 @@ class AllocationRoutesTest {
 
     @Test
     fun `a batch whose second item over-allocates is 409 and writes nothing`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val (tx, invoices) =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value to
+                db.seed.write {
+                    db.alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id to
                         listOf(
-                            AllocationFixtures.newInvoice(BigDecimal("80.0000"), "RE-A").id.value,
-                            AllocationFixtures.newInvoice(BigDecimal("500.0000"), "RE-B").id.value,
+                            db.alloc.newInvoice(BigDecimal("80.0000"), "RE-A").id,
+                            db.alloc.newInvoice(BigDecimal("500.0000"), "RE-B").id,
                         )
                 }
 
@@ -337,7 +347,7 @@ class AllocationRoutesTest {
 
     @Test
     fun `an empty batch is 400`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             assertEquals(
                 HttpStatusCode.BadRequest,
@@ -372,7 +382,7 @@ class AllocationRoutesTest {
 
     @Test
     fun `a non-numeric allocation id is 400`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             assertEquals(
                 HttpStatusCode.BadRequest,
@@ -383,11 +393,11 @@ class AllocationRoutesTest {
 
     @Test
     fun `an unknown matchedSignal is 400`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val (tx, invoice) =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value to
-                        AllocationFixtures.newInvoice(BigDecimal("100.0000")).id.value
+                db.seed.write {
+                    db.alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id to
+                        db.alloc.newInvoice(BigDecimal("100.0000")).id
                 }
 
             val token = TestAuthHelper.loginAsManager(client)
@@ -419,11 +429,11 @@ class AllocationRoutesTest {
 
     @Test
     fun `a real matchedSignal is accepted`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val (tx, invoice) =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value to
-                        AllocationFixtures.newInvoice(BigDecimal("100.0000")).id.value
+                db.seed.write {
+                    db.alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id to
+                        db.alloc.newInvoice(BigDecimal("100.0000")).id
                 }
 
             val token = TestAuthHelper.loginAsManager(client)

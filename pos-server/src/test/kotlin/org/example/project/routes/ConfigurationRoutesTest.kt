@@ -14,11 +14,11 @@ import org.example.project.core.error.PosErrorCode
 import org.example.project.core.error.ProblemDetail
 import org.example.project.core.utils.datev.DatevAccountMappingDefaults
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.File
 import kotlin.test.assertContains
@@ -28,6 +28,7 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 
+@Tag("testdb")
 @DisplayName("Configuration Routes")
 class ConfigurationRoutesTest {
     @Nested
@@ -35,9 +36,9 @@ class ConfigurationRoutesTest {
     inner class GetVatMapping {
         @Test
         fun `returns 400 for invalid shop ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/config/invalid/vat-mapping") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -45,12 +46,12 @@ class ConfigurationRoutesTest {
 
         @Test
         fun `returns 200 with valid shop ID`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/config/1/vat-mapping") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -58,7 +59,7 @@ class ConfigurationRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/v1/config/1/vat-mapping")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -69,9 +70,9 @@ class ConfigurationRoutesTest {
     inner class UpdateVatMapping {
         @Test
         fun `returns 400 for invalid shop ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.put("/api/v1/config/invalid/vat-mapping") {
@@ -83,7 +84,7 @@ class ConfigurationRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.put("/api/v1/config/1/vat-mapping") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -97,9 +98,9 @@ class ConfigurationRoutesTest {
     inner class GetVoucherConfig {
         @Test
         fun `returns 400 for invalid shop ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/config/invalid/voucher-config") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -107,12 +108,12 @@ class ConfigurationRoutesTest {
 
         @Test
         fun `returns 200 with valid shop ID`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/config/1/voucher-config") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -120,7 +121,7 @@ class ConfigurationRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/v1/config/1/voucher-config")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -131,9 +132,9 @@ class ConfigurationRoutesTest {
     inner class UpdateVoucherConfig {
         @Test
         fun `returns 400 for invalid shop ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.put("/api/v1/config/invalid/voucher-config") {
@@ -150,12 +151,12 @@ class ConfigurationRoutesTest {
          */
         @Test
         fun `removing the INTERNAL source while vouchers are enabled is refused with 400`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.put("/api/v1/config/1/voucher-config") {
@@ -172,7 +173,7 @@ class ConfigurationRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.put("/api/v1/config/1/voucher-config") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -186,9 +187,9 @@ class ConfigurationRoutesTest {
     inner class GetPrintSettings {
         @Test
         fun `returns 400 for invalid shop ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/config/invalid/print-settings") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -196,12 +197,12 @@ class ConfigurationRoutesTest {
 
         @Test
         fun `returns 200 with valid shop ID`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/config/1/print-settings") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -209,7 +210,7 @@ class ConfigurationRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/v1/config/1/print-settings")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -220,9 +221,9 @@ class ConfigurationRoutesTest {
     inner class UpdatePrintSettings {
         @Test
         fun `returns 400 for invalid shop ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.put("/api/v1/config/invalid/print-settings") {
@@ -235,9 +236,9 @@ class ConfigurationRoutesTest {
         /** admin20 FAIL-C20: the server half of the guard adminApp's disabled master switch mirrors. */
         @Test
         fun `a cashier without CONFIG_WRITE is refused with 403`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response =
                     client.put("/api/v1/config/1/print-settings") {
@@ -249,7 +250,7 @@ class ConfigurationRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.put("/api/v1/config/1/print-settings") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -263,9 +264,9 @@ class ConfigurationRoutesTest {
     inner class GetDatevXml {
         @Test
         fun `returns 400 for invalid shop ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/config/invalid/datev-xml") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -273,7 +274,7 @@ class ConfigurationRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/v1/config/1/datev-xml")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -284,9 +285,9 @@ class ConfigurationRoutesTest {
     inner class UpdateDatevXml {
         @Test
         fun `returns 400 for invalid shop ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.put("/api/v1/config/invalid/datev-xml") {
@@ -298,7 +299,7 @@ class ConfigurationRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.put("/api/v1/config/1/datev-xml") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -315,9 +316,9 @@ class ConfigurationRoutesTest {
          */
         @Test
         fun `returns 400 problem+json for an unusable export path and does not store the config`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 // A regular file as the parent makes the directory un-creatable on every OS.
                 val blocker = File.createTempFile("datev-export-blocker", ".tmp").apply { deleteOnExit() }
@@ -362,7 +363,7 @@ class ConfigurationRoutesTest {
         /** SET-05b: a relative export path used to be created under the server's working directory. */
         @Test
         fun `returns 400 for a relative export path and creates nothing`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val relative = "set05-relative-${System.nanoTime()}/exports"
 
@@ -379,7 +380,7 @@ class ConfigurationRoutesTest {
 
         @Test
         fun `returns 400 for an export path that names a file`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val file = File.createTempFile("datev-export-file", ".tmp").apply { deleteOnExit() }
 
@@ -400,13 +401,13 @@ class ConfigurationRoutesTest {
          */
         @Test
         fun `a manager may save it with an absolute path, a cashier may not`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    TestData.createCashier()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    db.seed.cashier()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val dir =
                     kotlin.io.path
                         .createTempDirectory("datev-set05")
@@ -434,9 +435,9 @@ class ConfigurationRoutesTest {
     inner class GetOrderRules {
         @Test
         fun `returns 400 for invalid shop ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/config/invalid/order-rules") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -444,12 +445,12 @@ class ConfigurationRoutesTest {
 
         @Test
         fun `returns 200 with valid shop ID`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/config/1/order-rules") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -457,7 +458,7 @@ class ConfigurationRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/v1/config/1/order-rules")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -468,9 +469,9 @@ class ConfigurationRoutesTest {
     inner class UpdateOrderRules {
         @Test
         fun `returns 400 for invalid shop ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.put("/api/v1/config/invalid/order-rules") {
@@ -482,7 +483,7 @@ class ConfigurationRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.put("/api/v1/config/1/order-rules") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -496,9 +497,9 @@ class ConfigurationRoutesTest {
     inner class GetBreakRules {
         @Test
         fun `returns 400 for invalid shop ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/config/invalid/break-rules") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -506,12 +507,12 @@ class ConfigurationRoutesTest {
 
         @Test
         fun `returns 200 with valid shop ID`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/config/1/break-rules") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -519,7 +520,7 @@ class ConfigurationRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/v1/config/1/break-rules")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -530,9 +531,9 @@ class ConfigurationRoutesTest {
     inner class UpdateBreakRules {
         @Test
         fun `returns 400 for invalid shop ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.put("/api/v1/config/invalid/break-rules") {
@@ -544,7 +545,7 @@ class ConfigurationRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.put("/api/v1/config/1/break-rules") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -558,9 +559,9 @@ class ConfigurationRoutesTest {
     inner class GetDocumentStorage {
         @Test
         fun `returns 400 for invalid shop ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/config/invalid/document-storage") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -568,7 +569,7 @@ class ConfigurationRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/v1/config/1/document-storage")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -579,9 +580,9 @@ class ConfigurationRoutesTest {
     inner class UpdateDocumentStorage {
         @Test
         fun `returns 400 for invalid shop ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.put("/api/v1/config/invalid/document-storage") {
@@ -593,7 +594,7 @@ class ConfigurationRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.put("/api/v1/config/1/document-storage") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -609,12 +610,12 @@ class ConfigurationRoutesTest {
 
         @Test
         fun `round-trips the mapping and reports null when unconfigured`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
 
                 val before = client.get("/api/v1/config/1/datev-account-mapping") { bearerAuth(token) }
@@ -638,13 +639,13 @@ class ConfigurationRoutesTest {
 
         @Test
         fun `rejects invalid mapping and denies cashier writes`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createCashier()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.cashier()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val admin = TestAuthHelper.loginAsAdmin(client)
                 val invalid =
                     client.put("/api/v1/config/1/datev-account-mapping") {
@@ -669,12 +670,12 @@ class ConfigurationRoutesTest {
          */
         @Test
         fun `refuses an invalid mapping with problem+json naming every failing field`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val twoErrors = seed.copy(kasseKonto = 0, special = seed.special - KassenbuchSpecialBooking.CASH_SURPLUS)
 
@@ -703,12 +704,12 @@ class ConfigurationRoutesTest {
         /** A body of the wrong shape (here wrapped in `{"mapping": …}`) is a 400 problem+json, never a bare 500. */
         @Test
         fun `answers a malformed body with a 400 problem+json`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val wrapped = """{"mapping":${testJson.encodeToString(seed)}}"""
 
@@ -738,12 +739,12 @@ class ConfigurationRoutesTest {
          */
         @Test
         fun `saves an empty switched-off cell and refuses an empty ON cell`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val slot = KassenbuchSpecialBooking.CASH_SURPLUS
                 val off = seed.copy(special = seed.special + (slot to AccountCell(konto = null, autoAssign = false)))

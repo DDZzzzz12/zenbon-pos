@@ -10,12 +10,12 @@ import io.ktor.http.contentType
 import org.example.project.core.domain.dto.tse.TseDto
 import org.example.project.core.domain.enums.tse.TseExportArchiveOrigin
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
 import org.example.project.testutils.TseTarFixture
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.File
 import kotlin.test.assertEquals
@@ -25,6 +25,7 @@ import kotlin.test.assertEquals
  * names against the real TSE export folder, which with no DATEV path configured is the relative
  * `exports/tse`; the fixture is written there under a unique name and removed afterwards.
  */
+@Tag("testdb")
 @DisplayName("POST /api/tse/archives")
 class TseArchiveRegisterRouteTest {
     private lateinit var fixtureFile: File
@@ -36,7 +37,7 @@ class TseArchiveRegisterRouteTest {
 
     private fun writeArchive(): String {
         val folder = File("exports", "tse").apply { mkdirs() }
-        // A unique counter keeps the SHA-256 unique across runs sharing one H2 schema.
+        // A unique counter keeps the SHA-256 unique across runs sharing one database.
         val unique = System.nanoTime() and 0x3FFFFFFF
         fixtureFile = File(folder, "route-archive-$unique.tar")
         fixtureFile.writeBytes(TseTarFixture.tar(listOf(TseTarFixture.logMessage(0xAB, tanr = 7, counter = unique))))
@@ -49,10 +50,10 @@ class TseArchiveRegisterRouteTest {
     @Test
     fun `an administrator registers an archive from the export folder`() {
         val name = writeArchive()
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { client ->
+        testDbApp(setupData = { db ->
+            db.seed.shop()
+            db.seed.admin()
+        }) { client, _ ->
             val token = TestAuthHelper.loginAsAdmin(client)
 
             val response =
@@ -74,10 +75,10 @@ class TseArchiveRegisterRouteTest {
     @Test
     fun `a cashier without the TSE administration capability is refused`() {
         val name = writeArchive()
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createCashier()
-        }) { client ->
+        testDbApp(setupData = { db ->
+            db.seed.shop()
+            db.seed.cashier()
+        }) { client, _ ->
             val token = TestAuthHelper.loginAsCashier(client)
 
             val response =
@@ -93,7 +94,7 @@ class TseArchiveRegisterRouteTest {
 
     @Test
     fun `an unauthenticated request is rejected`() =
-        testApp { client ->
+        testDbApp { client, _ ->
             val response =
                 client.post("/api/tse/archives") {
                     contentType(ContentType.Application.Json)

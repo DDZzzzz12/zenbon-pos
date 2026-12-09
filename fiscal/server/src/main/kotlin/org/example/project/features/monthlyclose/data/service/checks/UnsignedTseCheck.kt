@@ -8,21 +8,21 @@ import org.example.project.features.bill.domain.repository.BillRepository
 /**
  * Checks that all bills in the close period have a valid TSE signature.
  *
- * Bills with tseSigningStatus in {PENDING, PROCESSING, QUEUED, FAILED} are considered
- * unsigned — i.e., they have not been successfully signed by the TSE device.
- * CANCELLED and DISABLED are excluded from this check (not compliance-critical for
- * voided/training-mode bills).
+ * Bills whose tseSigningStatus is none of SIGNED, DISABLED and SIMULATION are counted as unsigned
+ * (`BillRepository.countUnsignedTseInWindow`): PENDING, PROCESSING, QUEUED, FAILED and CANCELLED, an
+ * abandoned Nachsignierung included (M8). Only DISABLED (no TSE by configuration) and SIMULATION are
+ * excluded.
  *
  * This check reads TSE state only via BillRepository. The TSE module itself is
  * NOT modified — this is a read-only query on the bill table's tseSigningStatus column.
  *
  * Result: FAILED if any unsigned bills found, PASSED otherwise.
- * affectedCount = number of bills with non-terminal signing status.
+ * affectedCount = number of unsigned bills.
  */
 class UnsignedTseCheck(
     private val billRepository: BillRepository,
 ) {
-    suspend fun run(
+    fun run(
         startLdt: LocalDateTime,
         endLdt: LocalDateTime,
     ): MonthlyCloseDto.ChecklistItemDto {

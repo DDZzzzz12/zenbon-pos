@@ -16,38 +16,33 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
 import org.example.project.core.domain.dto.terminal.TerminalDto
 import org.example.project.core.domain.enums.auth.Capability
-import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.employee.EmployeeRole
 import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.websocket.PendingBillingRequestStore
 import org.example.project.features.auth.data.TemporarySessionStore
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.payment.domain.models.PaymentType
-import org.example.project.features.payment.domain.models.Vat
-import org.example.project.features.product.domain.models.Product
-import org.example.project.features.table.domain.models.TableSession
 import org.example.project.features.terminal.data.service.PairAttemptLimiter
-import org.example.project.features.terminal.domain.TerminalEmployee
 import org.example.project.features.tse.domain.session.TseAdminSession
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.fiscal.billRow
+import org.example.project.testutils.seed.fiscal.paymentRow
+import org.example.project.testutils.seed.fiscalTerminal
+import org.example.project.testutils.seed.platform.terminalDeviceEmployee
+import org.example.project.testutils.seed.sales.orderLine
+import org.example.project.testutils.seed.sales.sessionOwner
+import org.example.project.testutils.seed.setTseMode
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.example.project.utils.formatter.currentInstant
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import java.math.BigDecimal
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
@@ -74,6 +69,7 @@ import kotlin.time.Duration.Companion.minutes
  * station JWT from `POST /api/v1/terminals/session` or the bare device token.
  */
 @DisplayName("Billing is refused under the station account, allowed under a person's own login")
+@Tag("testdb")
 class StationBillingRouteTest {
     private val stationDevice = "station-billing-device"
     private val tillDevice = "till-billing-device"
@@ -106,70 +102,35 @@ class StationBillingRouteTest {
 
     private var fixture: Fixture? = null
 
-    private fun setup() {
-        TestData.createAdmin()
-        TestData.createManager()
-        TestData.createTerminalDeviceEmployee()
-        TestData.createShopInfo()
-        val vat = TestData.createDefaultVatRates().first()
-        TestData.setTseMode(TseMode.SIMULATION)
-        TestData.createFiscalRegisteredTerminal(deviceId = tillDevice, clientId = "TER-TILL-OSB")
-        val cash = TestData.createPaymentType("Cash", isCash = true)
-        val category = TestData.createCategory(name = "OSB_Cat")
-        val product = TestData.createProduct(categoryId = category.id.value, productName = "OSB_Prod", productNumber = "OSB_P")
+    private fun setup(db: TestDbScope) {
+        db.seed.admin()
+        db.seed.manager()
+        db.seed.terminalDeviceEmployee()
+        db.seed.shop()
+        val vat = db.seed.defaultVatRates().first()
+        db.seed.setTseMode(TseMode.SIMULATION)
+        db.seed.fiscalTerminal(deviceId = tillDevice, clientId = "TER-TILL-OSB")
+        val cash = db.seed.paymentType("Cash", isCash = true)
+        val category = db.seed.category(name = "OSB_Cat")
+        val product = db.seed.createProduct(categoryId = category.id, productName = "OSB_Prod", productNumber = "OSB_P")
         // Owner is the cashier `tbl_OSB1`, which TestData creates for the session.
-        val tws = TestData.createTableWithSession(tableNumber = "OSB1")
+        val tws = db.seed.tableWithSession(tableNumber = "OSB1")
 
-        transaction {
-            val session = TableSession.findById(tws.session.id)!!
-            val items =
-                listOf("10.00", "5.50").map { price ->
-                    OrderItem
-                        .new {
-                            this.session = session
-                            this.product = Product.findById(product.id.value)!!
-                            this.unitPrice = BigDecimal(price)
-                            this.finalPrice = BigDecimal(price)
-                            this.itemStatus = ItemStatus.OPEN
-                            this.vat = Vat.findById(vat.id.value)!!
-                            this.discount = BigDecimal.ONE
-                            this.customPrice = false
-                            this.takeAway = false
-                            this.transferred = false
-                            this.sideNotes = null
-                        }.id.value
-                }
-            // An already settled bill on the same session — the target of the Storno legs.
-            val now = currentTimeStamp()
-            val settled =
-                Bill.new {
-                    this.employeeId = session.employeeId
-                    this.tableSession = session
-                    this.billNumber = "OSB-1"
-                    this.billAmount = BigDecimal("30.00")
-                    this.paidAmount = BigDecimal("30.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                }
-            Payment.new {
-                this.bill = settled
-                this.paymentType = PaymentType.findById(cash.id.value)!!
-                this.amount = BigDecimal("30.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
-            fixture =
-                Fixture(
-                    tableId = tws.table.id.value,
-                    sessionId = session.id.value,
-                    ownerUsername = "tbl_OSB1",
-                    itemIds = items,
-                    settledBillId = settled.id.value,
-                    cashTypeId = cash.id.value,
-                )
-        }
+        val owner = db.seed.employeeByUsername("tbl_OSB1").id
+        val items = listOf("10.00", "5.50").map { price -> db.seed.orderLine(tws.sessionId, product.id, vat, unitPrice = price) }
+        // An already settled bill on the same session — the target of the Storno legs.
+        val now = currentTimeStamp()
+        val settled = db.seed.billRow(owner, tws.sessionId, "OSB-1", billAmount = "30.00", startTime = now)
+        db.seed.paymentRow(settled, cash.id, "30.00", now)
+        fixture =
+            Fixture(
+                tableId = tws.tableId,
+                sessionId = tws.sessionId,
+                ownerUsername = "tbl_OSB1",
+                itemIds = items,
+                settledBillId = settled,
+                cashTypeId = cash.id,
+            )
     }
 
     // --- station credentials ----------------------------------------------------------------
@@ -205,15 +166,12 @@ class StationBillingRouteTest {
     }
 
     /** A manager step-up at the station, lent to the station account, lending the bill overrides. */
-    private fun stepUpAtStation() {
+    private fun stepUpAtStation(db: TestDbScope) {
         val managerId =
-            transaction {
-                Employee
-                    .find { EmployeeTable.username eq "manager" }
-                    .first()
-                    .id.value
-                    .toString()
-            }
+            db.seed
+                .employeeByUsername("manager")
+                .id
+                .toString()
         TemporarySessionStore.addSession(
             TemporarySessionStore.SessionInfo(
                 sessionId = stepUpSessionId,
@@ -222,12 +180,10 @@ class StationBillingRouteTest {
                 managerRole = EmployeeRole.MANAGER,
                 deviceId = stationDevice,
                 requestingEmployeeId =
-                    transaction {
-                        TerminalEmployee
-                            .requireRow()
-                            .id.value
-                            .toString()
-                    },
+                    db.seed
+                        .terminalDeviceEmployee()
+                        .id
+                        .toString(),
                 grantedCapabilities =
                     setOf(Capability.BILL_VOID, Capability.BILL_CHANGE_PAYMENT, Capability.TABLE_SESSION_OVERRIDE),
                 createdAt = currentInstant(),
@@ -259,10 +215,11 @@ class StationBillingRouteTest {
 
     /** Runs [block] as [principal], with its step-up active for exactly that call. */
     private suspend fun <T> asStation(
+        db: TestDbScope,
         principal: StationPrincipal,
         block: suspend () -> T,
     ): T {
-        if (principal.stepUp) stepUpAtStation()
+        if (principal.stepUp) stepUpAtStation(db)
         try {
             return block()
         } finally {
@@ -319,11 +276,17 @@ class StationBillingRouteTest {
 
     // --- state probes -------------------------------------------------------------------------
 
-    private fun billCount(): Long = transaction { Bill.all().count() }
+    private fun billCount(db: TestDbScope): Long = db.sql.long("SELECT count(*) FROM bill")
 
-    private fun itemsStillOpen(f: Fixture): Boolean = transaction { f.itemIds.all { OrderItem.findById(it)!!.itemStatus == ItemStatus.OPEN } }
+    private fun itemsStillOpen(
+        db: TestDbScope,
+        f: Fixture,
+    ): Boolean = f.itemIds.all { db.sql.string("SELECT item_status FROM t_order_item WHERE id = ?", it) == ItemStatus.OPEN.name }
 
-    private fun settledBillUntouched(f: Fixture): Boolean = transaction { Bill.findById(f.settledBillId)!!.deletingReason == null }
+    private fun settledBillUntouched(
+        db: TestDbScope,
+        f: Fixture,
+    ): Boolean = db.sql.rows("SELECT deleting_reason FROM bill WHERE id = ?", f.settledBillId).single()["deleting_reason"] == null
 
     private fun assertForbidden(
         response: HttpResponse,
@@ -336,36 +299,36 @@ class StationBillingRouteTest {
 
     @Test
     fun `no bill, whole or partial, is created under the station account`() =
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { db -> setup(db) }) { client, db ->
             val f = fixture!!
-            val before = billCount()
+            val before = billCount(db)
             for (p in stationAccountPrincipals(client)) {
-                assertForbidden(asStation(p) { client.createBill(f, p.auth) }, p.name)
+                assertForbidden(asStation(db, p) { client.createBill(f, p.auth) }, p.name)
             }
-            assertEquals(before, billCount(), "a refused bill writes nothing")
-            assertTrue(itemsStillOpen(f), "a refused bill pays no line")
+            assertEquals(before, billCount(db), "a refused bill writes nothing")
+            assertTrue(itemsStillOpen(db, f), "a refused bill pays no line")
         }
 
     @Test
     fun `no card-payment bill is started under the station account`() =
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { db -> setup(db) }) { client, db ->
             val f = fixture!!
-            val before = billCount()
+            val before = billCount(db)
             for (p in stationAccountPrincipals(client)) {
-                assertForbidden(asStation(p) { client.createBillWithCard(f, p.auth) }, p.name)
+                assertForbidden(asStation(db, p) { client.createBillWithCard(f, p.auth) }, p.name)
             }
-            assertEquals(before, billCount())
-            assertTrue(itemsStillOpen(f))
+            assertEquals(before, billCount(db))
+            assertTrue(itemsStillOpen(db, f))
         }
 
     @Test
     fun `no Storno under the station account, not even under a step-up lending BILL_VOID`() =
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { db -> setup(db) }) { client, db ->
             val f = fixture!!
             for (p in stationAccountPrincipals(client)) {
-                assertForbidden(asStation(p) { client.voidBill(f, p.auth) }, p.name)
+                assertForbidden(asStation(db, p) { client.voidBill(f, p.auth) }, p.name)
             }
-            assertTrue(settledBillUntouched(f), "a refused Storno reverses nothing")
+            assertTrue(settledBillUntouched(db, f), "a refused Storno reverses nothing")
         }
 
     /**
@@ -375,17 +338,11 @@ class StationBillingRouteTest {
      */
     @Test
     fun `the station account may not ask for the bill either`() =
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { db -> setup(db) }) { client, db ->
             val f = fixture!!
-            val owner =
-                transaction {
-                    TableSession
-                        .findById(f.sessionId)!!
-                        .employeeId.id.value
-                        .toString()
-                }
+            val owner = db.seed.sessionOwner(f.sessionId).toString()
             for (p in stationAccountPrincipals(client)) {
-                val response = asStation(p) { client.requestBilling(f, p.auth) }
+                val response = asStation(db, p) { client.requestBilling(f, p.auth) }
                 if (p.name == "station device token") {
                     assertTrue(
                         response.status == HttpStatusCode.Unauthorized || response.status == HttpStatusCode.Forbidden,
@@ -400,26 +357,36 @@ class StationBillingRouteTest {
 
     // --- a person's own login on the station device bills, attributed to that person ------------
 
-    private fun terminalDeviceOf(billId: Long): String? = transaction { Bill.findById(billId)!!.terminal?.deviceId }
+    private fun terminalDeviceOf(
+        db: TestDbScope,
+        billId: Long,
+    ): String? = db.sql.strings("SELECT t.device_id FROM bill b LEFT JOIN terminals t ON t.id = b.terminal_id WHERE b.id = ?", billId).single()
 
-    private fun employeeUsernameOf(billId: Long): String = transaction { Bill.findById(billId)!!.employeeId.username }
+    private fun employeeUsernameOf(
+        db: TestDbScope,
+        billId: Long,
+    ): String = db.sql.string("SELECT e.username FROM bill b JOIN employees e ON e.employee_id = b.employee_id WHERE b.id = ?", billId)!!
 
-    private fun billIds(): Set<Long> = transaction { Bill.all().map { it.id.value }.toSet() }
+    private fun billIds(db: TestDbScope): Set<Long> = db.sql.longs("SELECT id FROM bill").toSet()
 
     /** The single bill written since [before] was taken. */
-    private fun newBill(before: Set<Long>): Long = (billIds() - before).single()
+    private fun newBill(
+        db: TestDbScope,
+        before: Set<Long>,
+    ): Long = (billIds(db) - before).single()
 
     /**
      * Written under [employee] (`bill.employee`, DSFinV-K BEDIENER) and signed under the station's
      * terminal.
      */
     private fun assertBillAtStation(
+        db: TestDbScope,
         billId: Long,
         employee: String,
         what: String,
     ) {
-        assertEquals(employee, employeeUsernameOf(billId), "the $what is registered under $employee")
-        assertEquals(stationDevice, terminalDeviceOf(billId), "the $what is signed under the station's terminal")
+        assertEquals(employee, employeeUsernameOf(db, billId), "the $what is registered under $employee")
+        assertEquals(stationDevice, terminalDeviceOf(db, billId), "the $what is signed under the station's terminal")
     }
 
     /**
@@ -429,32 +396,26 @@ class StationBillingRouteTest {
      */
     @Test
     fun `a manager's own login on the station device bills and voids, attributed to the manager`() =
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { db -> setup(db) }) { client, db ->
             val f = fixture!!
             val manager = managerAtStation(client)
 
-            val beforeCreate = billIds()
+            val beforeCreate = billIds(db)
             val created = client.createBill(f, manager)
             assertEquals(HttpStatusCode.Created, created.status, created.bodyAsText())
-            assertBillAtStation(newBill(beforeCreate), "manager", "bill")
+            assertBillAtStation(db, newBill(db, beforeCreate), "manager", "bill")
 
-            val beforeVoid = billIds()
+            val beforeVoid = billIds(db)
             val voided = client.voidBill(f, manager)
             assertEquals(HttpStatusCode.OK, voided.status, voided.bodyAsText())
-            assertBillAtStation(newBill(beforeVoid), f.ownerUsername, "Storno")
+            assertBillAtStation(db, newBill(db, beforeVoid), f.ownerUsername, "Storno")
         }
 
     @Test
     fun `a manager's own login on the station device may ask for the bill`() =
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { db -> setup(db) }) { client, db ->
             val f = fixture!!
-            val owner =
-                transaction {
-                    TableSession
-                        .findById(f.sessionId)!!
-                        .employeeId.id.value
-                        .toString()
-                }
+            val owner = db.seed.sessionOwner(f.sessionId).toString()
             val response = client.requestBilling(f, managerAtStation(client))
             assertEquals(HttpStatusCode.OK, response.status, response.bodyAsText())
             assertTrue(PendingBillingRequestStore.getForEmployee(owner).isNotEmpty(), "the owner is asked")
@@ -462,7 +423,7 @@ class StationBillingRouteTest {
 
     @Test
     fun `a manager's own login on the station device is not refused the card-payment flow`() =
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { db -> setup(db) }) { client, db ->
             val f = fixture!!
             val response = client.createBillWithCard(f, managerAtStation(client))
             assertNotEquals(HttpStatusCode.Forbidden, response.status, response.bodyAsText())
@@ -472,9 +433,9 @@ class StationBillingRouteTest {
 
     @Test
     fun `the till still bills, voids and asks for the bill`() =
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { db -> setup(db) }) { client, db ->
             val f = fixture!!
-            TestData.createCashier(employeeNumber = "W_OSB", username = "waiter_osb")
+            db.seed.cashier(employeeNumber = "W_OSB", username = "waiter_osb")
             val owner = TestAuthHelper.loginAs(client, f.ownerUsername, deviceId = tillDevice)
             val waiter = TestAuthHelper.loginAs(client, "waiter_osb", deviceId = tillDevice)
             val manager = TestAuthHelper.loginAs(client, "manager", deviceId = tillDevice)
@@ -491,7 +452,7 @@ class StationBillingRouteTest {
 
     @Test
     fun `the till's card-payment flow is not refused by the station rule`() =
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { db -> setup(db) }) { client, db ->
             val f = fixture!!
             val owner = TestAuthHelper.loginAs(client, f.ownerUsername, deviceId = tillDevice)
             val response = client.createBillWithCard(f) { bearerAuth(owner) }

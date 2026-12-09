@@ -22,26 +22,6 @@ interface TableSessionService {
 
     suspend fun getSessionById(id: Long): TableSessionDto.TableSessionResponseDto?
 
-    suspend fun getActiveSessionByTableId(tableId: Long): TableSessionDto.TableSessionResponseDto?
-
-    suspend fun getSessionsByTableId(
-        tableId: Long,
-        limit: Int = 50,
-        offset: Int = 0,
-    ): List<TableSessionDto.TableSessionResponseDto>?
-
-    suspend fun getSessionsByEmployeeId(
-        employeeId: UUID,
-        limit: Int = 50,
-        offset: Int = 0,
-    ): List<TableSessionDto.TableSessionResponseDto>?
-
-    suspend fun getSessionSummaries(
-        limit: Int = 50,
-        offset: Int = 0,
-        activeOnly: Boolean = false,
-    ): List<TableSessionDto.SessionSummaryDto>
-
     suspend fun getCustomerAndAddressBySessionId(sessionId: Long): TableSessionDto.SessionCustomerDto
 
     suspend fun assignCustomerAndAddress(

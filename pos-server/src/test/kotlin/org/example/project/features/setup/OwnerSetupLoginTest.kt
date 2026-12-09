@@ -2,30 +2,21 @@ package org.example.project.features.setup
 
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.runBlocking
-import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.dto.employee.EmployeeDto
 import org.example.project.core.domain.dto.setup.InitialSetupDto
 import org.example.project.core.domain.enums.employee.EmployeeRole
 import org.example.project.core.domain.enums.setup.SetupSteps
-import org.example.project.features.auth.data.repository.RefreshTokenRepositoryImpl
-import org.example.project.features.auth.data.service.RefreshTokenServiceImpl
-import org.example.project.features.employee.data.repository.EmployeeInfoRepositoryImpl
-import org.example.project.features.employee.data.repository.EmployeeRepositoryImpl
-import org.example.project.features.employee.data.repository.PermissionGroupRepositoryImpl
-import org.example.project.features.employee.data.service.EmployeeServiceImpl
-import org.example.project.features.employee.data.service.GroupCapabilityResolver
+import org.example.project.features.employee.domain.repository.EmployeeInfoRepository
+import org.example.project.features.employee.domain.repository.EmployeeRepository
 import org.example.project.features.order.data.service.RotationStaffRosterListener
-import org.example.project.features.payment.data.repository.PaymentTypeRepositoryImpl
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.data.repository.ShopInfoRepositoryImpl
-import org.example.project.features.setup.data.repository.VatRepositoryImpl
-import org.example.project.features.setup.data.service.InitialSetupServiceImpl
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestDatabase
-import org.example.project.utils.dbQuery
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.employeeService
+import org.example.project.testutils.seed.platform.initialSetupService
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -38,33 +29,24 @@ import kotlin.test.assertNull
  * `{"success":true}`, and then got 401 from `POST /api/auth/login` for exactly those credentials —
  * an install nobody can get into.
  */
+@Tag("testdb")
 @DisplayName("InitialSetup — the owner the wizard creates can actually log in")
 class OwnerSetupLoginTest {
-    private val setup =
-        InitialSetupServiceImpl(
-            EmployeeRepositoryImpl(),
-            EmployeeInfoRepositoryImpl(),
-            ShopInfoRepositoryImpl(),
-            ConfigurationRepository(),
-            PaymentTypeRepositoryImpl(),
-            VatRepositoryImpl(),
-            ShopConfigurationManager,
-        )
+    private lateinit var db: TestDbScope
+    private val setup by lazy { db.initialSetupService() }
 
-    private val employees =
-        EmployeeServiceImpl(
-            EmployeeRepositoryImpl(),
-            RefreshTokenServiceImpl(RefreshTokenRepositoryImpl()) { 0L },
-            GroupCapabilityResolver(),
-            PermissionGroupRepositoryImpl(),
-            listOf(RotationStaffRosterListener()),
-        )
+    private val employees by lazy { db.employeeService(listOf(RotationStaffRosterListener())) }
 
     @BeforeEach
-    fun setUp() = TestDatabase.setup()
+    fun setUp() {
+        db = TestDbScope.open()
+    }
 
     @AfterEach
-    fun tearDown() = TestDatabase.teardown()
+    fun tearDown() = db.close()
+
+    /** [block] in one write transaction of the test's engine, where the old test used `dbQuery`. */
+    private suspend fun <T> inWriteTx(block: () -> T): T = db.engine.transactor.run(write = true, block = block)
 
     private fun ownerStep() =
         InitialSetupDto.InitialSetupRequestDto(
@@ -98,8 +80,8 @@ class OwnerSetupLoginTest {
     @Test
     fun `an unrelated admin account does not silence the step`(): Unit =
         runBlocking {
-            EmployeeRepositoryImpl().let { repo ->
-                dbQuery {
+            db.seed.repository<EmployeeRepository>().let { repo ->
+                inWriteTx {
                     repo.createEmployee(
                         EmployeeDto.CreateEmployeeRequestDto(
                             username = "dev-user",
@@ -142,10 +124,10 @@ class OwnerSetupLoginTest {
             setup.executeSetupStep(ownerStep())
 
             val info =
-                dbQuery {
-                    val owner = EmployeeRepositoryImpl().getEmployeeByUsername("admin")
+                inWriteTx {
+                    val owner = db.seed.repository<EmployeeRepository>().getEmployeeByUsername("admin")
                     assertNotNull(owner, "no owner account")
-                    EmployeeInfoRepositoryImpl().getEmployeeInfoByEmployeeId(owner.id.value)
+                    db.seed.repository<EmployeeInfoRepository>().getEmployeeInfoByEmployeeId(owner.id)
                 }
 
             assertNotNull(info, "the names the operator entered were dropped")
@@ -165,10 +147,15 @@ class OwnerSetupLoginTest {
             setup.executeSetupStep(ownerStep())
 
             val names =
-                dbQuery {
-                    val owner = EmployeeRepositoryImpl().getEmployeeByUsername("admin")
+                inWriteTx {
+                    val owner = db.seed.repository<EmployeeRepository>().getEmployeeByUsername("admin")
                     assertNotNull(owner, "no owner account")
-                    owner.employeeInfo?.let { it.firstName to it.lastName }
+                    // The record read DSFinV-K's employeeDisplayName formats (employees.info_id; the DAO traversal
+                    // `Employee.employeeInfo` before step 5).
+                    db.seed
+                        .repository<EmployeeRepository>()
+                        .getEmployeeById(owner.id)!!
+                        .let { it.infoFirstName to it.infoLastName }
                 }
 
             assertEquals("Live" to "Check", names, "employees.info_id is not linked to the owner's record")
@@ -195,7 +182,7 @@ class OwnerSetupLoginTest {
 
             assertEquals(HttpStatusCode.BadRequest, refusal.httpStatus)
             assertNull(
-                dbQuery { EmployeeRepositoryImpl().getEmployeeByUsername("admin") },
+                inWriteTx { db.seed.repository<EmployeeRepository>().getEmployeeByUsername("admin") },
                 "the refusal must not leave a half-created owner behind",
             )
         }

@@ -1,15 +1,15 @@
 package org.example.project.features.employee.domain.repository
 
-import org.example.project.features.employee.domain.models.WorkSchedule
+import org.example.project.features.employee.domain.models.WorkScheduleRecord
 import java.util.UUID
 
 interface WorkScheduleRepository {
-    fun findByEmployeeId(employeeId: UUID): List<WorkSchedule>
+    fun findByEmployeeId(employeeId: UUID): List<WorkScheduleRecord>
 
     fun findByEmployeeIdAndDay(
         employeeId: UUID,
         dayOfWeek: Int,
-    ): List<WorkSchedule>
+    ): List<WorkScheduleRecord>
 
     fun create(
         employeeId: UUID,
@@ -17,7 +17,7 @@ interface WorkScheduleRepository {
         startTime: String,
         endTime: String,
         breakDuration: Int,
-    ): WorkSchedule
+    ): WorkScheduleRecord
 
     fun deleteByEmployeeIdAndDay(
         employeeId: UUID,

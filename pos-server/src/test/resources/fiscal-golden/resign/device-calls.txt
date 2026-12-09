@@ -1,0 +1,41 @@
+#1 startTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1001 data= outcome=ok
+#2 finishTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1001 data=Beleg^10.00_0.00_0.00_0.00_0.00^10.00:Bar outcome=refused:TSE_CONNECTION_FAILED
+#3 finishTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1001 data=Beleg^10.00_0.00_0.00_0.00_0.00^10.00:Bar outcome=ok
+#4 startTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1003 data= outcome=ok
+#5 finishTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1003 data=Beleg^10.00_0.00_0.00_0.00_0.00^10.00:Bar outcome=lost:TSE_COMMUNICATION_TIMEOUT
+#6 finishTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1003 data=Beleg^10.00_0.00_0.00_0.00_0.00^10.00:Bar outcome=refused:TSE_TRANSACTION_NOT_OPEN
+#7 startTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1005 data= outcome=ok
+#8 finishTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1005 data=Beleg^10.00_0.00_0.00_0.00_0.00^10.00:Bar outcome=ok
+#9 startTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1007 data= outcome=ok
+#10 finishTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1007 data=Beleg^0.00_0.00_0.00_0.00_30.00^30.00:Bar outcome=refused:TSE_CONNECTION_FAILED
+#11 startTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1008 data= outcome=ok
+#12 finishTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1008 data=Beleg^0.00_0.00_0.00_0.00_30.00^30.00:Bar outcome=ok
+#13 startTransaction client=RSGN-1 type=Bestellung-V1 tanr=1010 data= outcome=ok
+#14 finishTransaction client=RSGN-1 type=Bestellung-V1 tanr=1010 data=1;"RSGN Essen";10.00\r1;"RSGN Getränk";3.00 outcome=foreign:1011
+#15 startTransaction client=RSGN-1 type=Bestellung-V1 tanr=1012 data= outcome=ok
+#16 finishTransaction client=RSGN-1 type=Bestellung-V1 tanr=1012 data=1;"RSGN Essen";10.00\r1;"RSGN Getränk";3.00 outcome=ok
+#17 startTransaction client=RSGN-1 type=Bestellung-V1 tanr=1014 data= outcome=ok
+#18 finishTransaction client=RSGN-1 type=Bestellung-V1 tanr=1014 data=-1;"RSGN Getränk";3.00 outcome=refused:TSE_CONNECTION_FAILED
+#19 finishTransaction client=RSGN-1 type=Bestellung-V1 tanr=1014 data=-1;"RSGN Getränk";3.00 outcome=ok
+#20 startTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1016 data= outcome=ok
+#21 finishTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1016 data=Beleg^10.00_0.00_0.00_0.00_0.00^10.00:Bar outcome=refused:TSE_CONNECTION_FAILED
+#22 quickSign client=RSGN-1 type=Kassenbeleg-V1 tanr=1017 data=Beleg^10.00_0.00_0.00_0.00_0.00^10.00:Bar outcome=ok
+#23 startTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1018 data= outcome=ok
+#24 finishTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1018 data=Beleg^10.00_0.00_0.00_0.00_0.00^10.00:Bar outcome=refused:TSE_CONNECTION_FAILED
+#25 finishTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1018 data=Beleg^10.00_0.00_0.00_0.00_0.00^10.00:Bar outcome=ok
+#26 startTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1020 data= outcome=ok
+#27 finishTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1020 data=Beleg^10.00_0.00_0.00_0.00_0.00^10.00:Bar outcome=refused:TSE_CONNECTION_FAILED
+#28 finishTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1020 data=Beleg^10.00_0.00_0.00_0.00_0.00^10.00:Bar outcome=ok
+#29 startTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1022 data= outcome=ok
+#30 finishTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1022 data=Beleg^10.00_0.00_0.00_0.00_0.00^10.00:Bar outcome=refused:TSE_CONNECTION_FAILED
+#31 startTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1023 data= outcome=ok
+#32 finishTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1023 data=Beleg^10.00_0.00_0.00_0.00_0.00^10.00:Bar outcome=refused:TSE_CONNECTION_FAILED
+#33 finishTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1023 data=Beleg^10.00_0.00_0.00_0.00_0.00^10.00:Bar outcome=refused:TSE_TRANSACTION_FINISH_FAILED
+#34 startTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1024 data= outcome=ok
+#35 finishTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1024 data=Beleg^10.00_0.00_0.00_0.00_0.00^10.00:Bar outcome=refused:TSE_CONNECTION_FAILED
+#36 finishTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1024 data=Beleg^10.00_0.00_0.00_0.00_0.00^10.00:Bar outcome=lost:TSE_COMMUNICATION_TIMEOUT
+#37 finishTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1024 data=Beleg^10.00_0.00_0.00_0.00_0.00^10.00:Bar outcome=refused:TSE_TRANSACTION_NOT_OPEN
+#38 startTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1026 data= outcome=ok
+#39 finishTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1026 data=Beleg^10.00_0.00_0.00_0.00_0.00^10.00:Bar outcome=ok
+#40 startTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1028 data= outcome=ok
+#41 finishTransaction client=RSGN-1 type=Kassenbeleg-V1 tanr=1028 data=Beleg^10.00_0.00_0.00_0.00_0.00^10.00:Bar outcome=refused:TSE_CONNECTION_FAILED

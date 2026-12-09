@@ -2,29 +2,21 @@ package org.example.project.service
 
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.runBlocking
-import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.dto.order.ItemTransferHistoryDto
 import org.example.project.core.domain.dto.order.OrderItemDto
 import org.example.project.core.websocket.PendingBillingRequestStore
-import org.example.project.features.employee.data.repository.EmployeeInfoRepositoryImpl
-import org.example.project.features.employee.data.repository.EmployeeRepositoryImpl
-import org.example.project.features.employee.data.repository.PermissionGroupRepositoryImpl
-import org.example.project.features.order.data.repository.ItemTransferRepositoryImpl
-import org.example.project.features.order.data.service.RotationAssignmentServiceImpl
 import org.example.project.features.order.domain.service.OrderItemService
-import org.example.project.features.table.data.repository.CombinableTablesRepositoryImpl
-import org.example.project.features.table.data.repository.RTableRepositoryImpl
-import org.example.project.features.table.data.repository.TableSessionRepositoryImpl
-import org.example.project.features.table.data.service.RTableServiceImpl
-import org.example.project.features.table.data.service.TableSessionOwnerPolicyImpl
 import org.example.project.features.terminal.domain.TerminalEmployee
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.terminalDeviceEmployee
+import org.example.project.testutils.seed.services.rTableService
+import org.example.project.testutils.seed.services.sessionOwnerId
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -42,8 +34,9 @@ import kotlin.test.assertTrue
  * [TerminalEmployee] documents why neither that number nor the `TERMINAL_DEVICE` role identifies the
  * account (the number is decoration nothing enforces; `V79` renamed an old per-person role onto the
  * role, so upgraded installs may hold real people carrying it). The username is the sound test, and
- * the server is the only side that holds it — hence the flag on the wire.
+ * the server is the only side that holds it — hence the flag on the wire. On TestDb.
  */
+@Tag("testdb")
 @DisplayName("Billing request: station vs. person")
 class RequestBillingStationFlagTest {
     /** Minimal stub — requestBilling never calls OrderItemService methods. */
@@ -95,25 +88,8 @@ class RequestBillingStationFlagTest {
             ) = emptyList<ItemTransferHistoryDto.ItemTransferHistoryResponseDto>()
         }
 
-    private val service =
-        RTableServiceImpl(
-            tableRepository = RTableRepositoryImpl(),
-            tableSessionRepository = TableSessionRepositoryImpl(),
-            transferRepository = ItemTransferRepositoryImpl(),
-            orderItemService = stubOrderItemService,
-            combinableTablesRepository = CombinableTablesRepositoryImpl(),
-            ownerPolicy =
-                TableSessionOwnerPolicyImpl(
-                    configManager = ShopConfigurationManager,
-                    rotationAssignmentService =
-                        RotationAssignmentServiceImpl(
-                            employeeRepository = EmployeeRepositoryImpl(),
-                            configManager = ShopConfigurationManager,
-                            permissionGroups = PermissionGroupRepositoryImpl(),
-                            employeeInfoRepository = EmployeeInfoRepositoryImpl(),
-                        ),
-                ),
-        )
+    private lateinit var db: TestDbScope
+    private val service by lazy { db.rTableService(stubOrderItemService) }
 
     // The store is a process-wide singleton: a leftover request would be read as this test's own.
     @BeforeEach
@@ -130,18 +106,17 @@ class RequestBillingStationFlagTest {
      */
     @Test
     fun `a request from the shared device account is refused and parks nothing`() =
-        testApp(setupData = { TestData.createShopInfo() }) { _ ->
-            val tws = TestData.createTableWithSession(tableNumber = "BILLOS")
-            val ownerId =
-                transaction {
-                    tws.session.employeeId.id.value
-                        .toString()
-                }
-            val station = TestData.createTerminalDeviceEmployee()
+        testDbApp(setupData = {
+            db = it
+            it.seed.shop()
+        }) { _, _ ->
+            val tws = db.seed.tableWithSession(tableNumber = "BILLOS")
+            val ownerId = db.sessionOwnerId(tws.sessionId).toString()
+            val station = db.seed.terminalDeviceEmployee()
 
             val refused =
                 assertFailsWith<PosException> {
-                    runBlocking { service.requestBilling(tws.table.id.value, station.id.toString()) }
+                    runBlocking { service.requestBilling(tws.tableId, station.id.toString()) }
                 }
             assertEquals(HttpStatusCode.Forbidden, refused.httpStatus)
             assertTrue(PendingBillingRequestStore.getForEmployee(ownerId).isEmpty(), "a refused request must reach nobody")
@@ -149,16 +124,15 @@ class RequestBillingStationFlagTest {
 
     @Test
     fun `a request from a real person is not flagged`() =
-        testApp(setupData = { TestData.createShopInfo() }) { _ ->
-            val tws = TestData.createTableWithSession(tableNumber = "BILLPER")
-            val ownerId =
-                transaction {
-                    tws.session.employeeId.id.value
-                        .toString()
-                }
-            val manager = TestData.createManager()
+        testDbApp(setupData = {
+            db = it
+            it.seed.shop()
+        }) { _, _ ->
+            val tws = db.seed.tableWithSession(tableNumber = "BILLPER")
+            val ownerId = db.sessionOwnerId(tws.sessionId).toString()
+            val manager = db.seed.manager()
 
-            runBlocking { service.requestBilling(tws.table.id.value, manager.id.toString()) }
+            runBlocking { service.requestBilling(tws.tableId, manager.id.toString()) }
 
             val parked = PendingBillingRequestStore.getForEmployee(ownerId)
             assertEquals(1, parked.size, "the table owner must have exactly one parked request")

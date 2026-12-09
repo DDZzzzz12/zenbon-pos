@@ -9,7 +9,7 @@ import org.example.project.money.Percentage
 
 /**
  * The till's estimate of what an ITEM_SPECIFIC promotion deducts from its order item — the same
- * amount `BillServiceImpl.createBillInternal` will sign, or the payment check refuses the bill.
+ * amount `BillServiceImpl.writeSale` will sign, or the payment check refuses the bill.
  *
  * The item amount is [chargedItemPrice]: the server's per-item `finalPrice` (base + priced
  * options, after the line discount), never the bare catalogue price. A fixed amount, a percentage

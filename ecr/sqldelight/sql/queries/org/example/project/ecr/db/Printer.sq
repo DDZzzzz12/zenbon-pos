@@ -1,0 +1,93 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- printer_setup and printer_location are 1:1 (unique printer_setup_id). Enums (printer_type, ipp_document_format,
+-- "language", beep_mode) are stored as their names. "language" is quoted as Exposed creates it. Ids of inserts are
+-- read back with lastInsertId. product_category_printer_location holds two plain ids; the category ids of a write
+-- are first reduced to the existing ones (selectExistingCategoryIds), which keeps an unknown id a silent drop.
+
+selectSetupById:
+SELECT id, printer_type, printer_name, printer_ip, printer_port, default_printer, ipp_document_format
+FROM printer_setup
+WHERE id = ?;
+
+selectDefaultSetup:
+SELECT id, printer_type, printer_name, printer_ip, printer_port, default_printer, ipp_document_format
+FROM printer_setup
+WHERE default_printer = TRUE
+ORDER BY id
+LIMIT 1;
+
+insertSetup:
+INSERT INTO printer_setup(printer_type, printer_name, printer_ip, printer_port, default_printer, ipp_document_format)
+VALUES (?, ?, ?, ?, ?, ?);
+
+updateSetup:
+UPDATE printer_setup
+SET printer_type = :printerType,
+    printer_name = :printerName,
+    printer_ip = :printerIp,
+    printer_port = :printerPort,
+    default_printer = :defaultPrinter,
+    ipp_document_format = :ippDocumentFormat
+WHERE id = :id;
+
+selectLocationById:
+SELECT id, printer_location, print_bill, is_active, printer_location."language", beep_mode, printer_setup_id
+FROM printer_location
+WHERE id = ?;
+
+selectLocationBySetupId:
+SELECT id, printer_location, print_bill, is_active, printer_location."language", beep_mode, printer_setup_id
+FROM printer_location
+WHERE printer_setup_id = ?;
+
+selectLocations:
+SELECT id, printer_location, print_bill, is_active, printer_location."language", beep_mode, printer_setup_id
+FROM printer_location
+ORDER BY id;
+
+selectActiveLocations:
+SELECT id, printer_location, print_bill, is_active, printer_location."language", beep_mode, printer_setup_id
+FROM printer_location
+WHERE is_active = TRUE
+ORDER BY id;
+
+insertLocation:
+INSERT INTO printer_location(printer_location, print_bill, is_active, "language", beep_mode, printer_setup_id)
+VALUES (?, ?, ?, ?, ?, ?);
+
+updateLocation:
+UPDATE printer_location
+SET printer_location = :printerLocation,
+    print_bill = :printBill,
+    "language" = :language,
+    beep_mode = :beepMode
+WHERE id = :id;
+
+updateActive:
+UPDATE printer_location SET is_active = :active WHERE id = :id;
+
+selectIdByName:
+SELECT id FROM printer_location WHERE printer_location = ?;
+
+selectIdByNameExcluding:
+SELECT id FROM printer_location WHERE printer_location = :name AND id <> :excludeId;
+
+selectCategoryIdsOfLocation:
+SELECT product_category_id FROM product_category_printer_location WHERE printer_location_id = ? ORDER BY product_category_id;
+
+selectExistingCategoryIds:
+SELECT id FROM product_category WHERE id IN :ids;
+
+deleteCategoryLinks:
+DELETE FROM product_category_printer_location WHERE printer_location_id = ?;
+
+insertCategoryLink:
+INSERT INTO product_category_printer_location(product_category_id, printer_location_id) VALUES (?, ?);
+
+selectLinksByCategoryIds:
+SELECT product_category_id, printer_location_id
+FROM product_category_printer_location
+WHERE product_category_id IN :categoryIds
+ORDER BY printer_location_id, product_category_id;

@@ -8,23 +8,18 @@ import io.ktor.http.HttpStatusCode
 import org.example.project.core.domain.dto.report.ZBonDto
 import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.order.ItemStatus
-import org.example.project.core.domain.enums.rTable.TableStatus
 import org.example.project.core.domain.models.setup.VoucherSourceType
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.table.domain.models.RTable
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.voucher.domain.models.Voucher
-import org.example.project.features.voucher.domain.models.VoucherRedeem
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.SeededSession
+import org.example.project.testutils.seed.SeededTippedDay
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.fiscalRows
+import org.example.project.testutils.seed.testDbApp
+import org.example.project.testutils.seed.zbon.unknownDeviceTerminal
 import org.example.project.testutils.testJson
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -34,34 +29,26 @@ import kotlin.test.assertTrue
 /**
  * Regression coverage for two Z-Bon correctness fixes:
  *
- * 1. A voucher redemption reversed by a storno (deleteBill stamps [VoucherRedeem.reversedByBill])
+ * 1. A voucher redemption reversed by a storno (deleteBill stamps `voucher_redeem.reversed_by_bill_id`)
  *    must NOT show up on the Z-Bon — the rest of the report already excludes storno'd bills.
  *
  * 2. A storno'd sale leaves the Z-Bon's payment summaries: neither the original's payment nor the
  *    reversal may skew the day's payment-type totals.
  */
 @DisplayName("Z-Bon — voucher redemption reversal + storno")
+@Tag("testdb")
 class ZBonVoucherRedeemReversalTest {
     private fun closeSessionAndFreeTable(
+        db: TestDbScope,
         sessionId: Long,
         tableId: Long,
-    ) {
-        transaction {
-            val now = currentTimeStamp()
-            val session = TableSession.findById(sessionId)!!
-            val table = RTable.findById(tableId)!!
-            session.completed = true
-            session.endTime = now
-            table.currentSession = null
-            table.tableStatus = TableStatus.FREE
-        }
-    }
+    ) = db.seed.completeAndFree(SeededSession(tableId, sessionId))
 
     @Test
     fun `redemption reversed by storno is not listed on the Z-Bon`() =
-        testApp(
-            setupData = { setupVoucherStornoReversed() },
-        ) { client ->
+        testDbApp(
+            setupData = { setupVoucherStornoReversed(it) },
+        ) { client, _ ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response = client.post("/api/z-bon") { bearerAuth(token) }
             assertEquals(HttpStatusCode.Created, response.status, "body: ${response.bodyAsText()}")
@@ -70,134 +57,120 @@ class ZBonVoucherRedeemReversalTest {
             assertTrue(dto.voucherRedeems.isNullOrEmpty(), "reversed redemption must not appear: ${dto.voucherRedeems}")
         }
 
-    private fun setupVoucherStornoReversed() {
-        val admin = TestData.createAdmin()
-        TestData.createShopInfo()
-        val vats = TestData.createDefaultVatRates()
-        val cash = TestData.createPaymentType("Cash", isCash = true)
-        val voucherType = TestData.createPaymentType("Voucher", isCash = false, isVoucher = true)
-        val tws1 = TestData.createTableWithSession("VR1")
-        val tws2 = TestData.createTableWithSession("VR2")
-        val category = TestData.createCategory("Voucher Redeem Cat")
-        val product = TestData.createProduct(category.id.value, "Voucher Redeem Product", "VRP001")
+    private fun setupVoucherStornoReversed(db: TestDbScope) {
+        val seed = db.seed
+        val rows = db.fiscalRows
+        val admin = seed.admin().id
+        seed.shop()
+        val vats = seed.defaultVatRates()
+        val cash = seed.paymentType("Cash", isCash = true).id
+        val voucherType = seed.paymentType("Voucher", isCash = false, isVoucher = true).id
+        val tws1 = seed.tableWithSession("VR1")
+        val tws2 = seed.tableWithSession("VR2")
+        val category = seed.category("Voucher Redeem Cat")
+        val product = seed.product(category.id, "Voucher Redeem Product", "VRP001").id
 
-        transaction {
-            // H2 stand-in for the Postgres advisory lock used to serialize Z-Bon creation.
-            exec("CREATE ALIAS IF NOT EXISTS PG_ADVISORY_XACT_LOCK AS 'long pgAdvisoryXactLock(long key) { return key; }'")
+        val now = currentTimeStamp()
 
-            val now = currentTimeStamp()
+        // Terminal for the token's deviceId (no X-Device-ID header at login => "unknown")
+        db.unknownDeviceTerminal()
 
-            // Terminal for the token's deviceId (no X-Device-ID header at login => "unknown")
-            Terminal.new {
-                deviceId = "unknown"
-                clientId = "TERM-TEST"
-                registeredAt = now
-                lastSeenAt = now
-            }
+        // Close the sessions and free the tables so Z-Bon validation passes
+        listOf(tws1, tws2).forEach { seed.completeAndFree(it) }
+        val session1 = tws1.sessionId
+        val session2 = tws2.sessionId
+        val vat19 = vats[0]
 
-            // Close the sessions and free the tables so Z-Bon validation passes
-            listOf(tws1, tws2).forEach { tws ->
-                val session = TableSession.findById(tws.session.id)!!
-                val table = RTable.findById(tws.table.id)!!
-                session.completed = true
-                session.endTime = now
-                table.currentSession = null
-                table.tableStatus = TableStatus.FREE
-            }
-            val session1 = TableSession.findById(tws1.session.id)!!
-            val session2 = TableSession.findById(tws2.session.id)!!
-            val vat19 = vats[0]
+        // Normal cash bill so the report has active content
+        val normalBill =
+            rows.bill(
+                employeeId = admin,
+                tableSessionId = session1,
+                billNumber = "VR-NORMAL",
+                billAmount = BigDecimal("50.00"),
+                paidAmount = BigDecimal("50.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+            )
+        rows.payment(
+            billId = normalBill,
+            paymentTypeId = cash,
+            amount = BigDecimal("50.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
-            // Normal cash bill so the report has active content
-            val normalBill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session1
-                    this.billNumber = "VR-NORMAL"
-                    this.billAmount = BigDecimal("50.00")
-                    this.paidAmount = BigDecimal("50.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                }
-            Payment.new {
-                this.bill = normalBill
-                this.paymentType = cash
-                this.amount = BigDecimal("50.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
+        // Voucher-paid bill that was storno'd — this is the state deleteBill produces:
+        // reverse bill created, original stamped deletingReason, voucher payment REFUNDED,
+        // and (the fix under test) the VoucherRedeem stamped reversedByBill.
+        // (The H2 test stamped the original's deletingReason after writing the reversal; it is written with it here.)
+        val voucherBill =
+            rows.bill(
+                employeeId = admin,
+                tableSessionId = session2,
+                billNumber = "VR-ORIG",
+                billAmount = BigDecimal("10.00"),
+                paidAmount = BigDecimal("10.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                deletingReason = "VR-REV : storno test",
+            )
+        val reverseBill =
+            rows.bill(
+                employeeId = admin,
+                tableSessionId = session2,
+                billNumber = "VR-REV",
+                billAmount = BigDecimal("-10.00"),
+                paidAmount = BigDecimal("-10.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                deletedBillId = voucherBill,
+            )
 
-            // Voucher-paid bill that was storno'd — this is the state deleteBill produces:
-            // reverse bill created, original stamped deletingReason, voucher payment REFUNDED,
-            // and (the fix under test) the VoucherRedeem stamped reversedByBill.
-            val voucherBill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session2
-                    this.billNumber = "VR-ORIG"
-                    this.billAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                }
-            val reverseBill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session2
-                    this.billNumber = "VR-REV"
-                    this.billAmount = BigDecimal("-10.00")
-                    this.paidAmount = BigDecimal("-10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.deletedBill = voucherBill
-                }
-            voucherBill.deletingReason = "VR-REV : storno test"
+        val voucherPayment =
+            rows.payment(
+                billId = voucherBill,
+                paymentTypeId = voucherType,
+                amount = BigDecimal("10.00"),
+                currency = "EUR",
+                paymentStatus = PaymentStatus.REFUNDED,
+                paymentTime = now,
+                refundTime = now,
+                refundedBillId = reverseBill,
+            )
 
-            val voucherPayment =
-                Payment.new {
-                    this.bill = voucherBill
-                    this.paymentType = voucherType
-                    this.amount = BigDecimal("10.00")
-                    this.currency = "EUR"
-                    this.paymentStatus = PaymentStatus.REFUNDED
-                    this.paymentTime = now
-                    this.refundTime = now
-                    this.refundedBillId = reverseBill
-                }
-
-            val voucherItem =
-                OrderItem.new {
-                    this.session = session2
-                    this.product = product
-                    this.bill = voucherBill
-                    this.unitPrice = BigDecimal("25.00")
-                    this.finalPrice = BigDecimal("25.00")
-                    this.itemStatus = ItemStatus.PAID
-                    this.vat = vat19
-                    this.takeAway = false
-                }
-            val voucher =
-                Voucher.new {
-                    this.orderItem = voucherItem
-                    this.voucherNumber = "V-REV-1"
-                    this.originalValue = BigDecimal("25.00")
-                    this.remainingValue = BigDecimal("25.00")
-                    this.createdAt = now
-                }
-            VoucherRedeem.new {
-                this.voucher = voucher
-                this.payment = voucherPayment
-                this.redeemAmount = BigDecimal("10.00")
-                this.redeemedAt = now
-                this.voucherType = VoucherSourceType.INTERNAL
-                this.voucherNumber = "V-REV-1"
-                this.reversedByBill = reverseBill
-            }
-        }
+        val voucherItem =
+            rows.orderItem(
+                sessionId = session2,
+                productId = product,
+                billId = voucherBill,
+                unitPrice = BigDecimal("25.00"),
+                finalPrice = BigDecimal("25.00"),
+                itemStatus = ItemStatus.PAID,
+                vatId = vat19,
+                takeAway = false,
+            )
+        val voucher =
+            rows.voucher(
+                orderItemId = voucherItem,
+                voucherNumber = "V-REV-1",
+                originalValue = BigDecimal("25.00"),
+                remainingValue = BigDecimal("25.00"),
+                createdAt = now,
+            )
+        rows.voucherRedeem(
+            voucherId = voucher,
+            paymentId = voucherPayment,
+            redeemAmount = BigDecimal("10.00"),
+            redeemedAt = now,
+            voucherType = VoucherSourceType.INTERNAL,
+            voucherNumber = "V-REV-1",
+            reversedByBillId = reverseBill,
+        )
     }
 
     /** Ids created by [setupOpenCashBillForStorno], readable inside the test body. */
@@ -223,92 +196,79 @@ class ZBonVoucherRedeemReversalTest {
      * Terminal seeded below, so DELETE /api/v1/bills/{id} clears it. */
     private val stornoDeviceId = "zbon-storno-device"
 
-    private fun setupOpenCashBillForStorno() {
-        val admin = TestData.createAdmin()
-        TestData.createShopInfo()
-        val cash = TestData.createPaymentType("Cash", isCash = true)
-        val card = TestData.createPaymentType("Card", isCash = false)
-        val tws = TestData.createTableWithSession("PC1")
-        val twsOther = TestData.createTableWithSession("PC2")
-        TestData.createFiscalRegisteredTerminal(deviceId = stornoDeviceId, clientId = "TERM-TEST-PC1")
+    private fun setupOpenCashBillForStorno(db: TestDbScope) {
+        val seed = db.seed
+        val rows = db.fiscalRows
+        val admin = seed.admin().id
+        seed.shop()
+        val cash = seed.paymentType("Cash", isCash = true).id
+        val card = seed.paymentType("Card", isCash = false).id
+        val tws = seed.tableWithSession("PC1")
+        val twsOther = seed.tableWithSession("PC2")
+        SeededTippedDay.fiscalTerminal(seed, deviceId = stornoDeviceId, clientId = "TERM-TEST-PC1")
 
-        transaction {
-            exec("CREATE ALIAS IF NOT EXISTS PG_ADVISORY_XACT_LOCK AS 'long pgAdvisoryXactLock(long key) { return key; }'")
-            val now = currentTimeStamp()
+        val now = currentTimeStamp()
+        seed.completeAndFree(tws)
+        seed.completeAndFree(twsOther)
 
-            val session = TableSession.findById(tws.session.id)!!
-            val table = RTable.findById(tws.table.id)!!
-            session.completed = true
-            session.endTime = now
-            table.currentSession = null
-            table.tableStatus = TableStatus.FREE
+        val bill =
+            rows.bill(
+                employeeId = admin,
+                tableSessionId = tws.sessionId,
+                billNumber = "PC-1",
+                billAmount = BigDecimal("30.00"),
+                paidAmount = BigDecimal("30.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+            )
+        rows.payment(
+            billId = bill,
+            paymentTypeId = cash,
+            amount = BigDecimal("30.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
-            val otherSession = TableSession.findById(twsOther.session.id)!!
-            val otherTable = RTable.findById(twsOther.table.id)!!
-            otherSession.completed = true
-            otherSession.endTime = now
-            otherTable.currentSession = null
-            otherTable.tableStatus = TableStatus.FREE
+        // A second, independent cash bill so the report always has active content, even
+        // after the first bill is reversed by a storno.
+        val secondBill =
+            rows.bill(
+                employeeId = admin,
+                tableSessionId = twsOther.sessionId,
+                billNumber = "PC-2",
+                billAmount = BigDecimal("15.00"),
+                paidAmount = BigDecimal("15.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+            )
+        rows.payment(
+            billId = secondBill,
+            paymentTypeId = cash,
+            amount = BigDecimal("15.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
-            val bill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "PC-1"
-                    this.billAmount = BigDecimal("30.00")
-                    this.paidAmount = BigDecimal("30.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                }
-            Payment.new {
-                this.bill = bill
-                this.paymentType = cash
-                this.amount = BigDecimal("30.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
-
-            // A second, independent cash bill so the report always has active content, even
-            // after the first bill is reversed by a storno.
-            val secondBill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = otherSession
-                    this.billNumber = "PC-2"
-                    this.billAmount = BigDecimal("15.00")
-                    this.paidAmount = BigDecimal("15.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                }
-            Payment.new {
-                this.bill = secondBill
-                this.paymentType = cash
-                this.amount = BigDecimal("15.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
-
-            stornoFixture =
-                StornoFixture(
-                    billId = bill.id.value,
-                    cashTypeId = cash.id.value,
-                    cardTypeId = card.id.value,
-                    sessionId = session.id.value,
-                    tableId = table.id.value,
-                )
-            secondBillFixture = SecondBillFixture(otherSession.id.value, otherTable.id.value)
-        }
+        stornoFixture =
+            StornoFixture(
+                billId = bill,
+                cashTypeId = cash,
+                cardTypeId = card,
+                sessionId = tws.sessionId,
+                tableId = tws.tableId,
+            )
+        secondBillFixture = SecondBillFixture(twsOther.sessionId, twsOther.tableId)
     }
 
     @Test
     fun `storno removes the sale from Z-Bon payment summaries`() =
-        testApp(
-            setupData = { setupOpenCashBillForStorno() },
-        ) { client ->
+        testDbApp(
+            setupData = { setupOpenCashBillForStorno(it) },
+        ) { client, db ->
             val token = TestAuthHelper.loginAs(client, "admin", deviceId = stornoDeviceId)
             val f = stornoFixture!!
 
@@ -317,7 +277,7 @@ class ZBonVoucherRedeemReversalTest {
 
             // Storno of a non-quick-sale bill re-opens the table session for re-billing — close it
             // again so the day can be closed by a Z-Bon, exactly as an operator would in practice.
-            closeSessionAndFreeTable(f.sessionId, f.tableId)
+            closeSessionAndFreeTable(db, f.sessionId, f.tableId)
 
             val zBonResponse = client.post("/api/z-bon") { bearerAuth(token) }
             assertEquals(HttpStatusCode.Created, zBonResponse.status, "body: ${zBonResponse.bodyAsText()}")

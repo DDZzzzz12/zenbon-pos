@@ -1,0 +1,48 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- product_extras_assignment has a composite key and no generated id. updated_at has no DB default
+-- (Exposed clientDefault): every insert writes it. Every caller guards an empty IN list: it is not valid
+-- on every engine. Boolean filters are separate named queries.
+
+-- The pairs of active products only (a deactivated product's pairs stay in the table, out of the list).
+selectOfActiveProducts:
+SELECT product_extras_assignment.product_id, product_extras_assignment.extras_id, product_extras_assignment.updated_at
+FROM product_extras_assignment
+JOIN product ON product.id = product_extras_assignment.product_id
+WHERE product.is_active = TRUE
+ORDER BY product_extras_assignment.product_id, product_extras_assignment.extras_id;
+
+selectAll:
+SELECT product_id, extras_id, updated_at
+FROM product_extras_assignment
+ORDER BY product_id, extras_id;
+
+selectForProduct:
+SELECT product_id, extras_id, updated_at
+FROM product_extras_assignment
+WHERE product_id = ?
+ORDER BY extras_id;
+
+-- Strict, in the order a client applies them.
+selectUpdatedAfter:
+SELECT product_id, extras_id, updated_at
+FROM product_extras_assignment
+WHERE updated_at > :since
+ORDER BY updated_at, product_id, extras_id;
+
+countOne:
+SELECT COUNT(*) FROM product_extras_assignment WHERE product_id = :productId AND extras_id = :extrasId;
+
+insert:
+INSERT INTO product_extras_assignment(product_id, extras_id, updated_at)
+VALUES (?, ?, ?);
+
+deleteOne:
+DELETE FROM product_extras_assignment WHERE product_id = :productId AND extras_id = :extrasId;
+
+countForProducts:
+SELECT COUNT(*) FROM product_extras_assignment WHERE product_id IN :productIds AND extras_id = :extrasId;
+
+deleteForProducts:
+DELETE FROM product_extras_assignment WHERE product_id IN :productIds AND extras_id = :extrasId;

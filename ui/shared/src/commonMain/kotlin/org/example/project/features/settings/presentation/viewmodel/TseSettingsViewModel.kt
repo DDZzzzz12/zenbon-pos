@@ -318,7 +318,7 @@ class TseSettingsViewModel(
                         _uiState.update {
                             it.copy(
                                 isPerformingOperation = false,
-                                operationResult = OperationResult.Failure(uiError.toString()),
+                                operationResult = OperationResult.Error(uiError),
                             )
                         }
                     }
@@ -351,7 +351,7 @@ class TseSettingsViewModel(
                         _uiState.update {
                             it.copy(
                                 isPerformingOperation = false,
-                                operationResult = OperationResult.Failure(uiError.toString()),
+                                operationResult = OperationResult.Error(uiError),
                             )
                         }
                     }
@@ -383,7 +383,7 @@ class TseSettingsViewModel(
                         _uiState.update {
                             it.copy(
                                 isPerformingOperation = false,
-                                operationResult = OperationResult.Failure(uiError.toString()),
+                                operationResult = OperationResult.Error(uiError),
                             )
                         }
                     }
@@ -417,7 +417,7 @@ class TseSettingsViewModel(
                         _uiState.update {
                             it.copy(
                                 isPerformingOperation = false,
-                                operationResult = OperationResult.Failure(uiError.toString()),
+                                operationResult = OperationResult.Error(uiError),
                             )
                         }
                     }
@@ -445,7 +445,7 @@ class TseSettingsViewModel(
                     _uiState.update {
                         it.copy(
                             isCheckingFirmware = false,
-                            operationResult = OperationResult.Failure(uiError.toString()),
+                            operationResult = OperationResult.Error(uiError),
                         )
                     }
                 }
@@ -629,7 +629,7 @@ class TseSettingsViewModel(
                         _uiState.update {
                             it.copy(
                                 isPerformingOperation = false,
-                                operationResult = OperationResult.Failure(uiError.toString()),
+                                operationResult = OperationResult.Error(uiError),
                             )
                         }
                     }
@@ -664,7 +664,7 @@ class TseSettingsViewModel(
                         _uiState.update {
                             it.copy(
                                 isPerformingOperation = false,
-                                operationResult = OperationResult.Failure(uiError.toString()),
+                                operationResult = OperationResult.Error(uiError),
                             )
                         }
                     }
@@ -733,7 +733,7 @@ class TseSettingsViewModel(
                         it.copy(
                             isUnlockingAdmin = false,
                             adminUnlockPin = "",
-                            operationResult = OperationResult.Failure(uiError.toString()),
+                            operationResult = OperationResult.Error(uiError),
                         )
                     }
                 }
@@ -803,7 +803,7 @@ class TseSettingsViewModel(
                         _uiState.update {
                             it.copy(
                                 isPerformingOperation = false,
-                                operationResult = OperationResult.Failure(uiError.toString()),
+                                operationResult = OperationResult.Error(uiError),
                             )
                         }
                     }
@@ -857,7 +857,7 @@ class TseSettingsViewModel(
                         _uiState.update {
                             it.copy(
                                 isPerformingOperation = false,
-                                operationResult = OperationResult.Failure(uiError.toString()),
+                                operationResult = OperationResult.Error(uiError),
                             )
                         }
                     }
@@ -894,7 +894,7 @@ class TseSettingsViewModel(
                         _uiState.update {
                             it.copy(
                                 isPerformingOperation = false,
-                                operationResult = OperationResult.Failure(uiError.toString()),
+                                operationResult = OperationResult.Error(uiError),
                             )
                         }
                     }
@@ -1032,7 +1032,7 @@ class TseSettingsViewModel(
                         _uiState.update {
                             it.copy(
                                 isPerformingOperation = false,
-                                operationResult = OperationResult.Failure(uiError.toString()),
+                                operationResult = OperationResult.Error(uiError),
                             )
                         }
                     }
@@ -1553,7 +1553,7 @@ class TseSettingsViewModel(
                         _uiState.update {
                             it.copy(
                                 isPerformingOperation = false,
-                                operationResult = OperationResult.Failure(uiError.toString()),
+                                operationResult = OperationResult.Error(uiError),
                             )
                         }
                     }
@@ -1587,7 +1587,7 @@ class TseSettingsViewModel(
                         _uiState.update {
                             it.copy(
                                 isPerformingOperation = false,
-                                operationResult = OperationResult.Failure(uiError.toString()),
+                                operationResult = OperationResult.Error(uiError),
                             )
                         }
                     }
@@ -1623,7 +1623,7 @@ class TseSettingsViewModel(
                         _uiState.update {
                             it.copy(
                                 isPerformingOperation = false,
-                                operationResult = OperationResult.Failure(uiError.toString()),
+                                operationResult = OperationResult.Error(uiError),
                             )
                         }
                     }
@@ -1639,16 +1639,11 @@ class TseSettingsViewModel(
             _uiState.update { it.copy(isPerformingOperation = true, operationResult = null) }
 
             runCatchingApi { tseQueueApi.retryEntry(entryId) }
-                .onSuccess { data ->
+                .onSuccess { entry ->
                     _uiState.update {
                         it.copy(
                             isPerformingOperation = false,
-                            operationResult =
-                                if (data.success) {
-                                    OperationResult.Success(data.message)
-                                } else {
-                                    OperationResult.Failure(data.message)
-                                },
+                            operationResult = retryOutcome(entry.signingStatus),
                         )
                     }
                     refreshQueueData()
@@ -1657,13 +1652,21 @@ class TseSettingsViewModel(
                         _uiState.update {
                             it.copy(
                                 isPerformingOperation = false,
-                                operationResult = OperationResult.Failure(uiError.toString()),
+                                operationResult = OperationResult.Error(uiError),
                             )
                         }
                     }
                 }
         }
     }
+
+    /** The server answers a retry with the entry after the attempt; only SIGNED means it worked. */
+    private fun retryOutcome(status: TseSigningStatus): OperationResult =
+        if (status == TseSigningStatus.SIGNED) {
+            OperationResult.Localized(TseSettingsKeys.retryEntrySigned, success = true)
+        } else {
+            OperationResult.Localized(TseSettingsKeys.retryEntryNotSigned, success = false)
+        }
 
     /**
      * Abandons signing for a queue entry. [reason] is mandatory — the Vorgang stays permanently
@@ -1677,16 +1680,11 @@ class TseSettingsViewModel(
             _uiState.update { it.copy(isPerformingOperation = true, operationResult = null) }
 
             runCatchingApi { tseQueueApi.cancelEntry(entryId, reason) }
-                .onSuccess { data ->
+                .onSuccess {
                     _uiState.update {
                         it.copy(
                             isPerformingOperation = false,
-                            operationResult =
-                                if (data.success) {
-                                    OperationResult.Success(data.message)
-                                } else {
-                                    OperationResult.Failure(data.message)
-                                },
+                            operationResult = OperationResult.Localized(TseSettingsKeys.entryCancelled, success = true),
                         )
                     }
                     refreshQueueData()
@@ -1695,7 +1693,7 @@ class TseSettingsViewModel(
                         _uiState.update {
                             it.copy(
                                 isPerformingOperation = false,
-                                operationResult = OperationResult.Failure(uiError.toString()),
+                                operationResult = OperationResult.Error(uiError),
                             )
                         }
                     }
@@ -1727,7 +1725,7 @@ class TseSettingsViewModel(
                         _uiState.update {
                             it.copy(
                                 isPerformingOperation = false,
-                                operationResult = OperationResult.Failure(uiError.toString()),
+                                operationResult = OperationResult.Error(uiError),
                             )
                         }
                     }

@@ -7,7 +7,7 @@ import java.math.BigDecimal
  * is built from, and how much of each key's reduction is item-specific and how much bill-wide.
  *
  * Two surfaces must agree on it to the cent:
- * - `BillServiceImpl.createBillInternal` signs each key's row from [PromotionGroupSplit.postPromotionGross];
+ * - `BillServiceImpl.writeSale` signs each key's row from [PromotionGroupSplit.postPromotionGross];
  * - `BillToInvoiceMapper` rebuilds the same split from the STORED `bill_promotion` rows to show each
  *   promotion as an EN 16931 document-level allowance (BG-20) on the Ausgangsrechnung, and weights
  *   the owner-tip removal by the same post-promotion gross the bill used.

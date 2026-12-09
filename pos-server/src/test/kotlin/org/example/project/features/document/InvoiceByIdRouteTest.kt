@@ -5,12 +5,13 @@ import io.ktor.client.request.get
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
 import kotlinx.datetime.LocalDateTime
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.documents.invoice
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -27,35 +28,37 @@ import kotlin.test.assertTrue
  * be satisfied by a 500 from a broken route, while the exact status proves the request reached the
  * service layer.
  */
+@Tag("testdb")
 @DisplayName("GET /api/invoices/{id}")
 class InvoiceByIdRouteTest {
-    private val repo = DocumentRepositoryImpl()
+    private lateinit var repo: TestSeed
 
-    private fun setup() {
-        TestData.createShopInfo()
-        TestData.createManager()
+    private fun setup(db: TestDbScope) {
+        repo = db.seed
+        db.seed.shop()
+        db.seed.manager()
     }
 
     @Test
     fun `fetching without a token is 401`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, db ->
             assertEquals(HttpStatusCode.Unauthorized, client.get("/api/invoices/1").status)
         }
     }
 
     @Test
     fun `a manager reads an invoice that has no source document`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, db ->
             val invoiceId =
-                transaction {
+                run {
                     repo
-                        .createInvoice(
+                        .invoice(
                             sourceDocumentId = null,
                             invoiceNumber = "RE-OHNE-BELEG-1",
                             issueDate = LocalDateTime(2026, 3, 1, 0, 0),
                             sellerName = "Ohne Beleg GmbH",
                             taxInclusiveTotal = BigDecimal("238.00"),
-                        ).id.value
+                        ).id
                 }
 
             val token = TestAuthHelper.loginAsManager(client)
@@ -75,7 +78,7 @@ class InvoiceByIdRouteTest {
 
     @Test
     fun `an unknown id is 404`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             assertEquals(
                 HttpStatusCode.NotFound,

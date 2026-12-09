@@ -11,24 +11,21 @@ import org.example.project.core.domain.dto.payment.PaymentDto
 import org.example.project.core.domain.dto.report.ZBonDto
 import org.example.project.core.domain.dto.voucher.VoucherDto
 import org.example.project.core.domain.enums.bill.PaymentStatus
-import org.example.project.core.domain.enums.order.ItemStatus
-import org.example.project.core.domain.enums.rTable.TableStatus
 import org.example.project.core.domain.models.setup.VoucherSourceType
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.domain.models.Bill
 import org.example.project.features.bill.domain.service.BillService
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.table.domain.models.RTable
-import org.example.project.features.table.domain.models.TableSession
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.SeededSession
+import org.example.project.testutils.seed.SeededTippedDay
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.fiscalRows
+import org.example.project.testutils.seed.setSessionOwner
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
@@ -47,6 +44,7 @@ import kotlin.test.assertTrue
  * This test drives the real createBill → deleteBill → Z-Bon path instead.
  */
 @DisplayName("Z-Bon — LEGACY voucher redemption reversed by storno (end-to-end)")
+@Tag("testdb")
 class ZBonLegacyVoucherStornoTest {
     private val deviceId = "zbon-legacy-voucher-storno-device"
 
@@ -63,25 +61,16 @@ class ZBonLegacyVoucherStornoTest {
     fun resetBillNumberTracker() = BillNumberTracker.clearAll()
 
     private fun closeSessionAndFreeTable(
+        db: TestDbScope,
         sessionId: Long,
         tableId: Long,
-    ) {
-        transaction {
-            val now = currentTimeStamp()
-            val session = TableSession.findById(sessionId)!!
-            val table = RTable.findById(tableId)!!
-            session.completed = true
-            session.endTime = now
-            table.currentSession = null
-            table.tableStatus = TableStatus.FREE
-        }
-    }
+    ) = db.seed.completeAndFree(SeededSession(tableId, sessionId))
 
     @Test
     fun `LEGACY redemption reversed by storno is not listed on the Z-Bon`() =
-        testApp(
-            setupData = { setupLegacyVoucherBill() },
-        ) { client ->
+        testDbApp(
+            setupData = { setupLegacyVoucherBill(it) },
+        ) { client, db ->
             val token = TestAuthHelper.loginAs(client, "admin", deviceId = deviceId)
             val f = assertNotNull(fixture)
 
@@ -89,7 +78,7 @@ class ZBonLegacyVoucherStornoTest {
             assertEquals(HttpStatusCode.OK, deleteResponse.status, "body: ${deleteResponse.bodyAsText()}")
 
             // The storno re-opens the session for re-billing — close it again so the day is closable.
-            closeSessionAndFreeTable(f.sessionId, f.tableId)
+            closeSessionAndFreeTable(db, f.sessionId, f.tableId)
 
             val zBonResponse = client.post("/api/z-bon") { bearerAuth(token) }
             assertEquals(HttpStatusCode.Created, zBonResponse.status, "body: ${zBonResponse.bodyAsText()}")
@@ -101,88 +90,63 @@ class ZBonLegacyVoucherStornoTest {
             )
         }
 
-    private fun setupLegacyVoucherBill() {
-        val admin = TestData.createAdmin(employeeNumber = "LVS_ADM", username = "admin")
-        TestData.createShopInfo()
-        val vats = TestData.createDefaultVatRates()
+    private fun setupLegacyVoucherBill(db: TestDbScope) {
+        val seed = db.seed
+        val admin = seed.admin(employeeNumber = "LVS_ADM", username = "admin")
+        seed.shop()
+        val vats = seed.defaultVatRates()
         val vat19 = vats.first()
-        val cash = TestData.createPaymentType("Cash_LVS", isCash = true)
-        val voucherTender = TestData.createPaymentType("Voucher_LVS", isCash = false, isVoucher = true)
-        val tws = TestData.createTableWithSession("LVS1")
-        val twsOther = TestData.createTableWithSession("LVS2")
-        val category = TestData.createCategory("LVS Cat")
-        val product = TestData.createProduct(category.id.value, "LVS Product", "LVS_P", BigDecimal("20.0000"))
-        TestData.createFiscalRegisteredTerminal(deviceId = deviceId, clientId = "TERM-LVS")
+        val cash = seed.paymentType("Cash_LVS", isCash = true)
+        val voucherTender = seed.paymentType("Voucher_LVS", isCash = false, isVoucher = true)
+        val tws = seed.tableWithSession("LVS1")
+        val twsOther = seed.tableWithSession("LVS2")
+        val category = seed.category("LVS Cat")
+        val product = seed.product(category.id, "LVS Product", "LVS_P", "20.0000")
+        SeededTippedDay.fiscalTerminal(seed, deviceId = deviceId, clientId = "TERM-LVS")
 
-        val itemId =
-            transaction {
-                // H2 stand-in for the Postgres advisory lock used to serialize Z-Bon creation.
-                exec("CREATE ALIAS IF NOT EXISTS PG_ADVISORY_XACT_LOCK AS 'long pgAdvisoryXactLock(long key) { return key; }'")
+        val now = currentTimeStamp()
 
-                val now = currentTimeStamp()
+        // A second, independent cash bill so the closing still has active content after the storno.
+        seed.completeAndFree(twsOther)
+        val secondBill =
+            db.fiscalRows.bill(
+                employeeId = admin.id,
+                tableSessionId = twsOther.sessionId,
+                billNumber = "LVS-OTHER",
+                billAmount = BigDecimal("15.00"),
+                paidAmount = BigDecimal("15.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+            )
+        db.fiscalRows.payment(
+            billId = secondBill,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("15.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
-                // A second, independent cash bill so the closing still has active content after the storno.
-                val otherSession = TableSession.findById(twsOther.session.id)!!
-                val otherTable = RTable.findById(twsOther.table.id)!!
-                otherSession.completed = true
-                otherSession.endTime = now
-                otherTable.currentSession = null
-                otherTable.tableStatus = TableStatus.FREE
-
-                val secondBill =
-                    Bill.new {
-                        this.employeeId = admin
-                        this.tableSession = otherSession
-                        this.billNumber = "LVS-OTHER"
-                        this.billAmount = BigDecimal("15.00")
-                        this.paidAmount = BigDecimal("15.00")
-                        this.tips = BigDecimal.ZERO
-                        this.startTime = now
-                        this.endTime = now
-                    }
-                Payment.new {
-                    this.bill = secondBill
-                    this.paymentType = cash
-                    this.amount = BigDecimal("15.00")
-                    this.currency = "EUR"
-                    this.paymentStatus = PaymentStatus.COMPLETED
-                    this.paymentTime = now
-                }
-
-                val session = TableSession.findById(tws.session.id)!!
-                session.employeeId = admin
-                OrderItem
-                    .new {
-                        this.session = session
-                        this.product = product
-                        this.unitPrice = BigDecimal("20.00")
-                        this.finalPrice = BigDecimal("20.00")
-                        this.itemStatus = ItemStatus.OPEN
-                        this.vat = vat19
-                        this.discount = BigDecimal.ONE
-                        this.customPrice = false
-                        this.takeAway = false
-                        this.transferred = false
-                        this.sideNotes = null
-                    }.id.value
-            }
+        seed.setSessionOwner(tws.sessionId, admin.id)
+        val itemId = seed.orderItem(tws.sessionId, product.id, "20.00", vat19)
 
         val billService = GlobalContext.get().get<BillService>()
         val billId =
             runBlocking {
                 billService
                     .createBill(
-                        employeeId = admin.id.value.toString(),
+                        employeeId = admin.id.toString(),
                         deviceId = deviceId,
                         request =
                             BillDto.CreateBillRequestDto(
-                                tableSessionId = tws.session.id.value,
+                                tableSessionId = tws.sessionId,
                                 orderItems = listOf(itemId),
                                 billAmount = "20.00",
                                 tips = "0.00",
                                 payments =
                                     listOf(
-                                        PaymentDto.PaymentRequest(amount = "20.00", paymentTypeId = voucherTender.id.value),
+                                        PaymentDto.PaymentRequest(amount = "20.00", paymentTypeId = voucherTender.id),
                                     ),
                                 voucherRedeem =
                                     listOf(
@@ -196,6 +160,6 @@ class ZBonLegacyVoucherStornoTest {
                     ).billId
             }
 
-        fixture = Fixture(billId = billId, sessionId = tws.session.id.value, tableId = tws.table.id.value)
+        fixture = Fixture(billId = billId, sessionId = tws.sessionId, tableId = tws.tableId)
     }
 }

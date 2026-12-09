@@ -11,18 +11,15 @@ import org.example.project.features.terminal.data.service.BrowserStationPolicy
 import org.example.project.features.terminal.data.service.DeviceTokenGenerator
 import org.example.project.features.terminal.data.service.TerminalCapabilityResolver
 import org.example.project.features.terminal.data.service.TerminalServiceImpl
-import org.example.project.features.terminal.database.tables.TerminalTable
-import org.example.project.features.terminal.domain.models.Terminal
 import org.example.project.features.terminal.domain.repository.TerminalPairingCodeRepository
 import org.example.project.features.terminal.domain.repository.TerminalRepository
-import org.example.project.features.tse.data.service.TseTerminalFiscalGateway
 import org.example.project.features.tse.domain.provider.TseAdminProvider
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscal.fiscal
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import kotlin.test.assertEquals
@@ -32,27 +29,27 @@ import kotlin.test.assertTrue
 
 /**
  * A4 Task 1: [TerminalCapabilityResolver] caches the device -> terminal-capability lookup and
- * only reflects a DB change once explicitly invalidated.
+ * only reflects a DB change once explicitly invalidated. On TestDb.
  */
+@Tag("testdb")
 @DisplayName("TerminalCapabilityResolver (A4 Task 1)")
 class TerminalCapabilityResolverTest {
     @Test
     fun `byDeviceId caches until invalidate, unknown device returns null`() =
-        testApp(
-            setupData = {
+        testDbApp(
+            setupData = { db ->
                 // Provision + "pair" a fiscal CASHIER terminal directly (deviceId="dev-1"), TSE-registered.
-                transaction {
-                    Terminal.new {
-                        this.deviceId = "dev-1"
-                        this.clientId = "TER-CAP1"
-                        this.role = "CASHIER"
-                        this.fiscal = true
-                        this.tseClientRegistered = true
-                        this.isActive = true
-                        this.registeredAt = currentTimeStamp()
-                        this.lastSeenAt = currentTimeStamp()
-                    }
-                }
+                db.seed.rows.insert(
+                    "terminals",
+                    "device_id" to "dev-1",
+                    "terminal_id" to "TER-CAP1",
+                    "role" to "CASHIER",
+                    "fiscal" to true,
+                    "tse_client_registered" to true,
+                    "is_active" to true,
+                    "registered_at" to currentTimeStamp(),
+                    "last_seen_at" to currentTimeStamp(),
+                )
 
                 val resolver = GlobalContext.get().get<TerminalCapabilityResolver>()
 
@@ -67,9 +64,7 @@ class TerminalCapabilityResolverTest {
                 assertTrue(initial.isActive)
 
                 // 2) DB flag flips WITHOUT invalidation — resolver still returns the cached (stale) value.
-                transaction {
-                    Terminal.find { TerminalTable.deviceId eq "dev-1" }.first().tseClientRegistered = false
-                }
+                check(db.seed.rows.update("terminals", mapOf("tse_client_registered" to false), mapOf("device_id" to "dev-1")) == 1L)
                 val stale = runBlocking { resolver.byDeviceId("dev-1") }
                 assertTrue(stale!!.tseClientRegistered, "expected the cached (stale) value before invalidate")
 
@@ -82,7 +77,7 @@ class TerminalCapabilityResolverTest {
                 val unknown = runBlocking { resolver.byDeviceId("nope") }
                 assertNull(unknown)
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     // SECURITY BLOCKER regression test: a login-less station (ORDER_STATION/KITCHEN/etc.) is cached
     // EXCLUSIVELY via byTokenHash — the ceiling's resolveCeilingCapability path 1 and the
@@ -93,21 +88,20 @@ class TerminalCapabilityResolverTest {
     // via byTokenHash ONLY, proving invalidate(deviceId) evicts the token-hash entry unconditionally.
     @Test
     fun `invalidate evicts a token-only cached entry for a login-less station`() =
-        testApp(
-            setupData = {
-                transaction {
-                    Terminal.new {
-                        this.deviceId = "dev-tokenonly1"
-                        this.clientId = "TER-CAP-TOKONLY1"
-                        this.role = "ORDER_STATION"
-                        this.fiscal = true
-                        this.tseClientRegistered = true
-                        this.isActive = true
-                        this.deviceTokenHash = "hash-tokenonly1"
-                        this.registeredAt = currentTimeStamp()
-                        this.lastSeenAt = currentTimeStamp()
-                    }
-                }
+        testDbApp(
+            setupData = { db ->
+                db.seed.rows.insert(
+                    "terminals",
+                    "device_id" to "dev-tokenonly1",
+                    "terminal_id" to "TER-CAP-TOKONLY1",
+                    "role" to "ORDER_STATION",
+                    "fiscal" to true,
+                    "tse_client_registered" to true,
+                    "is_active" to true,
+                    "device_token_hash" to "hash-tokenonly1",
+                    "registered_at" to currentTimeStamp(),
+                    "last_seen_at" to currentTimeStamp(),
+                )
                 val resolver = GlobalContext.get().get<TerminalCapabilityResolver>()
 
                 // Prime the cache via byTokenHash ONLY — never call byDeviceId first.
@@ -117,9 +111,7 @@ class TerminalCapabilityResolverTest {
 
                 // Revoke/deactivate at the DB layer WITHOUT invalidation — resolver still returns the
                 // cached (stale) value, proving the cache is actually live.
-                transaction {
-                    Terminal.find { TerminalTable.deviceId eq "dev-tokenonly1" }.first().isActive = false
-                }
+                check(db.seed.rows.update("terminals", mapOf("is_active" to false), mapOf("device_id" to "dev-tokenonly1")) == 1L)
                 val stale = runBlocking { resolver.byTokenHash("hash-tokenonly1") }
                 assertTrue(stale!!.isActive, "expected the cached (stale) value before invalidate")
 
@@ -131,37 +123,36 @@ class TerminalCapabilityResolverTest {
                 val fresh = runBlocking { resolver.byTokenHash("hash-tokenonly1") }
                 assertFalse(fresh!!.isActive, "expected the fresh (revoked) value after invalidate")
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     // A4 Task 2: TerminalServiceImpl invalidates the resolver's cache itself after each mutation —
     // these tests never call resolver.invalidate() manually; only the service path does.
 
     @Test
     fun `revokeBinding invalidates the terminal's cached capability`() =
-        testApp(
-            setupData = {
+        testDbApp(
+            setupData = { db ->
                 val terminal =
-                    transaction {
-                        Terminal.new {
-                            this.deviceId = "dev-revoke1"
-                            this.clientId = "TER-CAP-REVOKE1"
-                            this.role = "CASHIER"
-                            this.fiscal = true
-                            this.tseClientRegistered = true
-                            this.isActive = true
-                            this.registeredAt = currentTimeStamp()
-                            this.lastSeenAt = currentTimeStamp()
-                        }
-                    }
+                    db.seed.rows.insert(
+                        "terminals",
+                        "device_id" to "dev-revoke1",
+                        "terminal_id" to "TER-CAP-REVOKE1",
+                        "role" to "CASHIER",
+                        "fiscal" to true,
+                        "tse_client_registered" to true,
+                        "is_active" to true,
+                        "registered_at" to currentTimeStamp(),
+                        "last_seen_at" to currentTimeStamp(),
+                    )
                 val resolver = GlobalContext.get().get<TerminalCapabilityResolver>()
-                val service = testTerminalService()
+                val service = testTerminalService(db)
 
                 // Prime the cache.
                 val primed = runBlocking { resolver.byDeviceId("dev-revoke1") }
                 assertTrue(primed != null, "expected a capability for dev-revoke1")
 
                 // No manual resolver.invalidate() call here — only revokeBinding itself.
-                runBlocking { service.revokeBinding(employeeId = "", terminalDbId = terminal.id.value) }
+                runBlocking { service.revokeBinding(employeeId = "", terminalDbId = terminal) }
 
                 // A stale cache would still return the primed (non-null) capability keyed by
                 // "dev-revoke1"; a correctly invalidated cache misses and re-reads the DB, where no
@@ -169,16 +160,16 @@ class TerminalCapabilityResolverTest {
                 val afterRevoke = runBlocking { resolver.byDeviceId("dev-revoke1") }
                 assertNull(afterRevoke, "expected revokeBinding to invalidate the cache without a manual call")
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     // SECURITY BLOCKER regression test, end-to-end through the real service path: a login-less
     // station's ONLY cache entry lives in byTokenHash (it never authenticates via byDeviceId), so
     // revokeBinding must evict that entry too, not just byDevice.
     @Test
     fun `revokeBinding evicts a login-less station's token-hash cache end-to-end`() =
-        testApp(
-            setupData = {
-                val service = testTerminalService()
+        testDbApp(
+            setupData = { db ->
+                val service = testTerminalService(db)
 
                 // Provision + pair a login-less (ORDER_STATION) terminal through the real service
                 // path — pairDevice is the ONLY path that issues a device token, so it's the only way
@@ -214,40 +205,39 @@ class TerminalCapabilityResolverTest {
                 val afterRevoke = runBlocking { resolver.byTokenHash(tokenHash) }
                 assertNull(afterRevoke, "expected revokeBinding to evict the token-hash cache too, not just byDevice")
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     @Test
     fun `registerTerminalTse invalidates the terminal's cached capability`() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
                 runBlocking {
                     ShopConfigurationManager.setTseConfig(
                         TseConfigDto.TseConfig(timeAdminPin = "12345", mode = TseMode.SIMULATION),
                     )
                 }
                 val terminal =
-                    transaction {
-                        Terminal.new {
-                            this.deviceId = "dev-tse1"
-                            this.clientId = "TER-CAP-TSE1"
-                            this.role = "CASHIER"
-                            this.fiscal = true
-                            this.tseClientRegistered = false
-                            this.isActive = true
-                            this.registeredAt = currentTimeStamp()
-                            this.lastSeenAt = currentTimeStamp()
-                        }
-                    }
+                    db.seed.rows.insert(
+                        "terminals",
+                        "device_id" to "dev-tse1",
+                        "terminal_id" to "TER-CAP-TSE1",
+                        "role" to "CASHIER",
+                        "fiscal" to true,
+                        "tse_client_registered" to false,
+                        "is_active" to true,
+                        "registered_at" to currentTimeStamp(),
+                        "last_seen_at" to currentTimeStamp(),
+                    )
                 val resolver = GlobalContext.get().get<TerminalCapabilityResolver>()
-                val service = testTerminalService(tseAdminClient = alwaysRegistersProvider())
+                val service = testTerminalService(db, tseAdminClient = alwaysRegistersProvider())
 
                 // Prime the cache with the pre-registration value.
                 val primed = runBlocking { resolver.byDeviceId("dev-tse1") }
                 assertTrue(primed != null && !primed.tseClientRegistered, "expected the pre-registration capability")
 
                 // No manual resolver.invalidate() call here — only registerTerminalTse itself.
-                runBlocking { service.registerTerminalTse(terminal.id.value) }
+                runBlocking { service.registerTerminalTse(terminal) }
 
                 val afterRegister = runBlocking { resolver.byDeviceId("dev-tse1") }
                 assertTrue(
@@ -255,33 +245,32 @@ class TerminalCapabilityResolverTest {
                     "expected registerTerminalTse to invalidate the cache without a manual call",
                 )
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     @Test
     fun `syncTseRegistrationStatus invalidates the whole cache`() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
                 runBlocking {
                     ShopConfigurationManager.setTseConfig(
                         TseConfigDto.TseConfig(timeAdminPin = "12345", mode = TseMode.SIMULATION),
                     )
                 }
-                transaction {
-                    Terminal.new {
-                        this.deviceId = "dev-sync1"
-                        this.clientId = "TER-CAP-SYNC1"
-                        this.role = "CASHIER"
-                        this.fiscal = true
-                        this.tseClientRegistered = true
-                        this.isActive = true
-                        this.registeredAt = currentTimeStamp()
-                        this.lastSeenAt = currentTimeStamp()
-                    }
-                }
+                db.seed.rows.insert(
+                    "terminals",
+                    "device_id" to "dev-sync1",
+                    "terminal_id" to "TER-CAP-SYNC1",
+                    "role" to "CASHIER",
+                    "fiscal" to true,
+                    "tse_client_registered" to true,
+                    "is_active" to true,
+                    "registered_at" to currentTimeStamp(),
+                    "last_seen_at" to currentTimeStamp(),
+                )
                 val resolver = GlobalContext.get().get<TerminalCapabilityResolver>()
                 // The fake TSE reports NO registered clients, so sync flips dev-sync1 to unregistered.
-                val service = testTerminalService(tseAdminClient = reportsNoClientsProvider())
+                val service = testTerminalService(db, tseAdminClient = reportsNoClientsProvider())
 
                 val primed = runBlocking { resolver.byDeviceId("dev-sync1") }
                 assertTrue(primed!!.tseClientRegistered, "expected the primed (pre-sync) value to be registered")
@@ -295,7 +284,7 @@ class TerminalCapabilityResolverTest {
                     "expected syncTseRegistrationStatus to invalidateAll() without a manual call",
                 )
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     // F20: a terminal's role IS its capability, so moving it must drop the cached one. Without this,
     // RouteAuthorizationPlugin's ceiling kept enforcing the OLD role's limits — a terminal demoted for
@@ -303,28 +292,27 @@ class TerminalCapabilityResolverTest {
     // updateTerminal is also the one mutation whose invalidate is CONDITIONAL, hence two tests.
     @Test
     fun `updateTerminal invalidates the cached capability when the role actually changes`() =
-        testApp(
-            setupData = {
+        testDbApp(
+            setupData = { db ->
                 val adminId =
-                    TestData
-                        .createAdmin()
-                        .id.value
+                    db.seed
+                        .admin()
+                        .id
                         .toString()
                 val terminal =
-                    transaction {
-                        Terminal.new {
-                            this.deviceId = "dev-role1"
-                            this.clientId = "TER-CAP-ROLE1"
-                            this.role = "CASHIER"
-                            this.fiscal = true
-                            this.tseClientRegistered = true
-                            this.isActive = true
-                            this.registeredAt = currentTimeStamp()
-                            this.lastSeenAt = currentTimeStamp()
-                        }
-                    }
+                    db.seed.rows.insert(
+                        "terminals",
+                        "device_id" to "dev-role1",
+                        "terminal_id" to "TER-CAP-ROLE1",
+                        "role" to "CASHIER",
+                        "fiscal" to true,
+                        "tse_client_registered" to true,
+                        "is_active" to true,
+                        "registered_at" to currentTimeStamp(),
+                        "last_seen_at" to currentTimeStamp(),
+                    )
                 val resolver = GlobalContext.get().get<TerminalCapabilityResolver>()
-                val service = testTerminalService()
+                val service = testTerminalService(db)
 
                 // Prime the cache with the pre-change role.
                 val primed = runBlocking { resolver.byDeviceId("dev-role1") }
@@ -334,7 +322,7 @@ class TerminalCapabilityResolverTest {
                 runBlocking {
                     service.updateTerminal(
                         employeeId = adminId,
-                        terminalId = terminal.id.value,
+                        terminalId = terminal,
                         request = TerminalDto.UpdateTerminalRequestDto(role = "ORDER_STATION"),
                     )
                 }
@@ -346,52 +334,49 @@ class TerminalCapabilityResolverTest {
                     "expected updateTerminal to invalidate the cache without a manual call",
                 )
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     @Test
     fun `updateTerminal leaves the cached capability alone when the role does not move`() =
-        testApp(
-            setupData = {
+        testDbApp(
+            setupData = { db ->
                 val adminId =
-                    TestData
-                        .createAdmin()
-                        .id.value
+                    db.seed
+                        .admin()
+                        .id
                         .toString()
                 val terminal =
-                    transaction {
-                        Terminal.new {
-                            this.deviceId = "dev-role2"
-                            this.clientId = "TER-CAP-ROLE2"
-                            this.role = "CASHIER"
-                            this.fiscal = true
-                            this.tseClientRegistered = true
-                            this.isActive = true
-                            this.registeredAt = currentTimeStamp()
-                            this.lastSeenAt = currentTimeStamp()
-                        }
-                    }
+                    db.seed.rows.insert(
+                        "terminals",
+                        "device_id" to "dev-role2",
+                        "terminal_id" to "TER-CAP-ROLE2",
+                        "role" to "CASHIER",
+                        "fiscal" to true,
+                        "tse_client_registered" to true,
+                        "is_active" to true,
+                        "registered_at" to currentTimeStamp(),
+                        "last_seen_at" to currentTimeStamp(),
+                    )
                 val resolver = GlobalContext.get().get<TerminalCapabilityResolver>()
-                val service = testTerminalService()
+                val service = testTerminalService(db)
 
                 val primed = runBlocking { resolver.byDeviceId("dev-role2") }
                 assertTrue(primed!!.tseClientRegistered, "expected the primed capability")
 
                 // Flip a field out-of-band. The cache is the ONLY thing hiding this change, so if a
                 // no-op edit wrongly evicted it, the assertion below would read the fresh value.
-                transaction {
-                    Terminal.find { TerminalTable.deviceId eq "dev-role2" }.first().tseClientRegistered = false
-                }
+                check(db.seed.rows.update("terminals", mapOf("tse_client_registered" to false), mapOf("device_id" to "dev-role2")) == 1L)
 
                 // Both shapes of no-op: a name-only edit, and re-saving the role it already carries.
                 runBlocking {
                     service.updateTerminal(
                         employeeId = adminId,
-                        terminalId = terminal.id.value,
+                        terminalId = terminal,
                         request = TerminalDto.UpdateTerminalRequestDto(name = "Tresen"),
                     )
                     service.updateTerminal(
                         employeeId = adminId,
-                        terminalId = terminal.id.value,
+                        terminalId = terminal,
                         request = TerminalDto.UpdateTerminalRequestDto(name = "Tresen", role = "CASHIER"),
                     )
                 }
@@ -402,25 +387,30 @@ class TerminalCapabilityResolverTest {
                     "a no-op edit must not evict the cache — the still-stale value is the proof nothing was invalidated",
                 )
             },
-        ) { _ -> }
+        ) { _, _ -> }
 }
 
 /**
- * Builds a [TerminalServiceImpl] reusing the real (H2-backed) repositories, config manager, and
+ * Builds a [TerminalServiceImpl] reusing the real (TestDb-backed) repositories, config manager, and
  * — crucially — the SAME [TerminalCapabilityResolver] singleton the test reads from, so a real
  * service call's invalidation is observable from the test's resolver reference. Only the TSE
  * provider is swapped for a deterministic fake — real TSE hardware/admin-session flows are out of
  * scope for this cache-invalidation test.
  */
-private fun testTerminalService(tseAdminClient: TseAdminProvider = unusedTseAdminProvider()): TerminalServiceImpl {
+private fun testTerminalService(
+    db: TestDbScope,
+    tseAdminClient: TseAdminProvider = unusedTseAdminProvider(),
+): TerminalServiceImpl {
     val koin = GlobalContext.get()
     return TerminalServiceImpl(
         repository = koin.get<TerminalRepository>(),
         pairingCodeRepository = koin.get<TerminalPairingCodeRepository>(),
-        fiscalGateway = TseTerminalFiscalGateway(tseAdminClient),
+        fiscalGateway = db.fiscal.terminalFiscalGateway(tseAdminClient),
         configManager = koin.get<IShopConfigurationManager>(),
         capabilityResolver = koin.get<TerminalCapabilityResolver>(),
         browserStationPolicy = BrowserStationPolicy(koin.get<IShopConfigurationManager>()),
+        tx = db.engine.transactor,
+        auditor = db.fiscal.operationAuditor(),
     )
 }
 

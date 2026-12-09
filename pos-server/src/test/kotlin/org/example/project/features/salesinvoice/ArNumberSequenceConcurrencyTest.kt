@@ -1,11 +1,7 @@
 package org.example.project.features.salesinvoice
 
 import org.example.project.features.salesinvoice.data.repository.ArNumberSequenceRepositoryImpl
-import org.example.project.features.salesinvoice.database.tables.ArNumberSequenceTable
-import org.example.project.testutils.PostgresTestDatabase
-import org.jetbrains.exposed.v1.jdbc.Database
-import org.jetbrains.exposed.v1.jdbc.SchemaUtils
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.DisplayName
@@ -19,26 +15,26 @@ import kotlin.test.assertEquals
 
 /**
  * The row lock is the only thing standing between two concurrent issuances and two invoices bearing
- * the same §14 UStG number. H2 in the default suite runs one connection, so it never contends and a
- * missing `forUpdate()` would pass unnoticed — this test is the one that would catch it.
+ * the same §14 UStG number. H2 in the default suite ran one connection, so it never contended and a
+ * missing `forUpdate()` would pass unnoticed — this test is the one that would catch it. Runs on TestDb (embedded
+ * Postgres, the fresh-install schema) since step 5 S4f; before, on `postgresTest` over an Exposed-created table.
  */
-@Tag("postgres")
+@Tag("testdb")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @DisplayName("Concurrent AR number issuance produces no duplicate and no gap")
 class ArNumberSequenceConcurrencyTest {
-    private lateinit var pg: PostgresTestDatabase
-    private val repo = ArNumberSequenceRepositoryImpl()
+    private lateinit var db: TestDbScope
+    private lateinit var repo: ArNumberSequenceRepositoryImpl
 
     @BeforeAll
     fun setUp() {
-        pg = PostgresTestDatabase.start()
-        Database.connect(pg.dataSource)
-        transaction { SchemaUtils.create(ArNumberSequenceTable) }
+        db = TestDbScope.open(bootDefaults = false)
+        repo = ArNumberSequenceRepositoryImpl(db.engine)
     }
 
     @AfterAll
     fun tearDown() {
-        if (::pg.isInitialized) pg.close()
+        if (::db.isInitialized) db.close()
     }
 
     @Test
@@ -51,7 +47,7 @@ class ArNumberSequenceConcurrencyTest {
             (1..threads).map {
                 Callable {
                     (1..perThread).map {
-                        transaction { repo.nextNumber(prefix = "RG", year = 2027) }
+                        db.seed.write { repo.nextNumber(prefix = "RG", year = 2027) }
                     }
                 }
             }

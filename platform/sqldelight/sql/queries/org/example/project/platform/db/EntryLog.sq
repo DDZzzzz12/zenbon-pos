@@ -1,0 +1,93 @@
+-- Read side of the change feed: entry_log (EntryLogTable). Writes live in AuditWrite.sq. Shared SQL: valid on
+-- SQLite, PostgreSQL and H2 (PostgreSQL mode). "type" is quoted as Exposed quotes it and table-qualified
+-- everywhere. Every optional filter is (CAST(:x AS TEXT) IS NULL OR predicate), one fixed WHERE shared
+-- verbatim by pageFiltered, countFiltered and pageFilteredBefore (SQLDelight has no shared fragments, so the
+-- three copies must stay identical). type/operation are read as plain text: the repository maps them with
+-- ChangeEntityType.fromStored / LogOperation.fromStored so a stale stored value cannot fail a read.
+
+-- Equality against a nullable parameter is written `= CAST(:x AS TEXT)`: SQLDelight rewrites a bare `= :x` to
+-- `IS ?` when x is null, which PostgreSQL rejects.
+
+byEntityId:
+SELECT entry_log.id, entry_log."type", entry_log.operation, entry_log.entity_id, entry_log.entity_name, entry_log.message, entry_log.employee_id, entry_log.created_at
+FROM entry_log
+WHERE entry_log.entity_id = :entityId
+ORDER BY entry_log.created_at ASC, entry_log.id ASC;
+
+pageFiltered:
+SELECT entry_log.id, entry_log."type", entry_log.operation, entry_log.entity_id, entry_log.entity_name, entry_log.message, entry_log.employee_id, entry_log.created_at
+FROM entry_log
+WHERE (CAST(:type AS TEXT) IS NULL OR entry_log."type" = CAST(:type AS TEXT))
+  AND (CAST(:operation AS TEXT) IS NULL OR entry_log.operation = CAST(:operation AS TEXT))
+  AND (CAST(:entityNamePattern AS TEXT) IS NULL OR lower(entry_log.entity_name) LIKE lower(CAST(:entityNamePattern AS TEXT)))
+  AND (CAST(:entityId AS TEXT) IS NULL OR entry_log.entity_id = CAST(:entityId AS TEXT))
+  AND (CAST(:employeeNumber AS TEXT) IS NULL OR entry_log.employee_id IN (
+        SELECT employees.employee_id FROM employees WHERE employees.employee_number = CAST(:employeeNumber AS TEXT)))
+  AND (CAST(:fromDate AS TEXT) IS NULL OR entry_log.created_at >= :fromDate)
+  AND (CAST(:toDate AS TEXT) IS NULL OR entry_log.created_at <= :toDate)
+  AND (CAST(:searchPattern AS TEXT) IS NULL
+       OR lower(entry_log.entity_name) LIKE :searchPattern
+       OR lower(entry_log.entity_id) LIKE :searchPattern
+       OR lower(entry_log.message) LIKE :searchPattern)
+ORDER BY entry_log.created_at DESC, entry_log.id DESC
+LIMIT :limit OFFSET :offset;
+
+pageFilteredBefore:
+SELECT entry_log.id, entry_log."type", entry_log.operation, entry_log.entity_id, entry_log.entity_name, entry_log.message, entry_log.employee_id, entry_log.created_at
+FROM entry_log
+WHERE (CAST(:type AS TEXT) IS NULL OR entry_log."type" = CAST(:type AS TEXT))
+  AND (CAST(:operation AS TEXT) IS NULL OR entry_log.operation = CAST(:operation AS TEXT))
+  AND (CAST(:entityNamePattern AS TEXT) IS NULL OR lower(entry_log.entity_name) LIKE lower(CAST(:entityNamePattern AS TEXT)))
+  AND (CAST(:entityId AS TEXT) IS NULL OR entry_log.entity_id = CAST(:entityId AS TEXT))
+  AND (CAST(:employeeNumber AS TEXT) IS NULL OR entry_log.employee_id IN (
+        SELECT employees.employee_id FROM employees WHERE employees.employee_number = CAST(:employeeNumber AS TEXT)))
+  AND (CAST(:fromDate AS TEXT) IS NULL OR entry_log.created_at >= :fromDate)
+  AND (CAST(:toDate AS TEXT) IS NULL OR entry_log.created_at <= :toDate)
+  AND (CAST(:searchPattern AS TEXT) IS NULL
+       OR lower(entry_log.entity_name) LIKE :searchPattern
+       OR lower(entry_log.entity_id) LIKE :searchPattern
+       OR lower(entry_log.message) LIKE :searchPattern)
+  AND (entry_log.created_at < :cursorCreatedAt OR (entry_log.created_at = :cursorCreatedAt AND entry_log.id < :cursorId))
+ORDER BY entry_log.created_at DESC, entry_log.id DESC
+LIMIT :limit;
+
+countFiltered:
+SELECT COUNT(*)
+FROM entry_log
+WHERE (CAST(:type AS TEXT) IS NULL OR entry_log."type" = CAST(:type AS TEXT))
+  AND (CAST(:operation AS TEXT) IS NULL OR entry_log.operation = CAST(:operation AS TEXT))
+  AND (CAST(:entityNamePattern AS TEXT) IS NULL OR lower(entry_log.entity_name) LIKE lower(CAST(:entityNamePattern AS TEXT)))
+  AND (CAST(:entityId AS TEXT) IS NULL OR entry_log.entity_id = CAST(:entityId AS TEXT))
+  AND (CAST(:employeeNumber AS TEXT) IS NULL OR entry_log.employee_id IN (
+        SELECT employees.employee_id FROM employees WHERE employees.employee_number = CAST(:employeeNumber AS TEXT)))
+  AND (CAST(:fromDate AS TEXT) IS NULL OR entry_log.created_at >= :fromDate)
+  AND (CAST(:toDate AS TEXT) IS NULL OR entry_log.created_at <= :toDate)
+  AND (CAST(:searchPattern AS TEXT) IS NULL
+       OR lower(entry_log.entity_name) LIKE :searchPattern
+       OR lower(entry_log.entity_id) LIKE :searchPattern
+       OR lower(entry_log.message) LIKE :searchPattern);
+
+changesSince:
+SELECT entry_log.id, entry_log."type", entry_log.operation, entry_log.entity_id, entry_log.entity_name, entry_log.message, entry_log.employee_id, entry_log.created_at
+FROM entry_log
+WHERE entry_log.id > :sinceSeq
+  AND entry_log."type" IN :types
+  AND entry_log.operation <> 'ERROR'
+ORDER BY entry_log.id ASC
+LIMIT :limit;
+
+minId:
+SELECT MIN(entry_log.id) FROM entry_log;
+
+maxId:
+SELECT MAX(entry_log.id) FROM entry_log;
+
+maxIdForTypes:
+SELECT MAX(entry_log.id) FROM entry_log
+WHERE entry_log."type" IN :types AND entry_log.operation <> 'ERROR';
+
+deleteOlderThan:
+DELETE FROM entry_log WHERE created_at < :cutoff;
+
+employeeNumbers:
+SELECT employees.employee_id, employees.employee_number FROM employees WHERE employees.employee_id IN :ids;

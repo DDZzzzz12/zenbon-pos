@@ -9,30 +9,23 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchLineKind
-import org.example.project.core.domain.enums.rTable.TableStatus
 import org.example.project.core.domain.enums.salesinvoice.RevenueOrigin
 import org.example.project.core.domain.enums.salesinvoice.SalesInvoiceStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.bill.domain.models.BillVatDetail
 import org.example.project.features.dsfinvk.domain.service.DsfinvkExportService
-import org.example.project.features.kassenbuch.database.tables.KassenbuchHeaderTable
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.kassenbuch.domain.models.KassenbuchLineItem
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.payment.domain.models.PaymentType
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
-import org.example.project.features.table.domain.models.RTable
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
+import org.example.project.features.kassenbuch.domain.models.KassenbuchLineItemRecord
 import org.example.project.features.zBon.domain.DrawerCashDerivation
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.billRecord
+import org.example.project.testutils.seed.closing.fiscalRows
+import org.example.project.testutils.seed.closing.linesOf
+import org.example.project.testutils.seed.closing.receivableTender
+import org.example.project.testutils.seed.testDbApp
+import org.example.project.testutils.seed.zbon.headersWhere
+import org.example.project.testutils.seed.zbon.unknownDeviceTerminal
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.io.ByteArrayInputStream
@@ -43,6 +36,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 
 /**
  * Characterises the two fiscal reads of "the ORIGINAL bill behind a clearing bill's invoice" (B2-3
@@ -60,20 +54,26 @@ import kotlin.test.assertNull
  *
  * **Failure mode of a dangling invoice id.** The DSFinV-K path dereferenced the invoice with `!!`,
  * the drawer path with `?.`. A `bill.clears_sales_invoice_id` naming no `sales_invoice` row cannot
- * be stored: `fk_bill_clears_sales_invoice_id__id` (`ON DELETE RESTRICT`, `CrossAreaForeignKeys`)
+ * be stored: `fk_bill_clears_sales_invoice_id__id` (`ON DELETE RESTRICT`, `CrossAreaForeignKeyCatalog`)
  * rejects both the dangling write and the deletion of a cleared invoice — pinned by the last two
  * tests. Neither branch is therefore reachable from data the database accepts.
  *
- * Every service is resolved from the production Koin graph (`testApp`), so this file does not depend
+ * Every service is resolved from the production Koin graph (`testDbApp`), so this file does not depend
  * on any constructor signature and stays unchanged across the port switch.
  */
 @DisplayName("Clearing bill -> original bill lookup (DSFinV-K references, drawer cash tender)")
+@Tag("testdb")
 class ClearingBillOriginalLookupCharacterisationTest {
+    private lateinit var db: TestDbScope
+
     // ---------------------------------------------------------------- DSFinV-K
 
     @Test
     fun `DSFinV-K - a clearing whose invoice has an original bill references that bill once`() =
-        testApp(setupData = { seed(invoiceHasOriginal = true, closed = true) }) { _ ->
+        testDbApp(setupData = {
+            db = it
+            seed(invoiceHasOriginal = true, closed = true)
+        }) { _, _ ->
             val zip = export()
             val (clearingId, originalId) = ids()
             val refs = readRows(zip, "references.csv").filter { it["BON_ID"] == "B-$clearingId" }
@@ -86,7 +86,10 @@ class ClearingBillOriginalLookupCharacterisationTest {
 
     @Test
     fun `DSFinV-K - a clearing whose invoice has no original bill carries no reference row`() =
-        testApp(setupData = { seed(invoiceHasOriginal = false, closed = true) }) { _ ->
+        testDbApp(setupData = {
+            db = it
+            seed(invoiceHasOriginal = false, closed = true)
+        }) { _, _ ->
             val zip = export()
             val (clearingId, _) = ids()
             val refs = readRows(zip, "references.csv").filter { it["BON_ID"] == "B-$clearingId" }
@@ -99,13 +102,16 @@ class ClearingBillOriginalLookupCharacterisationTest {
 
     @Test
     fun `drawer - the settlement line names the tender that opened the receivable`() =
-        testApp(setupData = { seed(invoiceHasOriginal = true, closed = false) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            seed(invoiceHasOriginal = true, closed = false)
+        }) { client, _ ->
             assertDrawerBefore(expected = "123.00")
             closeDay(client)
-            transaction {
+            run {
                 val line = settlementLine()
-                val onAccount = PaymentType.all().single { it.name == RECEIVABLE_TENDER }
-                assertEquals(onAccount.id.value, line.paymentType?.id?.value)
+                val onAccount = db.seed.paymentTypeByName(RECEIVABLE_TENDER)
+                assertEquals(onAccount.id, line.paymentTypeId)
                 assertEquals("TE:Forderungsausgleich (bar): $RECEIVABLE_TENDER", line.belegtext)
                 assertEquals(0, BigDecimal("23.00").compareTo(line.vorzBetrag))
             }
@@ -113,12 +119,15 @@ class ClearingBillOriginalLookupCharacterisationTest {
 
     @Test
     fun `drawer - with no original bill the settlement line names no tender`() =
-        testApp(setupData = { seed(invoiceHasOriginal = false, closed = false) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            seed(invoiceHasOriginal = false, closed = false)
+        }) { client, _ ->
             assertDrawerBefore(expected = "123.00")
             closeDay(client)
-            transaction {
+            run {
                 val line = settlementLine()
-                assertNull(line.paymentType, "no original, no opening tender")
+                assertNull(line.paymentTypeId, "no original, no opening tender")
                 assertEquals("TE:Forderungsausgleich (bar)", line.belegtext)
                 assertEquals(0, BigDecimal("23.00").compareTo(line.vorzBetrag))
             }
@@ -128,24 +137,44 @@ class ClearingBillOriginalLookupCharacterisationTest {
 
     @Test
     fun `a clearing bill cannot name an invoice that does not exist`() =
-        testApp(setupData = { seed(invoiceHasOriginal = true, closed = false) }) { _ ->
+        testDbApp(setupData = {
+            db = it
+            seed(invoiceHasOriginal = true, closed = false)
+        }) { _, _ ->
             val (clearingId, _) = ids()
-            assertFails("fk_bill_clears_sales_invoice_id__id must reject a dangling id") {
-                transaction { Bill.findById(clearingId)!!.clearsSalesInvoiceId = 987_654_321L }
-            }
+            val refused =
+                assertFails("fk_bill_clears_sales_invoice_id__id must reject a dangling id") {
+                    db.seed.rows.update("bill", mapOf("clears_sales_invoice_id" to 987_654_321L), mapOf("id" to clearingId))
+                }
+            assertRefusedBy(refused, "fk_bill_clears_sales_invoice_id__id")
         }
 
     @Test
     fun `an invoice a clearing bill settles cannot be deleted`() =
-        testApp(setupData = { seed(invoiceHasOriginal = true, closed = false) }) { _ ->
+        testDbApp(setupData = {
+            db = it
+            seed(invoiceHasOriginal = true, closed = false)
+        }) { _, _ ->
             val (clearingId, _) = ids()
-            assertFails("ON DELETE RESTRICT must keep the cleared invoice") {
-                transaction { SalesInvoice.findById(Bill.findById(clearingId)!!.clearsSalesInvoiceId!!)!!.delete() }
-            }
-            transaction { assertNotNull(Bill.findById(clearingId)!!.clearsSalesInvoiceId) }
+            val invoiceId = db.seed.billRecord(clearingId).clearsSalesInvoiceId!!
+            val refused =
+                assertFails("ON DELETE RESTRICT must keep the cleared invoice") {
+                    db.seed.rows.delete("sales_invoice", mapOf("id" to invoiceId))
+                }
+            assertRefusedBy(refused, "fk_bill_clears_sales_invoice_id__id")
+            assertNotNull(db.seed.billRecord(clearingId).clearsSalesInvoiceId)
         }
 
     // ---------------------------------------------------------------- helpers
+
+    /** [refused] was thrown by the database for [constraint] (somewhere in its cause chain), not for another reason. */
+    private fun assertRefusedBy(
+        refused: Throwable,
+        constraint: String,
+    ) {
+        val messages = generateSequence(refused) { it.cause }.mapNotNull { it.message }.toList()
+        assertTrue(messages.any { constraint in it }, "refused for another reason: $messages")
+    }
 
     private fun export(): ByteArray =
         runBlocking {
@@ -163,32 +192,22 @@ class ClearingBillOriginalLookupCharacterisationTest {
 
     /** 100.00 cash sale + 23.00 opened auf Rechnung (non-cash) + 23.00 cash clearing = 123.00 in the drawer. */
     private fun assertDrawerBefore(expected: String) {
-        transaction {
-            assertEquals(0, BigDecimal(expected).compareTo(DrawerCashDerivation.unbookedCashTakings()), "unbooked cash takings")
-        }
+        val drawer = GlobalContext.get().get<DrawerCashDerivation>()
+        assertEquals(0, BigDecimal(expected).compareTo(db.seed.read { drawer.unbookedCashTakings() }), "unbooked cash takings")
     }
 
-    private fun settlementLine(): KassenbuchLineItem {
+    private fun settlementLine(): KassenbuchLineItemRecord {
         val entry =
             assertNotNull(
-                KassenbuchHeader
-                    .find { KassenbuchHeaderTable.isZbonAggregate eq true }
-                    .orderBy(KassenbuchHeaderTable.id to SortOrder.DESC)
-                    .firstOrNull(),
+                db.headersWhere("is_zbon_aggregate = TRUE").maxByOrNull { it.id },
                 "the Z-Bon should have booked its aggregate cash entry",
             )
-        return entry.lineItems.single { it.kind == KassenbuchLineKind.RECEIVABLE_SETTLEMENT }
+        return db.seed.linesOf(entry.id).single { it.kind == KassenbuchLineKind.RECEIVABLE_SETTLEMENT }
     }
 
-    private fun billId(number: String): Long {
-        val bill = Bill.all().single { it.billNumber == number }
-        return bill.id.value
-    }
+    private fun billId(number: String): Long = db.sql.long("SELECT id FROM bill WHERE bill_number = ?", number)
 
-    private fun ids(): Pair<Long, Long> =
-        transaction {
-            billId("CBO-CLR") to billId("CBO-OPEN")
-        }
+    private fun ids(): Pair<Long, Long> = billId("CBO-CLR") to billId("CBO-OPEN")
 
     /**
      * One 100.00 cash sale, one 23.00 sale opened under the non-cash `createsReceivable` tender
@@ -201,94 +220,75 @@ class ClearingBillOriginalLookupCharacterisationTest {
         invoiceHasOriginal: Boolean,
         closed: Boolean,
     ) {
-        val admin = TestData.createAdmin()
-        val shop = TestData.createShopInfo()
-        val vats = TestData.createDefaultVatRates()
-        val cash = TestData.createPaymentType("Bar", isCash = true)
-        val onAccount = TestData.createPaymentType(RECEIVABLE_TENDER, isCash = false)
-        val tws = TestData.createTableWithSession("CBO1")
-        val zBon = if (closed) TestData.createZBonFullDay(shop, admin, nummer = 1L) else null
+        val seed = db.seed
+        val rows = db.fiscalRows
+        val admin = seed.admin().id
+        val shop = seed.shop().shopId
+        val vats = seed.defaultVatRates()
+        val cash = seed.paymentType("Bar", isCash = true).id
+        // The H2 test created the tender and then flagged it createsReceivable; it is created with the flag here.
+        val onAccount = seed.receivableTender(RECEIVABLE_TENDER).id
+        val tws = seed.tableWithSession("CBO1")
+        val zBon = if (closed) rows.zBonFullDay(shop, admin, nummer = 1L) else null
 
-        transaction {
-            exec("CREATE ALIAS IF NOT EXISTS PG_ADVISORY_XACT_LOCK AS 'long pgAdvisoryXactLock(long key) { return key; }'")
-            val now = currentTimeStamp()
-            PaymentType.findById(onAccount.id)!!.createsReceivable = true
+        val now = currentTimeStamp()
+        db.unknownDeviceTerminal()
+        seed.completeAndFree(tws)
 
-            Terminal.new {
-                deviceId = "unknown"
-                clientId = "TERM-TEST"
-                registeredAt = now
-                lastSeenAt = now
+        @Suppress("LongParameterList")
+        fun bill(
+            number: String,
+            amount: String,
+            tender: Long,
+            createsReceivable: Boolean,
+            withVat: Boolean,
+            clears: Long? = null,
+        ): Long {
+            val gross = BigDecimal(amount)
+            val bill =
+                rows.bill(
+                    employeeId = admin,
+                    tableSessionId = tws.sessionId,
+                    billNumber = number,
+                    billAmount = gross,
+                    paidAmount = gross,
+                    tips = BigDecimal.ZERO,
+                    startTime = now,
+                    endTime = now,
+                    zBonId = zBon,
+                    clearsSalesInvoiceId = clears,
+                )
+            if (withVat) {
+                val net = gross.divide(BigDecimal("1.19"), 2, RoundingMode.HALF_UP)
+                rows.billVatDetail(billId = bill, vatId = vats[0], netAmount = net, vatAmount = gross - net, totalAmount = gross)
             }
-
-            val session = TableSession.findById(tws.session.id)!!
-            val table = RTable.findById(tws.table.id)!!
-            session.completed = true
-            session.endTime = now
-            table.currentSession = null
-            table.tableStatus = TableStatus.FREE
-
-            fun bill(
-                number: String,
-                amount: String,
-                tender: PaymentType,
-                createsReceivable: Boolean,
-                withVat: Boolean,
-                clears: Long? = null,
-            ): Bill {
-                val gross = BigDecimal(amount)
-                val bill =
-                    Bill.new {
-                        this.employeeId = admin
-                        this.tableSession = session
-                        this.billNumber = number
-                        this.billAmount = gross
-                        this.paidAmount = gross
-                        this.tips = BigDecimal.ZERO
-                        this.startTime = now
-                        this.endTime = now
-                        this.zBon = zBon
-                        this.clearsSalesInvoiceId = clears
-                    }
-                if (withVat) {
-                    val net = gross.divide(BigDecimal("1.19"), 2, RoundingMode.HALF_UP)
-                    BillVatDetail.new {
-                        this.bill = bill
-                        this.vat = vats[0]
-                        this.netAmount = net
-                        this.vatAmount = gross - net
-                        this.totalAmount = gross
-                    }
-                }
-                Payment.new {
-                    this.bill = bill
-                    this.paymentType = tender
-                    this.amount = gross
-                    this.currency = "EUR"
-                    this.paymentStatus = PaymentStatus.COMPLETED
-                    this.paymentTime = now
-                    this.createsReceivable = createsReceivable
-                }
-                return bill
-            }
-
-            bill("CBO-SALE", "100.00", cash, createsReceivable = false, withVat = true)
-            val original = bill("CBO-OPEN", "23.00", onAccount, createsReceivable = true, withVat = true)
-
-            val shopInfo = shop
-            val invoice =
-                SalesInvoice.new {
-                    this.shop = shopInfo
-                    this.revenueOrigin = RevenueOrigin.POS_RECEIVABLE
-                    this.status = SalesInvoiceStatus.ISSUED
-                    this.buyerName = "Catering Nord GmbH"
-                    this.issueDate = now
-                    this.serviceDate = now
-                    this.billId = if (invoiceHasOriginal) original.id else null
-                }
-
-            bill("CBO-CLR", "23.00", cash, createsReceivable = false, withVat = false, clears = invoice.id.value)
+            rows.payment(
+                billId = bill,
+                paymentTypeId = tender,
+                amount = gross,
+                currency = "EUR",
+                paymentStatus = PaymentStatus.COMPLETED,
+                paymentTime = now,
+                createsReceivable = createsReceivable,
+            )
+            return bill
         }
+
+        bill("CBO-SALE", "100.00", cash, createsReceivable = false, withVat = true)
+        val original = bill("CBO-OPEN", "23.00", onAccount, createsReceivable = true, withVat = true)
+
+        val invoice =
+            rows.salesInvoice(
+                shopId = shop,
+                revenueOrigin = RevenueOrigin.POS_RECEIVABLE,
+                status = SalesInvoiceStatus.ISSUED,
+                buyerName = "Catering Nord GmbH",
+                issueDate = now,
+                serviceDate = now,
+                billId = if (invoiceHasOriginal) original else null,
+            )
+
+        bill("CBO-CLR", "23.00", cash, createsReceivable = false, withVat = false, clears = invoice)
     }
 
     private fun splitCsvLine(line: String): List<String> {

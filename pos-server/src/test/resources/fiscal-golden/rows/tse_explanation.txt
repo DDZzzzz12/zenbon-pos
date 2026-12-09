@@ -1,0 +1,1 @@
+id|tse_serial_hex|tanr_from|tanr_to|category|text|source|created_at|created_by_employee_id|supersedes_id

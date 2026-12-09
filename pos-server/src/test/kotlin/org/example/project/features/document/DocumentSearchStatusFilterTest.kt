@@ -2,13 +2,14 @@ package org.example.project.features.document
 
 import org.example.project.core.domain.dto.document.DocumentDto
 import org.example.project.core.domain.enums.document.ProcessingStatus
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
 import org.example.project.features.document.domain.service.DocumentManagementService
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.documents.createDocument
+import org.example.project.testutils.seed.documents.updateProcessingStatus
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.util.UUID
@@ -23,10 +24,11 @@ import kotlin.test.assertTrue
  * and it is invisible on page 1 — every assertion here therefore checks `total` against
  * `items.size`, the same guard `DocumentSearchNewModelFilterTest` uses.
  */
+@Tag("testdb")
 @DisplayName("DocumentManagementService.searchDocuments — processingStatus reaches search and count")
 class DocumentSearchStatusFilterTest {
     private lateinit var adminId: UUID
-    private val repo = DocumentRepositoryImpl()
+    private lateinit var repo: TestSeed
 
     private fun documentService(): DocumentManagementService = GlobalContext.get().get()
 
@@ -43,7 +45,7 @@ class DocumentSearchStatusFilterTest {
     /** The file itself never has to exist. */
     private fun document(filename: String): Long =
         repo
-            .create(
+            .createDocument(
                 filename = filename,
                 fileType = "INVOICE",
                 filePath = "/nonexistent/$filename",
@@ -52,22 +54,21 @@ class DocumentSearchStatusFilterTest {
                 uploadedBy = adminId,
                 contentHash = "hash-${System.nanoTime()}",
                 mediaType = "application/pdf",
-            ).id.value
+            ).id
 
     @Test
     fun `the status filter selects one bucket and leaves the rest out`() {
         var toCapture = 0L
         var reviewed = 0L
-        testApp(
-            setupData = {
-                adminId = TestData.createAdmin().id.value
-                transaction {
-                    toCapture = document("zu-erfassen.pdf")
-                    reviewed = document("fertig.pdf")
-                    repo.updateProcessingStatus(reviewed, ProcessingStatus.REVIEWED)
-                }
+        testDbApp(
+            setupData = { db ->
+                repo = db.seed
+                adminId = db.seed.admin().id
+                toCapture = document("zu-erfassen.pdf")
+                reviewed = document("fertig.pdf")
+                repo.updateProcessingStatus(reviewed, ProcessingStatus.REVIEWED)
             },
-        ) { _ ->
+        ) { _, db ->
             val queue = search(DocumentDto.DocumentSearchFilterDto(processingStatuses = listOf(ProcessingStatus.NONE)))
             assertEquals(
                 listOf(toCapture),
@@ -87,16 +88,15 @@ class DocumentSearchStatusFilterTest {
     fun `an omitted status filter returns every document, as before`() {
         var plain = 0L
         var reviewed = 0L
-        testApp(
-            setupData = {
-                adminId = TestData.createAdmin().id.value
-                transaction {
-                    plain = document("ohne-status.pdf")
-                    reviewed = document("mit-status.pdf")
-                    repo.updateProcessingStatus(reviewed, ProcessingStatus.REVIEWED)
-                }
+        testDbApp(
+            setupData = { db ->
+                repo = db.seed
+                adminId = db.seed.admin().id
+                plain = document("ohne-status.pdf")
+                reviewed = document("mit-status.pdf")
+                repo.updateProcessingStatus(reviewed, ProcessingStatus.REVIEWED)
             },
-        ) { _ ->
+        ) { _, db ->
             val all = search(DocumentDto.DocumentSearchFilterDto())
             assertTrue(all.items.any { it.id == plain })
             assertTrue(all.items.any { it.id == reviewed })
@@ -108,18 +108,17 @@ class DocumentSearchStatusFilterTest {
         var toCapture = 0L
         var broken = 0L
         var reviewed = 0L
-        testApp(
-            setupData = {
-                adminId = TestData.createAdmin().id.value
-                transaction {
-                    toCapture = document("zu-erfassen.pdf")
-                    broken = document("kaputt.pdf")
-                    reviewed = document("fertig.pdf")
-                    repo.updateProcessingStatus(broken, ProcessingStatus.FAILED)
-                    repo.updateProcessingStatus(reviewed, ProcessingStatus.REVIEWED)
-                }
+        testDbApp(
+            setupData = { db ->
+                repo = db.seed
+                adminId = db.seed.admin().id
+                toCapture = document("zu-erfassen.pdf")
+                broken = document("kaputt.pdf")
+                reviewed = document("fertig.pdf")
+                repo.updateProcessingStatus(broken, ProcessingStatus.FAILED)
+                repo.updateProcessingStatus(reviewed, ProcessingStatus.REVIEWED)
             },
-        ) { _ ->
+        ) { _, db ->
             // `search` asserts total == items.size internally, which is the guard that catches the
             // filter reaching repository.search but not repository.count.
             val bucket =

@@ -7,10 +7,11 @@ import org.example.project.core.domain.dto.backup.BackupRestoreDto
 import org.example.project.core.domain.enums.setting.RestoredPathSetting
 import org.example.project.core.error.PosErrorCode
 import org.example.project.features.backup.data.service.BackupRestoreServiceImpl
-import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.infrastructure.errors.PosException
+import org.example.project.testutils.seed.TestDbScope
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.File
 import java.nio.file.Files
@@ -21,8 +22,9 @@ import kotlin.test.assertTrue
 /**
  * A server-side backup into the restored backup folder of another installation is refused while that
  * folder awaits review — the explicit-operator counterpart of the scheduler skipping the backup job.
- * The refusal comes before the database is touched, so no database is needed here.
+ * The refusal comes before the database is touched; the service is wired on an empty TestDb database (no boot rows).
  */
+@Tag("testdb")
 @DisplayName("Backup to server refuses a restored backup folder awaiting review")
 class RestoredBackupPathRefusalTest {
     private val originalBackups: File = Files.createTempDirectory("original-shop-backups").toFile()
@@ -35,15 +37,17 @@ class RestoredBackupPathRefusalTest {
                 mapOf(RestoredPathSetting.BACKUP_PATH to originalBackups.absolutePath)
         }
 
+    private val db = TestDbScope.open(bootDefaults = false)
+
     private val service =
         BackupRestoreServiceImpl(
-            ConfigurationRepository(),
+            db.seed.repository(),
+            db.engine.transactor,
             configManager,
-            org.example.project.database
-                .LiveDataSourceProvider {
-                    org.example.project.database.DatabaseFactory
-                        .getDataSource()
-                },
+            org.example.project.features.backup.data.service.PostgresBackupEngine(
+                org.example.project.database
+                    .LiveDataSourceProvider { error("the refusal comes before the pool is touched") },
+            ),
             { "/unused-app-data" },
             postRestoreHooks = emptyList(),
         ) {
@@ -53,6 +57,7 @@ class RestoredBackupPathRefusalTest {
     @AfterEach
     fun cleanUp() {
         originalBackups.deleteRecursively()
+        db.close()
     }
 
     @Test

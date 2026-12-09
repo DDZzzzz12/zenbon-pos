@@ -40,7 +40,7 @@ data class AuditEntityRef(
 ) {
     init {
         // An empty or over-long id is not a gap an auditor can see: a blank cell reads as data, and
-        // an overflow throws inside logSuccessToAudit's dbQuery, where its catch-all drops the whole
+        // an overflow throws inside logSuccessToAudit's transaction, where its catch-all drops the whole
         // row. Throwing here instead degrades the row to UNKNOWN via resolveAuditEntity's
         // runCatching, which is the honest outcome. 50 = entity_id's column width.
         require(id.isNotBlank()) { "AuditEntityRef.id must not be blank" }

@@ -35,7 +35,7 @@ import kotlin.test.assertTrue
  * ## Technique (same as [MigrationChainTest])
  *
  * `initDB`'s fresh path baselines at the latest version and skips every migration, and the on-disk
- * migrations are incremental ALTERs on an Exposed-created base schema — so neither a from-empty
+ * migrations are incremental ALTERs on a base schema created outside the migrations — so neither a from-empty
  * Flyway run nor `initDB` exercises the cash-book DDL. Instead this check:
  *
  * 1. starts zonky embedded PostgreSQL ([PostgresTestDatabase]);

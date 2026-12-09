@@ -2,18 +2,19 @@ package org.example.project.features.statistics
 
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.atTime
-import org.example.project.features.bill.data.service.MapperBillSummaries
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.domain.models.ShopInfo
+import org.example.project.features.employee.domain.models.EmployeeRecord
+import org.example.project.features.setup.domain.models.ShopInfoRecord
 import org.example.project.features.statistics.data.repository.StatisticsRepositoryImpl
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.RowRef
+import org.example.project.testutils.seed.platform.SessionRef
+import org.example.project.testutils.seed.platform.billRow
+import org.example.project.testutils.seed.platform.statisticsRepository
+import org.example.project.testutils.seed.platform.tableWithSessionRef
+import org.example.project.testutils.seed.platform.zBonRef
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -27,9 +28,12 @@ import kotlin.test.assertTrue
  * chart silently depends on: all 24 hour buckets present, upper-case weekday keys, chronological
  * days, and a daily series that sums to the overview's total.
  */
+@Tag("testdb")
 @DisplayName("Statistics sales trends")
 class StatisticsTrendsTest {
-    private val repo = StatisticsRepositoryImpl(MapperBillSummaries(SalesInvoiceBillInvoiceLink()))
+    private lateinit var db: TestDbScope
+
+    private val repo by lazy { db.statisticsRepository() }
 
     // Fixed dates, not "today": the weekday assertions below are only meaningful against a known
     // calendar. 2026-05-04 is a Monday, 05-05 a Tuesday, 05-11 the following Monday.
@@ -49,11 +53,11 @@ class StatisticsTrendsTest {
 
     /** A single-day Z-Bon closing on [date] (23:59:59), so bills tied to it attribute to [date]. */
     private fun dayZbon(
-        shop: ShopInfo,
-        admin: Employee,
+        shop: ShopInfoRecord,
+        admin: EmployeeRecord,
         date: LocalDate,
-    ): ZBon =
-        TestData.createZBon(
+    ): RowRef =
+        db.seed.zBonRef(
             shop = shop,
             employee = admin,
             start = date.atTime(0, 0, 0),
@@ -67,9 +71,9 @@ class StatisticsTrendsTest {
      * from the same column.
      */
     private fun bill(
-        session: TableSession,
-        shop: ShopInfo,
-        admin: Employee,
+        session: SessionRef,
+        shop: ShopInfoRecord,
+        admin: EmployeeRecord,
         number: String,
         date: LocalDate,
         hour: Int,
@@ -77,34 +81,36 @@ class StatisticsTrendsTest {
     ) {
         val at = date.atTime(hour, 0, 0)
         val zbon = dayZbon(shop, admin, date)
-        Bill.new {
-            this.employeeId = session.employeeId
-            this.tableSession = session
-            this.billNumber = number
-            this.billAmount = BigDecimal(paid)
-            this.paidAmount = BigDecimal(paid)
-            this.startTime = at
-            this.endTime = at
-            this.isTraining = false
-            this.zBon = zbon
-        }
+        db.seed.billRow(
+            "employee_id" to session.employeeId,
+            "table_session" to session.id,
+            "bill_number" to number,
+            "bill_amount" to BigDecimal(paid),
+            "paid_amount" to BigDecimal(paid),
+            "start_time" to at,
+            "end_time" to at,
+            "is_training" to false,
+            "zbon_id" to zbon.id,
+        )
     }
 
     @Test
     fun `hourlyRevenue always has all 24 keys even when only two hours saw trade`() =
-        testApp(
-            setupData = {
-                val admin = TestData.createAdmin()
-                val shop = TestData.createShopInfo()
-                val tws = TestData.createTableWithSession("TRND1")
-                transaction {
+        testDbApp(
+            setupData = { scope ->
+                db = scope
+
+                val admin = db.seed.admin()
+                val shop = db.seed.shop()
+                val tws = db.seed.tableWithSessionRef("TRND1")
+                run {
                     val session = tws.session
                     bill(session, shop, admin, "TRND-H9", monday, 9, "10.0000")
                     bill(session, shop, admin, "TRND-H18", monday, 18, "25.0000")
                 }
             },
-        ) { _ ->
-            transaction {
+        ) { _, _ ->
+            db.seed.read {
                 val trends = repo.getSalesTrends(rangeStart, rangeEnd, "EUR", null, false)
 
                 // A missing hour makes the chart compress its axis and show a busier day than happened.
@@ -128,20 +134,22 @@ class StatisticsTrendsTest {
 
     @Test
     fun `weeklyPattern keys are upper-case day names and sum the days that fall on them`() =
-        testApp(
-            setupData = {
-                val admin = TestData.createAdmin()
-                val shop = TestData.createShopInfo()
-                val tws = TestData.createTableWithSession("TRND2")
-                transaction {
+        testDbApp(
+            setupData = { scope ->
+                db = scope
+
+                val admin = db.seed.admin()
+                val shop = db.seed.shop()
+                val tws = db.seed.tableWithSessionRef("TRND2")
+                run {
                     val session = tws.session
                     bill(session, shop, admin, "TRND-MON1", monday, 12, "10.0000")
                     bill(session, shop, admin, "TRND-MON2", nextMonday, 12, "15.0000")
                     bill(session, shop, admin, "TRND-TUE", tuesday, 12, "7.5000")
                 }
             },
-        ) { _ ->
-            transaction {
+        ) { _, _ ->
+            db.seed.read {
                 val trends = repo.getSalesTrends(rangeStart, rangeEnd, "EUR", null, false)
 
                 // A casing mismatch renders all-zero bars, which reads as "no trade" rather than a bug.
@@ -157,13 +165,15 @@ class StatisticsTrendsTest {
 
     @Test
     fun `dailyRevenue matches the overview total and excludes storno, cancelled and training bills`() =
-        testApp(
-            setupData = {
-                val admin = TestData.createAdmin()
-                val shop = TestData.createShopInfo()
-                val tws = TestData.createTableWithSession("TRND3")
-                val trainingTws = TestData.createTableWithSession("TRND4")
-                transaction {
+        testDbApp(
+            setupData = { scope ->
+                db = scope
+
+                val admin = db.seed.admin()
+                val shop = db.seed.shop()
+                val tws = db.seed.tableWithSessionRef("TRND3")
+                val trainingTws = db.seed.tableWithSessionRef("TRND4")
+                run {
                     val session = tws.session
                     val at = monday.atTime(12, 0, 0)
 
@@ -173,48 +183,48 @@ class StatisticsTrendsTest {
                     // land INSIDE the window and it is the storno/cancelled/training filters — not the
                     // windowing — that must exclude them, which is exactly what this test pins.
                     val cancelled =
-                        Bill.new {
-                            this.employeeId = session.employeeId
-                            this.tableSession = session
-                            this.billNumber = "TRND-CANCELLED"
-                            this.billAmount = BigDecimal("10.0000")
-                            this.paidAmount = BigDecimal("10.0000")
-                            this.startTime = at
-                            this.endTime = at
-                            this.isTraining = false
-                            this.zBon = dayZbon(shop, admin, monday)
-                        }
-                    Bill.new {
-                        this.employeeId = session.employeeId
-                        this.tableSession = session
-                        this.billNumber = "TRND-STORNO"
-                        this.billAmount = BigDecimal("-10.0000")
-                        this.paidAmount = BigDecimal("-10.0000")
-                        this.startTime = at
-                        this.endTime = at
-                        this.deletedBill = cancelled
-                        this.isTraining = false
-                        this.zBon = dayZbon(shop, admin, monday)
-                    }
+                        db.seed.billRow(
+                            "employee_id" to session.employeeId,
+                            "table_session" to session.id,
+                            "bill_number" to "TRND-CANCELLED",
+                            "bill_amount" to BigDecimal("10.0000"),
+                            "paid_amount" to BigDecimal("10.0000"),
+                            "start_time" to at,
+                            "end_time" to at,
+                            "is_training" to false,
+                            "zbon_id" to dayZbon(shop, admin, monday).id,
+                        )
+                    db.seed.billRow(
+                        "employee_id" to session.employeeId,
+                        "table_session" to session.id,
+                        "bill_number" to "TRND-STORNO",
+                        "bill_amount" to BigDecimal("-10.0000"),
+                        "paid_amount" to BigDecimal("-10.0000"),
+                        "start_time" to at,
+                        "end_time" to at,
+                        "deleted_bill_id" to cancelled.id,
+                        "is_training" to false,
+                        "zbon_id" to dayZbon(shop, admin, monday).id,
+                    )
                     cancelled.deletingReason = "wrong order"
 
                     val trainingSession = trainingTws.session
                     trainingSession.isTraining = true
-                    Bill.new {
-                        this.employeeId = trainingSession.employeeId
-                        this.tableSession = trainingSession
-                        this.billNumber = "TRND-TRAINING"
-                        this.billAmount = BigDecimal("99.0000")
-                        this.paidAmount = BigDecimal("99.0000")
-                        this.startTime = at
-                        this.endTime = at
-                        this.isTraining = true
-                        this.zBon = dayZbon(shop, admin, monday)
-                    }
+                    db.seed.billRow(
+                        "employee_id" to trainingSession.employeeId,
+                        "table_session" to trainingSession.id,
+                        "bill_number" to "TRND-TRAINING",
+                        "bill_amount" to BigDecimal("99.0000"),
+                        "paid_amount" to BigDecimal("99.0000"),
+                        "start_time" to at,
+                        "end_time" to at,
+                        "is_training" to true,
+                        "zbon_id" to dayZbon(shop, admin, monday).id,
+                    )
                 }
             },
-        ) { _ ->
-            transaction {
+        ) { _, _ ->
+            db.seed.read {
                 val trends = repo.getSalesTrends(rangeStart, rangeEnd, "EUR", null, false)
                 val overview = repo.getSalesOverviewSummary(rangeStart, rangeEnd, "EUR", null, false)
 
@@ -239,12 +249,14 @@ class StatisticsTrendsTest {
 
     @Test
     fun `dailyRevenue is chronological and growthRate compares the second half to the first`() =
-        testApp(
-            setupData = {
-                val admin = TestData.createAdmin()
-                val shop = TestData.createShopInfo()
-                val tws = TestData.createTableWithSession("TRND5")
-                transaction {
+        testDbApp(
+            setupData = { scope ->
+                db = scope
+
+                val admin = db.seed.admin()
+                val shop = db.seed.shop()
+                val tws = db.seed.tableWithSessionRef("TRND5")
+                run {
                     val session = tws.session
                     // Deliberately inserted out of order: the ordering must come from the query, not
                     // from the order rows happen to be written in.
@@ -254,8 +266,8 @@ class StatisticsTrendsTest {
                     bill(session, shop, admin, "TRND-D2", tuesday, 12, "10.0000")
                 }
             },
-        ) { _ ->
-            transaction {
+        ) { _, _ ->
+            db.seed.read {
                 val trends = repo.getSalesTrends(rangeStart, rangeEnd, "EUR", null, false)
 
                 assertEquals(
@@ -284,10 +296,13 @@ class StatisticsTrendsTest {
 
     @Test
     fun `an empty window yields zeroed hours and a neutral growth rate`() =
-        testApp(
-            setupData = { TestData.createAdmin() },
-        ) { _ ->
-            transaction {
+        testDbApp(
+            setupData = { scope ->
+                db = scope
+                db.seed.admin()
+            },
+        ) { _, _ ->
+            db.seed.read {
                 val trends = repo.getSalesTrends(rangeStart, rangeEnd, "EUR", null, false)
 
                 assertEquals(24, trends.hourlyRevenue.size, "hour buckets exist even with no trade at all")
@@ -302,30 +317,32 @@ class StatisticsTrendsTest {
 
     @Test
     fun `a bill with no Z-Bon is booked to its own endTime and still matches the overview`() =
-        testApp(
-            setupData = {
-                val tws = TestData.createTableWithSession("TRND6")
-                transaction {
+        testDbApp(
+            setupData = { scope ->
+                db = scope
+
+                val tws = db.seed.tableWithSessionRef("TRND6")
+                run {
                     val session = tws.session
                     // No `this.zBon`: the bill is unassigned and falls back to its OWN endTime
                     // (COALESCE(ZBon.endTime, Bill.endTime)), landing on Monday without needing a
                     // closing Z-Bon. Regression: the previous fallback was "now", which put this
                     // bill outside the fixed May window and blanked the series.
                     val at = monday.atTime(12, 0, 0)
-                    Bill.new {
-                        this.employeeId = session.employeeId
-                        this.tableSession = session
-                        this.billNumber = "TRND-OPEN"
-                        this.billAmount = BigDecimal("30.0000")
-                        this.paidAmount = BigDecimal("30.0000")
-                        this.startTime = at
-                        this.endTime = at
-                        this.isTraining = false
-                    }
+                    db.seed.billRow(
+                        "employee_id" to session.employeeId,
+                        "table_session" to session.id,
+                        "bill_number" to "TRND-OPEN",
+                        "bill_amount" to BigDecimal("30.0000"),
+                        "paid_amount" to BigDecimal("30.0000"),
+                        "start_time" to at,
+                        "end_time" to at,
+                        "is_training" to false,
+                    )
                 }
             },
-        ) { _ ->
-            transaction {
+        ) { _, _ ->
+            db.seed.read {
                 val trends = repo.getSalesTrends(rangeStart, rangeEnd, "EUR", null, false)
                 val overview = repo.getSalesOverviewSummary(rangeStart, rangeEnd, "EUR", null, false)
 

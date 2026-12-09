@@ -1,8 +1,11 @@
 package org.example.project.features.scheduler.data.service
 
+import org.example.project.core.domain.dto.backup.BackupRestoreDto
+import org.example.project.core.domain.dto.setup.ShopConfigurationDto
 import org.example.project.core.domain.enums.scheduler.JobFrequency
 import org.example.project.core.domain.enums.scheduler.ScheduledJobType
 import org.example.project.core.domain.enums.setting.DatevAutoCadence
+import org.example.project.db.Transactor
 import org.example.project.features.scheduler.domain.models.ScheduledJob
 import org.example.project.features.scheduler.domain.repository.ScheduledJobRepository
 import org.example.project.features.setup.domain.service.ConfigurationService
@@ -15,11 +18,17 @@ import java.util.UUID
  * ENTRY_LOG_RETENTION, CONTRACT_INSTALMENTS, REVERSAL_SWEEP, UPDATE_CHECK) from the current shop
  * configuration.
  * Invoked at server startup and after backup / DATEV config writes.
+ *
+ * Each public seed call is one [tx] write transaction. The configuration is read first, outside it: the
+ * [ConfigurationService] reads are suspend calls (served from the in-memory shop configuration), and a
+ * transaction block must not suspend. [seedAll] reads both configurations, then upserts all six rows in
+ * one transaction.
  */
 class BuiltInJobsSeeder(
     private val jobs: ScheduledJobRepository,
     private val config: ConfigurationService,
     private val nextRun: NextRunCalculator,
+    private val tx: Transactor,
     private val shopId: Long = 1L,
 ) {
     companion object {
@@ -34,16 +43,37 @@ class BuiltInJobsSeeder(
     private val timezone: String = "Europe/Berlin"
 
     suspend fun seedAll() {
-        seedBackup()
-        seedDatev()
-        seedEntryLogRetention()
-        seedContractInstalments()
-        seedReversalSweep()
-        seedUpdateCheck()
+        val backup = config.getBackupConfig(shopId)
+        val datev = config.getDatevXmlConfig(shopId)
+        tx.run(write = true) {
+            upsertBackup(backup)
+            upsertDatev(datev)
+            upsertEntryLogRetention()
+            upsertContractInstalments()
+            upsertReversalSweep()
+            upsertUpdateCheck()
+        }
     }
 
     suspend fun seedBackup() {
         val cfg = config.getBackupConfig(shopId)
+        tx.run(write = true) { upsertBackup(cfg) }
+    }
+
+    suspend fun seedDatev() {
+        val cfg = config.getDatevXmlConfig(shopId)
+        tx.run(write = true) { upsertDatev(cfg) }
+    }
+
+    suspend fun seedEntryLogRetention() = tx.run(write = true) { upsertEntryLogRetention() }
+
+    suspend fun seedContractInstalments() = tx.run(write = true) { upsertContractInstalments() }
+
+    suspend fun seedReversalSweep() = tx.run(write = true) { upsertReversalSweep() }
+
+    suspend fun seedUpdateCheck() = tx.run(write = true) { upsertUpdateCheck() }
+
+    private fun upsertBackup(cfg: BackupRestoreDto.BackupConfigDto) {
         val frequency =
             when (cfg.cadence.name) {
                 "WEEKLY" -> JobFrequency.WEEKLY
@@ -58,8 +88,7 @@ class BuiltInJobsSeeder(
         )
     }
 
-    suspend fun seedDatev() {
-        val cfg = config.getDatevXmlConfig(shopId)
+    private fun upsertDatev(cfg: ShopConfigurationDto.DatevXmlConfigResponseDto) {
         val cadences = listOf(cfg.kassenbuchCadence, cfg.apLedgerCadence, cfg.buchungsstapelCadence)
         val active = cadences.any { it != DatevAutoCadence.OFF }
         // Most-frequent cadence wins: WEEKLY > MONTHLY; DAILY only used as
@@ -79,7 +108,7 @@ class BuiltInJobsSeeder(
         )
     }
 
-    fun seedEntryLogRetention() {
+    private fun upsertEntryLogRetention() {
         // Retention is opt-in by default: entry_log doubles as the audit log and may be
         // subject to legal retention obligations (German fiscal POS — TSE/DSFinV-K/GoBD).
         // The change-feed sync does not require pruning to function, so an operator must
@@ -96,7 +125,7 @@ class BuiltInJobsSeeder(
         )
     }
 
-    fun seedContractInstalments() {
+    private fun upsertContractInstalments() {
         // Enabled by default, unlike entry-log retention: that job deletes data and is opt-in for
         // legal reasons, while this one only materialises rows the operator already agreed to by
         // creating a contract. A contract that silently generates nothing because a job was left
@@ -112,7 +141,7 @@ class BuiltInJobsSeeder(
         )
     }
 
-    fun seedReversalSweep() {
+    private fun upsertReversalSweep() {
         // Enabled by default, unlike entry-log retention: that job deletes data an operator may be
         // legally required to keep and is therefore opt-in, while this one deletes nothing anybody
         // chose — it corrects a state the bank already changed. A returned direct debit that
@@ -130,7 +159,7 @@ class BuiltInJobsSeeder(
         )
     }
 
-    fun seedUpdateCheck() {
+    private fun upsertUpdateCheck() {
         // Enabled by default: *checking* for a release is harmless -- it reads one GitHub endpoint
         // and, at most, stages a verified artifact on disk. Installing is the dangerous half and is
         // a separate, opt-in decision (update_settings.auto_apply, off by default), so an operator
@@ -138,9 +167,8 @@ class BuiltInJobsSeeder(
         // an old build for a year. preserveEnabledOnUpdate keeps enabled=true to the first insert so
         // switching it off survives a restart.
         //
-        // Seeded here rather than by a Flyway migration because `scheduled_jobs` is created by
-        // Exposed's SchemaUtils, which runs AFTER Flyway: an INSERT in a migration hits a table that
-        // does not exist yet on a fresh install. V72 makes the same point and deletes the rows for
+        // Seeded here rather than by a Flyway migration because a fresh install never runs the
+        // migrations (the baseline builds the schema), so an INSERT in a migration never reaches it. V72 makes the same point and deletes the rows for
         // this seeder to rebuild.
         //
         // 03:00 Europe/Berlin: after the 02:00 contract instalments, before the 04:00 reversal

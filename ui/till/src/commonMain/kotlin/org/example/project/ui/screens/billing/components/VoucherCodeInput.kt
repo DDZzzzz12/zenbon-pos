@@ -31,12 +31,14 @@ import androidx.compose.ui.unit.dp
 import org.example.project.core.domain.enums.setup.Language
 import org.example.project.core.domain.models.setup.VoucherSource
 import org.example.project.core.domain.models.setup.VoucherSourceType
+import org.example.project.core.presentation.strings.LocalAppLanguage
 import org.example.project.core.presentation.strings.keys.AccessibilityKeys
 import org.example.project.core.presentation.strings.keys.AddPaymentKeys
 import org.example.project.core.presentation.strings.str
 import org.example.project.core.utils.toFormattedCurrency
 import org.example.project.core.utils.toUserInputDecimalOrNull
 import org.example.project.features.dashboard.presentation.state.ValidatedVoucherInfo
+import org.example.project.features.settings.presentation.components.voucher.displayName
 import org.example.project.money.Decimal
 import org.example.project.ui.components.PosButton
 import org.example.project.ui.components.PosCard
@@ -105,7 +107,7 @@ fun VoucherCodeInputSection(
                             onSourceChange(source.type)
                             onClear()
                         },
-                        label = { Text(source.name) },
+                        label = { Text(source.displayName(LocalAppLanguage.current)) },
                     )
                 }
             }

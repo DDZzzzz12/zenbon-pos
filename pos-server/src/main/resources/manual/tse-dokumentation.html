@@ -277,7 +277,7 @@ folgt dem konfigurierten Fehlerverhalten (<code>QUEUE</code> = Nachsignieren,
 <tr><th>Modul</th><th>Zweck</th></tr>
 <tr><td><code>pos-tse/</code></td><td>TSE-Treiberbibliothek (WormAPI-Operationen, Statusverwaltung, Wartungs-Task) &ndash; l&auml;uft im Hauptserver-Prozess</td></tr>
 <tr><td><code>fiscal/server/</code></td><td>TSE-Integration im Hauptserver (<code>features/tse/</code>: Providers, Services, Routes, Verifikation, Befunde)</td></tr>
-<tr><td><code>fiscal/data/</code></td><td>Persistenz der TSE-Integration (Exposed-Tabellen, Modelle, Repository- und Service-Schnittstellen unter <code>features/tse/</code>)</td></tr>
+<tr><td><code>fiscal/data/</code></td><td>Vertr&auml;ge der TSE-Integration (Modelle, Repository- und Service-Schnittstellen unter <code>features/tse/</code>; keine Tabellen: die liegen im SQL-Schema, die Abfragen in den <code>*-sqldelight</code>-Modulen)</td></tr>
 <tr><td><code>fiscal/api/</code></td><td>Gemeinsame TSE-DTOs und -Enums (plattform&uuml;bergreifend) sowie die TSE-API-Clients</td></tr>
 <tr><td><code>platform/api/</code></td><td>Plattform-Vertr&auml;ge: <code>PosErrorCode</code> (<code>TSE_*</code>), <code>TseMode</code>, <code>TseConfigDto</code>, <code>TseFailureBehavior</code>, <code>TseHealthState</code></td></tr>
 <tr><td><code>ui/shared/</code></td><td>TSE-Settings-UI (Konfiguration, Admin-Operationen, Queue-Monitoring, TSE- und DSFinV-K-Export) &ndash; von der Kasse (<code>ui/till/</code>, Einstellungen &rarr; TSE) und vom Web-Backoffice (<code>ui/backoffice/</code>, Ger&auml;te &rarr; TSE) gemeinsam genutzt</td></tr>
@@ -1397,6 +1397,7 @@ Aufzeichnungssystem und TSE, max. 200 Zeichen) dokumentiert die Nachsignierung n
 seit 19.09.2026 18:23:49 (&lt;Fehlertext&gt;)&ldquo;;</li>
 <li>nach der Nachsignierung: &bdquo;Nachsigniert am 19.09.2026 18:40:02 &ndash; TSE nicht erreichbar seit
 19.09.2026 18:23:49 (&lt;Fehlertext&gt;)&ldquo; &ndash; obwohl der Vorgang jetzt eine g&uuml;ltige Signatur tr&auml;gt;</li>
+<li>nicht signierter Vorgang, dessen TANR die TSE gestartet, aber nicht abgeschlossen hat: der Text des Status, dann &bdquo;, TSE-Transaktion {TANR} gestartet, nicht abgeschlossen&ldquo; und der Nachweis, z.&nbsp;B. &bdquo;TSE-Signierung abgebrochen, TSE-Transaktion 1022 gestartet, nicht abgeschlossen &ndash; TSE nicht erreichbar seit &hellip;&ldquo;; <code>TSE_ID</code>, <code>TSE_TANR</code> und <code>TSE_TA_START</code> nennen diese Transaktion, die Signaturfelder bleiben leer;</li>
 <li>sofort signierte Vorg&auml;nge: leer; Vorg&auml;nge ohne Nachweis (vor Version 1.1.0 bereinigt): der bisherige Text ohne Zusatz.</li>
 </ul>
 <p>Gilt f&uuml;r Belege (auch die Neubuchung eines Zahlartwechsels), Kassenbuch-Buchungen, Bestellungen und Stornos. Die
@@ -1411,7 +1412,8 @@ eindeutige Kennzeichnung erkennbar sein; Datum und Uhrzeit stammen dann aus der 
 
 <p>Die Warteschlange wird in der Reihenfolge abgearbeitet, in der die Vorg&auml;nge entstanden sind
 (&auml;lteste zuerst). F&auml;llt die TSE w&auml;hrend eines Durchlaufs aus, endet der Durchlauf; die
-&uuml;brigen Eintr&auml;ge behalten ihren Platz und verbrauchen keinen Wiederholungsversuch. Die Spalte
+&uuml;brigen Eintr&auml;ge behalten ihren Platz und verbrauchen keinen Wiederholungsversuch. Auch der Eintrag, an dem die TSE
+nicht erreicht wurde, verbraucht keinen Versuch (Fehlercodes in &Auml;nderung 20); er wird nach 5 Minuten erneut versucht. Die Spalte
 <code>priority</code> wird weiter geschrieben, aber nicht mehr zur Sortierung verwendet.</p>
 
 <h3>Routes im Hauptserver</h3>
@@ -1524,7 +1526,7 @@ eindeutige Kennzeichnung erkennbar sein; Datum und Uhrzeit stammen dann aus der 
 <tr><td><code>process_data</code></td><td>TEXT</td><td>Zu signierende Prozessdaten</td></tr>
 <tr><td><code>client_id</code></td><td>VARCHAR</td><td>TSE Client-ID</td></tr>
 <tr><td><code>signing_status</code></td><td>Enum</td><td>PENDING, PROCESSING, QUEUED, SIGNED, FAILED, CANCELLED</td></tr>
-<tr><td><code>retry_count</code></td><td>Integer</td><td>Aktuelle Anzahl Wiederholungsversuche</td></tr>
+<tr><td><code>retry_count</code></td><td>Integer</td><td>Anzahl der gez&auml;hlten Versuche, einschlie&szlig;lich des letzten bei FAILED; Versuche, bei denen die TSE nicht erreicht wurde, z&auml;hlen nicht</td></tr>
 <tr><td><code>max_retries</code></td><td>Integer</td><td>Maximum (Standard: 10)</td></tr>
 <tr><td><code>last_error</code></td><td>TEXT</td><td>Letzte Fehlermeldung</td></tr>
 <tr><td><code>last_error_code</code></td><td>VARCHAR</td><td>Fehlercode f&uuml;r Kategorisierung</td></tr>
@@ -1806,12 +1808,15 @@ TAR wird byte-gleich beigef&uuml;gt.</p>
 <h3>SUPERSEDED-TANR als Extra-Zeile</h3>
 
 <p>Wird eine TANR von der TSE bereits geschlossen, ohne dass die Kasse deren Abschluss erhalten hat
-(Kapitel 9, &bdquo;TANR zuerst festhalten&ldquo;), signiert <code>TseVorgangSigner</code> den Vorgang unter
-einer neuen TANR. Die alte, <code>SUPERSEDED</code> markierte TANR erh&auml;lt in <code>transactions_tse.csv</code>
+(Kapitel 9, &bdquo;TANR zuerst festhalten&ldquo;), oder kann die Kasse sie nicht sicher abschlie&szlig;en (unbekanntes oder
+anderes TSE, fremde Antwort, Wechsel in den Simulationsmodus), signiert <code>TseVorgangSigner</code> den Vorgang
+erneut. Die alte, <code>SUPERSEDED</code> markierte TANR erh&auml;lt in <code>transactions_tse.csv</code>
 eine zus&auml;tzliche Zeile auf demselben, bezahlten Bon &ndash; mit leeren Signaturfeldern und folgendem
-Wortlaut in <code>TSE_TA_FEHLER</code>:</p>
+Wortlaut in <code>TSE_TA_FEHLER</code> (die Ursache steht im Erkl&auml;rungsregister, Kapitel 17):</p>
 
-<pre><code>TSE-Transaktion {alte TANR} abgeschlossen, Antwort nicht erhalten – ersetzt durch TANR {neue TANR}</code></pre>
+<pre><code>TSE-Transaktion {alte TANR} ersetzt durch TANR {neue TANR}</code></pre>
+
+<p>Ohne Ersatz-TANR (Wechsel in den Simulationsmodus): <code>TSE-Transaktion {alte TANR} ersetzt</code>.</p>
 
 <p>Diese Zeile wird <strong>nie</strong> als <code>AVBelegabbruch</code>-Vorgang exportiert: der Bon wurde
 bezahlt, es handelt sich nicht um einen abgebrochenen Beleg, sondern um eine ersetzte TANR desselben
@@ -2018,6 +2023,21 @@ Eintrag benennt (<code>supersedesId</code>). Das System schreibt selbst die Eint
 sicher feststeht (eine ersetzte TANR, Kategorie <code>SUPERSEDED</code>, siehe Kapitel 9);
 alles &Uuml;brige erkl&auml;rt ein Bediener.</p>
 
+<p>Der Text einer <code>SUPERSEDED</code>-Erl&auml;uterung nennt die Ursache der Ersetzung (<code>TseSupersedeCause</code>):</p>
+<ul>
+<li>Die TSE meldet die TANR als nicht mehr offen: &bdquo;TSE-Transaktion {TANR} abgeschlossen, Antwort nicht erhalten; der Vorgang wurde unter neuer TANR signiert (BSI TR-03153-1 §9.4).&ldquo;</li>
+<li>Nach einem Neustart ist das angeschlossene TSE noch nicht erkannt: &bdquo;TSE-Transaktion {TANR} von der Kasse nicht abgeschlossen: Nach einem Neustart war das angeschlossene TSE noch nicht als das Ger&auml;t erkannt, das die Transaktion gestartet hat; der Vorgang wurde unter neuer TANR signiert (BSI TR-03153-1 §9.4).&ldquo;</li>
+<li>Ein anderes TSE ist angeschlossen: &bdquo;TSE-Transaktion {TANR} von der Kasse nicht abgeschlossen: Sie wurde auf einem anderen TSE gestartet als dem jetzt angeschlossenen; der Vorgang wurde auf dem angeschlossenen TSE unter neuer TANR signiert (BSI TR-03153-1 §9.4).&ldquo;</li>
+<li>Fremde Antwort: &bdquo;TSE-Transaktion {TANR}: Das TSE beantwortete den Abschluss f&uuml;r eine andere Transaktion oder von einem anderen TSE aus; die Antwort wurde nicht &uuml;bernommen; der Vorgang wurde unter neuer TANR signiert (BSI TR-03153-1 §9.4).&ldquo;</li>
+<li>Wechsel in den Simulationsmodus: &bdquo;TSE-Transaktion {TANR} von der Kasse nicht abgeschlossen: Das TSE wurde vor dem Abschluss in den Simulationsmodus geschaltet; der Vorgang wurde im Simulationsmodus ohne g&uuml;ltige TSE-Signatur erfasst.&ldquo;</li>
+</ul>
+
+<p>Die Kategorie <code>ORPHAN_ABORT</code> schreibt das System, wenn die Nachsignierung eines Vorgangs endet, dessen TANR die TSE gestartet hat, ohne dass sie abgeschlossen wurde (<code>TseOpenTanrExplainer</code>):</p>
+<ul>
+<li>Abbruch durch einen Bediener: &bdquo;TSE-Transaktion {TANR} wurde f&uuml;r {Vorgang} gestartet und nicht abgeschlossen: Die Nachsignierung wurde am {TT.MM.JJJJ hh:mm:ss} von einem Bediener abgebrochen (Begr&uuml;ndung: {Begr&uuml;ndung}). Der Vorgang bleibt ohne TSE-Signatur. Ist die Transaktion auf dem TSE noch offen, beendet die TSE-Wartung der Kasse sie, sobald sie 60 Minuten offen ist, als Belegabbruch (AVBelegabbruch).&ldquo;</li>
+<li>Fehlschlag nach dem letzten Versuch: &bdquo;TSE-Transaktion {TANR} wurde f&uuml;r {Vorgang} gestartet und nicht abgeschlossen: Die Nachsignierung ist am {TT.MM.JJJJ hh:mm:ss} nach {n} Versuchen fehlgeschlagen (Fehler: {Fehlercode}). Ein erneuter Versuch kann die Transaktion noch abschlie&szlig;en oder durch eine neue TANR ersetzen. Ist die Transaktion auf dem TSE noch offen, beendet die TSE-Wartung der Kasse sie, sobald sie 60 Minuten offen ist, als Belegabbruch (AVBelegabbruch).&ldquo;</li>
+</ul>
+
 <p><strong>Kategorien</strong> (<code>TseExplanationCategory</code>): <code>TANR_WITHOUT_POS_RECORD</code>,
 <code>ORPHAN_ABORT</code>, <code>DUPLICATE_SIGNATURE</code>, <code>SUPERSEDED</code>,
 <code>DUPLICATE_TANR</code>, <code>SIGNATURE_COUNTER_GAP</code>, <code>TSE_OUTAGE</code>,
@@ -2138,6 +2158,473 @@ SELECT timestamp, operation, entity_id, changes_summary FROM transaction_audit_l
 SELECT z.zbon_nummer, z.created_at, z.stamm_kasse_sw_version, h.tse_signing_status, h.tse_transaction_id
   FROM zbon z JOIN kassenbuch_header h ON h.zbon_id = z.zbon_id AND h.is_zbon_aggregate
  ORDER BY z.zbon_nummer;</code></pre>
+
+<h3 id="aenderungen-v1-3-0">v1.3.0 (10.12.2026)</h3>
+<p><strong>Gilt ab</strong> dem ersten Start von v1.3.0 auf der Installation (Nachweis siehe
+<a href="#aenderungen-wann">oben</a>). <strong>Unver&auml;ndert</strong> bleiben Prozessart, Client und Reihenfolge aller signierten Vorg&auml;nge, ihre processData bis auf die in Punkt 5 und 7 genannten Kassenbuch-Belegnummern, sowie das Format des DSFinV-K-Exports und sein Inhalt bis auf die in Punkt 5 und 7 genannten Belegnummern, Kassenbest&auml;nde und Abschlusszuordnungen, die in Punkt 10 beschriebene Reihenfolge, Nummerierung und Rundungsverteilung seiner Zeilen (und die dort genannten Sonderf&auml;lle mit mehreren Betrieben oder mehreren Gutscheinen auf einer Position) und bis auf das in Punkt 11 beschriebene Zeitfenster, in dem der Export statt eines Pakets mit Archiv ablehnt oder ein Paket ohne TAR liefert, und bis auf den in Punkt 14 genannten Wortlaut von <code>TSE_TA_FEHLER</code> einer ersetzten TANR und bis auf die in Punkt 16 genannte TANR nicht signierter Vorg&auml;nge. Ge&auml;ndert ist nur, dass das Ergebnis einer
+Signierung auch dann gespeichert wird, wenn die Anfrage, die sie ausgel&ouml;st hat, abgebrochen wurde (z.&nbsp;B. weil die
+Kasse die Verbindung trennt oder die Anfrage ihre Wartezeit &uuml;berschreitet), dass der Ausgleichsbeleg einer an der Kasse
+beglichenen Forderung &uuml;ber denselben Signierweg l&auml;uft wie jeder andere Kassenbeleg (Punkt 3), dass ein Datenbankfehler
+nach der Antwort der TSE nicht mehr verschluckt wird (Punkt 4), dass Kassenbuch-Belegnummern nach der 10.000. Buchung eines
+Monats in einer Kasse fortgez&auml;hlt statt wiederholt werden (Punkt 5; nur dort &auml;ndert sich, welche Nummer in Kassenbuch,
+Exporten und processData steht), dass eine Kassenbuch-Buchung (auch ein Geldtransit), deren Anfrage nach dem Speichern abgebrochen wird, dasselbe
+Ergebnis (Signierung, Warteschlange, Status und Pr&uuml;fprotokoll-Eintrag) erh&auml;lt wie eine nicht abgebrochene (Punkt 6), und
+dass ein Tagesabschluss auf PostgreSQL eine kurz vor ihm gespeicherte Kassenbuch-Buchung nicht mehr &uuml;bersieht (Punkt 7; dort &auml;ndern sich Belegnummern, mit ihnen die processData der Signatur, Kassenbest&auml;nde und Abschlusszuordnung der betroffenen Buchungen). Au&szlig;erdem nennt der Buchungstext
+einer Trinkgeld-Auszahlung nach dem Abschluss die Z-Bon-Nummer statt der internen Kennung (Punkt 8; nur dieser Text &auml;ndert
+sich, in Kassenbuch, Eigenbeleg und DATEV-Export), und ein Tagesabschluss, dessen Anfrage nach dem Beginn seines Speicherns abgebrochen wird,
+zu Ende gef&uuml;hrt wird und dasselbe Ergebnis (Signierung, Warteschlange, Z-Bon-Beleg und Pr&uuml;fprotokoll-Eintrag) erh&auml;lt wie
+ein nicht abgebrochener (Punkt 9). Schlie&szlig;lich liest der DSFinV-K-Export seine Daten in fester Reihenfolge (nach interner Kennung) und aus einem einheitlichen
+Lesestand (Punkt 10; ein erneuter Export eines &auml;lteren Zeitraums kann Zeilen anders ordnen und nummerieren und einen
+Rundungsrest auf eine andere Zeile legen; Summen, Belegnummern und Signaturen &auml;ndern sich nicht), er holt den TAR-Export der
+TSE erst nach diesem Lesen; eine w&auml;hrend des TAR-Exports abgebrochene Export-Anfrage erstellt kein Paket mehr (Punkt 11),
+der Monatsabschluss ordnet gleich beginnende oder gleich endende Abschl&uuml;sse nach ihrer Kennung (Punkt 12), das Archiv eines Exportierens und L&ouml;schens der TSE wird auch nach abgebrochener Anfrage registriert (Punkt 13), die Erl&auml;uterung einer ersetzten TANR nennt ihre Ursache (Punkt 14), und ein erzeugtes PDF &uuml;berschreibt keine vorhandene Datei mehr (Punkt 15), die offene TANR eines nicht signierten Vorgangs wird im Export genannt und erl&auml;utert (Punkt 16), eine Kassenbuch-Belegnummer kommt je Kasse nur einmal vor (Punkt 17; ein Update h&auml;lt an, wenn schon doppelte Nummern bestehen), eine verlorene TSE-Antwort beim Verkauf wird im Pr&uuml;fprotokoll vermerkt (Punkt 18), der Eigenbeleg einer Kassenz&auml;hlung oder Trinkgeld-Auszahlung tr&auml;gt die Belegnummer seiner Buchung, ohne verwaisten Eintrag nach einer Ablehnung (Punkt 19), ein Ausfall der TSE verbraucht beim Nachsignieren keine Versuche mehr (Punkt 20), und eine aktualisierte Installation erh&auml;lt das Datenbankschema einer Neuinstallation (Punkt 21; ein Update h&auml;lt an, wenn vorhandene Zeilen eine der Regeln verletzen).</p>
+
+<h4>1. Kassenbeleg, Storno und Zahlartwechsel: die Signatur-Verkn&uuml;pfung wird auch bei abgebrochener Anfrage gespeichert</h4>
+<ul>
+<li><strong>Was:</strong> Nach dem Commit eines Kassenbelegs, eines Storno-Belegs oder der beiden Belege eines Zahlartwechsels
+(Storno und Neubuchung) wird das Ergebnis der TSE-Signierung &ndash; die Verkn&uuml;pfung mit der TSE-Transaktion
+(<code>bill.tse_transaction_id</code>), der Status (<code>bill.tse_signing_status</code>) und gegebenenfalls der Eintrag in die
+Nachsignier-Warteschlange &ndash; immer gespeichert, auch wenn die Anfrage inzwischen abgebrochen wurde (<code>BillSigner</code>,
+<code>NonCancellable</code>). Beim Storno und beim Zahlartwechsel l&auml;uft zus&auml;tzlich der Signierversuch selbst zu Ende: Ein
+Storno, dessen Anfrage w&auml;hrend der Signierung abgebrochen wird, wird trotzdem signiert und verkn&uuml;pft, und die Neubuchung
+eines Zahlartwechsels wird auch dann signiert (oder eingereiht) und verkn&uuml;pft, wenn die Anfrage nach dem Storno abgebrochen
+wurde. Die Neubuchung wird erst signiert, wenn die Verkn&uuml;pfung des Storno-Belegs gespeichert ist.</li>
+<li><strong>Anlass:</strong> Review des Datenbank-Umbaus (11/2026): Wurde die Anfrage abgebrochen, nachdem die TSE den Beleg
+signiert hatte, aber bevor die Verkn&uuml;pfung gespeichert war, blieb ein signierter Kassenbeleg ohne Verkn&uuml;pfung auf
+<code>PENDING</code>. Die Nachsignier-Suche nach h&auml;ngenden Belegen (<code>TsePendingSweeper</code>) signierte ihn sp&auml;ter ein
+zweites Mal. Ein Storno-Beleg in diesem Zustand wurde nie nachsigniert (die Suche erfasst nur Verkaufsbelege) und blieb dauerhaft
+<code>PENDING</code>; ebenso ein Storno, dessen Anfrage schon w&auml;hrend der Signierung abgebrochen wurde. Die Neubuchung eines
+Zahlartwechsels wurde bei einer nach dem Storno abgebrochenen Anfrage gar nicht erst versucht.</li>
+<li><strong>Betroffener Ablauf:</strong> Signierung von Kassenbeleg, Storno und Zahlartwechsel nach dem Commit
+(<code>BillServiceImpl.createBill</code>, <code>deleteBill</code>, <code>rebookBill</code>; Nachsignierung &uuml;ber
+<code>TsePendingSweeper</code>).</li>
+<li><strong>Was der Pr&uuml;fer sieht:</strong> Ab dieser Version geh&ouml;rt zu einem Beleg h&ouml;chstens eine TSE-Transaktion aus diesem
+Ablauf, und ein Storno- oder Neubuchungsbeleg bleibt nicht wegen einer abgebrochenen Anfrage auf <code>PENDING</code>. Daten bis
+einschlie&szlig;lich v1.2.3 k&ouml;nnen zu einem Verkaufsbeleg zwei TSE-Transaktionen mit gleichem processData enthalten: die
+erste, nicht verkn&uuml;pfte (im TAR-Export vorhanden, in <code>bill</code> nicht referenziert) und die verkn&uuml;pfte der
+Nachsignierung. Ebenso k&ouml;nnen dort Storno-Belege auf <code>PENDING</code> ohne TSE-Transaktion stehen, zu denen der TAR-Export
+eine nicht verkn&uuml;pfte Signatur enth&auml;lt oder nicht. Bestehende Zeilen werden nicht umgeschrieben.</li>
+</ul>
+
+<h4>2. Bestellung und Positionsstorno: die Signatur-Verkn&uuml;pfung wird auch bei abgebrochener Anfrage gespeichert</h4>
+<ul>
+<li><strong>Was:</strong> Nach dem Commit einer Bestellung (<code>Bestellung-V1</code>, AVBestellung) oder eines Positionsstornos
+werden das Ergebnis der TSE-Signierung (Verkn&uuml;pfung und Status in <code>t_order</code> bzw. <code>cancellation</code>), der
+Eintrag in die Nachsignier-Warteschlange, der <code>PENDING</code>-Status bei misslungener Einreihung und im FAIL-Modus die
+R&uuml;cknahme (Bestellung <code>CANCELLED</code>, Positionsstorno zur&uuml;ckgenommen) unter <code>NonCancellable</code> gespeichert,
+also auch dann, wenn die Anfrage nach dem Signierversuch abgebrochen wurde. Wie beim Storno l&auml;uft zus&auml;tzlich der
+Signierversuch selbst zu Ende: Eine Bestellung oder ein Positionsstorno, dessen Anfrage w&auml;hrend der Signierung abgebrochen wird,
+wird trotzdem signiert (oder eingereiht) und verkn&uuml;pft, im FAIL-Modus zur&uuml;ckgenommen. Der Positionsstorno wird &uuml;ber
+seine Batch-Kennung verkn&uuml;pft.</li>
+<li><strong>Anlass:</strong> Review des Datenbank-Umbaus (11/2026), gepr&uuml;ft gegen den Stand v1.2.2: Dort lief jeder Schreibschritt
+nach der Signierung in einer abbrechbaren Transaktion. Wurde die Anfrage nach dem Signierversuch abgebrochen, unterblieben die
+Verkn&uuml;pfung und die Einreihung. Die Bestellung bzw. der Positionsstorno blieb auf dem Anfangsstatus <code>PENDING</code> ohne
+TSE-Transaktion und ohne Warteschlangen-Eintrag; eine Nachsignier-Suche gibt es f&uuml;r diese Vorg&auml;nge nicht, sie blieben also
+dauerhaft offen. Seit dem Umbau wird die Bestellung bzw. der Positionsstorno vor der Signierung committet; ein schon
+<em>w&auml;hrend</em> der Signierung abgebrochener Vorgang h&auml;tte deshalb ebenso dauerhaft auf <code>PENDING</code> gestanden (nur
+Entwicklungsstand, nie ausgeliefert).</li>
+<li><strong>Betroffener Ablauf:</strong> Signierung nach dem Commit in <code>OrderServiceImpl.createOrder</code> (auch der
+Gutscheinverkauf am Tisch) und <code>OrderItemServiceImpl.cancelOrderItems</code>; Nachsignierung.</li>
+<li><strong>Was der Pr&uuml;fer sieht:</strong> Ab dieser Version steht eine signierte Bestellung bzw. ein signierter Positionsstorno nicht
+mehr wegen einer abgebrochenen Anfrage auf <code>PENDING</code>; ist die Signierung misslungen, gibt es einen Warteschlangen-Eintrag.
+Daten bis einschlie&szlig;lich v1.2.3 k&ouml;nnen Bestellungen oder Positionsstornos auf <code>PENDING</code> ohne TSE-Transaktion und
+ohne Warteschlangen-Eintrag enthalten, zu denen der TAR-Export eine nicht verkn&uuml;pfte <code>Bestellung-V1</code>-Signatur enth&auml;lt. Bestehende
+Zeilen werden nicht umgeschrieben.</li>
+</ul>
+
+<h4>3. Ausgleichsbeleg einer Forderung (Begleichen an der Kasse): derselbe Signierweg wie jeder Kassenbeleg</h4>
+<ul>
+<li><strong>Was:</strong> Der Kassenbeleg, mit dem eine offene Ausgangsrechnung (Forderung aus einem Kassenbeleg auf Rechnung) an
+der Kasse beglichen wird (Ausgleichsbeleg, <code>bill.clears_sales_invoice_id</code>), wird jetzt &uuml;ber denselben Signierweg
+signiert wie Kassenbeleg, Storno und Zahlartwechsel (<code>BillSigner</code>, Punkt 1): Verkn&uuml;pfung und Status werden nach der
+TSE-Signierung in einer eigenen Transaktion unter <code>NonCancellable</code> gespeichert, also auch bei abgebrochener Anfrage.
+Daraus folgen zwei weitere &Auml;nderungen dieses Ablaufs: (a) Misslingt die Einreihung in die Nachsignier-Warteschlange, wird der
+Ausgleichsbeleg auf <code>PENDING</code> gesetzt (die Nachsignier-Suche erfasst ihn) und die Begleichung gilt als ausgef&uuml;hrt;
+bisher bekam die Kasse einen Fehler, obwohl Beleg, Zahlung und Zuordnung schon gespeichert waren, und der Beleg blieb auf
+<code>QUEUED</code> ohne Warteschlangen-Eintrag. (b) Im FAIL-Modus lautet die Fehlermeldung &bdquo;TSE signing failed for bill
+&lt;Nummer&gt;&ldquo; statt &bdquo;&hellip; for clearing bill &lt;Nummer&gt;&ldquo; (Fehlercode und Status 503 unver&auml;ndert).
+Prozessart (<code>Kassenbeleg-V1</code>), processData (aus den gespeicherten Zeilen des Belegs, wie bei der Nachsignierung), Client
+der Kasse, Belegnummer und Reihenfolge bleiben unver&auml;ndert.</li>
+<li><strong>Anlass:</strong> Datenbank-Umbau der Ausgangsrechnungen (11/2026), gepr&uuml;ft gegen den Stand v1.2.2: Der
+Ausgleichsbeleg schrieb das Signierergebnis in einer abbrechbaren Transaktion nach der Signierung. Wurde die Anfrage abgebrochen,
+nachdem die TSE ihn signiert hatte, blieb er signiert, aber ohne Verkn&uuml;pfung auf <code>PENDING</code>, und
+<code>TsePendingSweeper</code> signierte ihn sp&auml;ter ein zweites Mal (Doppelsignatur). Eine fehlgeschlagene Einreihung lie&szlig; ihn
+dauerhaft auf <code>QUEUED</code> ohne Eintrag, den keine Nachsignierung erfasst.</li>
+<li><strong>Betroffener Ablauf:</strong> Begleichen einer Forderung an der Kasse
+(<code>SalesInvoiceServiceImpl.settleAtTill</code>); Nachsignierung &uuml;ber <code>TsePendingSweeper</code>.</li>
+<li><strong>Was der Pr&uuml;fer sieht:</strong> Ab dieser Version geh&ouml;rt zu einem Ausgleichsbeleg h&ouml;chstens eine TSE-Transaktion aus
+diesem Ablauf, und kein Ausgleichsbeleg steht auf <code>QUEUED</code> ohne Warteschlangen-Eintrag. Daten bis einschlie&szlig;lich
+v1.2.3 k&ouml;nnen zu einem Ausgleichsbeleg zwei TSE-Transaktionen mit gleichem processData enthalten (die erste nicht
+verkn&uuml;pft, im TAR-Export vorhanden, in <code>bill</code> nicht referenziert) oder Ausgleichsbelege auf <code>QUEUED</code> ohne
+Warteschlangen-Eintrag und ohne TSE-Transaktion. Der DSFinV-K-Export ist unver&auml;ndert. Bestehende Zeilen werden nicht
+umgeschrieben.</li>
+</ul>
+
+<h4>4. TSE-Transaktion und Nachsignierung: das Ergebnis nach der TSE-Antwort wird immer gespeichert, ein Datenbankfehler nicht mehr verschluckt</h4>
+<ul>
+<li><strong>Was:</strong> (a) Hat die TSE geantwortet, wird die Zeile in <code>tse_transaction</code> (<code>STARTED</code> nach dem
+Start, <code>FINISHED</code> nach dem Abschluss, die Ersetzung <code>SUPERSEDED</code> mit ihrer Erl&auml;uterung) unter
+<code>NonCancellable</code> geschrieben, also auch dann, wenn die Anfrage inzwischen abgebrochen wurde. Ein vor&uuml;bergehender
+Datenbankfehler (z.&nbsp;B. eine abgebrochene Verbindung) wiederholt nur diesen Schreibschritt, h&ouml;chstens dreimal; die TSE wird
+dabei nicht erneut aufgerufen. (b) In der Nachsignier-Warteschlange wurde ein Fehler beim Schreiben von Status und
+Verkn&uuml;pfung an Beleg, Bestellung, Positionsstorno oder Kassenbuch-Eintrag bisher innerhalb der Transaktion abgefangen. Jetzt
+gilt der Versuch als fehlgeschlagen, wird als Fehlversuch gez&auml;hlt und wiederholt; der n&auml;chste Versuch &uuml;bernimmt die schon
+gespeicherte Signatur, ohne die TSE erneut aufzurufen. Schl&auml;gt auch die Buchung des Fehlversuchs fehl, bleibt der Eintrag bis zum
+Ablauf seiner Bearbeitungssperre (15&nbsp;Minuten) auf <code>PROCESSING</code> und wird danach wieder aufgenommen; signiert wird
+dabei nichts doppelt. (c) Die Protokolleintr&auml;ge <code>TSE_QUEUE_SIGNED</code> und <code>TSE_POSSIBLE_DOUBLE_SIGN</code> werden
+erst nach dem Commit der zugeh&ouml;rigen Buchung geschrieben, mit unver&auml;ndertem Inhalt; scheitert der Protokolleintrag, bleibt
+die Buchung (Eintrag <code>SIGNED</code>, Verkn&uuml;pfung, Nachsignier-Vermerk) erhalten und der Fehler steht im Server-Log.
+<strong>Unver&auml;ndert</strong> sind die gespeicherten Daten einer normalen Signierung (ohne Fehler, ohne Abbruch): Prozessart,
+processData, Client, TANR, Signatur und Status.</li>
+<li><strong>Anlass:</strong> Datenbank-Umbau (11/2026), Grundsatz &bdquo;keinen SQL-Fehler innerhalb einer Transaktion abfangen und
+dann committen&ldquo; und &bdquo;Schreibschritte nach einer Ger&auml;teantwort laufen unter <code>NonCancellable</code>&ldquo;. Bisher
+konnte (a) eine nach der TSE-Antwort abgebrochene Anfrage die Zeile der TSE-Transaktion verlieren: Die TANR war auf der TSE
+verbraucht, in <code>tse_transaction</code> fehlte sie, und die Kontinuit&auml;tspr&uuml;fung meldete eine L&uuml;cke. (b) und (c) wurden
+unter PostgreSQL zur stillen R&uuml;cknahme (wie v1.2.3 Punkt&nbsp;1): Ein abgefangener Fehler lie&szlig; das abschlie&szlig;ende COMMIT als
+ROLLBACK laufen, die Warteschlange meldete den Eintrag als <code>SIGNED</code>, gespeichert waren aber weder der Status noch die
+Verkn&uuml;pfung noch der Nachsignier-Vermerk.</li>
+<li><strong>Betroffener Ablauf:</strong> Live-Signierung (<code>TseVorgangSigner</code>: Kassenbeleg, Bestellung, Positionsstorno,
+Ausgleichsbeleg; <code>KassenbuchTseSigner</code>: Kassenbuch-Eintrag), Nachsignier-Warteschlange
+(<code>TseSigningQueueServiceImpl</code>, Abarbeitung und &bdquo;Erneut versuchen&ldquo;).</li>
+<li><strong>Was der Pr&uuml;fer sieht:</strong> Ab dieser Version weniger verbrauchte TANRs ohne Zeile in <code>tse_transaction</code>
+nach abgebrochenen Anfragen, und kein Warteschlangen-Eintrag mehr, der als <code>SIGNED</code> gemeldet wurde, w&auml;hrend seine
+Buchung zur&uuml;ckgerollt war. Die Protokolleintr&auml;ge <code>TSE_QUEUE_SIGNED</code>/<code>TSE_POSSIBLE_DOUBLE_SIGN</code> tragen eine
+Zeit nach der Buchung statt davor. Daten bis einschlie&szlig;lich der Vorversion k&ouml;nnen solche L&uuml;cken und Eintr&auml;ge enthalten;
+bestehende Zeilen werden nicht umgeschrieben. Der DSFinV-K-Export ist unver&auml;ndert.</li>
+</ul>
+
+<h4>5. Kassenbuch: Belegnummern ab der 10.001. Buchung eines Monats</h4>
+<ul>
+<li><strong>Was:</strong> Die Belegnummer (<code>JJJJ-MM-NNNN</code>) wird je Kasse und Kalendermonat fortlaufend vergeben.
+Bisher erhielt die 10.000. Buchung eines Monats in einer Kasse die Nummer <code>&hellip;-10000</code>, und jede weitere Buchung desselben
+Monats in derselben Kasse erhielt <code>&hellip;-10000</code> erneut, weil der h&ouml;chste Wert als Text verglichen wurde. Jetzt wird numerisch weitergez&auml;hlt
+(<code>&hellip;-10001</code>, <code>&hellip;-10002</code>, &hellip;), ohne f&uuml;hrende Nullen ab f&uuml;nf Stellen. Eine Belegnummer, deren
+Endteil keine Zahl ist, setzt die Reihe nicht mehr auf <code>&hellip;-0001</code> zur&uuml;ck. Nummern bis <code>&hellip;-10000</code> und
+alle bereits gespeicherten Eintr&auml;ge bleiben unver&auml;ndert.</li>
+<li><strong>Anlass:</strong> Datenbank-Umbau des Kassenbuchs (11/2026): Die n&auml;chste Nummer war der Text-H&ouml;chstwert
+(<code>MAX(beleg_nr)</code>) der Monatsreihe plus eins; als Text ist <code>&hellip;-9999</code> gr&ouml;&szlig;er als
+<code>&hellip;-10000</code>.</li>
+<li><strong>Betroffener Ablauf:</strong> Jede Kassenbuch-Buchung, die eine Belegnummer erh&auml;lt: manuelle Buchung (auch
+nachgetragene), Storno und Korrektur, Kassenz&auml;hlung, Trinkgeld-Auszahlung und ihre Stornierung, Geldtransit zwischen Kassen und
+seine Stornierung, Kassensturz einer Nebenkasse, Tagesabschluss-Buchung (Z-Bon) und die Buchungen w&auml;hrend des Tagesabschlusses.
+Alle Wege beziehen die Nummer aus derselben Stelle.</li>
+<li><strong>Was der Pr&uuml;fer sieht:</strong> Die Belegnummer erscheint im Kassenbuch, auf dem Eigenbeleg, im DATEV-Export und
+(bei Bestandsbuchungen) in den signierten Prozessdaten (<code>KB-&lt;Belegnummer&gt;-&hellip;</code>), die auch im TAR-Export und
+im DSFinV-K-Export (Feld <code>TSE_VORGANGSDATEN</code> in <code>transactions_tse.csv</code>) stehen. Die Kassenbuch-Zeilen von
+<code>transactions.csv</code> tragen sie nicht (<code>BON_NR</code> wird aus der Eintragsnummer gebildet). Ab der 10.001. Buchung
+eines Monats tragen diese Ausgaben die fortgez&auml;hlte statt der wiederholten Nummer. Betroffen sind nur Kassen mit mehr als
+10.000 Buchungen in einem Kalendermonat; Daten bis einschlie&szlig;lich v1.2.4 k&ouml;nnen in einer solchen Kasse und einem solchen
+Monat mehrere Eintr&auml;ge mit der Nummer <code>&hellip;-10000</code> enthalten. Bestehende Zeilen werden nicht umgeschrieben.</li>
+</ul>
+
+<h4>6. Kassenbuch-Buchung und Geldtransit: Pr&uuml;fprotokoll einer nach dem Speichern abgebrochenen Anfrage</h4>
+<ul>
+<li><strong>Was:</strong> Wird die Anfrage einer Kassenbuch-Buchung nach dem Speichern des Eintrags abgebrochen, erh&auml;lt der Eintrag
+dasselbe Ergebnis wie bei einer nicht abgebrochenen Anfrage: Er wird signiert, oder er wird nach der eingestellten Ausfallregel
+in die Nachsignier-Warteschlange eingereiht bzw. (Ausfallregel FAIL bei einem TSE-Fehler) weder signiert noch eingereiht, und ihr
+Pr&uuml;fprotokoll-Eintrag (<code>CREATE_CASH_BOOK_ENTRY</code> in <code>transaction_audit_log</code>) lautet wie ohne Abbruch
+(<code>SUCCESS</code>, bei FAIL mit TSE-Fehler <code>FAILED</code>). Bisher konnte ein solcher Eintrag ohne TSE-Aufruf auf
+<code>PENDING</code> stehen bleiben, mit einem Pr&uuml;fprotokoll-Eintrag <code>FAILED</code> (Grund: Abbruch der Anfrage).
+Dasselbe gilt f&uuml;r einen Geldtransit zwischen zwei Kassen und seinen Storno: Ihr Ladenkassen-Beleg wird nach dem Speichern
+beider Buchungen auch bei abgebrochener Anfrage signiert bzw. eingereiht, und ihr Pr&uuml;fprotokoll-Eintrag
+(<code>CREATE_CASH_TRANSFER</code>, <code>REVERSE_CASH_TRANSFER</code>) lautet wie ohne Abbruch. Ein Geldtransit, sein Storno und ein Kassensturz werden neu berechnet, wenn w&auml;hrend der Erstellung ihrer Eigenbelege jemand anderes in eine der beteiligten Kassen bucht. Die PDF-Datei eines dabei verworfenen Eigenbelegs bleibt im Dokumentenordner liegen, ohne mit einem Kassenbuch-Eintrag verkn&uuml;pft zu sein; ihre Belegnummer kann inzwischen einer anderen Buchung geh&ouml;ren. Ma&szlig;geblich ist allein der verkn&uuml;pfte Eigenbeleg.</li>
+</ul>
+
+<h4>7. Tagesabschluss (Z-Bon) auf PostgreSQL: eine kurz zuvor gespeicherte Kassenbuch-Buchung wird nicht mehr &uuml;bersehen</h4>
+<ul>
+<li><strong>Was:</strong> Der Tagesabschluss wartet jetzt auf die Kassenbuch-Sperre (<code>FiscalLocks.CASH_LEDGER</code>), bevor er
+den Datenbestand liest, mit dem er rechnet. Er nimmt die Sperre auf seiner eigenen Datenbankverbindung, bevor seine Transaktion
+beginnt, und h&auml;lt sie &uuml;ber alle Wiederholungsversuche bis nach dem letzten. Jede Kassenbuch-Buchung, die vor ihm gespeichert
+wurde, ist damit Teil seines Abschlusses: Sie erh&auml;lt keine doppelte Belegnummer, der Kassenbestand rechnet mit ihr weiter, die
+Kassenminus-Pr&uuml;fung sieht sie, und sie wird in den Abschluss aufgenommen (gesperrt). Bisher konnte der Abschluss auf
+PostgreSQL eine Buchung &uuml;bersehen, die w&auml;hrend seines Wartens auf die Sperre gespeichert wurde.</li>
+<li><strong>Anlass:</strong> Datenbank-Umbau des Tagesabschlusses (11/2026), Nachweis auf PostgreSQL: Der Abschluss l&auml;uft in einer
+Transaktion mit Isolationsstufe REPEATABLE READ, deren Lesestand PostgreSQL beim Start ihrer ersten Anweisung festlegt. Diese erste
+Anweisung war die Anforderung der Sperre selbst; der Lesestand stammte also aus der Zeit <em>vor</em> der Zuteilung der Sperre.
+Hielt eine Kassenbuch-Buchung (Einzahlung, Ausgabe, Geldtransit, Kassensturz einer Nebenkasse, Kassenz&auml;hlung, Trinkgeld-Auszahlung,
+Korrektur, Storno) die Sperre in dem Moment, in dem der Abschluss angefordert wurde, war sie f&uuml;r den Abschluss unsichtbar. Folgen
+in diesem Fall: Die Tagesabschluss-Buchung und die Buchungen w&auml;hrend des Abschlusses erhielten eine bereits vergebene
+Belegnummer, ihr Kassenbestand rechnete am &uuml;bersehenen Betrag vorbei, der Geldtransit in den Tresor bewegte den alten Bestand
+(nach einem zuvor gespeicherten Geldtransit aus der Ladenkasse wurde derselbe Betrag ein zweites Mal entnommen und die Ladenkasse
+ins Minus gef&uuml;hrt, ohne dass die Kassenminus-Pr&uuml;fung griff), und die &uuml;bersehene Buchung blieb offen und kam erst im
+n&auml;chsten Abschluss hinzu, dessen Bestand sie wiederum nicht enthielt. Auf H2 (nur Tests) gab es den Fehler nicht.</li>
+<li><strong>Betroffener Ablauf:</strong> Tagesabschluss (<code>ZBonServiceImpl.createReport</code>), mit den Buchungen w&auml;hrend des
+Abschlusses (Trinkgeld-Auszahlungen, Kassendifferenz, Auff&uuml;llung der Ladenkasse, Geldtransit in den Tresor), gegen&uuml;ber jeder
+gleichzeitigen Kassenbuch-Buchung. Die Kassenbuch-Buchungen selbst nehmen die Sperre unver&auml;ndert.</li>
+<li><strong>Was der Pr&uuml;fer sieht:</strong> Jede ab dieser Version vergebene Belegnummer einer Kasse und eines Monats ist
+neu (sie wiederholt keine vorhandene), und jeder ab dieser Version gebuchte Kassenbestand ist die Summe der vorangehenden
+Buchungen, auch bei gleichzeitigen Buchungen am Tagesende. Auf bestehenden Installationen bleiben fr&uuml;her entstandene
+Doppelungen und Bestandsfehler stehen (siehe unten). Prozessart, Client und Reihenfolge der signierten Vorg&auml;nge sowie das Format des DSFinV-K-Exports bleiben unver&auml;ndert. Die processData der betroffenen Buchungen (Kassenbuch-Referenz <code>KB-&lt;Belegnummer&gt;</code>) und damit <code>TSE_VORGANGSDATEN</code> in <code>transactions_tse.csv</code> tragen die neue, nicht wiederholte Belegnummer statt einer bereits vergebenen; die Kassenbuch-Zeilen des Exports und des
+DATEV-Exports zeigen die richtigen Betr&auml;ge und die richtige Abschlusszuordnung. <strong>Bereits gespeicherte Daten werden
+nicht repariert:</strong> Installationen mit PostgreSQL k&ouml;nnen bis einschlie&szlig;lich v1.2.4 in einer Kasse und einem Monat zwei
+Eintr&auml;ge mit derselben Belegnummer enthalten, einen Kassenbestand (<code>current_balance</code>), der eine Buchung ausl&auml;sst,
+eine dadurch ins Minus gef&uuml;hrte Ladenkasse, einen Geldtransit-Beleg, der au&szlig;erhalb des Abschlusses offen blieb, und einen
+Abschluss-Endbestand, der nicht dem Bestand der letzten Buchung entspricht. Solche Zeilen werden nicht umgeschrieben; eine
+eindeutige Datenbank-Bedingung f&uuml;r die Belegnummer, die k&uuml;nftige Doppelungen ausschlie&szlig;t, setzt voraus, dass bestehende
+Doppelungen zuvor erkannt und erl&auml;utert werden.</li>
+</ul>
+
+<h4>8. Trinkgeld-Auszahlung nach dem Tagesabschluss: der Buchungstext nennt die Z-Bon-Nummer statt der internen Kennung</h4>
+<ul>
+<li><strong>Was:</strong> Die Trinkgeld-Auszahlung an einen Mitarbeiter nach dem Tagesabschluss tr&auml;gt den Text
+&bdquo;Auszahlung Trinkgeld (Arbeitnehmer) an &lt;Name&gt; aus Z-Bon Nr. &lt;Z-Nr&gt;&ldquo;. Bisher lautete er &bdquo;&hellip; aus
+Z-Bon-ID &lt;Kennung&gt;&ldquo; und nannte die interne Datenbank-Kennung des Abschlusses (<code>zbon.zbon_id</code>), nicht seine
+fortlaufende Nummer (<code>zbon.zbon_nummer</code>, Z_NR im DSFinV-K-Export). Der &uuml;brige Wortlaut ist unver&auml;ndert.</li>
+<li><strong>Anlass:</strong> Datenbank-Umbau des Tagesabschlusses (11/2026): Die interne Kennung kann L&uuml;cken haben (ein
+abgebrochener oder wiederholter Abschluss verbraucht eine) und stimmt auf bestehenden Installationen nicht unbedingt mit der
+Z-Bon-Nummer &uuml;berein; ein Pr&uuml;fer findet einen Abschluss aber &uuml;ber seine Nummer.</li>
+<li><strong>Betroffener Ablauf:</strong> Trinkgeld-Auszahlung nach dem Abschluss (<code>KassenbuchServiceImpl.payOutEmployeeTip</code>,
+Barauszahlung). Die Auszahlung w&auml;hrend des Abschlusses, die Stornierung einer Auszahlung und die Abrechnung &uuml;ber
+Bank/Lohn sind nicht betroffen.</li>
+<li><strong>Was der Pr&uuml;fer sieht:</strong> Der Text steht auf dem Eigenbeleg der Auszahlung, im Feld <code>nachricht</code> des
+Kassenbuch-Eintrags, im DATEV-Kassenbuch-Export (<code>&lt;information&gt;</code>) und in der DATEV-Zeile der Kassenbuch-Ansicht.
+Ab dieser Version nennt er die Z-Bon-Nummer, die auch auf dem Z-Bon und im DSFinV-K-Export steht. Eintr&auml;ge bis
+einschlie&szlig;lich v1.2.4 behalten den alten Text mit der Kennung; sie werden nicht umgeschrieben. Signierte Vorg&auml;nge,
+Prozessart, processData, Betr&auml;ge, Belegnummern und der DSFinV-K-Export (er enth&auml;lt den Text nicht) bleiben unver&auml;ndert. Das
+Pr&uuml;fprotokoll f&uuml;hrt den Abschluss weiterhin unter seiner Kennung.</li>
+</ul>
+
+<h4>9. Kassenabschluss (Z-Bon): ein abgebrochener Abschluss wird zu Ende gef&uuml;hrt, sobald sein Speichern begonnen hat</h4>
+<ul>
+<li><strong>Was:</strong> Ein Kassenabschluss ist ab dem Beginn seines Speicherns (der gesperrten Datenbank-Transaktion, in der
+Z-Bon, Kassenbuch-Eintr&auml;ge und Buchungen w&auml;hrend des Abschlusses gespeichert werden) nicht mehr abbrechbar. Wird seine
+Anfrage danach abgebrochen (z.&nbsp;B. weil die Verbindung der Kasse abrei&szlig;t), auch mitten im Speichern, wird der Abschluss zu
+Ende gespeichert, und die im Abschluss gebuchten signaturpflichtigen Kassenbuchbuchungen (Trinkgeld-Auszahlungen, Kassendifferenz,
+Auff&uuml;llung der Ladenkasse, Geldtransit) werden trotzdem von der TSE signiert bzw. zur Nachsignierung vorgemerkt, mit demselben
+Ergebnis wie ohne Abbruch. Der Z-Bon-Beleg wird gespeichert, und der Abschluss wird im Protokoll als erfolgreich vermerkt
+(<code>CREATE_REPORT</code> mit <code>SUCCESS</code>, dazu die Eintr&auml;ge der Trinkgeld-Auszahlungen und -Abrechnungen
+<code>PAY_OUT_EMPLOYEE_TIP</code> und <code>SETTLE_EMPLOYEE_TIP_BANK_PAYROLL</code>). Ein Abbruch, der vor dem Beginn des Speicherns
+eintrifft (w&auml;hrend der Pr&uuml;fungen vorab oder w&auml;hrend der Abschluss auf die Kassenbuch-Sperre wartet), speichert weiterhin
+nichts; der Abschluss steht dann im Protokoll als <code>FAILED</code>. Ebenso speichert ein Abschluss nichts und steht im
+Protokoll als <code>FAILED</code>, wenn sein Speichern gleich zu Beginn verworfen wird, weil sich die Ladenkasse ge&auml;ndert hat,
+w&auml;hrend seine Eigenbelege vorbereitet wurden, und seine Anfrage inzwischen abgebrochen wurde. Ohne Abbruch beginnt ein solcher
+Abschluss von vorn. Beginnt ein Abschluss so von vorn, bleibt die PDF-Datei jedes f&uuml;r den verworfenen Versuch schon erstellten Eigenbelegs (<code>Eigenbeleg_Nr&lt;Belegnummer&gt;_&hellip;.pdf</code>) im Dokumentenordner liegen, ohne mit einem Kassenbuch-Eintrag verkn&uuml;pft zu sein; ihre Belegnummer kann inzwischen einer anderen Buchung mit eigenem Eigenbeleg geh&ouml;ren. Ma&szlig;geblich ist allein der Eigenbeleg, der mit dem Kassenbuch-Eintrag verkn&uuml;pft ist.
+Der Kartenterminal-Tagesabschluss wird nach einem Abbruch
+weiterhin nicht ausgef&uuml;hrt.</li>
+<li><strong>Bisher:</strong> Ein Abbruch w&auml;hrend des Speicherns verwarf den Abschluss (nichts gespeichert, im Protokoll
+<code>FAILED</code>). Ein Abbruch nach dem Speichern beendete den Abschluss vor oder w&auml;hrend der Signierung seiner Buchungen:
+Die noch nicht signierten Buchungen blieben unsigniert (Status &bdquo;ausstehend&ldquo;, <code>PENDING</code>, ohne Eintrag in der
+Nachsignier-Warteschlange) und wurden nicht automatisch nachsigniert, der Z-Bon-Beleg fehlte, wenn der Abbruch vor seiner Speicherung
+eintraf, und der Abschluss stand im Protokoll als <code>FAILED</code>.</li>
+<li><strong>Anlass:</strong> Datenbank-Umbau des Tagesabschlusses (11/2026), Nachweis im Test (auch auf PostgreSQL): Ein Abbruch
+nach dem Speichern lie&szlig; gespeicherte Buchungen ohne Signatur und ohne Nachsignierung zur&uuml;ck.</li>
+<li><strong>Betroffener Ablauf:</strong> Tagesabschluss (<code>ZBonServiceImpl.createReport</code>) mit Buchungen w&auml;hrend des
+Abschlusses. Ein Abschluss ohne Abbruch verl&auml;uft unver&auml;ndert.</li>
+<li><strong>Was der Pr&uuml;fer sieht:</strong> Ab dieser Version hat jede im Abschluss gebuchte signaturpflichtige Kassenbuchbuchung
+eine Signatur oder einen Eintrag in der Nachsignier-Warteschlange, auch wenn die Kasse w&auml;hrend des Abschlusses die Verbindung
+verlor. Ausnahme wie bisher: Bei Ausfallregel FAIL und einem TSE-Fehler erh&auml;lt die fehlgeschlagene Buchung den Status
+<code>FAILED</code>, und die im selben Abschluss danach folgenden Buchungen bleiben ausstehend (<code>PENDING</code>), mit oder ohne
+Abbruch. Ein Abschluss, dessen Anfrage w&auml;hrend des Speicherns abgebrochen wurde, steht wie jeder andere Abschluss im Bestand
+und im Protokoll; die Kasse hat darauf keine Antwort erhalten, ein erneuter Abschluss findet dann nichts mehr abzuschlie&szlig;en.
+Signierte Vorg&auml;nge, Prozessart, processData, Client, Reihenfolge der Signierungen und der DSFinV-K-Export bleiben unver&auml;ndert.
+Buchungen bis einschlie&szlig;lich v1.2.4, die so auf <code>PENDING</code> stehen geblieben sind, werden nicht nachtr&auml;glich
+ge&auml;ndert.</li>
+</ul>
+
+<h4>10. DSFinV-K-Export: feste Zeilenreihenfolge und ein Lesestand je Export</h4>
+<ul>
+<li><strong>Was:</strong> Der DSFinV-K-Export liest alle Daten eines Zeitraums in einer einzigen Datenbank-Transaktion mit einem
+einheitlichen Lesestand (Isolationsstufe REPEATABLE READ) und ordnet dabei jede gelesene Liste nach der internen Kennung der Zeile
+(Datenbank-Kennung, also der Reihenfolge des Anlegens); wo eine Liste fachlich sortiert ist (die Abschl&uuml;sse wie bisher nach
+Z-Nummer, ersetzte TSE-Transaktionen nach Transaktionsnummer), entscheidet die Kennung bei Gleichstand. Im Einzelnen:
+<ul>
+<li><strong>Zeilenreihenfolge:</strong> Nach der Kennung geordnet sind die Positionen eines Belegs und damit ihre Positionsnummer
+(<code>POS_ZEILE</code> in <code>lines.csv</code> und die darauf verweisenden Zeilen in <code>lines_vat.csv</code>,
+<code>subitems.csv</code> und <code>references.csv</code>), die Belege in <code>datapayment.csv</code>,
+<code>transactions_vat.csv</code>, <code>allocation_groups.csv</code>, <code>references.csv</code> und
+<code>transactions_tse.csv</code>, die Bestellungen und Positionsstornos mit ihren Positionen und deren <code>POS_ZEILE</code>,
+die Kassenbuch-Zeilen, die Reihenfolge der Gesch&auml;ftsvorf&auml;lle (aus Belegen und Kassenbuch) in
+<code>businesscases.csv</code> sowie ersetzte TSE-Transaktionen (<code>SUPERSEDED</code>) mit gleicher Transaktionsnummer auf zwei
+TSE in <code>transactions_tse.csv</code>.</li>
+<li><strong>Rundungsrest:</strong> Der Rundungsrest (in der Regel ein Cent) einer USt-Gruppe steht wie bisher auf ihrer letzten
+Zeile (<code>POS_NETTO</code>/<code>POS_UST</code> in <code>lines_vat.csv</code>; <code>Z_UMS_NETTO</code>/<code>Z_UST</code> auf
+der letzten Umsatzgruppe je USt-Satz eines Abschlusses in <code>businesscases.csv</code>). Welche Zeile die letzte ist, folgt
+jetzt der Kennung; der Rest kann dadurch gegen&uuml;ber einem fr&uuml;heren Export auf einer anderen Zeile stehen. Seine H&ouml;he
+und die Summen je Beleg, je Abschluss und je USt-Satz bleiben gleich.</li>
+<li><strong>Betrieb und Gutschein:</strong> Sind mehrere Betriebe (<code>shop_info</code>) angelegt, nehmen Export und
+Exportpr&uuml;fung (<code>/validate</code>) den mit der niedrigsten Kennung (bisher ohne festgelegte Reihenfolge). Von ihm
+h&auml;ngen die Kassen-Seriennummer aus seiner Kassenmeldung (<code>Z_KASSE_ID</code> in allen Dateien,
+<code>KASSE_SERIENNR</code>) und die Stammdaten (Name, Anschrift, Steuernummer) der Abschl&uuml;sse ohne gespeicherten
+Stammdatenstand ab. Sind einer Position mehrere Gutscheine zugeordnet, nennt <code>lines.csv</code> in <code>GUTSCHEIN_NR</code>
+den mit der niedrigsten Kennung. Die Kasse selbst ordnet einer Position h&ouml;chstens einen Gutschein zu, auch beim Umbuchen nach
+einem Storno; mehrere kommen nur in Daten vor, die au&szlig;erhalb der Kasse ge&auml;ndert wurden.</li>
+<li><strong>Einheitlicher Lesestand:</strong> Export, Exportpr&uuml;fung (<code>/validate</code>) und Exportstatistik
+(<code>/statistics</code>) lesen jeweils aus einem Lesestand. Ein Vorgang oder Abschluss, der w&auml;hrend des Lesens gespeichert
+wird, ist ganz oder gar nicht enthalten. Bisher las jede einzelne Abfrage den jeweils neuesten Stand.</li>
+</ul></li>
+<li><strong>Anlass:</strong> Datenbank-Umbau des DSFinV-K-Exports (11/2026), Nachweis auf PostgreSQL: Die Lesezugriffe hatten
+keine Sortierung. PostgreSQL lieferte die Zeilen in der Reihenfolge seiner Indexeintr&auml;ge, und die verschiebt sich, sobald
+eine Zeile nach dem Anlegen in einer indizierten Spalte ge&auml;ndert wird, etwa wenn eine Position einem Beleg zugeordnet oder
+umgebucht oder ein Beleg dem Abschluss zugeordnet wird. Im Test stand dadurch ein nachsignierter Beleg mit allen seinen Zeilen vor
+den &uuml;brigen Belegen, und in einem zweiten Fall wechselten Positionsnummer und Rundungsrest innerhalb eines Belegs.
+Au&szlig;erdem las jede Abfrage des Exports einzeln den jeweils neuesten Stand.</li>
+<li><strong>Betroffener Ablauf:</strong> DSFinV-K-Export (<code>DsfinvkExportServiceImpl.generateExport</code>),
+Exportpr&uuml;fung und Exportstatistik. Signierung, Kassenbuch, Tagesabschluss und Monatsabschluss sind von diesem Punkt nicht
+betroffen (TAR-Export: Punkt 11, Monatsabschluss: Punkt 12).</li>
+<li><strong>Was der Pr&uuml;fer sieht:</strong> Ab dieser Version liefert ein Export desselben Zeitraums auf derselben
+Installation stets dieselbe Zeilenreihenfolge. Ein erneuter Export eines &auml;lteren Zeitraums kann von einem Paket abweichen,
+das bis einschlie&szlig;lich v1.2.4 auf PostgreSQL erstellt wurde: Zeilen k&ouml;nnen in anderer Reihenfolge stehen, die
+Positionen eines Belegs oder einer Bestellung anders nummeriert sein (<code>POS_ZEILE</code> mit den Verweisen darauf), ein
+Rundungsrest kann auf einer anderen Zeile eines Belegs oder einer anderen Umsatzgruppe eines Abschlusses stehen, und in den beiden
+Sonderf&auml;llen oben kann eine andere Kassen-Seriennummer (<code>Z_KASSE_ID</code>) mit den Stammdaten eines anderen Betriebs
+(mehrere Betriebe) oder eine andere <code>GUTSCHEIN_NR</code> (mehrere Gutscheine auf einer Position) erscheinen. Sonst
+enth&auml;lt das Paket dieselben Zeilen mit denselben Werten. Unver&auml;ndert bleiben alle Summen je Beleg, je Abschluss und je
+USt-Satz, <code>BON_ID</code>, <code>BON_NR</code>, <code>Z_NR</code>, Transaktionsnummern, Signaturen, processData, das TAR,
+<code>index.xml</code> und das Format. Gespeicherte Daten werden nicht ge&auml;ndert.</li>
+</ul>
+
+<h4>11. DSFinV-K-Export: TAR-Export der TSE erst nach dem Lesen, kein Paket nach abgebrochener Anfrage</h4>
+<ul>
+<li><strong>Was:</strong> Der TAR-Export der TSE, das Lesen der Archivdateien und der Bau des ZIP-Pakets folgen erst nach der
+Lese-Transaktion aus Punkt 10 (bisher lief der Export samt TAR-Export und Paketbau in einer Transaktion). Im Einzelnen:
+<ul>
+<li><strong>Registrierte Archive:</strong> Die Archive aus &bdquo;Exportieren und L&ouml;schen&ldquo;
+(<code>tse_export_archive</code>) werden im Lesestand aus Punkt 10 gelesen, also vor dem TAR-Export der TSE (bisher danach). Wird
+ein gleichzeitiges Exportieren und L&ouml;schen genau zwischen diesen beiden Schritten registriert und fehlen dem TAR-Export der
+TSE dadurch Transaktionen des Zeitraums, lehnt der Export mit 409 <code>TSE_EXPORT_INCOMPLETE</code> ab (mit
+<code>allowMissingTseTar=true</code>: Paket ohne TAR), statt das neue Archiv beizulegen; ein erneuter Export legt es bei. Ein
+unvollst&auml;ndiges TAR entsteht weiterhin nie.</li>
+<li><strong>Abgebrochene Anfrage:</strong> Wird die Anfrage eines Exports abgebrochen, w&auml;hrend die TSE ihren TAR-Export
+liefert (z.&nbsp;B. weil der Browser die Verbindung trennt), entsteht kein Paket mehr, auch nicht mit
+<code>allowMissingTseTar=true</code>, und der Export meldet den Abbruch nicht mehr als TSE-Ausfall (die TSE-Anbindung kann ihn
+weiterhin als fehlgeschlagenen TSE-Vorgang protokollieren). Bisher antwortete er mit einem Fehler (503
+<code>TSE_UNREACHABLE</code> oder 500); mit <code>allowMissingTseTar=true</code> baute er f&uuml;r die nicht mehr wartende Anfrage
+ein Paket ohne TAR und antwortete dann mit einem Serverfehler (500). Ebenso brechen Exportpr&uuml;fung und Exportstatistik bei
+einer abgebrochenen Anfrage ab, statt mit 500 zu antworten.</li>
+</ul></li>
+<li><strong>Anlass:</strong> Datenbank-Umbau des DSFinV-K-Exports (11/2026): Der Export lief in einer Transaktion, die den
+TAR-Export der TSE und den Bau des ZIP-Pakets einschloss, und ein Abbruch der Anfrage wurde als TSE-Fehler behandelt.</li>
+<li><strong>Betroffener Ablauf:</strong> DSFinV-K-Export mit TAR (<code>DsfinvkExportServiceImpl.generateExport</code>), bei
+abgebrochener Anfrage auch Exportpr&uuml;fung und Exportstatistik. Die Zeilen eines erstellten Pakets (Punkt 10), die Signierung
+und die TSE selbst sind nicht betroffen.</li>
+<li><strong>Was der Pr&uuml;fer sieht:</strong> Ab dieser Version enth&auml;lt ein erstelltes Paket mit TAR wie bisher das TAR der
+TSE und die zur Abdeckung des Zeitraums n&ouml;tigen registrierten Archive. In dem seltenen Zeitfenster oben erh&auml;lt der Bediener statt eines Pakets die
+Ablehnung 409 <code>TSE_EXPORT_INCOMPLETE</code> (mit <code>allowMissingTseTar=true</code> ein Paket ohne TAR, zu dem er das TAR
+wie bei jedem solchen Paket gesondert liefern muss); ein erneuter Export legt das Archiv bei. F&uuml;r eine abgebrochene Anfrage
+entsteht kein Paket, das jemand erhalten oder ablegen k&ouml;nnte. Im Serverprotokoll steht daf&uuml;r kein Fehler des Exports;
+die TSE-Anbindung kann den abgebrochenen TAR-Export als fehlgeschlagenen TSE-Vorgang protokollieren. Gespeicherte Daten werden
+nicht ge&auml;ndert.</li>
+</ul>
+
+<h4>12. Monatsabschluss: feste Reihenfolge gleich beginnender und gleich endender Abschl&uuml;sse</h4>
+<ul>
+<li><strong>Was:</strong> Der Monatsabschluss listet die Abschl&uuml;sse des Monats nach ihrem Beginn und bei gleichem Beginn nach
+ihrer Kennung (bisher bei gleichem Beginn ohne festgelegte Reihenfolge). Endet vor dem Monat mehr als ein Abschluss zum selben
+Zeitpunkt, bezieht sich die L&uuml;ckenpr&uuml;fung am Monatsanfang (<code>afterZBonId</code>) auf den mit der h&ouml;heren
+Kennung (bisher ohne festgelegte Reihenfolge).</li>
+<li><strong>Anlass:</strong> Datenbank-Umbau des Monatsabschlusses (11/2026): Bei gleichem Beginn bzw. gleichem Ende legten die
+beiden Lesezugriffe keine Reihenfolge fest, sodass PostgreSQL solche Abschl&uuml;sse in keiner festgelegten Reihenfolge lieferte.</li>
+<li><strong>Betroffener Ablauf:</strong> Monatsabschluss (<code>MonthlyCloseServiceImpl</code>, Liste der Abschl&uuml;sse und
+L&uuml;ckenpr&uuml;fung der Abschlusskette). DSFinV-K-Export, Signierung, Kassenbuch und Tagesabschluss sind nicht betroffen.</li>
+<li><strong>Was der Pr&uuml;fer sieht:</strong> Ab dieser Version k&ouml;nnen im Monatsabschluss Abschl&uuml;sse mit gleichem
+Beginn in anderer Reihenfolge stehen als in einem bis einschlie&szlig;lich v1.2.4 erstellten Bericht, und bei mehreren vor dem
+Monat zum selben Zeitpunkt endenden Abschl&uuml;ssen nennt die L&uuml;ckenpr&uuml;fung am Monatsanfang (<code>afterZBonId</code>)
+den mit der h&ouml;heren Kennung; ob sie eine L&uuml;cke meldet, &auml;ndert sich dadurch nicht. &Uuml;berschneiden sich
+Abschl&uuml;sse gleichen Beginns (verschiedene Enden), kann auch die Pr&uuml;fung auf L&uuml;cken zwischen ihnen und dem folgenden
+Abschluss anders ausfallen als in einem fr&uuml;heren Bericht, bei jeder Wiederholung aber gleich. Bei gleichem Beginn und
+gleichem Ende kann eine folgende L&uuml;cke den jeweils anderen als vorangehenden Abschluss (<code>afterZBonId</code>) nennen. Betr&auml;ge und Summen des
+Monatsabschlusses &auml;ndern sich nicht. Gespeicherte Daten werden nicht ge&auml;ndert.</li>
+</ul>
+
+<h4>13. Exportieren und L&ouml;schen der TSE: das Archiv wird auch bei abgebrochener Anfrage registriert</h4>
+<ul>
+<li><strong>Was:</strong> Hat die TSE ihre Daten exportiert und gel&ouml;scht (<em>Exportieren und L&ouml;schen</em>, <code>DELETE /api/tse/export</code>), wird das geschriebene Archiv auch dann im Archivregister erfasst (<code>tse_export_archive</code>, Pr&uuml;fprotokoll <code>REGISTER_TSE_ARCHIVE</code>), wenn die Anfrage abgebrochen wurde (z.&nbsp;B. weil der Browser die Verbindung trennt) &ndash; gleich, ob das geschah, w&auml;hrend die TSE noch exportierte und l&ouml;schte, oder danach. Eine Anfrage, die schon abgebrochen ist, bevor die TSE angesprochen wird, exportiert und l&ouml;scht nichts. Scheitert die Erfassung, stehen wie bisher eine fehlgeschlagene Zeile <code>REGISTER_TSE_ARCHIVE</code> mit dem Dateinamen im Pr&uuml;fprotokoll und ein Fehler im Server-Protokoll. Eine abgebrochene Anfrage erh&auml;lt keine Antwort.</li>
+<li><strong>Bisher:</strong> Ein Abbruch nach dem L&ouml;schen konnte die Erfassung verhindern: Die TSE war gel&ouml;scht und die Archivdatei lag im Exportordner, aber ohne Eintrag im Archivregister, und die Aufforderung, das Archiv von Hand zu registrieren, erreichte niemanden. Jeder DSFinV-K-Export mit TSE-TAR eines Zeitraums, der in die gel&ouml;schten Eintr&auml;ge reicht, lehnte danach mit 409 <code>TSE_EXPORT_INCOMPLETE</code> ab.</li>
+<li><strong>Anlass:</strong> Pr&uuml;fung des Datenbank-Umbaus (11/2026); der Fehler bestand seit der Einf&uuml;hrung des Archivregisters.</li>
+<li><strong>Betroffener Ablauf:</strong> Exportieren und L&ouml;schen (<code>TseExportArchiveService.exportAndDelete</code>). Au&szlig;erdem meldet die TSE-Verwaltung (<code>LocalTseAdminProvider</code>) eine abgebrochene Anfrage nicht mehr als Fehler 500 mit einer Fehlerzeile im Server-Protokoll.</li>
+<li><strong>Was der Pr&uuml;fer sieht:</strong> Ab dieser Version hat jedes Archiv, das <em>Exportieren und L&ouml;schen</em> geschrieben hat, einen Eintrag im Archivregister oder eine fehlgeschlagene Zeile <code>REGISTER_TSE_ARCHIVE</code> mit seinem Dateinamen. Bis einschlie&szlig;lich v1.2.4 unregistriert gebliebene Archive werden nicht nachtr&auml;glich erfasst; sie lassen sich mit <em>Archiv registrieren</em> von Hand erfassen. Signierte Vorg&auml;nge, Prozessart, processData und der DSFinV-K-Export bleiben unver&auml;ndert.</li>
+</ul>
+
+<h4>14. Die Erl&auml;uterung einer ersetzten TANR nennt ihre tats&auml;chliche Ursache</h4>
+<ul>
+<li><strong>Was:</strong> Ersetzt die Kasse eine gestartete TANR (Kategorie <code>SUPERSEDED</code> im Erkl&auml;rungsregister <code>tse_explanation</code>), nennt die vom System geschriebene Erl&auml;uterung jetzt die Ursache: die TSE meldet die TANR als nicht mehr offen (Wortlaut unver&auml;ndert); nach einem Neustart ist das angeschlossene TSE noch nicht als das Ger&auml;t erkannt, das die TANR gestartet hat; die TANR wurde auf einem anderen TSE gestartet als dem angeschlossenen; die TSE hat den Abschluss f&uuml;r eine andere Transaktion oder von einem anderen TSE aus beantwortet; die TSE wurde vor dem Abschluss in den Simulationsmodus geschaltet. Die Wortlaute stehen in Kapitel 17.</li>
+<li><strong>Bisher:</strong> In allen f&uuml;nf F&auml;llen lautete die Erl&auml;uterung &bdquo;TSE-Transaktion {TANR} abgeschlossen, Antwort nicht erhalten; der Vorgang wurde unter neuer TANR signiert (BSI TR-03153-1 §9.4).&ldquo; In den vier letzten F&auml;llen traf das nicht zu: Die Kasse hatte die TANR nicht abgeschlossen, und im Simulationsfall wurde der Vorgang nicht unter neuer TANR signiert.</li>
+<li><strong>Anlass:</strong> Pr&uuml;fung des Datenbank-Umbaus (11/2026); der Fehler bestand seit der Einf&uuml;hrung des Erkl&auml;rungsregisters.</li>
+<li><strong>Betroffener Ablauf:</strong> Signierung (<code>TseVorgangSigner</code>), nur wenn eine gestartete TANR ersetzt wird.</li>
+<li><strong>Was der Pr&uuml;fer sieht:</strong> Ab dieser Version nennt jede vom System geschriebene <code>SUPERSEDED</code>-Erl&auml;uterung ihre Ursache. Bis einschlie&szlig;lich v1.2.4 geschriebene Erl&auml;uterungen bleiben unver&auml;ndert, weil das Register nur erg&auml;nzt wird; sie k&ouml;nnen den bisherigen Wortlaut f&uuml;r eine andere Ursache tragen. Die Ursache jeder Ersetzung steht auch im Pr&uuml;fprotokoll-Eintrag <code>TSE_TRANSACTION_SUPERSEDED</code> (Begr&uuml;ndung, englisch). Signierte Vorg&auml;nge, Prozessart und processData bleiben unver&auml;ndert. Im DSFinV-K-Export lautet <code>TSE_TA_FEHLER</code> der Zusatzzeile einer ersetzten TANR jetzt &bdquo;TSE-Transaktion {alt} ersetzt durch TANR {neu}&ldquo; (ohne Ersatz-TANR: &bdquo;TSE-Transaktion {alt} ersetzt&ldquo;) statt &bdquo;&hellip; abgeschlossen, Antwort nicht erhalten &ndash; ersetzt durch TANR {neu}&ldquo;.</li>
+</ul>
+
+<h4>15. Erzeugte PDFs &uuml;berschreiben keine vorhandene Datei mehr</h4>
+<ul>
+<li><strong>Was:</strong> Ein erzeugtes PDF (Eigenbeleg, Z-Bon-Bericht, Ausgangsrechnung) wird nur unter einem Dateinamen gespeichert, den es im Dokumentenordner noch nicht gibt. Ist der &uuml;bliche Name (etwa <code>Eigenbeleg_Nr&lt;Belegnummer&gt;_&lt;Datum&gt;_&lt;4 Zeichen Pr&uuml;fsumme&gt;.pdf</code>) schon vergeben, tr&auml;gt der neue Name 12 statt 4 Zeichen der Pr&uuml;fsumme, bei gleichem Inhalt zus&auml;tzlich <code>-2</code>, <code>-3</code> usw.</li>
+<li><strong>Bisher:</strong> Zwei PDFs mit gleicher Belegnummer, gleichem Tag und gleichen ersten 4 Zeichen der Pr&uuml;fsumme (etwa 1 zu 65.536, zum Beispiel wenn ein verworfener Abschlussversuch schon einen Eigenbeleg mit derselben Belegnummer erstellt hatte) erhielten denselben Namen. Das zweite &uuml;berschrieb das erste, und der Eintrag des ersten verwies danach auf das PDF des zweiten.</li>
+<li><strong>Anlass:</strong> Pr&uuml;fung des Datenbank-Umbaus (11/2026); der Fehler bestand schon vor v1.2.0.</li>
+<li><strong>Betroffener Ablauf:</strong> Ablage erzeugter PDFs im Dokumentenordner (<code>PdfFileStore.write</code>).</li>
+<li><strong>Was der Pr&uuml;fer sieht:</strong> Vorhandene Dateien behalten ihre Namen. Ab dieser Version kann ein Dateiname 12 Zeichen Pr&uuml;fsumme tragen; Kassenbuch und DATEV-Export nennen den gespeicherten Namen. Inhalt der PDFs, Kassenbuch-Eintr&auml;ge, Signaturen und DSFinV-K-Export bleiben unver&auml;ndert.</li>
+</ul>
+
+<h4>16. Offene TANR eines nicht signierten Vorgangs: im Export genannt und erl&auml;utert</h4>
+<ul>
+<li><strong>Was:</strong> Hat die TSE f&uuml;r einen Vorgang eine Transaktion gestartet, die nie abgeschlossen wurde, und ist der Vorgang nicht signiert (Nachsignierung ausstehend, abgebrochen oder fehlgeschlagen), nennt seine Zeile in <code>transactions_tse.csv</code> diese TANR mit <code>TSE_ID</code>, <code>TSE_TANR</code> und <code>TSE_TA_START</code>; die Signaturfelder bleiben leer, und <code>TSE_TA_FEHLER</code> erg&auml;nzt &bdquo;TSE-Transaktion {TANR} gestartet, nicht abgeschlossen&ldquo;. Bricht ein Bediener die Nachsignierung ab oder schl&auml;gt sie nach dem letzten Versuch fehl, schreibt das System eine Erl&auml;uterung der Kategorie <code>ORPHAN_ABORT</code> ins Erkl&auml;rungsregister (Wortlaut in Kapitel 17). Ein Fehlschlag steht jetzt als <code>TSE_QUEUE_FAILED</code> im Pr&uuml;fprotokoll, und der Nachsignierungsvermerk lautet &bdquo;Nachsignierung fehlgeschlagen&ldquo; statt &bdquo;ausstehend&ldquo; (Beleg, Detailansichten); ein erneuter Versuch &ouml;ffnet ihn wieder (Spalte <code>tse_late_signing.failed_at</code>, Migration V140, bestehende fehlgeschlagene Eintr&auml;ge werden &uuml;bernommen).</li>
+<li><strong>Bisher:</strong> Die TANR stand weder im DSFinV-K-Export noch im Erkl&auml;rungsregister. Die TSE-Wartung schlie&szlig;t eine solche Transaktion nach 60 Minuten als Belegabbruch, sodass das TAR eine signierte Transaktion ohne Gegenst&uuml;ck im Export enthielt. Ein Fehlschlag hinterlie&szlig; keinen Pr&uuml;fprotokoll-Eintrag, und der Vermerk blieb &bdquo;ausstehend&ldquo;.</li>
+<li><strong>Anlass:</strong> Pr&uuml;fung des Datenbank-Umbaus (11/2026); der Fehler bestand seit der Einf&uuml;hrung der Nachsignierung.</li>
+<li><strong>Betroffener Ablauf:</strong> Nachsignierung (<code>TseSigningQueueServiceImpl</code>: Abbruch, Fehlschlag, erneuter Versuch) und DSFinV-K-Export (<code>transactions_tse.csv</code>, <code>tse.csv</code>).</li>
+<li><strong>Was der Pr&uuml;fer sieht:</strong> Ab dieser Version hat jede TANR, die die TSE f&uuml;r einen nicht signierten Vorgang gestartet hat, eine Zeile im DSFinV-K-Export, auch f&uuml;r fr&uuml;here Zeitr&auml;ume, die neu exportiert werden. Eine Erl&auml;uterung <code>ORPHAN_ABORT</code> und ein Eintrag <code>TSE_QUEUE_FAILED</code> entstehen nur f&uuml;r Abbr&uuml;che und Fehlschl&auml;ge ab dieser Version. Signierte Vorg&auml;nge, Prozessart und processData bleiben unver&auml;ndert.</li>
+</ul>
+
+<h4>17. Eine Kassenbuch-Belegnummer kommt je Kasse nur einmal vor</h4>
+<ul>
+<li><strong>Was:</strong> Die Datenbank l&auml;sst je Kasse (<code>cash_book_id</code>) jede Belegnummer nur noch einmal zu (eindeutiger Index <code>uq_kassenbuch_header_cash_book_beleg_nr</code>, Migration V139). Die Kasse vergab die Nummern schon bisher so; jetzt weist auch die Datenbank eine doppelte Nummer ab.</li>
+<li><strong>Vor dem Update:</strong> Die Migration pr&uuml;ft zuerst, ob eine Belegnummer in einer Kasse schon mehrfach vorkommt. Ist das so, h&auml;lt sie das Update an, &auml;ndert nichts und nennt die betroffenen Kassen und Nummern im Server-Protokoll; der Server startet dann nicht. Belegnummern werden nie umnummeriert. In diesem Fall den Support kontaktieren; nach der Kl&auml;rung l&auml;uft die Migration beim n&auml;chsten Start erneut. Pr&uuml;fen l&auml;sst sich das vorab auf einer Sicherung mit <code>SELECT cash_book_id, beleg_nr, COUNT(*) FROM kassenbuch_header GROUP BY cash_book_id, beleg_nr HAVING COUNT(*) &gt; 1;</code>.</li>
+<li><strong>Anlass:</strong> Pr&uuml;fung des Datenbank-Umbaus (11/2026). Auf PostgreSQL-Installationen bis einschlie&szlig;lich v1.2.4 konnte ein Tagesabschluss, der gleichzeitig mit einer Kassenbuch-Buchung lief, f&uuml;r seine Eigenbelege eine schon vergebene Belegnummer erneut vergeben (behoben in Punkt 7).</li>
+<li><strong>Betroffener Ablauf:</strong> Jede Kassenbuch-Buchung (<code>KassenbuchEntryWriter</code>) und das Update selbst.</li>
+<li><strong>Was der Pr&uuml;fer sieht:</strong> Ab dieser Version ist jede Belegnummer je Kasse eindeutig. Belegnummern, Kassenbuch-Eintr&auml;ge, Signaturen, processData und der DSFinV-K-Export bleiben unver&auml;ndert.</li>
+</ul>
+
+<h4>18. Verlorene TSE-Antwort beim Verkauf: Hinweis im Pr&uuml;fprotokoll</h4>
+<ul>
+<li><strong>Was:</strong> Geht beim Signieren einer Bestellung, eines Kassenbelegs, eines Positionsstornos oder einer Kassenbuch-Buchung die Antwort der TSE verloren, nachdem die Anfrage die TSE erreicht hat (<code>TSE_COMMUNICATION_TIMEOUT</code>), schreibt das System jetzt den Pr&uuml;fprotokoll-Eintrag <code>TSE_POSSIBLE_DOUBLE_SIGN</code>, wie es das Nachsignieren schon tat. Die TSE kann f&uuml;r den Vorgang bereits eine Signatur halten; wird er nachsigniert, kann eine zweite Signatur unter neuer TANR entstehen.</li>
+<li><strong>Bisher:</strong> Der Eintrag entstand nur beim Nachsignieren. Ging die Antwort schon beim Verkauf verloren, erkl&auml;rte nichts eine solche zweite Signatur.</li>
+<li><strong>Anlass:</strong> Pr&uuml;fung des Datenbank-Umbaus (11/2026). Eine Pflicht besteht nicht: TR-03153-1 &sect;9.4 rechnet mit Doppelsignaturen durch Wiederholungen, und AEAO zu &sect; 146a Nr. 1.15.1 verlangt nur, dass L&uuml;cken erkennbar sind. Der Eintrag ist eine zus&auml;tzliche Erl&auml;uterung.</li>
+<li><strong>Betroffener Ablauf:</strong> Signieren beim Verkauf (<code>TseSaleSigningGateway</code>: Bestellung, Kassenbeleg, Positionsstorno) und beim Buchen im Kassenbuch (<code>KassenbuchTseSigner</code>: Kassenbuch-Buchung), in beiden Ausfallmodi (Nachsignieren und Ablehnen).</li>
+<li><strong>Was der Pr&uuml;fer sieht:</strong> Ab dieser Version steht zu einer TANR ohne Gegenst&uuml;ck im DSFinV-K-Export, die durch eine verlorene Antwort beim Verkauf entstanden ist, ein Eintrag <code>TSE_POSSIBLE_DOUBLE_SIGN</code> im Pr&uuml;fprotokoll. Signaturen, processData und der DSFinV-K-Export bleiben unver&auml;ndert.</li>
+</ul>
+
+<h4>19. Kassenbuch: Eigenbeleg mit der Belegnummer seiner Buchung, kein verwaister Eigenbeleg, klarere Ablehnungen</h4>
+<ul>
+<li><strong>Was:</strong> (a) Der Eigenbeleg einer Kassenzählung, einer Trinkgeld-Auszahlung (bar) und ihrer Stornos sowie der Storno-Eigenbeleg einer Korrektur wird weiterhin vor der Buchung erzeugt, sein Dokument-Eintrag (<code>documents</code>) aber erst zusammen mit der Buchung gespeichert. Hat eine andere Buchung derselben Kasse die vorab ermittelte Belegnummer inzwischen vergeben, wird der Eigenbeleg mit der Nummer, die die Buchung tats&auml;chlich erh&auml;lt, neu erzeugt (h&ouml;chstens f&uuml;nf Versuche, danach Ablehnung mit 409). (b) Wird eine solche Buchung abgelehnt, bleibt kein Dokument-Eintrag zur&uuml;ck. (c) Der Nachrichtentext (<code>nachricht</code>) einer Kassenz&auml;hlung (auch im Tagesabschluss), einer Umbuchung und einer Trinkgeld-Auszahlung wird bei mehr als 120 Zeichen nach dem letzten vollst&auml;ndigen Wort abgeschnitten und endet mit &bdquo;&hellip;&ldquo; (h&ouml;chstens 120 Zeichen; ein einzelnes zu langes Wort wird hart abgeschnitten). (d) Eine Korrektur, deren Storno gebucht und signiert ist, deren korrigierte Buchung aber abgelehnt wird, weil ihr Dokument schon mit einer anderen Buchung verkn&uuml;pft ist, antwortet mit 409 und nennt Storno, Dokument und Ursache; der Storno bleibt wie bisher gebucht. (e) Ein Kassensturz ohne Differenz, den eine gleichzeitige &Auml;nderung der Kasse f&uuml;nfmal verdr&auml;ngt hat, nennt jetzt als Ursache, dass die Kasse zwischenzeitlich von jemand anderem abgeschlossen oder ge&auml;ndert wurde.</li>
+<li><strong>Bisher:</strong> (a) Die Belegnummer des Eigenbelegs wurde ohne Sperre vorab gelesen; buchte gleichzeitig eine andere Buchung in derselben Kasse, nannte der Eigenbeleg eine andere Belegnummer als seine Buchung. (b) Der Dokument-Eintrag wurde in einem eigenen Schritt vor der Buchung gespeichert; eine danach abgelehnte Buchung hinterlie&szlig; einen mit keiner Buchung verkn&uuml;pften Eigenbeleg. (c) Der Text wurde nach genau 120 Zeichen abgeschnitten, auch mitten im Wort. (d) Die Ablehnung kam als allgemeiner Fehler 400 ohne Hinweis auf den gebuchten Storno. (e) Die Meldung sprach von einem Eigenbeleg, obwohl keiner erzeugt wurde.</li>
+<li><strong>Anlass:</strong> Pr&uuml;fung des Datenbank-Umbaus (11/2026), Nachpunkte 12 und 16.</li>
+<li><strong>Betroffener Ablauf:</strong> Kassenz&auml;hlung, Trinkgeld-Auszahlung bar und ihr Storno, Korrektur einer Kassenbuch-Buchung (<code>KassenbuchServiceImpl</code>), Kassenz&auml;hlung und Trinkgeld-Auszahlung im Tagesabschluss (nur der Nachrichtentext), Umbuchung zwischen Kassen (<code>CashBookTransferServiceImpl</code>, nur der Nachrichtentext), Kassensturz (<code>CashBookCloseServiceImpl</code>, nur die Meldung).</li>
+<li><strong>Was der Pr&uuml;fer sieht:</strong> Ab dieser Version tr&auml;gt jeder Eigenbeleg einer Kassenz&auml;hlung oder Trinkgeld-Auszahlung die Belegnummer seiner Buchung, und es entstehen keine unverkn&uuml;pften Eigenbeleg-Eintr&auml;ge mehr durch abgelehnte Buchungen (die PDF-Datei eines verworfenen Versuchs bleibt ohne Eintrag im Dokumentenspeicher, wie bei Umbuchung und Kassensturz). Ein Nachrichtentext &uuml;ber 120 Zeichen endet mit &bdquo;&hellip;&ldquo; statt mitten im Wort; er erscheint so im Kassenbuch und im DATEV-Buchungstext. Belegnummernvergabe, Kassenbuch-Betr&auml;ge, Signaturen, Prozessart, processData und der DSFinV-K-Export bleiben unver&auml;ndert. Fr&uuml;here, bereits gespeicherte Eintr&auml;ge bleiben, wie sie sind.</li>
+</ul>
+
+<h4>20. Nachsignierung: ein Ausfall der TSE verbraucht keine Versuche mehr</h4>
+<ul>
+<li><strong>Was:</strong> (a) Scheitert ein Nachsignier-Versuch, weil die TSE gar nicht erreicht wurde (Fehlercode <code>TSE_CONNECTION_FAILED</code>, <code>TSE_UNREACHABLE</code>, <code>TSE_HARDWARE_NOT_FOUND</code>, <code>TSE_INVALID_MOUNT_POINT</code> oder <code>TSE_NOT_OPERATIONAL</code>), z&auml;hlt er nicht als Versuch: Der Eintrag bleibt <code>QUEUED</code>, sein Z&auml;hler <code>retry_count</code> bleibt stehen, der Fehler wird in <code>last_error</code>/<code>last_error_code</code> vermerkt, und der n&auml;chste Versuch folgt nach 5 Minuten. Der Durchlauf endet wie bisher beim ersten solchen Fehler; die &uuml;brigen Eintr&auml;ge behalten ihren Platz. W&auml;hrend eines Ausfalls wird ein Eintrag damit nie <code>FAILED</code>, wie lange der Ausfall auch dauert. Eine Zeit&uuml;berschreitung (<code>TSE_COMMUNICATION_TIMEOUT</code>) z&auml;hlt weiter als Versuch, denn die Anfrage hat die TSE erreicht und kann signiert worden sein; sie schreibt weiter <code>TSE_POSSIBLE_DOUBLE_SIGN</code> ins Pr&uuml;fprotokoll. Nach dem 10.&nbsp;gez&auml;hlten Versuch wird der Eintrag wie bisher <code>FAILED</code> und nur durch einen erneuten Versuch des Bedieners wieder ge&ouml;ffnet; automatische Versuche danach gibt es nicht. (b) Der Versuchsz&auml;hler enth&auml;lt jetzt auch den letzten, fehlgeschlagenen Versuch: Ein nach 10 Versuchen fehlgeschlagener Eintrag zeigt 10/10. Ein erneuter Versuch des Bedieners erlaubt wie bisher genau einen weiteren gez&auml;hlten Versuch; dazu steigt das Maximum um eins (10/11, nach einem erneuten Fehlschlag 11/11). (c) Ein erneuter Versuch des Bedieners, der gleichzeitig mit dem Hintergrunddienst l&auml;uft, &uuml;berschreibt dessen Ergebnis nicht mehr: Jeder Schritt schreibt nur noch die Spalten, die er &auml;ndert, und z&auml;hlt den Versuch in der Datenbank. (d) Gibt es zu einem Vorgang mehrere Warteschlangen-Eintr&auml;ge (nach einem abgeschlossenen Eintrag eingereiht), gilt der neueste noch offene (<code>PENDING</code>, <code>PROCESSING</code>, <code>QUEUED</code> oder <code>FAILED</code>), sonst der neueste. (e) Ablauf der Bearbeitungssperre (15 Minuten), Zeitpunkt des n&auml;chsten Versuchs und die 10-Minuten-Frist der Suche nach h&auml;ngenden PENDING-Belegen werden nach der Uhr der Kasse in der Zeitzone des Betriebs gemessen, mit der die Zeitstempel geschrieben werden.</li>
+<li><strong>Bisher:</strong> (a) Jeder Fehlschlag z&auml;hlte, auch ein Verbindungsfehler. Nach 10 Versuchen (etwa 37 Minuten nach dem ersten Fehlschlag) wurde der Eintrag <code>FAILED</code>; eine TSE, die immer wieder kurz erreichbar war oder die zwar die Verf&uuml;gbarkeitspr&uuml;fung, aber nicht die Signierung bestand, lie&szlig; die wartenden Vorg&auml;nge so nacheinander fehlschlagen. (b) Der letzte Versuch wurde nicht gez&auml;hlt; ein fehlgeschlagener Eintrag zeigte 9/10, auch nach weiteren erneuten Versuchen des Bedieners. (c) Jeder Schritt las die ganze Zeile und schrieb sie ganz zur&uuml;ck; lief ein erneuter Versuch des Bedieners gleichzeitig mit dem Hintergrunddienst, konnte ein gez&auml;hlter Versuch oder die Verkn&uuml;pfung zur TSE-Transaktion der Warteschlangen-Zeile verloren gehen. (d) Es galt der &auml;lteste Eintrag. (e) Sperre, n&auml;chster Versuch und Frist wurden nach der Uhr und Zeitzone des Servers gemessen; wich die Zeitzone des Betriebs davon ab, verschob sich der Zeitpunkt um den Zeitzonen-Unterschied.</li>
+<li><strong>Anlass:</strong> Pr&uuml;fung des Datenbank-Umbaus (11/2026).</li>
+<li><strong>Betroffener Ablauf:</strong> Nachsignierung (<code>TseSigningQueueServiceImpl</code>: Hintergrunddienst, erneuter Versuch, Abbruch; <code>TseSigningQueueRepositoryImpl</code>) und Suche nach h&auml;ngenden PENDING-Belegen (<code>TsePendingSweeper</code>).</li>
+<li><strong>Was der Pr&uuml;fer sieht:</strong> Ab dieser Version entstehen <code>TSE_QUEUE_FAILED</code> im Pr&uuml;fprotokoll, die Erl&auml;uterung <code>ORPHAN_ABORT</code> und der Vermerk &bdquo;Nachsignierung fehlgeschlagen&ldquo; (Punkt 16) nur noch nach 10 Versuchen, die die TSE erreicht haben, nicht mehr w&auml;hrend eines Ausfalls. Ein Vorgang, dessen TSE l&auml;nger ausf&auml;llt, bleibt &bdquo;Nachsignierung ausstehend&ldquo;, bis die TSE wieder erreichbar ist; der Tagesabschluss und der DSFinV-K-Export weisen ihn wie bisher als nicht signiert aus. Der Versuchsz&auml;hler <code>retry_count</code> eines ab dieser Version fehlgeschlagenen Eintrags ist um eins h&ouml;her als bei einem fr&uuml;her fehlgeschlagenen; die in der Erl&auml;uterung genannte Zahl der Versuche (&bdquo;nach {n} Versuchen fehlgeschlagen&ldquo;) bleibt dieselbe. Signaturen, Prozessart, processData, das Kassenbuch und der DSFinV-K-Export bleiben unver&auml;ndert; Warteschlangen-Eintr&auml;ge sind nicht Teil des Exports.</li>
+</ul>
+
+<h4>21. Aktualisierte Installationen erhalten das Datenbankschema einer Neuinstallation</h4>
+<ul>
+<li><strong>Was:</strong> Die Migration V142 gleicht das Datenbankschema einer aktualisierten Installation an das einer Neuinstallation an (eindeutige Regeln, Fremdschl&uuml;ssel und ihre L&ouml;schregeln, Pr&uuml;fregeln, Spaltenvorgaben). F&uuml;r die fiskalischen Tabellen hei&szlig;t das: je Vorgang h&ouml;chstens eine g&uuml;ltige TSE-Transaktion (eindeutiger Index <code>tse_transaction_one_live_per_vorgang</code>), je TSE-Seriennummer und TANR h&ouml;chstens eine Zeile (<code>idx_tse_tx_serial_hex_tanr</code>), die Fremdschl&uuml;ssel von Kassenbuch, Kassen und Z-Bon weisen das L&ouml;schen einer referenzierten Zeile ab (<code>ON DELETE RESTRICT</code>), und eine Bar-Auszahlung von Trinkgeld hat genau eine Kassenbuch-Buchung, eine Auszahlung &uuml;ber Bank/Lohn keine (<code>employee_tip_payout_method_entry</code>). Neuinstallationen hatten diese Regeln schon. Fand die Migration V82 doppelt signierte Vorg&auml;nge oder dieselbe Seriennummer und TANR in zwei Schreibweisen, legte sie damals nur einfache Indizes an.</li>
+<li><strong>Vor dem Update:</strong> Die Migration pr&uuml;ft zuerst alle Regeln. Verletzen vorhandene Zeilen eine davon, h&auml;lt sie das Update an, &auml;ndert nichts und nennt im Server-Protokoll jede betroffene Tabelle mit Regel und Anzahl; der Server startet dann nicht. Zeilen werden nie ge&auml;ndert, umnummeriert oder gel&ouml;scht. In diesem Fall den Support kontaktieren; nach der Kl&auml;rung l&auml;uft die Migration beim n&auml;chsten Start erneut. Vorab pr&uuml;fen l&auml;sst sich das auf einer Kopie der Datenbank mit dem nur lesenden Pr&uuml;fskript zu V142 (Support).</li>
+<li><strong>Anlass:</strong> Umbau der Datenbankschicht (11/2026): Neu- und Update-Installationen hatten unterschiedliche Schemata. Ein Vergleich beider Wege (<code>FreshVsUpgradedSchemaParityTest</code>) h&auml;lt sie ab dieser Version gleich.</li>
+<li><strong>Betroffener Ablauf:</strong> Nur das Update selbst. Signierung, Kassenbuch, Tagesabschluss und Exporte sind unver&auml;ndert.</li>
+<li><strong>Was der Pr&uuml;fer sieht:</strong> Keine &Auml;nderung an Daten, Signaturen, processData oder DSFinV-K-Export. Ab dieser Version erzwingt auch die Datenbank einer aktualisierten Installation die genannten Eindeutigkeiten.</li>
+</ul>
+
+<h4>22. Nachsignier-Warteschlange: &bdquo;Aufr&auml;umen&ldquo; l&ouml;scht keine fehlgeschlagenen Eintr&auml;ge mehr, &bdquo;Erneut versuchen&ldquo; ohne TSE wird abgelehnt</h4>
+<ul>
+<li><strong>Was:</strong> (a) &bdquo;Aufr&auml;umen&ldquo; (<code>POST /api/tse/queue/cleanup</code>) l&ouml;scht nur noch alte Eintr&auml;ge mit
+Status <code>SIGNED</code> oder <code>CANCELLED</code>. Ein Eintrag mit Status <code>FAILED</code> &ndash; ein Vorgang, der nie signiert wurde &ndash;
+bleibt stehen, bis ein Betreiber ihn erneut versucht oder mit Begr&uuml;ndung abbricht. (b) &bdquo;Erneut versuchen&ldquo;
+(<code>POST /api/tse/queue/entries/{id}/retry</code>) wird mit 503 <code>TSE_UNREACHABLE</code> abgelehnt, solange keine TSE antwortet; der
+Eintrag bleibt dann unver&auml;ndert (Status, Versuchsz&auml;hler, letzter Fehler).</li>
+<li><strong>Bisher:</strong> (a) Auch <code>FAILED</code>-Eintr&auml;ge &auml;lter als die gew&auml;hlte Tageszahl wurden gel&ouml;scht (so schon in v1.2.4),
+obwohl die Beschreibung der Funktion nur erledigte Eintr&auml;ge nannte. (b) Ohne TSE antwortete der Aufruf mit Erfolg und stellte den
+Eintrag mit dem Ger&auml;tefehler erneut in die Warteschlange.</li>
+<li><strong>Anlass:</strong> Endpunkt-Tests vom 27.11.2026 (Abweichung zwischen Code und Schnittstellenbeschreibung).</li>
+<li><strong>Betroffener Ablauf:</strong> Wartung der Nachsignier-Warteschlange (<code>TseSigningQueueServiceImpl</code>,
+<code>TseSigningQueueRepository</code>). Signierung, processData, Kassenbuch, Tagesabschluss und Exporte sind unver&auml;ndert.</li>
+<li><strong>Was der Pr&uuml;fer sieht:</strong> Ab dieser Version bleiben nie signierte Vorg&auml;nge in <code>tse_signing_queue</code> sichtbar,
+auch wenn aufger&auml;umt wurde. Auf einer Installation, die unter einer fr&uuml;heren Version aufger&auml;umt hat, k&ouml;nnen
+<code>FAILED</code>-Eintr&auml;ge fehlen; der Vorgang selbst und sein Nachsignier-Vermerk (<code>tse_late_signing</code>) sind davon nicht
+betroffen, sie &uuml;berdauern die Queue-Zeile.</li>
+</ul>
 
 <h3 id="aenderungen-v1-2-3">v1.2.3 (11.11.2026)</h3>
 <p><strong>Gilt ab</strong> dem ersten Start von v1.2.3 auf der Installation (Nachweis siehe

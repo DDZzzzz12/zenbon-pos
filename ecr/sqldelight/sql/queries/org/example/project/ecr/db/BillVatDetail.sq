@@ -1,0 +1,26 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- A bill's VAT rows carry their rate (JOIN vat; a fraction at scale 4) and come by id. The three amounts are
+-- numeric(19,4); no query sums them. An empty IN list is guarded in Kotlin.
+
+selectByBill:
+SELECT bill_vat_detail.id, bill_vat_detail.bill_id, bill_vat_detail.vat_id, vat.vat_rate, bill_vat_detail.vat_amount,
+       bill_vat_detail.net_amount, bill_vat_detail.total_amount
+FROM bill_vat_detail
+JOIN vat ON vat.id = bill_vat_detail.vat_id
+WHERE bill_vat_detail.bill_id = ?
+ORDER BY bill_vat_detail.id;
+
+selectByBills:
+SELECT bill_vat_detail.id, bill_vat_detail.bill_id, bill_vat_detail.vat_id, vat.vat_rate, bill_vat_detail.vat_amount,
+       bill_vat_detail.net_amount, bill_vat_detail.total_amount
+FROM bill_vat_detail
+JOIN vat ON vat.id = bill_vat_detail.vat_id
+WHERE bill_vat_detail.bill_id IN ?
+ORDER BY bill_vat_detail.id;
+
+-- One VAT row of a bill. The generated id is not needed by any caller.
+insert:
+INSERT INTO bill_vat_detail(bill_id, vat_id, vat_amount, net_amount, total_amount)
+VALUES (:billId, :vatId, :vatAmount, :netAmount, :totalAmount);

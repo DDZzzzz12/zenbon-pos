@@ -2,7 +2,7 @@ package org.example.project.features.dsfinvk.data.service
 
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.setup.TseMode
-import org.example.project.features.tse.domain.models.TseTransaction
+import org.example.project.features.tse.domain.models.TseTransactionRecord
 import org.example.project.features.tse.domain.models.TseTransactionState
 import org.slf4j.LoggerFactory
 
@@ -64,7 +64,7 @@ object DsfinvkTerminalAttribution {
      * absent, SIMULATION/DISABLED mode, not FINISHED, unsigned, or without a recorded client.
      * The same NORMAL-only rule every `transactions_tse.csv` producer applies (STAM-4/5).
      */
-    fun signingClientOf(tx: TseTransaction?): String? {
+    fun signingClientOf(tx: TseTransactionRecord?): String? {
         if (tx == null || tx.tseMode != TseMode.NORMAL) return null
         if (tx.state != TseTransactionState.FINISHED) return null
         if (tx.signature.isNullOrBlank()) return null

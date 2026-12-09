@@ -21,6 +21,7 @@ object TseDetailKeys {
     val lateSigningPending = StringKey("tse.detail.lateSigning.pending")
     val lateSigningDone = StringKey("tse.detail.lateSigning.done")
     val lateSigningAbandoned = StringKey("tse.detail.lateSigning.abandoned")
+    val lateSigningFailed = StringKey("tse.detail.lateSigning.failed")
     val lateSigningReason = StringKey("tse.detail.lateSigning.reason")
     val lateSigningQueuedAt = StringKey("tse.detail.lateSigning.queuedAt")
 }

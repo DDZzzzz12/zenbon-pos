@@ -4,7 +4,7 @@
 A feature is spread over several modules under the same package name (tables and interfaces in
 the <area>-data modules, implementations and routes in pos-server, DTOs and API clients in shared, screens in the
 clients). This script lists, per domain and feature, the directory in every module plus the route
-files, permission rules, Exposed tables and API clients, so a feature can be found without searching.
+files, permission rules, table models and API clients, so a feature can be found without searching.
 
 Usage:  python3 scripts/gen-code-map.py          # rewrite docs/claude/code-map.md
         python3 scripts/gen-code-map.py --check  # exit 1 if the committed file is out of date
@@ -158,7 +158,7 @@ def render(files):
         "A feature is spread over several modules under the **same package name**; this lists where.",
         "Counts are tracked Kotlin files under each directory (main source sets only, tests excluded).",
         "",
-        "How to read a row: `pos-server` holds routes and implementations, the `<area>-data` modules the Exposed tables,",
+        "How to read a row: `pos-server` holds routes and implementations, the `<area>-data` modules the records,",
         "models and repository/service interfaces, the `<area>-api` modules the DTOs, the client columns the screens.",
         "",
     ]

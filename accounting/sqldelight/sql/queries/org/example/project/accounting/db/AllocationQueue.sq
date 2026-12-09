@@ -1,0 +1,143 @@
+-- The Zuordnung work lists (AllocationQueueRepositoryImpl): read-only over bank_statement_transaction,
+-- bank_statement, invoice, invoice_booking, sales_invoice and contract_instalment. The pages return ids in page
+-- order; the rows are then read as records through the owning repositories. No identifier is quoted.
+--
+-- The two "still open" predicates are OpenResidual.INVOICE_OPEN_SQL / SALES_INVOICE_OPEN_SQL exactly
+-- (ResidualPredicateSpellingTest); COALESCE stops at the first non-NULL term, a settled zero included. A decimal is
+-- compared only as (col + 0.0) and ordered only as (col + 0.0); no money is summed in SQL: the two bucket sums
+-- read the detail rows and Kotlin reduces them. Optional filters: a nullable text tested with
+-- CAST(:p AS TEXT) IS NULL, an integer flag :anyX = 1 for "no filter". :overdueBefore is the start of the
+-- caller's day (OverdueCutoff): strictly before it is overdue, and an undated invoice is never overdue.
+-- :bookedFrom (the Buchungsbeginn) null = no cut-off; an invoice with no issue date stays in.
+
+-- Resolved statements only, never a duplicate entry. :anyResidual = 0 keeps only entries with something left:
+-- open_amount when computed, else the whole (positive) amount. Newest value date first, ties by id.
+selectQueueIds:
+SELECT bank_statement_transaction.id
+FROM bank_statement_transaction
+JOIN bank_statement ON bank_statement.id = bank_statement_transaction.statement_id
+WHERE bank_statement.bank_account_id IS NOT NULL
+  AND bank_statement_transaction.duplicate_of_transaction_id IS NULL
+  AND (:anyResidual = 1
+       OR (bank_statement_transaction.open_amount + 0.0) > 0
+       OR (bank_statement_transaction.open_amount IS NULL AND (bank_statement_transaction.amount + 0.0) > 0))
+  AND (CAST(:bookedFrom AS TEXT) IS NULL OR bank_statement_transaction.value_date >= :bookedFrom)
+ORDER BY bank_statement_transaction.value_date DESC, bank_statement_transaction.id DESC
+LIMIT :limit OFFSET :offset;
+
+countQueue:
+SELECT COUNT(*)
+FROM bank_statement_transaction
+JOIN bank_statement ON bank_statement.id = bank_statement_transaction.statement_id
+WHERE bank_statement.bank_account_id IS NOT NULL
+  AND bank_statement_transaction.duplicate_of_transaction_id IS NULL
+  AND (:anyResidual = 1
+       OR (bank_statement_transaction.open_amount + 0.0) > 0
+       OR (bank_statement_transaction.open_amount IS NULL AND (bank_statement_transaction.amount + 0.0) > 0))
+  AND (CAST(:bookedFrom AS TEXT) IS NULL OR bank_statement_transaction.value_date >= :bookedFrom);
+
+-- Due date ascending, undated last, ties by id.
+selectOpenInvoiceIds:
+SELECT invoice.id
+FROM invoice
+LEFT JOIN invoice_booking ON invoice_booking.invoice_id = invoice.id
+WHERE (COALESCE(invoice.open_amount, invoice.amount_due, invoice.tax_inclusive_total) + 0.0) > 0 AND invoice_booking.paid_at IS NULL
+  AND (:anySupplier = 1 OR invoice.supplier_id = :supplierId)
+  AND (CAST(:overdueBefore AS TEXT) IS NULL OR (invoice.due_date IS NOT NULL AND invoice.due_date < :overdueBefore))
+  AND (CAST(:bookedFrom AS TEXT) IS NULL OR invoice.issue_date IS NULL OR invoice.issue_date >= :bookedFrom)
+ORDER BY (invoice.due_date IS NULL), invoice.due_date, invoice.id
+LIMIT :limit OFFSET :offset;
+
+countOpenInvoices:
+SELECT COUNT(*)
+FROM invoice
+LEFT JOIN invoice_booking ON invoice_booking.invoice_id = invoice.id
+WHERE (COALESCE(invoice.open_amount, invoice.amount_due, invoice.tax_inclusive_total) + 0.0) > 0 AND invoice_booking.paid_at IS NULL
+  AND (:anySupplier = 1 OR invoice.supplier_id = :supplierId)
+  AND (CAST(:overdueBefore AS TEXT) IS NULL OR (invoice.due_date IS NOT NULL AND invoice.due_date < :overdueBefore))
+  AND (CAST(:bookedFrom AS TEXT) IS NULL OR invoice.issue_date IS NULL OR invoice.issue_date >= :bookedFrom);
+
+-- The open bucket's worth: the residual terms of exactly the rows countOpenInvoices counts, in id order.
+selectOpenInvoiceAmounts:
+SELECT invoice.open_amount, invoice.amount_due, invoice.tax_inclusive_total
+FROM invoice
+LEFT JOIN invoice_booking ON invoice_booking.invoice_id = invoice.id
+WHERE (COALESCE(invoice.open_amount, invoice.amount_due, invoice.tax_inclusive_total) + 0.0) > 0 AND invoice_booking.paid_at IS NULL
+  AND (:anySupplier = 1 OR invoice.supplier_id = :supplierId)
+  AND (CAST(:overdueBefore AS TEXT) IS NULL OR (invoice.due_date IS NOT NULL AND invoice.due_date < :overdueBefore))
+  AND (CAST(:bookedFrom AS TEXT) IS NULL OR invoice.issue_date IS NULL OR invoice.issue_date >= :bookedFrom)
+ORDER BY invoice.id;
+
+-- The overdue ones among a page: the same predicate as selectOpenInvoiceIds with :overdueBefore set.
+selectOverdueInvoiceIdsAmong:
+SELECT invoice.id
+FROM invoice
+LEFT JOIN invoice_booking ON invoice_booking.invoice_id = invoice.id
+WHERE invoice.id IN :ids
+  AND (COALESCE(invoice.open_amount, invoice.amount_due, invoice.tax_inclusive_total) + 0.0) > 0 AND invoice_booking.paid_at IS NULL
+  AND invoice.due_date IS NOT NULL AND invoice.due_date < :overdueBefore
+  AND (CAST(:bookedFrom AS TEXT) IS NULL OR invoice.issue_date IS NULL OR invoice.issue_date >= :bookedFrom)
+ORDER BY invoice.id;
+
+-- Only ISSUED invoices are live obligations (sales_invoice has no paid_at). issue_date is NOT NULL. Earliest
+-- issue first, ties by id.
+selectOpenSalesInvoiceIds:
+SELECT sales_invoice.id
+FROM sales_invoice
+WHERE (COALESCE(sales_invoice.open_amount, sales_invoice.amount_due, sales_invoice.tax_inclusive_total) + 0.0) > 0 AND sales_invoice.status = 'ISSUED'
+  AND (:anyDebtor = 1 OR sales_invoice.debtor_id = :debtorId)
+  AND (CAST(:overdueBefore AS TEXT) IS NULL OR (sales_invoice.due_date IS NOT NULL AND sales_invoice.due_date < :overdueBefore))
+  AND (CAST(:bookedFrom AS TEXT) IS NULL OR sales_invoice.issue_date >= :bookedFrom)
+ORDER BY sales_invoice.issue_date, sales_invoice.id
+LIMIT :limit OFFSET :offset;
+
+countOpenSalesInvoices:
+SELECT COUNT(*)
+FROM sales_invoice
+WHERE (COALESCE(sales_invoice.open_amount, sales_invoice.amount_due, sales_invoice.tax_inclusive_total) + 0.0) > 0 AND sales_invoice.status = 'ISSUED'
+  AND (:anyDebtor = 1 OR sales_invoice.debtor_id = :debtorId)
+  AND (CAST(:overdueBefore AS TEXT) IS NULL OR (sales_invoice.due_date IS NOT NULL AND sales_invoice.due_date < :overdueBefore))
+  AND (CAST(:bookedFrom AS TEXT) IS NULL OR sales_invoice.issue_date >= :bookedFrom);
+
+-- A computed residual below zero, and nothing else: no coalescing (a negative stated total is not an
+-- overpayment) and no paid_at (marking an invoice paid must not hide one). Most overpaid first, ties by id.
+selectOverpaidInvoiceIds:
+SELECT invoice.id
+FROM invoice
+WHERE (invoice.open_amount + 0.0) < 0
+  AND (CAST(:bookedFrom AS TEXT) IS NULL OR invoice.issue_date IS NULL OR invoice.issue_date >= :bookedFrom)
+ORDER BY (invoice.open_amount + 0.0), invoice.id
+LIMIT :limit OFFSET :offset;
+
+countOverpaidInvoices:
+SELECT COUNT(*)
+FROM invoice
+WHERE (invoice.open_amount + 0.0) < 0
+  AND (CAST(:bookedFrom AS TEXT) IS NULL OR invoice.issue_date IS NULL OR invoice.issue_date >= :bookedFrom);
+
+selectOverpaidAmounts:
+SELECT invoice.open_amount
+FROM invoice
+WHERE (invoice.open_amount + 0.0) < 0
+  AND (CAST(:bookedFrom AS TEXT) IS NULL OR invoice.issue_date IS NULL OR invoice.issue_date >= :bookedFrom)
+ORDER BY invoice.id;
+
+-- open_amount when computed, else expected_amount, above zero; never a written-off one. due_date is NOT NULL.
+-- Due date ascending, ties by id.
+selectOpenInstalmentIds:
+SELECT contract_instalment.id
+FROM contract_instalment
+WHERE ((contract_instalment.open_amount + 0.0) > 0
+       OR (contract_instalment.open_amount IS NULL AND (contract_instalment.expected_amount + 0.0) > 0))
+  AND contract_instalment.status <> 'WAIVED'
+  AND (CAST(:bookedFrom AS TEXT) IS NULL OR contract_instalment.due_date >= :bookedFrom)
+ORDER BY contract_instalment.due_date, contract_instalment.id
+LIMIT :limit OFFSET :offset;
+
+countOpenInstalments:
+SELECT COUNT(*)
+FROM contract_instalment
+WHERE ((contract_instalment.open_amount + 0.0) > 0
+       OR (contract_instalment.open_amount IS NULL AND (contract_instalment.expected_amount + 0.0) > 0))
+  AND contract_instalment.status <> 'WAIVED'
+  AND (CAST(:bookedFrom AS TEXT) IS NULL OR contract_instalment.due_date >= :bookedFrom);

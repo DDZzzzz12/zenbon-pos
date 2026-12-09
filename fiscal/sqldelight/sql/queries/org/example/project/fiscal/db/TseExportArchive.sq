@@ -1,0 +1,36 @@
+-- tse_export_archive: the register of TSE TAR archives. Rows are inserted, never UPDATEd or DELETEd. The
+-- repository stores tse_serial_hex upper-case and sha256 lower-case and binds lookups in the same case;
+-- origin is bound as the TseExportArchiveOrigin name. sha256 is unique (tse_export_archive_sha256_unique).
+
+selectById:
+SELECT tse_export_archive.id, tse_export_archive.file_name, tse_export_archive.file_path, tse_export_archive.tse_serial_hex,
+       tse_export_archive.tanr_from, tse_export_archive.tanr_to, tse_export_archive.signature_counter_from,
+       tse_export_archive.signature_counter_to, tse_export_archive.log_time_from, tse_export_archive.log_time_to,
+       tse_export_archive.size_bytes, tse_export_archive.sha256, tse_export_archive.origin, tse_export_archive.created_at,
+       tse_export_archive.created_by_employee_id
+FROM tse_export_archive WHERE tse_export_archive.id = :id;
+
+selectBySha256:
+SELECT tse_export_archive.id, tse_export_archive.file_name, tse_export_archive.file_path, tse_export_archive.tse_serial_hex,
+       tse_export_archive.tanr_from, tse_export_archive.tanr_to, tse_export_archive.signature_counter_from,
+       tse_export_archive.signature_counter_to, tse_export_archive.log_time_from, tse_export_archive.log_time_to,
+       tse_export_archive.size_bytes, tse_export_archive.sha256, tse_export_archive.origin, tse_export_archive.created_at,
+       tse_export_archive.created_by_employee_id
+FROM tse_export_archive WHERE tse_export_archive.sha256 = :sha256;
+
+-- Lowest TANR first, archives without a TANR range last, then by id: ASC NULLS LAST spelled portably.
+selectBySerial:
+SELECT tse_export_archive.id, tse_export_archive.file_name, tse_export_archive.file_path, tse_export_archive.tse_serial_hex,
+       tse_export_archive.tanr_from, tse_export_archive.tanr_to, tse_export_archive.signature_counter_from,
+       tse_export_archive.signature_counter_to, tse_export_archive.log_time_from, tse_export_archive.log_time_to,
+       tse_export_archive.size_bytes, tse_export_archive.sha256, tse_export_archive.origin, tse_export_archive.created_at,
+       tse_export_archive.created_by_employee_id
+FROM tse_export_archive
+WHERE tse_export_archive.tse_serial_hex = :serialHex
+ORDER BY (tse_export_archive.tanr_from IS NULL), tse_export_archive.tanr_from, tse_export_archive.id;
+
+insert:
+INSERT INTO tse_export_archive (file_name, file_path, tse_serial_hex, tanr_from, tanr_to, signature_counter_from,
+    signature_counter_to, log_time_from, log_time_to, size_bytes, sha256, origin, created_at, created_by_employee_id)
+VALUES (:fileName, :filePath, :tseSerialHex, :tanrFrom, :tanrTo, :signatureCounterFrom,
+    :signatureCounterTo, :logTimeFrom, :logTimeTo, :sizeBytes, :sha256, :origin, :createdAt, :createdByEmployeeId);

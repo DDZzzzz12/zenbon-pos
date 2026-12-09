@@ -1,0 +1,38 @@
+-- shop_configuration (ShopConfigurationTable): key-value settings per shop. Shared SQL: valid on SQLite,
+-- PostgreSQL and H2 (PostgreSQL mode). "key" and "value" are quoted as Exposed quotes them and everything is
+-- table-qualified. No ON CONFLICT: the repository updates, and on a miss takes CONFIG_ROW_INSERT, updates
+-- again and inserts. `value` is JSON text (jsonb on PostgreSQL) written and read through JsonTextAdapter.
+
+selectValue:
+SELECT shop_configuration."value"
+FROM shop_configuration
+WHERE shop_configuration.shop_id = :shopId AND shop_configuration."key" = :key;
+
+selectAllForShop:
+SELECT shop_configuration."key", shop_configuration."value"
+FROM shop_configuration
+WHERE shop_configuration.shop_id = :shopId;
+
+updateValue:
+UPDATE shop_configuration
+SET "value" = :value, description = :description, updated_at = :updatedAt
+WHERE shop_configuration.shop_id = :shopId AND shop_configuration."key" = :key;
+
+insertValue:
+INSERT INTO shop_configuration (shop_id, "key", "value", description, updated_at)
+VALUES (:shopId, :key, :value, :description, :updatedAt);
+
+-- Inserts the default only while the (shop, key) row is missing; callers hold CONFIG_ROW_INSERT, so a second
+-- inserter runs this only after the first committed and sees its row.
+insertDefaultIfAbsent:
+INSERT INTO shop_configuration (shop_id, "key", "value", description, updated_at)
+SELECT :shopId, :key, :value, :description, :updatedAt
+WHERE NOT EXISTS (
+    SELECT 1 FROM shop_configuration
+    WHERE shop_configuration.shop_id = :shopId AND shop_configuration."key" = :key);
+
+deleteOne:
+DELETE FROM shop_configuration WHERE shop_configuration.shop_id = :shopId AND shop_configuration."key" = :key;
+
+deleteAllForShop:
+DELETE FROM shop_configuration WHERE shop_configuration.shop_id = :shopId;

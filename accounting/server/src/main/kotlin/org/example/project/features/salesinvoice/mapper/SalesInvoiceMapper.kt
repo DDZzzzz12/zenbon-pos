@@ -1,56 +1,57 @@
 package org.example.project.features.salesinvoice.mapper
 
 import org.example.project.core.domain.dto.salesinvoice.SalesInvoiceDto
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
+import org.example.project.features.salesinvoice.domain.models.SalesInvoiceAggregate
+import org.example.project.features.salesinvoice.domain.models.SalesInvoiceRecord
 import org.example.project.utils.formatter.toExactDecimalString
 
 /**
- * Entity → wire. **Requires an ambient transaction**: the line and VAT collections are lazy.
+ * Record → wire. Pure: the aggregate carries every child the wire shows, so no query runs here.
  *
  * Every amount goes out through [toExactDecimalString], never `.toDouble()` and never the scale-2
  * [org.example.project.utils.formatter.toDecimalString]: these columns are `DECIMAL(19,4)` and
  * pinning scale 2 on the wire would discard sub-cent precision the database holds — the defect the
  * `:platform-money` rules exist to prevent. The client parses to a `Decimal` and formats for display.
  */
-fun SalesInvoice.toDto(): SalesInvoiceDto.ResponseDto =
+fun SalesInvoiceAggregate.toDto(): SalesInvoiceDto.ResponseDto =
     SalesInvoiceDto.ResponseDto(
-        id = id.value,
-        invoiceNumber = invoiceNumber,
-        status = status.name,
-        revenueOrigin = revenueOrigin.name,
-        invoiceTypeCode = invoiceTypeCode,
-        precedingInvoiceId = precedingSalesInvoice?.id?.value,
-        billId = billId?.value,
-        debtorId = debtor?.id?.value,
-        buyerName = buyerName,
-        buyerVatId = buyerVatId,
-        buyerStreet = buyerStreet,
-        buyerZip = buyerZip,
-        buyerCity = buyerCity,
-        buyerCountry = buyerCountry,
-        buyerEmail = buyerEmail,
-        sellerName = sellerName,
-        sellerVatId = sellerVatId,
-        sellerTaxNumber = sellerTaxNumber,
-        issueDate = issueDate.toString(),
-        serviceDate = serviceDate.toString(),
-        dueDate = dueDate?.toString(),
-        currency = currency,
-        lineNetTotal = lineNetTotal?.toExactDecimalString(),
-        taxTotal = taxTotal?.toExactDecimalString(),
-        taxInclusiveTotal = taxInclusiveTotal?.toExactDecimalString(),
-        prepaidAmount = prepaidAmount?.toExactDecimalString(),
-        amountDue = amountDue?.toExactDecimalString(),
-        openAmount = openAmount?.toExactDecimalString(),
-        notes = notes,
-        paymentTermsText = paymentTermsText,
+        id = header.id,
+        invoiceNumber = header.invoiceNumber,
+        status = header.status.name,
+        revenueOrigin = header.revenueOrigin.name,
+        invoiceTypeCode = header.invoiceTypeCode,
+        precedingInvoiceId = header.precedingSalesInvoiceId,
+        billId = header.billId,
+        debtorId = header.debtorId,
+        buyerName = header.buyer.name,
+        buyerVatId = header.buyer.vatId,
+        buyerStreet = header.buyer.street,
+        buyerZip = header.buyer.zip,
+        buyerCity = header.buyer.city,
+        buyerCountry = header.buyer.country,
+        buyerEmail = header.buyer.email,
+        sellerName = header.seller.name,
+        sellerVatId = header.seller.vatId,
+        sellerTaxNumber = header.seller.taxNumber,
+        issueDate = header.issueDate.toString(),
+        serviceDate = header.serviceDate.toString(),
+        dueDate = header.dueDate?.toString(),
+        currency = header.currency,
+        lineNetTotal = header.totals.lineNetTotal?.toExactDecimalString(),
+        taxTotal = header.totals.taxTotal?.toExactDecimalString(),
+        taxInclusiveTotal = header.totals.taxInclusiveTotal?.toExactDecimalString(),
+        prepaidAmount = header.totals.prepaidAmount?.toExactDecimalString(),
+        amountDue = header.totals.amountDue?.toExactDecimalString(),
+        openAmount = header.totals.openAmount?.toExactDecimalString(),
+        notes = header.notes,
+        paymentTermsText = header.paymentTermsText,
         // The booking row is the decisions layer: the editor reads the revenue account and BU back
         // from here, not from the debtor — master data is editable, what 4d will post is not.
-        revenueAccountNo = booking.firstOrNull()?.revenueAccountNo,
-        buCode = booking.firstOrNull()?.buCode,
-        documentId = documentId?.value,
-        issuedAt = issuedAt?.toString(),
-        cancelledAt = cancelledAt?.toString(),
+        revenueAccountNo = booking?.revenueAccountNo,
+        buCode = booking?.buCode,
+        documentId = header.documentId,
+        issuedAt = header.issuedAt?.toString(),
+        cancelledAt = header.cancelledAt?.toString(),
         lines =
             lines.sortedBy { it.lineNo }.map {
                 SalesInvoiceDto.LineDto(
@@ -75,10 +76,10 @@ fun SalesInvoice.toDto(): SalesInvoiceDto.ResponseDto =
                     vatAmount = it.vatAmount.toExactDecimalString(),
                 )
             },
-        taxExclusiveTotal = taxExclusiveTotal?.toExactDecimalString(),
-        allowanceTotal = allowanceTotal?.toExactDecimalString(),
+        taxExclusiveTotal = header.totals.taxExclusiveTotal?.toExactDecimalString(),
+        allowanceTotal = header.totals.allowanceTotal?.toExactDecimalString(),
         allowances =
-            allowanceCharges.sortedBy { it.position }.map {
+            allowances.sortedBy { it.position }.map {
                 SalesInvoiceDto.AllowanceChargeDto(
                     position = it.position,
                     isCharge = it.isCharge,
@@ -94,16 +95,16 @@ fun SalesInvoice.toDto(): SalesInvoiceDto.ResponseDto =
     )
 
 /** The list projection: no lines, no VAT rows — the list never shows them and they cost a query each. */
-fun SalesInvoice.toListItemDto(): SalesInvoiceDto.ListItemDto =
+fun SalesInvoiceRecord.toListItemDto(): SalesInvoiceDto.ListItemDto =
     SalesInvoiceDto.ListItemDto(
-        id = id.value,
+        id = id,
         invoiceNumber = invoiceNumber,
         status = status.name,
         invoiceTypeCode = invoiceTypeCode,
         issueDate = issueDate.toString(),
-        buyerName = buyerName,
+        buyerName = buyer.name,
         currency = currency,
-        taxInclusiveTotal = taxInclusiveTotal?.toExactDecimalString(),
-        openAmount = openAmount?.toExactDecimalString(),
+        taxInclusiveTotal = totals.taxInclusiveTotal?.toExactDecimalString(),
+        openAmount = totals.openAmount?.toExactDecimalString(),
         hasDocument = documentId != null,
     )

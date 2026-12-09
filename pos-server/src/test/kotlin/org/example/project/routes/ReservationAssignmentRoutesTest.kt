@@ -12,15 +12,19 @@ import kotlinx.serialization.json.jsonPrimitive
 import org.example.project.core.domain.constants.WellKnownLocationTypes
 import org.example.project.core.domain.enums.reservation.ReservationStatus
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.routesrest.deactivateTable
+import org.example.project.testutils.seed.routesrest.reservation
+import org.example.project.testutils.seed.routesrest.tableAssignment
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
+@Tag("testdb")
 @DisplayName("Reservation Assignment Routes")
 class ReservationAssignmentRoutesTest {
     @Nested
@@ -28,12 +32,12 @@ class ReservationAssignmentRoutesTest {
     inner class AutoAssign {
         @Test
         fun `returns 200 with assignment when single table fits`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val admin = TestData.createAdmin()
-                    TestData.createTable("T1", 6)
-                    TestData.createReservation(
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val admin = db.seed.admin()
+                    db.seed.table("T1", 6)
+                    db.seed.reservation(
                         employee = admin,
                         partySize = 4,
                         reservationDate = LocalDate(2026, 3, 20),
@@ -41,7 +45,7 @@ class ReservationAssignmentRoutesTest {
                         durationMinutes = 120,
                     )
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/reservations/1/auto-assign") {
@@ -55,12 +59,12 @@ class ReservationAssignmentRoutesTest {
 
         @Test
         fun `returns error when no table can fit party`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val admin = TestData.createAdmin()
-                    TestData.createTable("T1", 2)
-                    TestData.createReservation(
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val admin = db.seed.admin()
+                    db.seed.table("T1", 2)
+                    db.seed.reservation(
                         employee = admin,
                         partySize = 8,
                         reservationDate = LocalDate(2026, 3, 20),
@@ -68,7 +72,7 @@ class ReservationAssignmentRoutesTest {
                         durationMinutes = 120,
                     )
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/reservations/1/auto-assign") {
@@ -79,14 +83,14 @@ class ReservationAssignmentRoutesTest {
 
         @Test
         fun `respects existing manual assignments and only fills remaining seats`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val admin = TestData.createAdmin()
-                    val t1 = TestData.createTable("T1", 3)
-                    TestData.createTable("T2", 3)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val admin = db.seed.admin()
+                    val t1 = db.seed.table("T1", 3)
+                    db.seed.table("T2", 3)
                     val res =
-                        TestData.createReservation(
+                        db.seed.reservation(
                             employee = admin,
                             partySize = 4,
                             reservationDate = LocalDate(2026, 3, 20),
@@ -94,9 +98,9 @@ class ReservationAssignmentRoutesTest {
                             durationMinutes = 120,
                         )
                     // Pre-assign T1 manually
-                    TestData.createTableAssignment(res.id.value, t1.id.value, 1, admin)
+                    db.seed.tableAssignment(res.id, t1.id, 1, admin)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/reservations/1/auto-assign") {
@@ -104,19 +108,19 @@ class ReservationAssignmentRoutesTest {
                     }
                 assertEquals(HttpStatusCode.OK, response.status)
                 val body = testJson.parseToJsonElement(response.bodyAsText()).jsonObject
-                val kept = body["kept"]?.jsonArray ?: return@testApp
+                val kept = body["kept"]?.jsonArray ?: return@testDbApp
                 // T1 should appear in kept assignments
                 assertTrue(kept.isNotEmpty())
             }
 
         @Test
         fun `returns error for cancelled reservation`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val admin = TestData.createAdmin()
-                    TestData.createTable("T1", 6)
-                    TestData.createReservation(
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val admin = db.seed.admin()
+                    db.seed.table("T1", 6)
+                    db.seed.reservation(
                         employee = admin,
                         partySize = 4,
                         reservationDate = LocalDate(2026, 3, 20),
@@ -125,7 +129,7 @@ class ReservationAssignmentRoutesTest {
                         status = ReservationStatus.CANCELLED,
                     )
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/reservations/1/auto-assign") {
@@ -136,12 +140,12 @@ class ReservationAssignmentRoutesTest {
 
         @Test
         fun `returns 404 for non-existent reservation`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/reservations/99999/auto-assign") {
@@ -152,7 +156,7 @@ class ReservationAssignmentRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.post("/api/reservations/1/auto-assign")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -163,12 +167,12 @@ class ReservationAssignmentRoutesTest {
     inner class ManualAssign {
         @Test
         fun `returns 200 when assigning valid tables`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val admin = TestData.createAdmin()
-                    val t1 = TestData.createTable("T1", 6)
-                    TestData.createReservation(
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val admin = db.seed.admin()
+                    val t1 = db.seed.table("T1", 6)
+                    db.seed.reservation(
                         employee = admin,
                         partySize = 4,
                         reservationDate = LocalDate(2026, 3, 20),
@@ -176,7 +180,7 @@ class ReservationAssignmentRoutesTest {
                         durationMinutes = 120,
                     )
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val requestBody = """{"assignments":[{"tableId":"1","groupNumber":1}]}"""
                 val response =
@@ -191,23 +195,23 @@ class ReservationAssignmentRoutesTest {
 
         @Test
         fun `returns error when table is occupied in time window`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val admin = TestData.createAdmin()
-                    val t1 = TestData.createTable("T1", 6)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val admin = db.seed.admin()
+                    val t1 = db.seed.table("T1", 6)
                     // Existing reservation occupying T1 at 18:00
                     val existingRes =
-                        TestData.createReservation(
+                        db.seed.reservation(
                             employee = admin,
                             partySize = 2,
                             reservationDate = LocalDate(2026, 3, 20),
                             reservationTime = LocalTime(18, 0),
                             durationMinutes = 120,
                         )
-                    TestData.createTableAssignment(existingRes.id.value, t1.id.value, 1, admin)
+                    db.seed.tableAssignment(existingRes.id, t1.id, 1, admin)
                     // New reservation at the same time
-                    TestData.createReservation(
+                    db.seed.reservation(
                         employee = admin,
                         partySize = 4,
                         reservationDate = LocalDate(2026, 3, 20),
@@ -215,7 +219,7 @@ class ReservationAssignmentRoutesTest {
                         durationMinutes = 120,
                     )
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 // Trying to assign T1 (id=1) to reservation 2, but T1 is occupied by reservation 1
                 val requestBody = """{"assignments":[{"tableId":"1","groupNumber":1}]}"""
@@ -229,12 +233,12 @@ class ReservationAssignmentRoutesTest {
 
         @Test
         fun `returns error when table is virtual`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val admin = TestData.createAdmin()
-                    TestData.createTable("TAKEAWAY", 0, WellKnownLocationTypes.TAKEAWAY)
-                    TestData.createReservation(
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val admin = db.seed.admin()
+                    db.seed.table("TAKEAWAY", 0, WellKnownLocationTypes.TAKEAWAY)
+                    db.seed.reservation(
                         employee = admin,
                         partySize = 2,
                         reservationDate = LocalDate(2026, 3, 20),
@@ -242,7 +246,7 @@ class ReservationAssignmentRoutesTest {
                         durationMinutes = 120,
                     )
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val requestBody = """{"assignments":[{"tableId":"1","groupNumber":1}]}"""
                 val response =
@@ -255,12 +259,12 @@ class ReservationAssignmentRoutesTest {
 
         @Test
         fun `returns error when table is inactive`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val admin = TestData.createAdmin()
-                    TestData.createTable("T1", 4, isActive = false)
-                    TestData.createReservation(
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val admin = db.seed.admin()
+                    db.seed.deactivateTable(db.seed.table("T1", 4).id)
+                    db.seed.reservation(
                         employee = admin,
                         partySize = 2,
                         reservationDate = LocalDate(2026, 3, 20),
@@ -268,7 +272,7 @@ class ReservationAssignmentRoutesTest {
                         durationMinutes = 120,
                     )
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val requestBody = """{"assignments":[{"tableId":"1","groupNumber":1}]}"""
                 val response =
@@ -281,11 +285,11 @@ class ReservationAssignmentRoutesTest {
 
         @Test
         fun `returns error for non-existent table`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val admin = TestData.createAdmin()
-                    TestData.createReservation(
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val admin = db.seed.admin()
+                    db.seed.reservation(
                         employee = admin,
                         partySize = 2,
                         reservationDate = LocalDate(2026, 3, 20),
@@ -293,7 +297,7 @@ class ReservationAssignmentRoutesTest {
                         durationMinutes = 120,
                     )
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val requestBody = """{"assignments":[{"tableId":"99999","groupNumber":1}]}"""
                 val response =
@@ -306,7 +310,7 @@ class ReservationAssignmentRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/reservations/1/assign-tables") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -320,22 +324,22 @@ class ReservationAssignmentRoutesTest {
     inner class UnassignTables {
         @Test
         fun `returns 204 when manager unassigns`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val manager = TestData.createManager()
-                    val t1 = TestData.createTable("T1", 4)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val manager = db.seed.manager()
+                    val t1 = db.seed.table("T1", 4)
                     val res =
-                        TestData.createReservation(
+                        db.seed.reservation(
                             employee = manager,
                             partySize = 2,
                             reservationDate = LocalDate(2026, 3, 20),
                             reservationTime = LocalTime(18, 0),
                             durationMinutes = 120,
                         )
-                    TestData.createTableAssignment(res.id.value, t1.id.value, 1, manager)
+                    db.seed.tableAssignment(res.id, t1.id, 1, manager)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response =
                     client.delete("/api/reservations/1/unassign-tables") {
@@ -346,22 +350,22 @@ class ReservationAssignmentRoutesTest {
 
         @Test
         fun `returns 403 when cashier attempts`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val cashier = TestData.createCashier()
-                    val t1 = TestData.createTable("T1", 4)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val cashier = db.seed.cashier()
+                    val t1 = db.seed.table("T1", 4)
                     val res =
-                        TestData.createReservation(
+                        db.seed.reservation(
                             employee = cashier,
                             partySize = 2,
                             reservationDate = LocalDate(2026, 3, 20),
                             reservationTime = LocalTime(18, 0),
                             durationMinutes = 120,
                         )
-                    TestData.createTableAssignment(res.id.value, t1.id.value, 1, cashier)
+                    db.seed.tableAssignment(res.id, t1.id, 1, cashier)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response =
                     client.delete("/api/reservations/1/unassign-tables") {
@@ -372,19 +376,19 @@ class ReservationAssignmentRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.delete("/api/reservations/1/unassign-tables")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 404 when reservation does not exist`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createManager()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.manager()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response =
                     client.delete("/api/reservations/99999/unassign-tables") {
@@ -399,22 +403,22 @@ class ReservationAssignmentRoutesTest {
     inner class GetAssignments {
         @Test
         fun `returns 200 with assignments`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val admin = TestData.createAdmin()
-                    val t1 = TestData.createTable("T1", 4)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val admin = db.seed.admin()
+                    val t1 = db.seed.table("T1", 4)
                     val res =
-                        TestData.createReservation(
+                        db.seed.reservation(
                             employee = admin,
                             partySize = 2,
                             reservationDate = LocalDate(2026, 3, 20),
                             reservationTime = LocalTime(18, 0),
                             durationMinutes = 120,
                         )
-                    TestData.createTableAssignment(res.id.value, t1.id.value, 1, admin)
+                    db.seed.tableAssignment(res.id, t1.id, 1, admin)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/1/tables") {
@@ -429,11 +433,11 @@ class ReservationAssignmentRoutesTest {
 
         @Test
         fun `returns empty list when no assignments`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val admin = TestData.createAdmin()
-                    TestData.createReservation(
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val admin = db.seed.admin()
+                    db.seed.reservation(
                         employee = admin,
                         partySize = 2,
                         reservationDate = LocalDate(2026, 3, 20),
@@ -441,7 +445,7 @@ class ReservationAssignmentRoutesTest {
                         durationMinutes = 120,
                     )
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/1/tables") {
@@ -454,12 +458,12 @@ class ReservationAssignmentRoutesTest {
 
         @Test
         fun `returns 404 for non-existent reservation`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/99999/tables") {
@@ -470,7 +474,7 @@ class ReservationAssignmentRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/reservations/1/tables")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -481,13 +485,13 @@ class ReservationAssignmentRoutesTest {
     inner class StatusSideEffects {
         @Test
         fun `cancelling reservation removes table assignments`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val admin = TestData.createAdmin()
-                    val t1 = TestData.createTable("T1", 4)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val admin = db.seed.admin()
+                    val t1 = db.seed.table("T1", 4)
                     val res =
-                        TestData.createReservation(
+                        db.seed.reservation(
                             employee = admin,
                             partySize = 2,
                             reservationDate = LocalDate(2026, 3, 20),
@@ -495,9 +499,9 @@ class ReservationAssignmentRoutesTest {
                             durationMinutes = 120,
                             status = ReservationStatus.CONFIRMED,
                         )
-                    TestData.createTableAssignment(res.id.value, t1.id.value, 1, admin)
+                    db.seed.tableAssignment(res.id, t1.id, 1, admin)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
 
                 // Update status to CANCELLED
@@ -521,13 +525,13 @@ class ReservationAssignmentRoutesTest {
 
         @Test
         fun `completing reservation removes table assignments`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val admin = TestData.createAdmin()
-                    val t1 = TestData.createTable("T1", 4)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val admin = db.seed.admin()
+                    val t1 = db.seed.table("T1", 4)
                     val res =
-                        TestData.createReservation(
+                        db.seed.reservation(
                             employee = admin,
                             partySize = 2,
                             reservationDate = LocalDate(2026, 3, 20),
@@ -535,9 +539,9 @@ class ReservationAssignmentRoutesTest {
                             durationMinutes = 120,
                             status = ReservationStatus.SEATED,
                         )
-                    TestData.createTableAssignment(res.id.value, t1.id.value, 1, admin)
+                    db.seed.tableAssignment(res.id, t1.id, 1, admin)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
 
                 // Update status to COMPLETED (requires SEATED first)

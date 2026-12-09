@@ -4,26 +4,16 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.order.ItemStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.bill.domain.models.BillVatDetail
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.features.zBon.domain.models.ZBonPaymentSummary
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShopOrNull
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -44,133 +34,136 @@ import kotlin.test.assertTrue
  * asserts the reverse BON_ID's `transactions_vat.csv` rows are present, equal the NEGATED
  * original VAT breakdown, and reconcile with the reverse bill's own `UMS_BRUTTO`.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K transactions_vat.csv — storno VAT breakdown")
 class DsfinvkStornoVatTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
     fun `reverse bill's transactions_vat equals negated original and reconciles to UMS_BRUTTO`() {
         val reverseBillId: Long =
-            transaction {
-                val admin = TestData.createAdmin()
-                val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
-                val cash = TestData.createPaymentType("Cash", isCash = true)
-                val vats = TestData.createDefaultVatRates() // [0]=19% Normal, [1]=7% Reduced
+            run {
+                val admin = db.seed.admin()
+                val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
+                val cash = db.seed.paymentType("Cash", isCash = true)
+                val vats = db.seed.defaultVatRates() // [0]=19% Normal, [1]=7% Reduced
                 val vat19 = vats[0]
-                val category = TestData.createCategory("SVAT Cat")
-                val drink = TestData.createProduct(category.id.value, "Espresso", "ESPR")
-                val tws = TestData.createTableWithSession("SVAT1")
+                val category = db.seed.category("SVAT Cat")
+                val drink = db.seed.createProduct(category.id, "Espresso", "ESPR")
+                val tws = db.seed.tableSession("SVAT1")
                 val now = currentTimeStamp()
 
-                Terminal.new {
-                    deviceId = "unknown"
-                    clientId = "TERM-SVAT-TEST"
-                    registeredAt = now
-                    lastSeenAt = now
-                }
+                db.fiscal.terminal(
+                    deviceId = "unknown",
+                    clientId = "TERM-SVAT-TEST",
+                    registeredAt = now,
+                    lastSeenAt = now,
+                )
 
                 val zBon =
-                    ZBon.new {
-                        this.shopInfo = shop
-                        this.employee = admin
-                        this.startTime = now
-                        this.endTime = now
-                        this.cancelledAmount = BigDecimal.ZERO
-                        this.totalDiscounts = BigDecimal.ZERO
-                        this.totalPosRevenue = BigDecimal.ZERO
-                        this.adminTip = BigDecimal.ZERO
-                        this.openingBalance = BigDecimal.ZERO
-                        this.expenses = BigDecimal.ZERO
-                        this.cashRevenue = BigDecimal.ZERO
-                        this.closingBalance = BigDecimal.ZERO
-                        this.createdAt = now
-                        this.trainingRevenue = BigDecimal.ZERO
-                        this.trainingBillCount = 0
-                        this.refundAmount = BigDecimal.ZERO
-                        this.stornoBillCount = 0
-                        this.zbonNummer = 1L
-                    }
-                val session = TableSession.findById(tws.session.id)!!
+                    db.fiscal.zBon(
+                        shopId = shop.shopId,
+                        employeeId = admin.id,
+                        startTime = now,
+                        endTime = now,
+                        cancelledAmount = BigDecimal.ZERO,
+                        totalDiscounts = BigDecimal.ZERO,
+                        totalPosRevenue = BigDecimal.ZERO,
+                        adminTip = BigDecimal.ZERO,
+                        openingBalance = BigDecimal.ZERO,
+                        expenses = BigDecimal.ZERO,
+                        cashRevenue = BigDecimal.ZERO,
+                        closingBalance = BigDecimal.ZERO,
+                        createdAt = now,
+                        trainingRevenue = BigDecimal.ZERO,
+                        trainingBillCount = 0,
+                        refundAmount = BigDecimal.ZERO,
+                        stornoBillCount = 0,
+                        zbonNummer = 1L,
+                    )
+                val session = tws.sessionId
 
                 // Simple sale — single line, NO discount, NO promotion, NO tip — so UMS_BRUTTO ==
                 // billAmount exactly and reconciliation stays clean of the deferred H3b
                 // line-discount double-subtraction bug.
                 val originalBill =
-                    Bill.new {
-                        this.employeeId = admin
-                        this.tableSession = session
-                        this.billNumber = "SVAT-ORIG"
-                        this.billAmount = BigDecimal("11.90")
-                        this.paidAmount = BigDecimal("11.90")
-                        this.tips = BigDecimal.ZERO
-                        this.startTime = now
-                        this.endTime = now
-                        this.zBon = zBon
-                    }
+                    db.fiscal.bill(
+                        employeeId = admin.id,
+                        tableSessionId = session,
+                        billNumber = "SVAT-ORIG",
+                        billAmount = BigDecimal("11.90"),
+                        paidAmount = BigDecimal("11.90"),
+                        tips = BigDecimal.ZERO,
+                        startTime = now,
+                        endTime = now,
+                        zBonId = zBon,
+                    )
 
-                BillVatDetail.new {
-                    this.bill = originalBill
-                    this.vat = vat19
-                    this.netAmount = BigDecimal("10.00")
-                    this.vatAmount = BigDecimal("1.90")
-                    this.totalAmount = BigDecimal("11.90")
-                }
+                db.fiscal.billVatDetail(
+                    billId = originalBill,
+                    vatId = vat19,
+                    netAmount = BigDecimal("10.00"),
+                    vatAmount = BigDecimal("1.90"),
+                    totalAmount = BigDecimal("11.90"),
+                )
 
-                OrderItem.new {
-                    this.session = session
-                    this.bill = originalBill
-                    this.product = drink
-                    this.unitPrice = BigDecimal("11.90")
-                    this.finalPrice = BigDecimal("11.90")
-                    this.vat = vat19
-                    this.itemStatus = ItemStatus.PAID
-                    this.takeAway = false
-                }
+                db.fiscal.orderItem(
+                    sessionId = session,
+                    billId = originalBill,
+                    productId = drink.id,
+                    unitPrice = BigDecimal("11.90"),
+                    finalPrice = BigDecimal("11.90"),
+                    vatId = vat19,
+                    itemStatus = ItemStatus.PAID,
+                    takeAway = false,
+                )
 
-                ZBonPaymentSummary.new {
-                    this.zBon = zBon
-                    this.paymentType = cash
-                    this.currency = "EUR"
-                    this.amount = BigDecimal("11.90")
-                }
+                db.fiscal.zBonPaymentSummary(
+                    zBonId = zBon,
+                    paymentTypeId = cash.id,
+                    currency = "EUR",
+                    amount = BigDecimal("11.90"),
+                )
 
                 // Full storno: reverse bill has NO BillVatDetail and NO OrderItem rows of its own —
                 // resolveOrderItems()/generateLineVats() already source items from the original bill.
                 val reverseBill =
-                    Bill.new {
-                        this.employeeId = admin
-                        this.tableSession = session
-                        this.billNumber = "SVAT-REV"
-                        this.billAmount = BigDecimal("-11.90")
-                        this.paidAmount = BigDecimal("-11.90")
-                        this.tips = BigDecimal.ZERO
-                        this.deletedBill = originalBill
-                        this.startTime = now
-                        this.endTime = now
-                        this.zBon = zBon
-                    }
+                    db.fiscal.bill(
+                        employeeId = admin.id,
+                        tableSessionId = session,
+                        billNumber = "SVAT-REV",
+                        billAmount = BigDecimal("-11.90"),
+                        paidAmount = BigDecimal("-11.90"),
+                        tips = BigDecimal.ZERO,
+                        deletedBillId = originalBill,
+                        startTime = now,
+                        endTime = now,
+                        zBonId = zBon,
+                    )
 
-                Payment.new {
-                    this.bill = originalBill
-                    this.paymentType = cash
-                    this.amount = BigDecimal("11.90")
-                    this.currency = "EUR"
-                    this.paymentStatus = PaymentStatus.REFUNDED
-                    this.paymentTime = now
-                    this.refundedBillId = reverseBill
-                }
+                db.fiscal.payment(
+                    billId = originalBill,
+                    paymentTypeId = cash.id,
+                    amount = BigDecimal("11.90"),
+                    currency = "EUR",
+                    paymentStatus = PaymentStatus.REFUNDED,
+                    paymentTime = now,
+                    refundedBillId = reverseBill,
+                )
 
-                reverseBill.id.value
+                reverseBill
             }
 
         val zip =

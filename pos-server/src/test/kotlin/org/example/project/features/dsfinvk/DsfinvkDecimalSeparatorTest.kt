@@ -5,27 +5,16 @@ import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.export.dsfinvk.model.DsfinvkIndexXml
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.bill.domain.models.BillVatDetail
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.order.domain.models.ItemExtras
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.features.zBon.domain.models.ZBonPaymentSummary
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShopOrNull
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -47,18 +36,21 @@ import kotlin.test.assertTrue
  * heuristic) catches numerics wrongly wrapped in `escapeString` — which a bare unquoted-dot
  * scan skips (that is the ZI_FAKTOR straggler this test is built to catch).
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K export — decimal separator")
 class DsfinvkDecimalSeparatorTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     /** Every amount-bearing CSV the fixture populates; each must be present, non-empty, comma-formatted. */
@@ -81,122 +73,120 @@ class DsfinvkDecimalSeparatorTest {
 
     @Test
     fun `numeric CSV fields are unquoted and use comma decimal separator`() {
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
-            val cash = TestData.createPaymentType("Cash", isCash = true)
-            val vats = TestData.createDefaultVatRates() // [0]=19% Normal, [1]=7% Reduced
-            val vat19 = vats[0]
-            val category = TestData.createCategory("Dec Cat")
-            val drink = TestData.createProduct(category.id.value, "Cola", "COLA")
-            val food = TestData.createProduct(category.id.value, "Fries", "FRIES")
-            val tws = TestData.createTableWithSession("DEC1")
-            val now = currentTimeStamp()
+        val admin = db.seed.admin()
+        val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
+        val cash = db.seed.paymentType("Cash", isCash = true)
+        val vats = db.seed.defaultVatRates() // [0]=19% Normal, [1]=7% Reduced
+        val vat19 = vats[0]
+        val category = db.seed.category("Dec Cat")
+        val drink = db.seed.createProduct(category.id, "Cola", "COLA")
+        val food = db.seed.createProduct(category.id, "Fries", "FRIES")
+        val tws = db.seed.tableSession("DEC1")
+        val now = currentTimeStamp()
 
-            Terminal.new {
-                deviceId = "unknown"
-                clientId = "TERM-DEC-TEST"
-                registeredAt = now
-                lastSeenAt = now
-            }
+        db.fiscal.terminal(
+            deviceId = "unknown",
+            clientId = "TERM-DEC-TEST",
+            registeredAt = now,
+            lastSeenAt = now,
+        )
 
-            val zBon =
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = 1L
-                }
-            val session = TableSession.findById(tws.session.id)!!
+        val zBon =
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = now,
+                endTime = now,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = now,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = 1L,
+            )
+        val session = tws.sessionId
 
-            val sale =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "DEC-A"
-                    this.billAmount = BigDecimal("16.50")
-                    this.paidAmount = BigDecimal("16.50")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
+        val sale =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "DEC-A",
+                billAmount = BigDecimal("16.50"),
+                paidAmount = BigDecimal("16.50"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
 
-            // transactions_vat.csv comes from BillVatDetail.
-            BillVatDetail.new {
-                this.bill = sale
-                this.vat = vat19
-                this.netAmount = BigDecimal("13.87")
-                this.vatAmount = BigDecimal("2.63")
-                this.totalAmount = BigDecimal("16.50")
-            }
+        // transactions_vat.csv comes from BillVatDetail.
+        db.fiscal.billVatDetail(
+            billId = sale,
+            vatId = vat19,
+            netAmount = BigDecimal("13.87"),
+            vatAmount = BigDecimal("2.63"),
+            totalAmount = BigDecimal("16.50"),
+        )
 
-            // Line item WITH a choice-group add-on -> subitems.csv (exercises ZI_FAKTOR="1.00").
-            val drinkItem =
-                OrderItem.new {
-                    this.session = session
-                    this.bill = sale
-                    this.product = drink
-                    this.unitPrice = BigDecimal("12.00")
-                    this.finalPrice = BigDecimal("12.00")
-                    this.vat = vat19
-                    this.itemStatus = ItemStatus.PAID
-                    this.takeAway = false
-                }
-            ItemExtras.new {
-                this.orderItem = drinkItem
-                this.productExtras = null
-                this.optionNameSnapshot = "Extra Shot"
-                this.priceDeltaSnapshot = BigDecimal("2.0000")
-                this.groupNameSnapshot = "Add-ons"
-                this.quantity = 1
-            }
+        // Line item WITH a choice-group add-on -> subitems.csv (exercises ZI_FAKTOR="1.00").
+        val drinkItem =
+            db.fiscal.orderItem(
+                sessionId = session,
+                billId = sale,
+                productId = drink.id,
+                unitPrice = BigDecimal("12.00"),
+                finalPrice = BigDecimal("12.00"),
+                vatId = vat19,
+                itemStatus = ItemStatus.PAID,
+                takeAway = false,
+            )
+        db.fiscal.itemExtra(
+            orderItemId = drinkItem,
+            productExtrasId = null,
+            optionNameSnapshot = "Extra Shot",
+            priceDeltaSnapshot = BigDecimal("2.0000"),
+            groupNameSnapshot = "Add-ons",
+            quantity = 1,
+        )
 
-            // Line item WITH a discount (discount < 1.00) -> itemamounts.csv (Basispreis + Rabatt).
-            OrderItem.new {
-                this.session = session
-                this.bill = sale
-                this.product = food
-                this.unitPrice = BigDecimal("5.00")
-                this.finalPrice = BigDecimal("4.50")
-                this.vat = vat19
-                this.itemStatus = ItemStatus.PAID
-                this.discount = BigDecimal("0.90")
-                this.takeAway = false
-            }
+        // Line item WITH a discount (discount < 1.00) -> itemamounts.csv (Basispreis + Rabatt).
+        db.fiscal.orderItem(
+            sessionId = session,
+            billId = sale,
+            productId = food.id,
+            unitPrice = BigDecimal("5.00"),
+            finalPrice = BigDecimal("4.50"),
+            vatId = vat19,
+            itemStatus = ItemStatus.PAID,
+            discount = BigDecimal("0.90"),
+            takeAway = false,
+        )
 
-            Payment.new {
-                this.bill = sale
-                this.paymentType = cash
-                this.amount = BigDecimal("16.50")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
+        db.fiscal.payment(
+            billId = sale,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("16.50"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
-            // payment.csv (Z_Zahlart) and cash_per_currency.csv (Z_Waehrungen) derive from
-            // the per-closing payment summaries, not the raw Payment rows.
-            ZBonPaymentSummary.new {
-                this.zBon = zBon
-                this.paymentType = cash
-                this.currency = "EUR"
-                this.amount = BigDecimal("16.50")
-            }
-        }
+        // payment.csv (Z_Zahlart) and cash_per_currency.csv (Z_Waehrungen) derive from
+        // the per-closing payment summaries, not the raw Payment rows.
+        db.fiscal.zBonPaymentSummary(
+            zBonId = zBon,
+            paymentTypeId = cash.id,
+            currency = "EUR",
+            amount = BigDecimal("16.50"),
+        )
 
         val zip =
             runBlocking {

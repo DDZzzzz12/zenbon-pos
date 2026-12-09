@@ -13,14 +13,15 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.example.project.core.domain.dto.employee.EmployeeInfoDto
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
 import org.example.project.features.employee.domain.repository.EmployeeInfoRepository
 import org.example.project.features.employee.domain.repository.EmployeeRepository
 import org.example.project.features.employee.domain.service.EmployeeInfoService
 import org.example.project.features.employee.mapper.toResponseDto
 import org.example.project.features.employee.mapper.toSummaryDto
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
-import org.example.project.utils.errorHandling.ExceptionConverter
+import org.example.project.utils.errorHandling.AuditSpec
+import org.example.project.utils.errorHandling.OperationAuditor
 import org.example.project.utils.log.AuditEntityRef
 import org.slf4j.LoggerFactory
 import java.math.BigDecimal
@@ -75,9 +76,15 @@ private fun EmployeeInfoDto.UpdateEmployeeInfoRequestDto.employmentTermFields():
         "contractedHoursPeriod" to contractedHoursPeriod?.name,
     ).filter { it.second != null }.map { it.first }
 
+/**
+ * Owns the transaction of every personnel-record operation ([tx]); validation runs before it. The admin's
+ * HR profile update is audited through [auditor] (`UPDATE_EMPLOYEE`, no entry-log row, as before).
+ */
 class EmployeeInfoServiceImpl(
     private val employeeInfoRepository: EmployeeInfoRepository,
     private val employeeRepository: EmployeeRepository,
+    private val tx: Transactor,
+    private val auditor: OperationAuditor,
 ) : EmployeeInfoService {
     private val logger = LoggerFactory.getLogger(EmployeeInfoServiceImpl::class.java)
 
@@ -91,36 +98,31 @@ class EmployeeInfoServiceImpl(
                 throw validationFailed("employeeId must be a valid UUID")
             }
 
-        return dbQuery {
-            val employee =
+        return tx
+            .run(write = true) {
                 employeeRepository.getEmployeeById(employeeId)
                     ?: throw employeeNotFound(employeeId.toString())
 
-            if (employeeInfoRepository.employeeInfoExists(employeeId)) {
-                throw PosException(
-                    PosErrorCode.VALIDATION_FAILED,
-                    HttpStatusCode.Conflict,
-                    "Employee info already exists for employee ${request.employeeId}",
-                )
-            }
+                if (employeeInfoRepository.employeeInfoExists(employeeId)) {
+                    throw PosException(
+                        PosErrorCode.VALIDATION_FAILED,
+                        HttpStatusCode.Conflict,
+                        "Employee info already exists for employee ${request.employeeId}",
+                    )
+                }
 
-            val entity = employeeInfoRepository.createEmployeeInfo(request)
-            employee.employeeInfo = entity
-            entity.toResponseDto()
-        }
+                // Writes both sides of the link, including employees.info_id, which DSFinV-K's BEDIENER_NAME reads.
+                employeeInfoRepository.createEmployeeInfo(request)
+            }.toResponseDto()
     }
 
     override suspend fun getEmployeeInfoById(employeeInfoId: Int): EmployeeInfoDto.EmployeeInfoResponseDto =
-        dbQuery {
-            employeeInfoRepository.getEmployeeInfoById(employeeInfoId)?.toResponseDto()
-                ?: throw notFound("EmployeeInfo $employeeInfoId not found")
-        }
+        tx.run { employeeInfoRepository.getEmployeeInfoById(employeeInfoId) }?.toResponseDto()
+            ?: throw notFound("EmployeeInfo $employeeInfoId not found")
 
     override suspend fun getEmployeeInfoByEmployeeId(employeeId: UUID): EmployeeInfoDto.EmployeeInfoResponseDto =
-        dbQuery {
-            employeeInfoRepository.getEmployeeInfoByEmployeeId(employeeId)?.toResponseDto()
-                ?: throw employeeNotFound(employeeId.toString())
-        }
+        tx.run { employeeInfoRepository.getEmployeeInfoByEmployeeId(employeeId) }?.toResponseDto()
+            ?: throw employeeNotFound(employeeId.toString())
 
     override suspend fun updateEmployeeInfo(
         employeeInfoId: Int,
@@ -133,12 +135,10 @@ class EmployeeInfoServiceImpl(
         }
         validateUpdateData(updateData)
 
-        return dbQuery {
-            val entity =
-                employeeInfoRepository.updateEmployeeInfo(employeeInfoId, updateData)
-                    ?: throw notFound("EmployeeInfo $employeeInfoId not found")
-            entity.toResponseDto()
-        }
+        val updated =
+            tx.run(write = true) { employeeInfoRepository.updateEmployeeInfo(employeeInfoId, updateData) }
+                ?: throw notFound("EmployeeInfo $employeeInfoId not found")
+        return updated.toResponseDto()
     }
 
     override suspend fun updateEmployeeInfoByEmployeeId(
@@ -146,18 +146,21 @@ class EmployeeInfoServiceImpl(
         updateData: EmployeeInfoDto.UpdateEmployeeInfoRequestDto,
         actorId: String,
     ): EmployeeInfoDto.EmployeeInfoResponseDto =
-        // The same operation name as the account-level staff change (whitelisted in ExceptionConverter):
+        // The same operation name as the account-level staff change (whitelisted in OperationAuditor):
         // the HR profile is part of the employee record, and a new name would be dropped silently.
         // The row names WHICH fields changed or were cleared, never their values (personnel data).
-        ExceptionConverter.catchingThrows(
-            context = "updateEmployeeInfoByEmployeeId(employeeId=$employeeId, actorId=$actorId)",
-            employeeId = actorId,
-            operation = "UPDATE_EMPLOYEE",
-            entityType = EMPLOYEE_ENTITY_TYPE,
-            failedEntityId = employeeId.toString(),
-            auditEntity = { AuditEntityRef(id = it.employeeId, name = "HR_PROFILE") },
-            auditState = { updateData.auditStateJson(it.employeeId) },
+        auditor.audited(
+            AuditSpec<EmployeeInfoDto.EmployeeInfoResponseDto>(
+                context = "updateEmployeeInfoByEmployeeId(employeeId=$employeeId, actorId=$actorId)",
+                employeeId = actorId,
+                operation = "UPDATE_EMPLOYEE",
+                entityType = EMPLOYEE_ENTITY_TYPE,
+                failedEntityId = employeeId.toString(),
+                auditEntity = { AuditEntityRef(id = it.employeeId, name = "HR_PROFILE") },
+                auditState = { updateData.auditStateJson(it.employeeId) },
+            ),
         ) {
+            // Inside the audited block, as before: a refused update writes its failure row.
             try {
                 updateData.validate()
             } catch (e: IllegalArgumentException) {
@@ -165,12 +168,10 @@ class EmployeeInfoServiceImpl(
             }
             validateUpdateData(updateData)
 
-            dbQuery {
-                val entity =
-                    employeeInfoRepository.updateEmployeeInfoByEmployeeId(employeeId, updateData)
-                        ?: throw employeeNotFound(employeeId.toString())
-                entity.toResponseDto()
-            }
+            val updated =
+                tx.run(write = true) { employeeInfoRepository.updateEmployeeInfoByEmployeeId(employeeId, updateData) }
+                    ?: throw employeeNotFound(employeeId.toString())
+            updated.toResponseDto()
         }
 
     override suspend fun updateOwnEmployeeInfo(
@@ -189,7 +190,7 @@ class EmployeeInfoServiceImpl(
     }
 
     override suspend fun deleteEmployeeInfo(employeeInfoId: Int) {
-        dbQuery {
+        tx.run(write = true) {
             employeeInfoRepository.getEmployeeInfoById(employeeInfoId)
                 ?: throw notFound("EmployeeInfo $employeeInfoId not found")
             employeeInfoRepository.deleteEmployeeInfo(employeeInfoId)
@@ -197,15 +198,15 @@ class EmployeeInfoServiceImpl(
     }
 
     override suspend fun deleteEmployeeInfoByEmployeeId(employeeId: UUID) {
-        dbQuery {
+        tx.run(write = true) {
             // Pre-checked so a missing record is the 404 the route documents. Without it the
             // repository's NoSuchElementException escapes to StatusPages as a bare 500, which is how
             // the FK failure this method used to raise stayed unreadable.
             employeeInfoRepository.getEmployeeInfoByEmployeeId(employeeId)
                 ?: throw employeeNotFound(employeeId.toString())
             employeeInfoRepository.deleteEmployeeInfoByEmployeeId(employeeId)
-            logger.info("deleteEmployeeInfoByEmployeeId: deleted personnel record for employeeId={}", employeeId)
         }
+        logger.info("deleteEmployeeInfoByEmployeeId: deleted personnel record for employeeId={}", employeeId)
     }
 
     override suspend fun getAllEmployeeInfo(
@@ -214,9 +215,7 @@ class EmployeeInfoServiceImpl(
     ): List<EmployeeInfoDto.EmployeeInfoResponseDto> {
         if (limit !in 1..100) throw validationFailed("limit must be between 1 and 100")
         if (offset < 0) throw validationFailed("offset must be non-negative")
-        return dbQuery {
-            employeeInfoRepository.getAllEmployeeInfo(limit, offset).map { it.toResponseDto() }
-        }
+        return tx.run { employeeInfoRepository.getAllEmployeeInfo(limit, offset) }.map { it.toResponseDto() }
     }
 
     override suspend fun searchEmployeeInfoByName(
@@ -230,11 +229,9 @@ class EmployeeInfoServiceImpl(
         }
         if (limit !in 1..100) throw validationFailed("limit must be between 1 and 100")
         if (offset < 0) throw validationFailed("offset must be non-negative")
-        return dbQuery {
-            employeeInfoRepository
-                .searchEmployeeInfoByName(searchTerm.trim(), limit, offset, includeInactive)
-                .map { it.toResponseDto() }
-        }
+        return tx
+            .run { employeeInfoRepository.searchEmployeeInfoByName(searchTerm.trim(), limit, offset, includeInactive) }
+            .map { it.toResponseDto() }
     }
 
     override suspend fun getEmployeeInfoSummary(
@@ -243,20 +240,12 @@ class EmployeeInfoServiceImpl(
     ): List<EmployeeInfoDto.EmployeeInfoSummaryDto> {
         if (limit !in 1..100) throw validationFailed("limit must be between 1 and 100")
         if (offset < 0) throw validationFailed("offset must be non-negative")
-        return dbQuery {
-            employeeInfoRepository.getAllEmployeeInfo(limit, offset).map { it.toSummaryDto() }
-        }
+        return tx.run { employeeInfoRepository.getAllEmployeeInfo(limit, offset) }.map { it.toSummaryDto() }
     }
 
-    override suspend fun employeeInfoExists(employeeId: UUID): Boolean =
-        dbQuery {
-            employeeInfoRepository.employeeInfoExists(employeeId)
-        }
+    override suspend fun employeeInfoExists(employeeId: UUID): Boolean = tx.run { employeeInfoRepository.employeeInfoExists(employeeId) }
 
-    override suspend fun getEmployeeInfoCount(): Long =
-        dbQuery {
-            employeeInfoRepository.getEmployeeInfoCount()
-        }
+    override suspend fun getEmployeeInfoCount(): Long = tx.run { employeeInfoRepository.getEmployeeInfoCount() }
 
     override suspend fun validateEmployeeInfo(request: EmployeeInfoDto.CreateEmployeeInfoRequestDto) {
         try {

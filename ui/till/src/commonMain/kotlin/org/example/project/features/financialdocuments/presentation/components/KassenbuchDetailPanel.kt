@@ -100,7 +100,12 @@ fun KassenbuchDetailPanel(
                             tint = MaterialTheme.colorScheme.onPrimaryContainer,
                         )
                         Text(
-                            text = str(KassenbuchKeys.linkedDocumentCount, entry.linkedDocumentCount),
+                            text =
+                                if (entry.linkedDocumentCount == 1) {
+                                    str(KassenbuchKeys.linkedDocumentCountOne)
+                                } else {
+                                    str(KassenbuchKeys.linkedDocumentCount, entry.linkedDocumentCount)
+                                },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onPrimaryContainer,
                         )

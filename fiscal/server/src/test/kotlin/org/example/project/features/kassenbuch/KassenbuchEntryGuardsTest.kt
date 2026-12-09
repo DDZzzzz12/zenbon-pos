@@ -35,7 +35,7 @@ class KassenbuchEntryGuardsTest {
 
     @Test
     fun `malformed or absent dates yield null so the repository reports the format error`() {
-        // Deliberately not an exception here: KassenbuchRepositoryImpl validates the format and a
+        // Deliberately not an exception here: KassenbuchEntryWriter validates the format and a
         // second, differently worded error would make one bad input report two problems.
         for (bad in listOf(null, "", "2026-01-02", "32.01.2026", "02.13.2026", "x.y.z", "02.01")) {
             assertNull(KassenbuchEntryGuards.parseBelegDatum(bad), "expected null for '$bad'")

@@ -99,9 +99,14 @@ class SyncServiceImpl(
             ChangeEntityType.CHOICE_GROUP -> fetchAndStoreChoiceGroups()
             ChangeEntityType.PRODUCT_CHOICE_GROUP -> fetchAndStoreProductChoiceGroups()
             ChangeEntityType.PAYMENT_TYPE -> fetchAndStorePaymentTypes()
-            ChangeEntityType.SHOP_INFO,
-            ChangeEntityType.SHOP_CONFIGURATION,
-            -> preferenceSyncService.syncPreferences()
+            ChangeEntityType.SHOP_INFO -> preferenceSyncService.syncPreferences()
+            ChangeEntityType.SHOP_CONFIGURATION -> {
+                preferenceSyncService.syncPreferences()
+                // Saving the voucher setting (re)activates the GUTSCHEIN payment type on the server
+                // without a PAYMENT_TYPE change entry of its own; refresh so the picker shows it
+                // without a re-login (rt77 N7b).
+                fetchAndStorePaymentTypes()
+            }
             ChangeEntityType.RTABLE -> {
                 val all =
                     rTableApiClient
@@ -166,9 +171,14 @@ class SyncServiceImpl(
                 val paymentType = PaymentType.fromDto(paymentTypeApiClient.getPaymentTypeById(entityId))
                 storePaymentTypesLocally(listOf(paymentType))
             }
-            ChangeEntityType.SHOP_INFO,
-            ChangeEntityType.SHOP_CONFIGURATION,
-            -> preferenceSyncService.syncPreferences()
+            ChangeEntityType.SHOP_INFO -> preferenceSyncService.syncPreferences()
+            ChangeEntityType.SHOP_CONFIGURATION -> {
+                preferenceSyncService.syncPreferences()
+                // Saving the voucher setting (re)activates the GUTSCHEIN payment type on the server
+                // without a PAYMENT_TYPE change entry of its own; refresh so the picker shows it
+                // without a re-login (rt77 N7b).
+                fetchAndStorePaymentTypes()
+            }
             ChangeEntityType.RTABLE -> {
                 val t = RTable.fromDto(rTableApiClient.getTableById(entityId))
                 rTableDataManager.upsertAll(listOf(t))

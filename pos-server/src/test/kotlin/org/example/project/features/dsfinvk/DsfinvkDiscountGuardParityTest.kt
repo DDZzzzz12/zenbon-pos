@@ -3,20 +3,15 @@ package org.example.project.features.dsfinvk
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.order.ItemStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -36,18 +31,21 @@ import kotlin.test.assertTrue
  *
  * All three producers must now decide through the single `discountRabattAmount` predicate.
  */
+@Tag("testdb")
 @DisplayName("Rabatt guard parity across lines/lines_vat/businesscases (BPOS-1)")
 class DsfinvkDiscountGuardParityTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     /**
@@ -61,39 +59,37 @@ class DsfinvkDiscountGuardParityTest {
         discount: String,
     ): Long {
         var billId = 0L
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            val zBon = TestData.createZBonFullDay(shop, admin, nummer = 1L)
-            val tws = TestData.createTableWithSession("DGP$billNumber")
-            val session = TableSession.findById(tws.session.id)!!
-            val now = currentTimeStamp()
-            val bill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = billNumber
-                    this.billAmount = BigDecimal(finalPrice)
-                    this.paidAmount = BigDecimal(finalPrice)
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
-            billId = bill.id.value
-            val cat = TestData.createCategory("Guard Cat").id.value
-            OrderItem.new {
-                this.session = session
-                this.product = TestData.createProduct(cat, "Guard Item", "GRD")
-                this.unitPrice = BigDecimal(unitPrice)
-                this.finalPrice = BigDecimal(finalPrice)
-                this.discount = BigDecimal(discount)
-                this.vat = TestData.createDefaultVatRates()[0]
-                this.itemStatus = ItemStatus.PAID
-                this.takeAway = false
-                this.bill = bill
-            }
-        }
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val zBon = db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
+        val tws = db.seed.tableSession("DGP$billNumber")
+        val session = tws.sessionId
+        val now = currentTimeStamp()
+        val bill =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = billNumber,
+                billAmount = BigDecimal(finalPrice),
+                paidAmount = BigDecimal(finalPrice),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
+        billId = bill
+        val cat = db.seed.category("Guard Cat").id
+        db.fiscal.orderItem(
+            sessionId = session,
+            productId = db.seed.createProduct(cat, "Guard Item", "GRD").id,
+            unitPrice = BigDecimal(unitPrice),
+            finalPrice = BigDecimal(finalPrice),
+            discount = BigDecimal(discount),
+            vatId = db.seed.defaultVatRates()[0],
+            itemStatus = ItemStatus.PAID,
+            takeAway = false,
+            billId = bill,
+        )
         return billId
     }
 

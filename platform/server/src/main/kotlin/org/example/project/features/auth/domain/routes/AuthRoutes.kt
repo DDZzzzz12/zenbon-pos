@@ -42,13 +42,12 @@ import org.example.project.core.security.JwtConfig
 import org.example.project.core.security.heldCapabilities
 import org.example.project.features.auth.domain.service.RefreshTokenService
 import org.example.project.features.employee.data.service.GroupCapabilityResolver
-import org.example.project.features.employee.domain.repository.PermissionGroupRepository
+import org.example.project.features.employee.data.service.PermissionGroupServiceImpl
 import org.example.project.features.employee.domain.service.EmployeeService
 import org.example.project.features.terminal.data.service.BrowserStationPolicy
 import org.example.project.features.terminal.data.service.TerminalCapabilityResolver
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.infrastructure.plugins.getTokenClaims
-import org.example.project.utils.dbQuery
 import org.koin.ktor.ext.inject
 import org.slf4j.LoggerFactory
 import java.util.UUID
@@ -65,7 +64,7 @@ fun Routing.authRoutes() {
     val employeeService by inject<EmployeeService>()
     val refreshTokenService by inject<RefreshTokenService>()
     val groupCapabilityResolver by inject<GroupCapabilityResolver>()
-    val permissionGroups by inject<PermissionGroupRepository>()
+    val permissionGroups by inject<PermissionGroupServiceImpl>()
     val capabilityResolver by inject<TerminalCapabilityResolver>()
     val browserStationPolicy by inject<BrowserStationPolicy>()
 
@@ -303,7 +302,7 @@ private suspend fun generateTokensAndRespond(
     employee: EmployeeDto.EmployeeResponseDto,
     refreshTokenService: RefreshTokenService,
     groupCapabilityResolver: GroupCapabilityResolver,
-    permissionGroups: PermissionGroupRepository,
+    permissionGroups: PermissionGroupServiceImpl,
     replacingJti: String?,
 ): LoginResponse {
     requirePermissionGroup(employee)
@@ -379,10 +378,3 @@ private suspend fun generateTokensAndRespond(
             ),
     )
 }
-
-/**
- * The stored display name of the group [code] names, or null for no group (or a code that no
- * longer resolves). Reported beside the code so a client can label an operator-made group, whose
- * name it has no translation for, without needing PERMISSION_ADMIN to list the groups (R6-4).
- */
-private suspend fun PermissionGroupRepository.displayNameOf(code: String?): String? = code?.let { groupCode -> dbQuery { findGroup(groupCode)?.name } }

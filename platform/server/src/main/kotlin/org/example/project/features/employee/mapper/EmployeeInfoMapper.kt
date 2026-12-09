@@ -1,7 +1,7 @@
 /**
- * Mapper functions for EmployeeInfo entity conversions.
+ * Mapper functions for EmployeeInfo record conversions.
  *
- * Provides mapping between EmployeeInfo entities and DTOs for API communication.
+ * Provides mapping between EmployeeInfo records and DTOs for API communication.
  * Handles data transformation, validation, and type conversions.
  *
  * @since 1.0.0
@@ -11,19 +11,21 @@ package org.example.project.features.employee.mapper
 
 import kotlinx.datetime.LocalDate
 import org.example.project.core.domain.dto.employee.EmployeeInfoDto
-import org.example.project.features.employee.domain.models.EmployeeInfo
+import org.example.project.features.employee.domain.models.EmployeeInfoRecord
 import java.math.BigDecimal
 
 /**
- * Converts an EmployeeInfo entity to response DTO.
+ * Converts an EmployeeInfo record to response DTO.
  *
- * @param employeeInfo The EmployeeInfo entity to convert
+ * The decimals are rendered plain at the column scale (2): `12.50`, as `BigDecimal.toString()` rendered
+ * the column's value.
+ *
  * @return EmployeeInfoResponseDto with all employee information
  */
-fun EmployeeInfo.toResponseDto(): EmployeeInfoDto.EmployeeInfoResponseDto =
+fun EmployeeInfoRecord.toResponseDto(): EmployeeInfoDto.EmployeeInfoResponseDto =
     EmployeeInfoDto.EmployeeInfoResponseDto(
-        id = id.value,
-        employeeId = employee.id.value.toString(),
+        id = id,
+        employeeId = employeeId.toString(),
         firstName = firstName,
         lastName = lastName,
         fullName = fullName,
@@ -37,24 +39,23 @@ fun EmployeeInfo.toResponseDto(): EmployeeInfoDto.EmployeeInfoResponseDto =
         dateOfBirth = dateOfBirth?.toString(),
         hireDate = hireDate?.toString(),
         jobTitle = jobTitle,
-        hourlyRate = hourlyRate?.toString(),
-        salary = salary?.toString(),
-        contractedHours = contractedHours?.toString(),
+        hourlyRate = hourlyRate?.toPlainString(),
+        salary = salary?.toPlainString(),
+        contractedHours = contractedHours?.toPlainString(),
         contractedHoursPeriod = contractedHoursPeriod,
         createdAt = createdAt.toString(),
         updatedAt = updatedAt.toString(),
     )
 
 /**
- * Converts an EmployeeInfo entity to summary DTO.
+ * Converts an EmployeeInfo record to summary DTO.
  *
- * @param employeeInfo The EmployeeInfo entity to convert
  * @return EmployeeInfoSummaryDto with essential information
  */
-fun EmployeeInfo.toSummaryDto(): EmployeeInfoDto.EmployeeInfoSummaryDto =
+fun EmployeeInfoRecord.toSummaryDto(): EmployeeInfoDto.EmployeeInfoSummaryDto =
     EmployeeInfoDto.EmployeeInfoSummaryDto(
-        id = id.value,
-        employeeId = employee.id.value.toString(),
+        id = id,
+        employeeId = employeeId.toString(),
         fullName = fullName,
         email = email,
         jobTitle = jobTitle,

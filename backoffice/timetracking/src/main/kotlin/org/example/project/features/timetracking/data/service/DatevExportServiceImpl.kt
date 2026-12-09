@@ -6,24 +6,34 @@ import org.example.project.core.domain.dto.timetracking.DatevExportDto
 import org.example.project.core.domain.enums.timetracking.TimeEntryStatus
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.utils.durationBetween
+import org.example.project.db.Transactor
 import org.example.project.features.employee.domain.repository.EmployeeRepository
-import org.example.project.features.timetracking.domain.models.TimeEntry
+import org.example.project.features.timetracking.domain.models.TimeBreakRecord
+import org.example.project.features.timetracking.domain.models.TimeEntryRecord
+import org.example.project.features.timetracking.domain.repository.CostCenterRepository
+import org.example.project.features.timetracking.domain.repository.TimeBreakRepository
 import org.example.project.features.timetracking.domain.repository.TimeEntryRepository
 import org.example.project.features.timetracking.domain.repository.WageTypeRepository
 import org.example.project.features.timetracking.domain.service.DatevExportService
 import org.example.project.features.timetracking.domain.service.TimeValidationService
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 import org.example.project.utils.formatter.currentTimeStamp
 import org.slf4j.LoggerFactory
 import java.util.UUID
 
+/**
+ * DATEV payroll export of approved time entries, on `Transactor`. Employees and cost centers are read
+ * through their repositories inside the transaction.
+ */
 class DatevExportServiceImpl(
     private val timeEntryRepository: TimeEntryRepository,
+    private val timeBreakRepository: TimeBreakRepository,
     private val wageTypeRepository: WageTypeRepository,
     private val employeeRepository: EmployeeRepository,
+    private val costCenterRepository: CostCenterRepository,
     private val timeValidationService: TimeValidationService,
     private val configManager: IShopConfigurationManager,
+    private val tx: Transactor,
 ) : DatevExportService {
     private val logger = LoggerFactory.getLogger(DatevExportServiceImpl::class.java)
 
@@ -31,11 +41,11 @@ class DatevExportServiceImpl(
         year: Int,
         month: Int,
     ): DatevExportDto.DatevPreviewDto {
-        // Read DATEV config outside dbQuery (ShopConfigurationManager manages own transactions)
+        // Read DATEV config outside the transaction (ShopConfigurationManager manages its own)
         val consultantNumber = configManager.getDatevXmlConsultantNumber() ?: ""
         val clientNumber = configManager.getDatevXmlClientNumber() ?: ""
 
-        return dbQuery {
+        return tx.run {
             val warnings = mutableListOf<String>()
 
             val defaultWageType = wageTypeRepository.findDefault()
@@ -56,11 +66,15 @@ class DatevExportServiceImpl(
                     .findByMonth(year, month)
                     .filter { it.status == TimeEntryStatus.APPROVED }
 
-            val employeeGroups = entries.groupBy { it.employee.id.value }
+            val breaks = timeBreakRepository.findByEntryIds(entries.map { it.id })
+            val costCenterCodes =
+                entries.mapNotNull { it.costCenterId }.distinct().associateWith { costCenterRepository.findById(it)?.code }
+            val employeeGroups = entries.groupBy { it.employeeId }
             val lines = mutableListOf<DatevExportDto.DatevLineDto>()
 
-            for ((_, empEntries) in employeeGroups) {
-                val employee = empEntries.first().employee
+            for ((employeeId, empEntries) in employeeGroups) {
+                val employee =
+                    checkNotNull(employeeRepository.getEmployeeById(employeeId)) { "time entry references missing employee $employeeId" }
                 val personnelNumber = employee.personnelNumber ?: employee.employeeNumber
 
                 if (employee.personnelNumber == null) {
@@ -70,11 +84,11 @@ class DatevExportServiceImpl(
                 }
 
                 for (entry in empEntries) {
-                    val netMinutes = calculateNetWorkMinutes(entry)
+                    val netMinutes = calculateNetWorkMinutes(entry, breaks[entry.id].orEmpty())
                     val hours = netMinutes / 60.0
                     val hoursFormatted = String.format("%.2f", hours).replace('.', ',')
                     val calendarDay = String.format("%02d", entry.date.day)
-                    val costCenterCode = entry.costCenter?.code ?: ""
+                    val costCenterCode = entry.costCenterId?.let { costCenterCodes[it] } ?: ""
 
                     lines.add(
                         DatevExportDto.DatevLineDto(
@@ -145,7 +159,7 @@ class DatevExportServiceImpl(
         year: Int,
         month: Int,
     ): ByteArray =
-        dbQuery {
+        tx.run {
             val empId = UUID.fromString(employeeId)
             val employee =
                 employeeRepository.getEmployeeById(empId)
@@ -156,6 +170,8 @@ class DatevExportServiceImpl(
                     )
 
             val entries = timeEntryRepository.findByEmployeeAndMonth(empId, year, month)
+            val breaks = timeBreakRepository.findByEntryIds(entries.map { it.id })
+            val netMinutesOf = { entry: TimeEntryRecord -> calculateNetWorkMinutes(entry, breaks[entry.id].orEmpty()) }
 
             // Build simple text-based PDF content (placeholder - would use iText in production)
             val content =
@@ -166,7 +182,7 @@ class DatevExportServiceImpl(
                     appendLine("Monat/Jahr: ${String.format("%02d", month)}/$year")
                     appendLine("---")
                     for (entry in entries) {
-                        val netMinutes = calculateNetWorkMinutes(entry)
+                        val netMinutes = netMinutesOf(entry)
                         appendLine(
                             "${entry.date} | ${entry.clockIn} - ${entry.clockOut ?: "laufend"} | ${netMinutes / 60}:${String.format(
                                 "%02d",
@@ -174,7 +190,7 @@ class DatevExportServiceImpl(
                             )}",
                         )
                     }
-                    val totalMinutes = entries.sumOf { calculateNetWorkMinutes(it) }
+                    val totalMinutes = entries.sumOf { netMinutesOf(it) }
                     appendLine("---")
                     appendLine("Summe: ${totalMinutes / 60}:${String.format("%02d", totalMinutes % 60)}")
                 }
@@ -182,11 +198,14 @@ class DatevExportServiceImpl(
             content.toByteArray()
         }
 
-    private fun calculateNetWorkMinutes(entry: TimeEntry): Int {
+    private fun calculateNetWorkMinutes(
+        entry: TimeEntryRecord,
+        breaks: List<TimeBreakRecord>,
+    ): Int {
         val clockOut = entry.clockOut ?: currentTimeStamp()
         val grossMinutes = minutesBetween(entry.clockIn, clockOut)
         val stempledBreak =
-            entry.breaks.sumOf { b ->
+            breaks.sumOf { b ->
                 val bEnd = b.breakEnd ?: currentTimeStamp()
                 minutesBetween(b.breakStart, bEnd)
             }

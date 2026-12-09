@@ -1,8 +1,5 @@
 /**
- * Restaurant Table entity to DTO mapping functions.
- *
- * Provides conversion methods for RTable entities to their corresponding DTOs
- * for API responses and data transfer operations.
+ * Restaurant table record to DTO mapping functions.
  *
  * @since 1.0.0
  * @author Generated with Claude Code
@@ -10,36 +7,39 @@
 package org.example.project.features.table.mapper
 
 import org.example.project.core.domain.dto.table.RTableDto
-import org.example.project.features.table.domain.models.RTable
+import org.example.project.features.table.domain.models.RTableRecord
 
 /**
- * Converts RTable entity to RTableResponseDto.
+ * The response for a stored table. [currentEmployeeNumber] is the number of the current session's owner and
+ * [openAmount] the current session's open total as printed; both null when there is no session. A completed
+ * current session still counts as `hasActiveSession`.
  */
-fun RTable.toResponse(): RTableDto.RTableResponseDto {
-    val session = this.currentSession
-    val lt = this.locationTypeRef
-    return RTableDto.RTableResponseDto(
-        id = this.id.value,
-        tableNumber = this.tableNumber,
-        seats = this.seats,
-        locationTypeId = lt.id.value,
-        locationTypeName = lt.name,
-        locationTypeEnglishName = lt.englishName,
-        locationTypeChineseName = lt.chineseName,
-        isVirtual = lt.isVirtual,
-        isTakeaway = lt.isTakeaway,
-        tableStatus = this.tableStatus.name,
-        currentSessionId = session?.id?.value,
-        hasActiveSession = session != null,
-        positionX = this.positionX,
-        positionY = this.positionY,
-        rotation = this.rotation,
-        width = this.width,
-        height = this.height,
-        currentEmployeeNumber = session?.employeeId?.employeeNumber,
-        isTraining = session?.isTraining ?: false,
-        isActive = this.isActive,
-        assignmentPriority = this.assignmentPriority,
-        isSystem = this.isSystem,
+fun RTableRecord.toResponse(
+    currentEmployeeNumber: String?,
+    openAmount: String?,
+): RTableDto.RTableResponseDto =
+    RTableDto.RTableResponseDto(
+        id = id,
+        tableNumber = tableNumber,
+        seats = seats,
+        locationTypeId = locationTypeId,
+        locationTypeName = locationTypeName,
+        locationTypeEnglishName = locationTypeEnglishName,
+        locationTypeChineseName = locationTypeChineseName,
+        isVirtual = isVirtual,
+        isTakeaway = isTakeaway,
+        tableStatus = tableStatus.name,
+        currentSessionId = currentSession?.id,
+        hasActiveSession = currentSession != null,
+        positionX = positionX,
+        positionY = positionY,
+        rotation = rotation,
+        width = width,
+        height = height,
+        currentEmployeeNumber = currentEmployeeNumber,
+        isTraining = currentSession?.isTraining ?: false,
+        isActive = isActive,
+        assignmentPriority = assignmentPriority,
+        openAmount = openAmount,
+        isSystem = isSystem,
     )
-}

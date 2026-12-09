@@ -1,7 +1,6 @@
 package org.example.project.features.customexport
 
 import org.example.project.features.customexport.domain.catalogue.ExportCatalogue
-import org.example.project.features.partner.database.tables.BusinessPartnerTable
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
@@ -31,7 +30,7 @@ class ExportCatalogueTest {
     fun `the partner subject declares the column its rows are scoped by`() {
         val subject = assertNotNull(ExportCatalogue.subject("partner"))
 
-        assertEquals(BusinessPartnerTable.shopId, subject.shopColumn)
+        assertEquals("shop_id", subject.shopColumn)
     }
 
     /** A duplicate key would make a saved definition ambiguous about which column it meant. */

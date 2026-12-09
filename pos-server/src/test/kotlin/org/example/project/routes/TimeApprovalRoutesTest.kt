@@ -4,11 +4,11 @@ import io.ktor.client.request.*
 import io.ktor.http.*
 import io.ktor.http.content.*
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.Disabled
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 
@@ -20,6 +20,7 @@ import kotlin.test.assertEquals
         "regression for months. The assertions themselves are still correct and will pass as-is once the " +
         "routes are re-mounted — re-enable this class in the same change that restores the feature.",
 )
+@Tag("testdb")
 @DisplayName("Time Approval Routes")
 class TimeApprovalRoutesTest {
     @Nested
@@ -27,7 +28,7 @@ class TimeApprovalRoutesTest {
     inner class SubmitMonth {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/timetracking/approval/submit") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -37,9 +38,9 @@ class TimeApprovalRoutesTest {
 
         @Test
         fun `returns 400 for invalid request body`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/timetracking/approval/submit") {
@@ -55,7 +56,7 @@ class TimeApprovalRoutesTest {
     inner class ApproveMonth {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/timetracking/approval/1/approve") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -65,9 +66,9 @@ class TimeApprovalRoutesTest {
 
         @Test
         fun `returns 400 for invalid request body`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/timetracking/approval/1/approve") {
@@ -83,7 +84,7 @@ class TimeApprovalRoutesTest {
     inner class RejectMonth {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/timetracking/approval/1/reject") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -93,9 +94,9 @@ class TimeApprovalRoutesTest {
 
         @Test
         fun `returns 400 for invalid request body`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/timetracking/approval/1/reject") {
@@ -111,16 +112,16 @@ class TimeApprovalRoutesTest {
     inner class GetPendingApprovals {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/timetracking/approval/pending")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 200 with valid auth`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/timetracking/approval/pending") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -132,16 +133,16 @@ class TimeApprovalRoutesTest {
     inner class GetMyApprovalStatus {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/timetracking/approval/my-status?year=2026&month=3")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 when year missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/timetracking/approval/my-status?month=3") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -149,9 +150,9 @@ class TimeApprovalRoutesTest {
 
         @Test
         fun `returns 400 when month missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/timetracking/approval/my-status?year=2026") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)

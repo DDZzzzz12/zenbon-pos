@@ -605,6 +605,8 @@ object ChineseAdminStrings {
             AdminStringKeys.SettingsSectionShopData to "店铺数据",
             AdminStringKeys.SettingsSectionVatRates to "增值税率",
             AdminStringKeys.SettingsVatHistoricalNote to "历史税率 — 保留以便导出旧数据，不可重新选择",
+            AdminStringKeys.SettingsVatReferencedNote to "已被订单项、账单或日结使用 — 不可删除，税率不可更改",
+            AdminStringKeys.SettingsVatRateReferenced to "该税率已在使用中；如需新的法定税率，请新建税率",
             AdminStringKeys.SettingsSectionVatMapping to "增值税映射",
             AdminStringKeys.SettingsVatMappingDescription to "每种商品类型适用的增值税类别，含外带规则。",
             AdminStringKeys.SettingsVatMappingEdit to "编辑映射",
@@ -862,6 +864,9 @@ object ChineseAdminStrings {
                 "建议：唯一符合条件的收银台。保存以确认。",
             AdminStringKeys.CashBookSigningTerminalNone to
                 "没有符合条件的收银台。收银台须已启用、属于税务设备并已在 TSE 注册。",
+            AdminStringKeys.CashBookSigningTerminalStale to "{0}（已不可用）",
+            AdminStringKeys.CashBookSigningTerminalStaleNote to
+                "指定的收银机已停用或不再允许签名，因此 Z-Bon 无法就绪。请选择其他收银机并保存。",
             AdminStringKeys.CashBookSigningTerminalUnset to
                 "无（由执行日结的收银台签名）",
             AdminStringKeys.KassenbuchBelegAge to "单据日期：最多可早于今天的天数",

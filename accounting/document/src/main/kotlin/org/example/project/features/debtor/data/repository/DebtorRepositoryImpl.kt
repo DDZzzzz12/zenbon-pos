@@ -1,163 +1,113 @@
 package org.example.project.features.debtor.data.repository
 
+import kotlinx.datetime.LocalDateTime
+import org.example.project.accounting.db.AccountingDatabases
 import org.example.project.core.domain.enums.salesinvoice.EInvoiceFormatPreference
-import org.example.project.core.utils.TaxNumberFormat
-import org.example.project.core.utils.VatIdFormat
-import org.example.project.features.debtor.database.tables.DebtorTable
-import org.example.project.features.debtor.domain.models.Debtor
+import org.example.project.db.DatabaseEngine
+import org.example.project.features.debtor.domain.models.DebtorRecord
+import org.example.project.features.debtor.domain.models.DebtorRoleChange
+import org.example.project.features.debtor.domain.models.NewDebtor
 import org.example.project.features.debtor.domain.repository.DebtorRepository
-import org.example.project.features.partner.database.tables.BusinessPartnerTable
-import org.example.project.features.partner.domain.models.BusinessPartner
-import org.example.project.features.salesinvoice.database.tables.SalesInvoiceTable
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.supplier.data.service.normalizeSupplierName
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.core.dao.id.EntityID
-import org.jetbrains.exposed.v1.jdbc.selectAll
+import org.example.project.features.partner.data.repository.businessPartnerRecordOf
+import org.example.project.features.partner.data.repository.canonicalVatId
+import org.example.project.features.partner.domain.models.PartnerIdentityChange
+import org.example.project.features.partner.domain.repository.BusinessPartnerRepository
+import kotlin.uuid.ExperimentalUuidApi
+import kotlin.uuid.Uuid
+import kotlin.uuid.toJavaUuid
 
-/** Exposed implementation of [DebtorRepository]. Requires an ambient transaction. */
-class DebtorRepositoryImpl : DebtorRepository {
-    override fun create(
-        shop: ShopInfo,
-        name: String,
-        legalName: String?,
-        vatId: String?,
-        taxNumber: String?,
-        street: String?,
-        zip: String?,
-        city: String?,
-        country: String?,
-        email: String?,
-        phone: String?,
-        debtorNo: String?,
-        paymentTermsDays: Int?,
-        defaultRevenueAccountNo: String?,
-        defaultBuCode: String?,
-        einvoiceFormat: EInvoiceFormatPreference,
-    ): Debtor {
-        require(name.isNotBlank()) { "Debtor name must not be blank" }
-        // Built after the guard, so a blank name still fails fast rather than leaving an orphan
-        // party behind. Identity lives on the party alone; the role row holds only debtor-specific
-        // fields.
-        val party =
-            BusinessPartner.new {
-                this.shop = shop
-                this.name = name.trim()
-                // Deliberately the creditor-side normalizer, reached across features: the party's
-                // comparison key has exactly one producer because it has exactly one consumer —
-                // the invoice-seller resolver, which searches `normalizedName eq
-                // normalizeSupplierName(sellerName)`. A second normalization here would store
-                // "metro ag" where that lookup asks for "metro", so a party created through the
-                // debtor path would be invisible to it and an invoice from a company we already
-                // sell to would silently create a second one.
-                this.normalizedName = normalizeSupplierName(name)
-                this.legalName = legalName.orNull()
-                // Canonicalized, not stored raw: the party lookup matches on an exact `eq`
-                // against this column, so " de123 456 " would otherwise never find its own party.
-                // The rule lives in `VatIdFormat` rather than here because the creditor paths write
-                // this same column — a private copy on one side is how the two drifted apart, and
-                // duplicated a company that had both a creditor and a debtor role.
-                this.vatId = vatId?.let { VatIdFormat.canonical(it) }.orNull()
-                // Canonicalized, not merely trimmed: `orNull` trims, the creditor paths did not,
-                // and that difference alone was enough to hide a debtor's party from the invoice
-                // resolver's tax-number rung. The rule lives in `TaxNumberFormat` so that cannot
-                // recur.
-                this.taxNumber = taxNumber?.let { TaxNumberFormat.canonical(it) }.orNull()
-                this.street = street.orNull()
-                this.zip = zip.orNull()
-                this.city = city.orNull()
-                this.country = country.orNull()
-                this.email = email.orNull()
-                this.phone = phone.orNull()
-            }
-        return Debtor.new {
-            this.partner = party
-            this.shop = shop
-            this.debtorNo = debtorNo.orNull()
-            this.paymentTermsDays = paymentTermsDays
-            this.defaultRevenueAccountNo = defaultRevenueAccountNo.orNull()
-            this.defaultBuCode = defaultBuCode.orNull()
-            this.einvoiceFormat = einvoiceFormat
-        }
+/**
+ * [DebtorRepository] on any [DatabaseEngine] (SQLite or PostgreSQL). Never opens a transaction. `created_at`
+ * and `updated_at` are stamped from [clock]; [create] reads the stored row back.
+ *
+ * Identity lives on the party alone, so every party write — the new party of [create], the identity half of
+ * [update] — goes through [partners], which owns the **one** canonicalisation of a party's identity (trim,
+ * blank → null, canonical VAT id and tax number, `normalized_name` from the creditor-side normalizer). A second
+ * copy here is how the debtor and creditor paths once drifted apart and duplicated a company that held both
+ * roles. The role row holds only debtor-specific fields; their text values are trimmed with blank → null here.
+ * `IN` lists are chunked at [IN_LIST_CHUNK] ids.
+ */
+@OptIn(ExperimentalUuidApi::class)
+class DebtorRepositoryImpl(
+    private val engine: DatabaseEngine,
+    private val clock: () -> LocalDateTime,
+    private val partners: BusinessPartnerRepository,
+) : DebtorRepository {
+    private val queries = AccountingDatabases.create(engine.driver).debtorQueries
+
+    override fun create(debtor: NewDebtor): DebtorRecord {
+        // Checked before the party is written, so a blank name fails fast rather than leaving an orphan party.
+        requireName(debtor.party.name)
+        val party = partners.create(debtor.party)
+        queries.insertDebtor(
+            shopId = party.shopId,
+            partnerId = party.id,
+            debtorNo = debtor.debtorNo.trimmedOrNull(),
+            defaultRevenueAccountNo = debtor.defaultRevenueAccountNo.trimmedOrNull(),
+            defaultBuCode = debtor.defaultBuCode.trimmedOrNull(),
+            paymentTermsDays = debtor.paymentTermsDays?.toLong(),
+            notes = debtor.notes?.takeIf { it.isNotBlank() },
+            einvoiceFormat = debtor.einvoiceFormat.name,
+            createdAt = clock(),
+        )
+        return checkNotNull(findById(engine.sql.lastInsertId())) { "Inserted debtor not found" }
     }
 
-    override fun findById(id: Long): Debtor? = Debtor.findById(id)
+    override fun findById(id: Long): DebtorRecord? = queries.selectById(id, ::toDebtorRecord).executeAsOneOrNull()
 
     /**
-     * The debtor whose **company** carries this VAT ID.
-     *
-     * Same contract as before — one debtor or none — but read from the party, where identity lives.
-     * `create`/`update` canonicalize what they store there, so the exact `eq` finds what it used
-     * to.
+     * The debtor whose **company** carries this VAT id. The key is canonicalised with the function the party
+     * writes use, so the exact comparison finds what they stored.
      */
-    override fun findByVatId(vatId: String?): Debtor? {
-        val key = vatId?.let { VatIdFormat.canonical(it) }?.takeIf { it.isNotBlank() } ?: return null
-        return Debtor
-            .wrapRows(
-                DebtorTable
-                    .innerJoin(BusinessPartnerTable)
-                    .selectAll()
-                    .where { BusinessPartnerTable.vatId eq key }
-                    .limit(1),
-            ).firstOrNull()
+    override fun findByVatId(vatId: String?): DebtorRecord? {
+        val key = canonicalVatId(vatId) ?: return null
+        return queries.selectByVatId(key, ::toDebtorRecord).executeAsOneOrNull()
     }
 
-    override fun findByDebtorNo(debtorNo: String?): Debtor? {
-        val key = debtorNo?.trim()?.takeIf { it.isNotBlank() } ?: return null
-        return Debtor.find { DebtorTable.debtorNo eq key }.firstOrNull()
+    override fun findByDebtorNo(debtorNo: String?): DebtorRecord? {
+        val key = debtorNo.trimmedOrNull() ?: return null
+        return queries.selectByDebtorNo(key, ::toDebtorRecord).executeAsOneOrNull()
     }
 
-    override fun listActive(): List<Debtor> = Debtor.wrapRows(joinedQuery(DebtorTable.isActive eq true)).toList()
+    override fun listActive(): List<DebtorRecord> = queries.selectActive(::toDebtorRecord).executeAsList()
+
+    override fun findByPartnerId(partnerId: Long): DebtorRecord? = queries.selectByPartnerId(partnerId, ::toDebtorRecord).executeAsOneOrNull()
+
+    override fun debtorRolesFor(partnerIds: Collection<Long>): Map<Long, DebtorRecord> =
+        partnerIds
+            .distinct()
+            .chunked(IN_LIST_CHUNK)
+            .flatMap { chunk -> queries.selectByPartnerIds(chunk, ::toDebtorRecord).executeAsList() }
+            .sortedBy { it.id }
+            .associateBy { it.partnerId }
+
+    override fun movePartner(
+        debtorId: Long,
+        partnerId: Long,
+    ) {
+        queries.movePartner(partnerId = partnerId, updatedAt = clock(), id = debtorId)
+    }
 
     override fun update(
-        debtor: Debtor,
-        name: String,
-        legalName: String?,
-        vatId: String?,
-        taxNumber: String?,
-        street: String?,
-        zip: String?,
-        city: String?,
-        country: String?,
-        email: String?,
-        phone: String?,
-        debtorNo: String?,
-        paymentTermsDays: Int?,
-        defaultRevenueAccountNo: String?,
-        defaultBuCode: String?,
-        notes: String?,
-        isActive: Boolean,
-        einvoiceFormat: EInvoiceFormatPreference,
-    ): Debtor {
-        require(name.isNotBlank()) { "Debtor name must not be blank" }
+        id: Long,
+        identity: PartnerIdentityChange,
+        role: DebtorRoleChange,
+    ) {
+        requireName(identity.name)
+        val partnerId = requireNotNull(findById(id)) { "Debtor $id not found" }.partnerId
         // The party carries the identity, so an edit has to reach it — and only it.
-        val party = debtor.partner
-        party.name = name.trim()
-        // Same normalizer as `create`, for the same reason: a rename that wrote a differently
-        // computed key would drop an existing party out of the resolver's lookup.
-        party.normalizedName = normalizeSupplierName(name)
-        party.legalName = legalName.orNull()
-        party.vatId = vatId?.let { VatIdFormat.canonical(it) }.orNull()
-        party.taxNumber = taxNumber?.let { TaxNumberFormat.canonical(it) }.orNull()
-        party.street = street.orNull()
-        party.zip = zip.orNull()
-        party.city = city.orNull()
-        party.country = country.orNull()
-        party.email = email.orNull()
-        party.phone = phone.orNull()
-        party.updatedAt = currentTimeStamp()
-
-        debtor.debtorNo = debtorNo.orNull()
-        debtor.paymentTermsDays = paymentTermsDays
-        debtor.defaultRevenueAccountNo = defaultRevenueAccountNo.orNull()
-        debtor.defaultBuCode = defaultBuCode.orNull()
-        debtor.notes = notes.orNull()
-        debtor.isActive = isActive
-        debtor.einvoiceFormat = einvoiceFormat
-        debtor.updatedAt = currentTimeStamp()
-        return debtor
+        partners.updateIdentity(partnerId, identity)
+        queries.updateRole(
+            debtorNo = role.debtorNo.trimmedOrNull(),
+            paymentTermsDays = role.paymentTermsDays?.toLong(),
+            defaultRevenueAccountNo = role.defaultRevenueAccountNo.trimmedOrNull(),
+            defaultBuCode = role.defaultBuCode.trimmedOrNull(),
+            notes = role.notes.trimmedOrNull(),
+            isActive = role.isActive,
+            einvoiceFormat = role.einvoiceFormat.name,
+            updatedAt = clock(),
+            id = id,
+        )
     }
 
     override fun list(
@@ -165,70 +115,109 @@ class DebtorRepositoryImpl : DebtorRepository {
         search: String?,
         limit: Int,
         offset: Long,
-    ): List<Debtor> =
-        Debtor
-            .wrapRows(
-                joinedQuery(listFilter(activeOnly, search))
-                    .limit(limit)
-                    .offset(offset),
-            ).toList()
+    ): List<DebtorRecord> =
+        queries
+            .selectPage(activeParam(activeOnly), searchPattern(search), limit.toLong(), offset, ::toDebtorRecord)
+            .executeAsList()
 
     override fun count(
         activeOnly: Boolean,
         search: String?,
-    ): Long =
-        // Shares [listFilter], which names party columns, so it needs the same join to resolve them.
-        DebtorTable
-            .innerJoin(BusinessPartnerTable)
-            .selectAll()
-            .where { listFilter(activeOnly, search) }
-            .count()
+    ): Long = queries.countFiltered(activeParam(activeOnly), searchPattern(search)).executeAsOne()
 
-    /**
-     * The debtors matching [predicate], ordered by the party's name.
-     *
-     * The search term and the name ordering read the party's identity, so the query has to reach
-     * the party table — and `Debtor.find { }` cannot express a join. Hence the DSL query, with the
-     * rows wrapped back into entities by the callers, exactly as the creditor side does.
-     */
-    private fun joinedQuery(predicate: Op<Boolean>) =
-        DebtorTable
-            .innerJoin(BusinessPartnerTable)
-            .selectAll()
-            .where { predicate }
-            .orderBy(BusinessPartnerTable.name to SortOrder.ASC)
+    override fun salesInvoiceCount(debtorId: Long): Long = queries.countSalesInvoices(debtorId).executeAsOne()
 
-    override fun salesInvoiceCount(debtorId: Long): Long = SalesInvoice.find { SalesInvoiceTable.debtorId eq EntityID(debtorId, DebtorTable) }.count()
-
-    override fun delete(debtor: Debtor) = debtor.delete()
+    override fun delete(id: Long) {
+        queries.delete(id)
+    }
 
     override fun debtorNoIsTaken(debtorNo: String): Boolean = findByDebtorNo(debtorNo) != null
 
-    /** `Op.TRUE` rather than a null filter keeps [list] and [count] on one code path. */
-    private fun activeClause(activeOnly: Boolean): Op<Boolean> = if (activeOnly) (DebtorTable.isActive eq true) else Op.TRUE
+    private fun requireName(name: String) = require(name.isNotBlank()) { "Debtor name must not be blank" }
+
+    /** The active-only filter as the queries take it: `'Y'` or NULL. */
+    private fun activeParam(activeOnly: Boolean): String? = if (activeOnly) "Y" else null
 
     /**
-     * The list predicate: the active filter, narrowed by the search term when there is one.
-     *
-     * A blank term is **not** a filter — the trim-to-null is what stops an empty search box from
-     * emptying the list. City is searchable because an operator often remembers where a customer is
-     * before what they are called.
+     * The search as a lower-cased `LIKE` pattern, or NULL. A blank term is **not** a filter: the trim-to-null is
+     * what stops an empty search box from emptying the list. City is searchable because an operator often
+     * remembers where a customer is before what they are called.
      */
-    private fun listFilter(
-        activeOnly: Boolean,
-        search: String?,
-    ): Op<Boolean> {
-        val base = activeClause(activeOnly)
-        val term = search?.trim()?.takeIf { it.isNotEmpty() } ?: return base
-        val pattern = "%${term.lowercase()}%"
-        return base and
-            (
-                (BusinessPartnerTable.name.lowerCase() like pattern) or
-                    (BusinessPartnerTable.city.lowerCase() like pattern) or
-                    (BusinessPartnerTable.vatId.lowerCase() like pattern) or
-                    (DebtorTable.debtorNo.lowerCase() like pattern)
-            )
-    }
+    private fun searchPattern(search: String?): String? = search.trimmedOrNull()?.let { "%${it.lowercase()}%" }
 
-    private fun String?.orNull(): String? = this?.trim()?.takeIf { it.isNotBlank() }
+    private fun String?.trimmedOrNull(): String? = this?.trim()?.takeIf { it.isNotEmpty() }
+
+    @Suppress("LongParameterList")
+    private fun toDebtorRecord(
+        id: Long,
+        shopId: Long,
+        partnerId: Long,
+        customerId: Uuid?,
+        debtorNo: String?,
+        defaultRevenueAccountNo: String?,
+        defaultBuCode: String?,
+        paymentTermsDays: Long?,
+        isActive: Boolean,
+        notes: String?,
+        einvoiceFormat: String,
+        createdAt: LocalDateTime,
+        updatedAt: LocalDateTime?,
+        partyId: Long,
+        partyShopId: Long,
+        name: String,
+        legalName: String?,
+        vatId: String?,
+        taxNumber: String?,
+        street: String?,
+        zip: String?,
+        city: String?,
+        country: String?,
+        email: String?,
+        phone: String?,
+        normalizedName: String,
+        mergedIntoPartnerId: Long?,
+        partyIsActive: Boolean,
+        partyNotes: String?,
+        partyCreatedAt: LocalDateTime,
+        partyUpdatedAt: LocalDateTime?,
+    ) = DebtorRecord(
+        id = id,
+        shopId = shopId,
+        partnerId = partnerId,
+        customerId = customerId?.toJavaUuid(),
+        debtorNo = debtorNo,
+        defaultRevenueAccountNo = defaultRevenueAccountNo,
+        defaultBuCode = defaultBuCode,
+        paymentTermsDays = paymentTermsDays?.toInt(),
+        isActive = isActive,
+        notes = notes,
+        einvoiceFormat = EInvoiceFormatPreference.valueOf(einvoiceFormat),
+        createdAt = createdAt,
+        updatedAt = updatedAt,
+        party =
+            businessPartnerRecordOf(
+                partyId,
+                partyShopId,
+                name,
+                legalName,
+                vatId,
+                taxNumber,
+                street,
+                zip,
+                city,
+                country,
+                email,
+                phone,
+                normalizedName,
+                mergedIntoPartnerId,
+                partyIsActive,
+                partyNotes,
+                partyCreatedAt,
+                partyUpdatedAt,
+            ),
+    )
+
+    private companion object {
+        const val IN_LIST_CHUNK = 500
+    }
 }

@@ -1,8 +1,6 @@
 package org.example.project.features.scheduler
 
 import kotlinx.coroutines.runBlocking
-import kotlinx.datetime.TimeZone
-import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import org.example.project.core.domain.enums.scheduler.JobFrequency
@@ -10,23 +8,18 @@ import org.example.project.core.domain.enums.scheduler.JobStatus
 import org.example.project.core.domain.enums.scheduler.ScheduledJobType
 import org.example.project.core.domain.enums.setting.RestoredPathSetting
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.scheduler.data.repository.JobExecutionRepositoryImpl
-import org.example.project.features.scheduler.data.repository.ScheduledJobRepositoryImpl
 import org.example.project.features.scheduler.data.service.SchedulerEngine
 import org.example.project.features.scheduler.data.service.executors.BackupJobExecutor
 import org.example.project.features.scheduler.data.service.executors.DatevAutoExportJobExecutor
-import org.example.project.features.scheduler.database.tables.JobExecutionEntity
-import org.example.project.features.scheduler.database.tables.JobExecutions
-import org.example.project.features.scheduler.database.tables.ScheduledJobEntity
 import org.example.project.features.scheduler.domain.models.ScheduledJob
 import org.example.project.features.scheduler.domain.service.ScheduledJobExecutor
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestDatabase
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.SchedulerStore
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.File
 import java.nio.file.Files
@@ -44,6 +37,7 @@ import kotlin.test.assertTrue
  * The executor here stands in for the DATEV catch-up: it writes a file into the folder the job would
  * use, so "did not run" is asserted on the filesystem, not only on the execution row.
  */
+@Tag("testdb")
 @DisplayName("SchedulerEngine pauses jobs that write to restored paths awaiting review")
 class SchedulerRestoredPathsPauseTest {
     private val exportDir: File = Files.createTempDirectory("restored-paths-export").toFile()
@@ -66,15 +60,16 @@ class SchedulerRestoredPathsPauseTest {
             override fun parameterSchema(): JsonElement = JsonObject(emptyMap())
         }
 
+    private lateinit var db: TestDbScope
+    private lateinit var store: SchedulerStore
     private lateinit var engine: SchedulerEngine
 
     @BeforeEach
     fun setUp() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
+        store = SchedulerStore(db.engine)
         engine =
-            SchedulerEngine(
-                ScheduledJobRepositoryImpl(),
-                JobExecutionRepositoryImpl(),
+            store.engine(
                 listOf(writingExecutor),
                 pendingRestoredPaths = { pending },
             )
@@ -82,7 +77,7 @@ class SchedulerRestoredPathsPauseTest {
 
     @AfterEach
     fun tearDown() {
-        TestDatabase.teardown()
+        db.close()
         exportDir.deleteRecursively()
     }
 
@@ -96,7 +91,7 @@ class SchedulerRestoredPathsPauseTest {
 
         assertEquals(listOf(JobStatus.SKIPPED.name), statuses, "the paused run must be recorded as SKIPPED only")
         assertTrue(exportDir.listFiles().orEmpty().isEmpty(), "nothing may be written while the path is paused")
-        val skipped = transaction { JobExecutionEntity.find { JobExecutions.jobId eq job.id }.single() }
+        val skipped = store.executionsOf(job.id).single()
         assertTrue(skipped.errorMessage.orEmpty().contains("restored paths need review"), "reason: ${skipped.errorMessage}")
         assertTrue(nextRunOf(job.id) > Instant.now(), "the schedule must move on rather than retry every tick")
     }
@@ -133,7 +128,7 @@ class SchedulerRestoredPathsPauseTest {
         assertEquals(PosErrorCode.RESTORED_PATHS_NEED_REVIEW, refusal.code)
         assertEquals(409, refusal.httpStatus.value)
         assertTrue(exportDir.listFiles().orEmpty().isEmpty())
-        assertTrue(transaction { JobExecutionEntity.find { JobExecutions.jobId eq job.id }.empty() }, "no execution row")
+        assertTrue(store.executionsOf(job.id).isEmpty(), "no execution row")
     }
 
     @Test
@@ -170,46 +165,19 @@ class SchedulerRestoredPathsPauseTest {
                 createdAt = now,
                 updatedAt = now,
             )
-        transaction {
-            ScheduledJobEntity.new(job.id) {
-                name = job.name
-                type = job.type.name
-                enabled = job.enabled
-                frequency = job.frequency.name
-                timeOfDay = job.timeOfDay
-                dayOfWeek = null
-                dayOfMonth = null
-                parametersJson = job.parametersJson
-                timezone = job.timezone
-                nextRunAt = job.nextRunAt.toUtcLocal()
-                lastRunAt = null
-                lastStatus = null
-                createdAt = job.createdAt.toUtcLocal()
-                updatedAt = job.updatedAt.toUtcLocal()
-            }
-        }
+        store.seed(job)
         return job
     }
 
     /** processDueJobs dispatches asynchronously; wait until the run has finished (not RUNNING). */
     private fun awaitExecutions(jobId: UUID): List<String> {
         repeat(50) {
-            val statuses =
-                transaction { JobExecutionEntity.find { JobExecutions.jobId eq jobId }.map { it.status } }
+            val statuses = store.executionsOf(jobId).map { it.status.name }
             if (statuses.isNotEmpty() && JobStatus.RUNNING.name !in statuses) return statuses
             Thread.sleep(100)
         }
         error("job $jobId did not finish")
     }
 
-    private fun nextRunOf(jobId: UUID): Instant =
-        transaction { ScheduledJobEntity.findById(jobId)!!.nextRunAt }
-            .let { java.time.LocalDateTime.of(it.year, it.monthNumber, it.dayOfMonth, it.hour, it.minute, it.second) }
-            .atZone(java.time.ZoneOffset.UTC)
-            .toInstant()
-
-    private fun Instant.toUtcLocal() =
-        kotlinx.datetime.Instant
-            .fromEpochMilliseconds(toEpochMilli())
-            .toLocalDateTime(TimeZone.UTC)
+    private fun nextRunOf(jobId: UUID): Instant = store.job(jobId)!!.nextRunAt
 }

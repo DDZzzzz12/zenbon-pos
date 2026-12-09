@@ -1,10 +1,12 @@
 package org.example.project.features.dsfinvk
 
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.testutils.testJson
+import org.example.project.database.DatabaseFactory
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.testDsfinvkExportService
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -21,8 +23,23 @@ import kotlin.test.assertEquals
  * contradicted each other. A label that is merely decorative is still wrong when it is wrong.
  */
 @DisplayName("Rabatt ARTIKELTEXT keeps fractional percentages (m11)")
+@Tag("testdb")
 class DsfinvkRabattLabelTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    // The label is pure, but the hand-built export wires its repositories on the booted engine: give it a test database.
+    private lateinit var scope: TestDbScope
+    private val service by lazy { testDsfinvkExportService() }
+
+    @BeforeEach
+    fun setUp() {
+        scope = TestDbScope.open(bootDefaults = false)
+        DatabaseFactory.adopt(scope.pool, scope.engine)
+    }
+
+    @AfterEach
+    fun tearDown() {
+        DatabaseFactory.close()
+        scope.close()
+    }
 
     @Test
     fun `a fractional percentage is not truncated`() {

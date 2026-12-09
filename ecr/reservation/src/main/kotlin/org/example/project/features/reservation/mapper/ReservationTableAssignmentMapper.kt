@@ -1,18 +1,16 @@
 package org.example.project.features.reservation.mapper
 
 import org.example.project.core.domain.dto.reservation.ReservationDto
-import org.example.project.features.reservation.domain.models.ReservationTableAssignment
+import org.example.project.features.reservation.domain.models.ReservationTableAssignmentRecord
+import org.example.project.features.table.domain.models.ReservableTableRecord
 
-fun ReservationTableAssignment.toAssignmentDto(): ReservationDto.AssignmentDto {
-    val t = this.table
-    return ReservationDto.AssignmentDto(
-        tableId = t.id.value.toString(),
-        tableNumber = t.tableNumber,
-        seats = t.seats ?: 0,
+/** The DTO of [this] assignment of [table] (the assigned `r_table` row). */
+fun ReservationTableAssignmentRecord.toAssignmentDto(table: ReservableTableRecord): ReservationDto.AssignmentDto =
+    ReservationDto.AssignmentDto(
+        tableId = table.id.toString(),
+        tableNumber = table.tableNumber,
+        seats = table.seats ?: 0,
         groupNumber = this.groupNumber,
-        assignedBy =
-            this.assignedByEmployee.id.value
-                .toString(),
+        assignedBy = this.assignedBy.toString(),
         assignedAt = this.assignedAt.toString(),
     )
-}

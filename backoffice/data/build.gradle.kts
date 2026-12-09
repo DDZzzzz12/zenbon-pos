@@ -1,5 +1,5 @@
-// :backoffice-data — the backoffice area's data tier (spec section 6, `<area>-<tier>`): Exposed tables, entities and
-// repositories of the backoffice features, extracted from the former :core-data (deleted in Stage B2-5c).
+// :backoffice-data — the backoffice area's data tier (spec section 6, `<area>-<tier>`): record models and repository/service
+// interfaces of the backoffice features, extracted from the former :core-data (deleted in Stage B2-5c).
 plugins {
     alias(libs.plugins.kotlinJvm)
     alias(libs.plugins.kotlinSerialization)
@@ -17,13 +17,6 @@ dependencies {
     // Server-common utilities (dbQuery, formatters, error handling)
     implementation(projects.platformServerCommon)
 
-    // Exposed ORM — use api() so dependents get Exposed transitively (same lines as :core-data)
-    api(libs.exposed.core)
-    api(libs.exposed.dao)
-    api(libs.exposed.jdbc)
-    api(libs.exposed.kotlinDatetime)
-    api(libs.exposed.json)
-
     // Serialization
     implementation(libs.kotlinx.serialization.json)
 
@@ -36,7 +29,6 @@ dependencies {
     // Tests
     testImplementation(libs.kotlin.test.junit5)
     testImplementation(libs.junit.jupiter)
-    testImplementation(libs.h2)
 }
 
 kotlin {

@@ -1,26 +1,17 @@
 package org.example.project.features.allocation
 
 import kotlinx.coroutines.runBlocking
-import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.dto.allocation.AllocationDto
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.allocation.data.repository.AllocationQueueRepositoryImpl
-import org.example.project.features.allocation.data.repository.AllocationRepositoryImpl
-import org.example.project.features.allocation.data.service.AllocationServiceImpl
-import org.example.project.features.allocation.data.service.AllocationWriter
-import org.example.project.features.allocation.domain.models.PaymentAllocation
-import org.example.project.features.audit.domain.models.TransactionAuditLog
-import org.example.project.features.contract.data.repository.ContractRepositoryImpl
-import org.example.project.features.document.domain.models.BankStatementTransaction
-import org.example.project.features.document.domain.models.Invoice
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.finance.data.service.BookkeepingStartServiceImpl
-import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.accounting.AccountingScopeTest
+import org.example.project.testutils.seed.accounting.allocation
+import org.example.project.testutils.seed.accounting.allocationService
+import org.example.project.testutils.seed.accounting.changed
+import org.example.project.testutils.seed.accounting.instalment
+import org.example.project.testutils.seed.fiscal.transactionAuditRows
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertContains
@@ -36,23 +27,15 @@ import kotlin.test.assertTrue
  * database — the writer below them is deliberately permissive so that a bad row which arrived some
  * other way stays visible rather than being silently clamped.
  */
+@Tag("testdb")
 @DisplayName("Allocation service")
-class AllocationServiceTest {
-    private val service =
-        AllocationServiceImpl(
-            queueRepository = AllocationQueueRepositoryImpl(),
-            writer = AllocationWriter(AllocationRepositoryImpl()),
-            allocationRepository = AllocationRepositoryImpl(),
-            contractRepository = ContractRepositoryImpl(),
-            // A real one: no test here sets a Buchungsbeginn, so `cutoff()` stays null and nothing
-            // is filtered — exactly the expectations these tests already carry.
-            bookkeepingStart = BookkeepingStartServiceImpl(ConfigurationRepository()),
-            configManager = ShopConfigurationManager,
-        )
+class AllocationServiceTest : AccountingScopeTest() {
+    private val service by lazy {
+        seed.allocationService()
+    }
 
     private fun setup() {
-        TestData.createShopInfo()
-        TestData.createManager()
+        seed.manager()
     }
 
     private fun request(
@@ -69,172 +52,164 @@ class AllocationServiceTest {
 
     @Test
     fun `assigning part of a payment returns both new residuals`() {
-        testApp(setupData = { setup() }) { _ ->
-            val (tx, invoice) =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value to
-                        AllocationFixtures.newInvoice(BigDecimal("80.0000")).id.value
-                }
+        setup()
+        val (tx, invoice) =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id to
+                    alloc.newInvoice(BigDecimal("80.0000")).id
+            }
 
-            val response = runBlocking { service.create(request(tx, invoice, "60.00"), "tester") }
+        val response = runBlocking { service.create(request(tx, invoice, "60.00"), "tester") }
 
-            assertEquals("MANUAL", response.allocation.matchedBy)
-            assertEquals(0, BigDecimal("40.0000").compareTo(BigDecimal(response.sourceOpenAmount!!)))
-            assertEquals(0, BigDecimal("20.0000").compareTo(BigDecimal(response.targetOpenAmount!!)))
-        }
+        assertEquals("MANUAL", response.allocation.matchedBy)
+        assertEquals(0, BigDecimal("40.0000").compareTo(BigDecimal(response.sourceOpenAmount!!)))
+        assertEquals(0, BigDecimal("20.0000").compareTo(BigDecimal(response.targetOpenAmount!!)))
     }
 
     @Test
     fun `assigning more than the payment has left is rejected`() {
-        testApp(setupData = { setup() }) { _ ->
-            val (tx, invoice) =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value to
-                        AllocationFixtures.newInvoice(BigDecimal("500.0000")).id.value
-                }
+        setup()
+        val (tx, invoice) =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id to
+                    alloc.newInvoice(BigDecimal("500.0000")).id
+            }
 
-            val error =
-                assertFailsWith<PosException> {
-                    runBlocking { service.create(request(tx, invoice, "100.01"), "tester") }
-                }
-            assertEquals(PosErrorCode.ALLOCATION_EXCEEDS_SOURCE, error.code)
-        }
+        val error =
+            assertFailsWith<PosException> {
+                runBlocking { service.create(request(tx, invoice, "100.01"), "tester") }
+            }
+        assertEquals(PosErrorCode.ALLOCATION_EXCEEDS_SOURCE, error.code)
     }
 
     @Test
     fun `the second allocation is measured against what the first one left`() {
-        testApp(setupData = { setup() }) { _ ->
-            val (tx, invoice) =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value to
-                        AllocationFixtures.newInvoice(BigDecimal("500.0000")).id.value
-                }
+        setup()
+        val (tx, invoice) =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id to
+                    alloc.newInvoice(BigDecimal("500.0000")).id
+            }
 
-            runBlocking { service.create(request(tx, invoice, "70.00"), "tester") }
+        runBlocking { service.create(request(tx, invoice, "70.00"), "tester") }
 
-            val error =
-                assertFailsWith<PosException> {
-                    runBlocking { service.create(request(tx, invoice, "31.00"), "tester") }
-                }
-            assertEquals(PosErrorCode.ALLOCATION_EXCEEDS_SOURCE, error.code)
-        }
+        val error =
+            assertFailsWith<PosException> {
+                runBlocking { service.create(request(tx, invoice, "31.00"), "tester") }
+            }
+        assertEquals(PosErrorCode.ALLOCATION_EXCEEDS_SOURCE, error.code)
     }
 
     @Test
     fun `a transaction on an unresolved statement cannot be assigned`() {
-        testApp(setupData = { setup() }) { _ ->
-            val (tx, invoice) =
-                transaction {
-                    AllocationFixtures.newBankTransaction(BigDecimal("100.0000")).id.value to
-                        AllocationFixtures.newInvoice(BigDecimal("80.0000")).id.value
-                }
+        setup()
+        val (tx, invoice) =
+            tx {
+                alloc.newBankTransaction(BigDecimal("100.0000")).id to
+                    alloc.newInvoice(BigDecimal("80.0000")).id
+            }
 
-            val error =
-                assertFailsWith<PosException> {
-                    runBlocking { service.create(request(tx, invoice, "50.00"), "tester") }
-                }
-            assertEquals(PosErrorCode.ALLOCATION_SOURCE_UNRESOLVED, error.code)
-        }
+        val error =
+            assertFailsWith<PosException> {
+                runBlocking { service.create(request(tx, invoice, "50.00"), "tester") }
+            }
+        assertEquals(PosErrorCode.ALLOCATION_SOURCE_UNRESOLVED, error.code)
     }
 
     /** The target itself is unlocked; `InstalmentAllocationTest` covers it. What is missing is the id. */
     @Test
     fun `a contract instalment target without an instalment id is refused`() {
-        testApp(setupData = { setup() }) { _ ->
-            val tx =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value
-                }
+        setup()
+        val tx =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id
+            }
 
-            val error =
-                assertFailsWith<PosException> {
-                    runBlocking {
-                        service.create(
-                            AllocationDto.CreateRequestDto(
-                                sourceKind = "BANK_TRANSACTION",
-                                targetKind = "CONTRACT_INSTALMENT",
-                                amount = "50.00",
-                                bankTransactionId = tx,
-                            ),
-                            "tester",
-                        )
-                    }
+        val error =
+            assertFailsWith<PosException> {
+                runBlocking {
+                    service.create(
+                        AllocationDto.CreateRequestDto(
+                            sourceKind = "BANK_TRANSACTION",
+                            targetKind = "CONTRACT_INSTALMENT",
+                            amount = "50.00",
+                            bankTransactionId = tx,
+                        ),
+                        "tester",
+                    )
                 }
-            assertEquals(PosErrorCode.INVALID_REQUEST, error.code)
-        }
+            }
+        assertEquals(PosErrorCode.INVALID_REQUEST, error.code)
     }
 
     @Test
     fun `an unknown kind, a non-numeric amount and a non-positive amount are all rejected`() {
-        testApp(setupData = { setup() }) { _ ->
-            val (tx, invoice) =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value to
-                        AllocationFixtures.newInvoice(BigDecimal("80.0000")).id.value
-                }
-
-            for (bad in listOf("nicht-eine-zahl", "0", "-5.00")) {
-                val error =
-                    assertFailsWith<PosException> {
-                        runBlocking { service.create(request(tx, invoice, bad), "tester") }
-                    }
-                assertEquals(PosErrorCode.INVALID_REQUEST, error.code, "amount '$bad'")
+        setup()
+        val (tx, invoice) =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id to
+                    alloc.newInvoice(BigDecimal("80.0000")).id
             }
 
-            val unknownKind =
+        for (bad in listOf("nicht-eine-zahl", "0", "-5.00")) {
+            val error =
                 assertFailsWith<PosException> {
-                    runBlocking {
-                        service.create(request(tx, invoice, "10.00").copy(targetKind = "MOND"), "tester")
-                    }
+                    runBlocking { service.create(request(tx, invoice, bad), "tester") }
                 }
-            assertEquals(PosErrorCode.INVALID_REQUEST, unknownKind.code)
+            assertEquals(PosErrorCode.INVALID_REQUEST, error.code, "amount '$bad'")
         }
+
+        val unknownKind =
+            assertFailsWith<PosException> {
+                runBlocking {
+                    service.create(request(tx, invoice, "10.00").copy(targetKind = "MOND"), "tester")
+                }
+            }
+        assertEquals(PosErrorCode.INVALID_REQUEST, unknownKind.code)
     }
 
     @Test
     fun `a missing source or target is a 404`() {
-        testApp(setupData = { setup() }) { _ ->
-            val invoice = transaction { AllocationFixtures.newInvoice(BigDecimal("80.0000")).id.value }
-            val tx =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value
-                }
+        setup()
+        val invoice = tx { alloc.newInvoice(BigDecimal("80.0000")).id }
+        val tx =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id
+            }
 
-            assertEquals(
-                PosErrorCode.RESOURCE_NOT_FOUND,
-                assertFailsWith<PosException> {
-                    runBlocking { service.create(request(999_999, invoice, "10.00"), "tester") }
-                }.code,
-            )
-            assertEquals(
-                PosErrorCode.RESOURCE_NOT_FOUND,
-                assertFailsWith<PosException> {
-                    runBlocking { service.create(request(tx, 999_999, "10.00"), "tester") }
-                }.code,
-            )
-        }
+        assertEquals(
+            PosErrorCode.RESOURCE_NOT_FOUND,
+            assertFailsWith<PosException> {
+                runBlocking { service.create(request(999_999, invoice, "10.00"), "tester") }
+            }.code,
+        )
+        assertEquals(
+            PosErrorCode.RESOURCE_NOT_FOUND,
+            assertFailsWith<PosException> {
+                runBlocking { service.create(request(tx, 999_999, "10.00"), "tester") }
+            }.code,
+        )
     }
 
     @Test
     fun `reversing an allocation restores both residuals`() {
-        testApp(setupData = { setup() }) { _ ->
-            val (tx, invoice) =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value to
-                        AllocationFixtures.newInvoice(BigDecimal("80.0000")).id.value
-                }
+        setup()
+        val (tx, invoice) =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id to
+                    alloc.newInvoice(BigDecimal("80.0000")).id
+            }
 
-            val created = runBlocking { service.create(request(tx, invoice, "60.00"), "tester") }
-            runBlocking { service.reverse(created.allocation.id, null) }
+        val created = runBlocking { service.create(request(tx, invoice, "60.00"), "tester") }
+        runBlocking { service.reverse(created.allocation.id, null) }
 
-            val queue = runBlocking { service.queue(AllocationDto.QueueFilter.NICHT_ZUGEORDNET, 50, 0) }
-            val row = queue.items.single()
-            assertEquals(0, BigDecimal("100.0000").compareTo(BigDecimal(row.openAmount)))
-            assertEquals(emptyList(), row.allocations)
+        val queue = runBlocking { service.queue(AllocationDto.QueueFilter.NICHT_ZUGEORDNET, 50, 0) }
+        val row = queue.items.single()
+        assertEquals(0, BigDecimal("100.0000").compareTo(BigDecimal(row.openAmount)))
+        assertEquals(emptyList(), row.allocations)
 
-            val open = runBlocking { service.openInvoices(supplierId = null, limit = 50, offset = 0) }
-            assertEquals(0, BigDecimal("80.0000").compareTo(BigDecimal(open.items.single().openAmount)))
-        }
+        val open = runBlocking { service.openInvoices(supplierId = null, limit = 50, offset = 0) }
+        assertEquals(0, BigDecimal("80.0000").compareTo(BigDecimal(open.items.single().openAmount)))
     }
 
     /**
@@ -243,43 +218,35 @@ class AllocationServiceTest {
      */
     @Test
     fun `reversing an allocation writes a REVERSE_ALLOCATION audit row naming it`() {
-        testApp(setupData = { setup() }) { _ ->
-            val (tx, invoice) =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value to
-                        AllocationFixtures.newInvoice(BigDecimal("80.0000")).id.value
-                }
-            val managerId =
-                transaction {
-                    Employee
-                        .all()
-                        .first { it.employeeNumber == "MGR001" }
-                        .id.value
-                        .toString()
-                }
-
-            val created = runBlocking { service.create(request(tx, invoice, "60.00"), "tester") }
-            runBlocking { service.reverse(created.allocation.id, managerId) }
-
-            transaction {
-                val row = TransactionAuditLog.all().single { it.operation == "REVERSE_ALLOCATION" }
-                assertEquals("PAYMENT_ALLOCATION", row.entityType)
-                assertEquals(created.allocation.id.toString(), row.entityId)
-                assertEquals(managerId, row.employeeId)
-                assertEquals(0, BigDecimal("60.00").compareTo(assertNotNull(row.amountImpact)), "the reversed amount")
-                assertContains(assertNotNull(row.entityName), "BANK_TRANSACTION $tx -> INVOICE $invoice")
+        setup()
+        val (tx, invoice) =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id to
+                    alloc.newInvoice(BigDecimal("80.0000")).id
             }
+        val managerId =
+            fx.employeeId("manager").toString()
+
+        val created = runBlocking { service.create(request(tx, invoice, "60.00"), "tester") }
+        runBlocking { service.reverse(created.allocation.id, managerId) }
+
+        tx {
+            val row = db.transactionAuditRows().single { it.operation == "REVERSE_ALLOCATION" }
+            assertEquals("PAYMENT_ALLOCATION", row.entityType)
+            assertEquals(created.allocation.id.toString(), row.entityId)
+            assertEquals(managerId, row.employeeId)
+            assertEquals(0, BigDecimal("60.00").compareTo(assertNotNull(row.amountImpact)), "the reversed amount")
+            assertContains(assertNotNull(row.entityName), "BANK_TRANSACTION $tx -> INVOICE $invoice")
         }
     }
 
     @Test
     fun `reversing an allocation that does not exist is a 404`() {
-        testApp(setupData = { setup() }) { _ ->
-            assertEquals(
-                PosErrorCode.RESOURCE_NOT_FOUND,
-                assertFailsWith<PosException> { runBlocking { service.reverse(999_999, null) } }.code,
-            )
-        }
+        setup()
+        assertEquals(
+            PosErrorCode.RESOURCE_NOT_FOUND,
+            assertFailsWith<PosException> { runBlocking { service.reverse(999_999, null) } }.code,
+        )
     }
 
     /**
@@ -288,69 +255,66 @@ class AllocationServiceTest {
      */
     @Test
     fun `an allocation to a contract instalment carries the instalment it settled`() {
-        testApp(setupData = { setup() }) { _ ->
-            val (tx, instalment) =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value to
-                        ContractFixtures.newInstalment(BigDecimal("80.0000")).id.value
-                }
-
-            runBlocking {
-                service.create(
-                    AllocationDto.CreateRequestDto(
-                        sourceKind = "BANK_TRANSACTION",
-                        targetKind = "CONTRACT_INSTALMENT",
-                        amount = "80.00",
-                        bankTransactionId = tx,
-                        contractInstalmentId = instalment,
-                    ),
-                    "tester",
-                )
+        setup()
+        val (tx, instalment) =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id to
+                    alloc.newInstalment(BigDecimal("80.0000")).id
             }
 
-            val row = runBlocking { service.queue(AllocationDto.QueueFilter.ALLE, 50, 0) }.items.single()
-
-            val allocation = row.allocations.single()
-            assertEquals(instalment, allocation.contractInstalmentId)
-            assertEquals("Miete Ladenlokal", allocation.contractName)
-            assertEquals("2026-06-01", allocation.instalmentDueDate)
+        runBlocking {
+            service.create(
+                AllocationDto.CreateRequestDto(
+                    sourceKind = "BANK_TRANSACTION",
+                    targetKind = "CONTRACT_INSTALMENT",
+                    amount = "80.00",
+                    bankTransactionId = tx,
+                    contractInstalmentId = instalment,
+                ),
+                "tester",
+            )
         }
+
+        val row = runBlocking { service.queue(AllocationDto.QueueFilter.ALLE, 50, 0) }.items.single()
+
+        val allocation = row.allocations.single()
+        assertEquals(instalment, allocation.contractInstalmentId)
+        assertEquals("Miete Ladenlokal", allocation.contractName)
+        assertEquals("2026-06-01", allocation.instalmentDueDate)
     }
 
     @Test
     fun `a create without matchedBy still records MANUAL`() {
-        testApp(setupData = { setup() }) { _ ->
-            val (tx, invoice) =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value to
-                        AllocationFixtures.newInvoice(BigDecimal("80.0000")).id.value
-                }
+        setup()
+        val (tx, invoice) =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id to
+                    alloc.newInvoice(BigDecimal("80.0000")).id
+            }
 
-            val response = runBlocking { service.create(request(tx, invoice, "10.00"), "tester") }
+        val response = runBlocking { service.create(request(tx, invoice, "10.00"), "tester") }
 
-            assertEquals("MANUAL", response.allocation.matchedBy)
-        }
+        assertEquals("MANUAL", response.allocation.matchedBy)
     }
 
     @Test
     fun `an accepted suggestion is recorded as SUGGESTION_ACCEPTED`() {
-        testApp(setupData = { setup() }) { _ ->
-            val (tx, invoice) =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value to
-                        AllocationFixtures.newInvoice(BigDecimal("80.0000")).id.value
-                }
+        setup()
+        val (tx, invoice) =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id to
+                    alloc.newInvoice(BigDecimal("80.0000")).id
+            }
 
-            val response =
-                runBlocking {
-                    service.create(
-                        request(tx, invoice, "10.00").copy(matchedBy = "SUGGESTION_ACCEPTED"),
-                        "tester",
-                    )
-                }
+        val response =
+            runBlocking {
+                service.create(
+                    request(tx, invoice, "10.00").copy(matchedBy = "SUGGESTION_ACCEPTED"),
+                    "tester",
+                )
+            }
 
-            assertEquals("SUGGESTION_ACCEPTED", response.allocation.matchedBy)
-        }
+        assertEquals("SUGGESTION_ACCEPTED", response.allocation.matchedBy)
     }
 
     /**
@@ -359,52 +323,50 @@ class AllocationServiceTest {
      */
     @Test
     fun `a client claiming AUTO_RULE is refused, and so is an unknown matchedBy`() {
-        testApp(setupData = { setup() }) { _ ->
-            val (tx, invoice) =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value to
-                        AllocationFixtures.newInvoice(BigDecimal("80.0000")).id.value
-                }
-
-            for (bad in listOf("AUTO_RULE", "IRGENDWIE")) {
-                val error =
-                    assertFailsWith<PosException> {
-                        runBlocking {
-                            service.create(request(tx, invoice, "10.00").copy(matchedBy = bad), "tester")
-                        }
-                    }
-                assertEquals(PosErrorCode.INVALID_REQUEST, error.code, "matchedBy '$bad'")
+        setup()
+        val (tx, invoice) =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id to
+                    alloc.newInvoice(BigDecimal("80.0000")).id
             }
+
+        for (bad in listOf("AUTO_RULE", "IRGENDWIE")) {
+            val error =
+                assertFailsWith<PosException> {
+                    runBlocking {
+                        service.create(request(tx, invoice, "10.00").copy(matchedBy = bad), "tester")
+                    }
+                }
+            assertEquals(PosErrorCode.INVALID_REQUEST, error.code, "matchedBy '$bad'")
         }
     }
 
     @Test
     fun `createAll writes every allocation and recomputes each residual`() {
-        testApp(setupData = { setup() }) { _ ->
-            val (tx, invoices) =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value to
-                        listOf(
-                            AllocationFixtures.newInvoice(BigDecimal("80.0000"), "RE-A").id.value,
-                            AllocationFixtures.newInvoice(BigDecimal("50.0000"), "RE-B").id.value,
-                        )
-                }
-
-            val written =
-                runBlocking {
-                    service.createAll(
-                        listOf(request(tx, invoices[0], "60.00"), request(tx, invoices[1], "30.00")),
-                        "tester",
+        setup()
+        val (tx, invoices) =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id to
+                    listOf(
+                        alloc.newInvoice(BigDecimal("80.0000"), "RE-A").id,
+                        alloc.newInvoice(BigDecimal("50.0000"), "RE-B").id,
                     )
-                }
+            }
 
-            assertEquals(2, written.size)
-            // The source residual falls as the batch proceeds; each target's is its own.
-            assertEquals(0, BigDecimal("40.0000").compareTo(BigDecimal(written[0].sourceOpenAmount!!)))
-            assertEquals(0, BigDecimal("10.0000").compareTo(BigDecimal(written[1].sourceOpenAmount!!)))
-            assertEquals(0, BigDecimal("20.0000").compareTo(BigDecimal(written[0].targetOpenAmount!!)))
-            assertEquals(0, BigDecimal("20.0000").compareTo(BigDecimal(written[1].targetOpenAmount!!)))
-        }
+        val written =
+            runBlocking {
+                service.createAll(
+                    listOf(request(tx, invoices[0], "60.00"), request(tx, invoices[1], "30.00")),
+                    "tester",
+                )
+            }
+
+        assertEquals(2, written.size)
+        // The source residual falls as the batch proceeds; each target's is its own.
+        assertEquals(0, BigDecimal("40.0000").compareTo(BigDecimal(written[0].sourceOpenAmount!!)))
+        assertEquals(0, BigDecimal("10.0000").compareTo(BigDecimal(written[1].sourceOpenAmount!!)))
+        assertEquals(0, BigDecimal("20.0000").compareTo(BigDecimal(written[0].targetOpenAmount!!)))
+        assertEquals(0, BigDecimal("20.0000").compareTo(BigDecimal(written[1].targetOpenAmount!!)))
     }
 
     /**
@@ -417,42 +379,40 @@ class AllocationServiceTest {
      */
     @Test
     fun `createAll writes neither allocation when the second is invalid`() {
-        testApp(setupData = { setup() }) { _ ->
-            val (tx, invoices) =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value to
-                        listOf(
-                            AllocationFixtures.newInvoice(BigDecimal("80.0000"), "RE-A").id.value,
-                            AllocationFixtures.newInvoice(BigDecimal("500.0000"), "RE-B").id.value,
-                        )
-                }
-
-            val error =
-                assertFailsWith<PosException> {
-                    runBlocking {
-                        service.createAll(
-                            listOf(request(tx, invoices[0], "60.00"), request(tx, invoices[1], "60.00")),
-                            "tester",
-                        )
-                    }
-                }
-            assertEquals(PosErrorCode.ALLOCATION_EXCEEDS_SOURCE, error.code)
-
-            transaction {
-                assertEquals(0L, PaymentAllocation.all().count())
-                assertNull(Invoice.findById(invoices[0])!!.openAmount, "first target's residual was touched")
-                assertNull(BankStatementTransaction.findById(tx)!!.openAmount, "the payment's residual was touched")
+        setup()
+        val (tx, invoices) =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id to
+                    listOf(
+                        alloc.newInvoice(BigDecimal("80.0000"), "RE-A").id,
+                        alloc.newInvoice(BigDecimal("500.0000"), "RE-B").id,
+                    )
             }
+
+        val error =
+            assertFailsWith<PosException> {
+                runBlocking {
+                    service.createAll(
+                        listOf(request(tx, invoices[0], "60.00"), request(tx, invoices[1], "60.00")),
+                        "tester",
+                    )
+                }
+            }
+        assertEquals(PosErrorCode.ALLOCATION_EXCEEDS_SOURCE, error.code)
+
+        tx {
+            assertEquals(0L, alloc.count())
+            assertNull(fx.invoices.findById(invoices[0])!!.openAmount, "first target's residual was touched")
+            assertNull(fx.transactions.findById(tx)!!.openAmount, "the payment's residual was touched")
         }
     }
 
     @Test
     fun `an empty batch is refused rather than silently doing nothing`() {
-        testApp(setupData = { setup() }) { _ ->
-            val error =
-                assertFailsWith<PosException> { runBlocking { service.createAll(emptyList(), "tester") } }
-            assertEquals(PosErrorCode.INVALID_REQUEST, error.code)
-        }
+        setup()
+        val error =
+            assertFailsWith<PosException> { runBlocking { service.createAll(emptyList(), "tester") } }
+        assertEquals(PosErrorCode.INVALID_REQUEST, error.code)
     }
 
     /**
@@ -462,189 +422,182 @@ class AllocationServiceTest {
      */
     @Test
     fun `CASH_TRANSIT without a counterKassenbuchHeaderId is 400`() {
-        testApp(setupData = { setup() }) { _ ->
-            val tx =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value
-                }
+        setup()
+        val tx =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id
+            }
 
-            val error =
-                assertFailsWith<PosException> {
-                    runBlocking {
-                        service.create(
-                            AllocationDto.CreateRequestDto(
-                                sourceKind = "BANK_TRANSACTION",
-                                targetKind = "CASH_TRANSIT",
-                                amount = "50.00",
-                                bankTransactionId = tx,
-                            ),
-                            "tester",
-                        )
-                    }
+        val error =
+            assertFailsWith<PosException> {
+                runBlocking {
+                    service.create(
+                        AllocationDto.CreateRequestDto(
+                            sourceKind = "BANK_TRANSACTION",
+                            targetKind = "CASH_TRANSIT",
+                            amount = "50.00",
+                            bankTransactionId = tx,
+                        ),
+                        "tester",
+                    )
                 }
-            assertEquals(PosErrorCode.INVALID_REQUEST, error.code)
-            assertContains(error.message.orEmpty(), "counterKassenbuchHeaderId")
-        }
+            }
+        assertEquals(PosErrorCode.INVALID_REQUEST, error.code)
+        assertContains(error.message.orEmpty(), "counterKassenbuchHeaderId")
     }
 
     @Test
     fun `CASH_TRANSIT naming an unknown cash-book header is 404`() {
-        testApp(setupData = { setup() }) { _ ->
-            val tx =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value
-                }
+        setup()
+        val tx =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id
+            }
 
-            val error =
-                assertFailsWith<PosException> {
-                    runBlocking {
-                        service.create(
-                            AllocationDto.CreateRequestDto(
-                                sourceKind = "BANK_TRANSACTION",
-                                targetKind = "CASH_TRANSIT",
-                                amount = "50.00",
-                                bankTransactionId = tx,
-                                counterKassenbuchHeaderId = 999_999L,
-                            ),
-                            "tester",
-                        )
-                    }
+        val error =
+            assertFailsWith<PosException> {
+                runBlocking {
+                    service.create(
+                        AllocationDto.CreateRequestDto(
+                            sourceKind = "BANK_TRANSACTION",
+                            targetKind = "CASH_TRANSIT",
+                            amount = "50.00",
+                            bankTransactionId = tx,
+                            counterKassenbuchHeaderId = 999_999L,
+                        ),
+                        "tester",
+                    )
                 }
-            assertEquals(PosErrorCode.RESOURCE_NOT_FOUND, error.code)
-        }
+            }
+        assertEquals(PosErrorCode.RESOURCE_NOT_FOUND, error.code)
     }
 
     @Test
     fun `INTERNAL_TRANSFER without a counterBankAccountId is 400`() {
-        testApp(setupData = { setup() }) { _ ->
-            val tx =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value
-                }
+        setup()
+        val tx =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id
+            }
 
-            val error =
-                assertFailsWith<PosException> {
-                    runBlocking {
-                        service.create(
-                            AllocationDto.CreateRequestDto(
-                                sourceKind = "BANK_TRANSACTION",
-                                targetKind = "INTERNAL_TRANSFER",
-                                amount = "50.00",
-                                bankTransactionId = tx,
-                            ),
-                            "tester",
-                        )
-                    }
+        val error =
+            assertFailsWith<PosException> {
+                runBlocking {
+                    service.create(
+                        AllocationDto.CreateRequestDto(
+                            sourceKind = "BANK_TRANSACTION",
+                            targetKind = "INTERNAL_TRANSFER",
+                            amount = "50.00",
+                            bankTransactionId = tx,
+                        ),
+                        "tester",
+                    )
                 }
-            assertEquals(PosErrorCode.INVALID_REQUEST, error.code)
-            assertContains(error.message.orEmpty(), "counterBankAccountId")
-        }
+            }
+        assertEquals(PosErrorCode.INVALID_REQUEST, error.code)
+        assertContains(error.message.orEmpty(), "counterBankAccountId")
     }
 
     @Test
     fun `INTERNAL_TRANSFER naming an unknown bank account is 404`() {
-        testApp(setupData = { setup() }) { _ ->
-            val tx =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value
-                }
+        setup()
+        val tx =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id
+            }
 
-            val error =
-                assertFailsWith<PosException> {
-                    runBlocking {
-                        service.create(
-                            AllocationDto.CreateRequestDto(
-                                sourceKind = "BANK_TRANSACTION",
-                                targetKind = "INTERNAL_TRANSFER",
-                                amount = "50.00",
-                                bankTransactionId = tx,
-                                counterBankAccountId = 999_999L,
-                            ),
-                            "tester",
-                        )
-                    }
+        val error =
+            assertFailsWith<PosException> {
+                runBlocking {
+                    service.create(
+                        AllocationDto.CreateRequestDto(
+                            sourceKind = "BANK_TRANSACTION",
+                            targetKind = "INTERNAL_TRANSFER",
+                            amount = "50.00",
+                            bankTransactionId = tx,
+                            counterBankAccountId = 999_999L,
+                        ),
+                        "tester",
+                    )
                 }
-            assertEquals(PosErrorCode.RESOURCE_NOT_FOUND, error.code)
-        }
+            }
+        assertEquals(PosErrorCode.RESOURCE_NOT_FOUND, error.code)
     }
 
     /** A blank string must not slip through: an all-whitespace text records nothing a null does not. */
     @Test
     fun `EXPENSE_NO_DOC without a bookingText is 400`() {
-        testApp(setupData = { setup() }) { _ ->
-            val tx =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value
-                }
-
-            for (bad in listOf(null, "   ")) {
-                val error =
-                    assertFailsWith<PosException> {
-                        runBlocking {
-                            service.create(
-                                AllocationDto.CreateRequestDto(
-                                    sourceKind = "BANK_TRANSACTION",
-                                    targetKind = "EXPENSE_NO_DOC",
-                                    amount = "50.00",
-                                    bankTransactionId = tx,
-                                    bookingText = bad,
-                                ),
-                                "tester",
-                            )
-                        }
-                    }
-                assertEquals(PosErrorCode.INVALID_REQUEST, error.code, "bookingText '$bad'")
-                assertContains(error.message.orEmpty(), "bookingText")
+        setup()
+        val tx =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id
             }
+
+        for (bad in listOf(null, "   ")) {
+            val error =
+                assertFailsWith<PosException> {
+                    runBlocking {
+                        service.create(
+                            AllocationDto.CreateRequestDto(
+                                sourceKind = "BANK_TRANSACTION",
+                                targetKind = "EXPENSE_NO_DOC",
+                                amount = "50.00",
+                                bankTransactionId = tx,
+                                bookingText = bad,
+                            ),
+                            "tester",
+                        )
+                    }
+                }
+            assertEquals(PosErrorCode.INVALID_REQUEST, error.code, "bookingText '$bad'")
+            assertContains(error.message.orEmpty(), "bookingText")
         }
     }
 
     /** A fee is evident from the transaction it sits on, so it stays free-form. */
     @Test
     fun `FEE needs no bookingText`() {
-        testApp(setupData = { setup() }) { _ ->
-            val tx =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value
-                }
+        setup()
+        val tx =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id
+            }
 
-            val response =
-                runBlocking {
-                    service.create(
-                        AllocationDto.CreateRequestDto(
-                            sourceKind = "BANK_TRANSACTION",
-                            targetKind = "FEE",
-                            amount = "3.50",
-                            bankTransactionId = tx,
-                        ),
-                        "tester",
-                    )
-                }
+        val response =
+            runBlocking {
+                service.create(
+                    AllocationDto.CreateRequestDto(
+                        sourceKind = "BANK_TRANSACTION",
+                        targetKind = "FEE",
+                        amount = "3.50",
+                        bankTransactionId = tx,
+                    ),
+                    "tester",
+                )
+            }
 
-            assertEquals(0, BigDecimal("96.5000").compareTo(BigDecimal(response.sourceOpenAmount!!)))
-            assertNull(response.targetOpenAmount)
-        }
+        assertEquals(0, BigDecimal("96.5000").compareTo(BigDecimal(response.sourceOpenAmount!!)))
+        assertNull(response.targetOpenAmount)
     }
 
     @Test
     fun `a queue row carries the allocations already made against it`() {
-        testApp(setupData = { setup() }) { _ ->
-            val (tx, invoice) =
-                transaction {
-                    AllocationFixtures.newResolvedBankTransaction(BigDecimal("100.0000")).id.value to
-                        AllocationFixtures.newInvoice(BigDecimal("80.0000")).id.value
-                }
-            runBlocking { service.create(request(tx, invoice, "60.00"), "tester") }
+        setup()
+        val (tx, invoice) =
+            tx {
+                alloc.newResolvedBankTransaction(BigDecimal("100.0000")).id to
+                    alloc.newInvoice(BigDecimal("80.0000")).id
+            }
+        runBlocking { service.create(request(tx, invoice, "60.00"), "tester") }
 
-            val row =
-                runBlocking { service.queue(AllocationDto.QueueFilter.ALLE, 50, 0) }.items.single()
+        val row =
+            runBlocking { service.queue(AllocationDto.QueueFilter.ALLE, 50, 0) }.items.single()
 
-            val allocation = row.allocations.single()
-            assertEquals(invoice, allocation.invoiceId)
-            assertNotNull(allocation.invoiceNumber)
-            assertEquals(0, BigDecimal("60.0000").compareTo(BigDecimal(allocation.amount)))
-            assertFalse(row.reversalIndicator, "an ordinary debit is not a return")
-        }
+        val allocation = row.allocations.single()
+        assertEquals(invoice, allocation.invoiceId)
+        assertNotNull(allocation.invoiceNumber)
+        assertEquals(0, BigDecimal("60.0000").compareTo(BigDecimal(allocation.amount)))
+        assertFalse(row.reversalIndicator, "an ordinary debit is not a return")
     }
 
     /**
@@ -653,17 +606,16 @@ class AllocationServiceTest {
      */
     @Test
     fun `a returned debit is flagged on its queue row`() {
-        testApp(setupData = { setup() }) { _ ->
-            transaction {
-                AllocationFixtures.newResolvedBankTransaction(BigDecimal("129.9900")).apply {
-                    creditDebit = "CREDIT"
-                    reversalIndicator = true
-                }
+        setup()
+        tx {
+            alloc.newResolvedBankTransaction(BigDecimal("129.9900")).changed {
+                creditDebit = "CREDIT"
+                reversalIndicator = true
             }
-
-            val row = runBlocking { service.queue(AllocationDto.QueueFilter.ALLE, 50, 0) }.items.single()
-
-            assertTrue(row.reversalIndicator)
         }
+
+        val row = runBlocking { service.queue(AllocationDto.QueueFilter.ALLE, 50, 0) }.items.single()
+
+        assertTrue(row.reversalIndicator)
     }
 }

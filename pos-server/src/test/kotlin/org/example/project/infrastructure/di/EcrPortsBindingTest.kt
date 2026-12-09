@@ -13,15 +13,18 @@ import org.example.project.features.printer.domain.service.ReceiptPdfRenderer
 import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
 import org.example.project.features.statistics.domain.repository.StatisticsRepository
 import org.example.project.features.table.domain.service.TableSessionService
+import org.example.project.features.table.mapper.TableSessionResponses
 import org.example.project.features.tse.data.service.TseSaleSigningGateway
 import org.example.project.features.tse.domain.provider.TseSignProvider
 import org.example.project.printer.core.formatter.ZBonFormatter
-import org.example.project.testutils.TestDatabase
 import org.example.project.testutils.injectedValue
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.services.closeAudited
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.Koin
 import org.koin.core.context.GlobalContext
@@ -38,19 +41,24 @@ import kotlin.test.assertSame
  * separately constructed implementation).
  */
 @DisplayName("Ecr ports are bound by the production Koin modules")
+@Tag("testdb")
 class EcrPortsBindingTest {
+    private lateinit var scope: TestDbScope
     private lateinit var koin: Koin
 
     @BeforeEach
     fun start() {
-        TestDatabase.setup()
-        koin = koinApplication(createEagerInstances = false) { modules(serializationModule, httpClientModule, reposModule, servicesModule) }.koin
+        scope = TestDbScope.open()
+        koin =
+            koinApplication(
+                createEagerInstances = false,
+            ) { modules(serializationModule, httpClientModule, reposModuleOn { scope.engine }, servicesModule) }.koin
     }
 
     @AfterEach
     fun stop() {
         koin.close()
-        TestDatabase.teardown()
+        scope.closeAudited()
     }
 
     @Test
@@ -91,21 +99,14 @@ class EcrPortsBindingTest {
     }
 
     /**
-     * The table-session service, the other consumer of the [BillInvoiceLink] port besides the bill
-     * service, must hold the Koin singleton, not a separately constructed link.
+     * The table-session service builds its responses through the Koin [TableSessionResponses] singleton, the
+     * one wired over the production employee, customer and address repositories.
      */
     @Test
-    fun `table sessions use the accounting invoice link`() {
-        val withDevice = koinWithInertDevice()
-        try {
-            val link = withDevice.get<BillInvoiceLink>()
-            assertIs<SalesInvoiceBillInvoiceLink>(link)
-            val injected = injectedValue(withDevice.get<TableSessionService>(), "invoices")
-            assertNotNull(injected, "TableSessionService has no invoices")
-            assertSame(link, injected, "TableSessionService must use the Koin BillInvoiceLink singleton")
-        } finally {
-            withDevice.close()
-        }
+    fun `table sessions build responses through the TableSessionResponses singleton`() {
+        val injected = injectedValue(koin.get<TableSessionService>(), "responses")
+        assertNotNull(injected, "TableSessionService has no responses")
+        assertSame(koin.get<TableSessionResponses>(), injected, "TableSessionService must use the Koin TableSessionResponses singleton")
     }
 
     /**
@@ -131,7 +132,7 @@ class EcrPortsBindingTest {
     /** The same binding in the `testApp` graph the route and service tests run against. */
     @Test
     fun `the testApp graph binds BillSummaries for statistics too`() =
-        testApp { _ ->
+        testDbApp { _, _ ->
             val koin = GlobalContext.get()
             val summaries = koin.get<BillSummaries>()
             assertIs<MapperBillSummaries>(summaries)
@@ -170,7 +171,7 @@ class EcrPortsBindingTest {
             } as TseSignProvider
         return koinApplication(createEagerInstances = false) {
             allowOverride(true)
-            modules(serializationModule, httpClientModule, reposModule, servicesModule, module { single<TseSignProvider> { inertDevice } })
+            modules(serializationModule, httpClientModule, reposModuleOn { scope.engine }, servicesModule, module { single<TseSignProvider> { inertDevice } })
         }.koin
     }
 }

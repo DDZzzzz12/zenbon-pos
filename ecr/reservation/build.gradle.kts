@@ -7,8 +7,13 @@ dependencies {
     // Server-common utilities (dbQuery, formatters, error handling)
     implementation(projects.platformServerCommon)
 
-    // The ecr data tier (tables, entities, repositories; re-exports :ecr-api, :platform-data and Exposed)
+    // The ecr data tier (record models, repository and service interfaces; re-exports :ecr-api and :platform-data)
     implementation(projects.ecrData)
+
+    // The ecr SQLDelight database (ReservationRuleRepositoryImpl runs its queries) and the :platform-db framework
+    // (Transactor the services run in); pos-server binds them over the database engine.
+    implementation(projects.ecrSqldelight)
+    implementation(projects.platformDb)
 
     // Ktor (for route definitions)
     implementation(libs.ktor.serverCore)

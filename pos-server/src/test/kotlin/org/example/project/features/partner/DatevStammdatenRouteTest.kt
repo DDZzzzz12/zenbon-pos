@@ -10,34 +10,26 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
 import io.ktor.http.withCharset
-import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.encodeToJsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.put
-import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.enums.auth.Capability
 import org.example.project.core.domain.enums.datev.Kontenrahmen
 import org.example.project.core.utils.datev.DatevAccountMappingDefaults
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.database.tables.PermissionGroupCapabilityTable
-import org.example.project.features.employee.database.tables.PermissionGroupTable
-import org.example.project.features.employee.domain.models.Employee
+import org.example.project.features.employee.domain.repository.PermissionGroupRepository
 import org.example.project.features.setup.database.tables.ConfigKey
-import org.example.project.features.setup.database.tables.ShopConfigurationTable
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.supplier.data.repository.SupplierRepositoryImpl
+import org.example.project.features.supplier.domain.repository.SupplierRepository
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.insertAndGetId
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
-import org.jetbrains.exposed.v1.jdbc.upsert
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.accounting.createSupplier
+import org.example.project.testutils.seed.accounting.datevSetting
+import org.example.project.testutils.seed.accounting.fx
+import org.example.project.testutils.seed.accounting.withCreditorNo
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -56,17 +48,25 @@ import kotlin.test.assertTrue
  * intact. That is the defect this slice has been guarding against throughout: a file that decodes as
  * UTF-8 without error and reaches the advisor with every umlaut mangled.
  */
+@Tag("testdb")
 @DisplayName("DATEV Stammdaten export route")
 class DatevStammdatenRouteTest {
-    private val suppliers = SupplierRepositoryImpl()
+    private lateinit var db: TestDbScope
+
+    private fun bind(scope: TestDbScope) {
+        db = scope
+    }
+
+    private val suppliers by lazy { db.seed.repository<SupplierRepository>() }
 
     /** A creditor whose name only survives the round trip if the charset is right. */
     private val umlautName = "Käsehändler Müller GmbH"
 
-    private fun baseData() {
-        TestData.createShopInfo()
-        TestData.createAdmin()
-        TestData.createManager()
+    private fun baseData(scope: TestDbScope) {
+        db = scope
+        scope.seed.shop()
+        scope.seed.admin()
+        scope.seed.manager()
     }
 
     /**
@@ -76,39 +76,23 @@ class DatevStammdatenRouteTest {
      * here would fail on a 400/409 and prove nothing about the gate.
      */
     private fun seedDatevConfig() {
-        transaction {
-            val shopId =
-                ShopInfo
-                    .all()
-                    .first()
-                    .id.value
-            ShopConfigurationTable.upsert {
-                it[ShopConfigurationTable.shopId] = shopId
-                it[ShopConfigurationTable.key] = ConfigKey.DATEV_XML_CONFIG.key
-                it[ShopConfigurationTable.value] =
-                    buildJsonObject {
-                        put("enabled", true)
-                        put("consultantNumber", "12345")
-                        put("clientNumber", "67890")
-                    }
-                it[ShopConfigurationTable.description] = "test"
-                it[ShopConfigurationTable.updatedAt] = null
-            }
-            val mapping = DatevAccountMappingDefaults.seed(Kontenrahmen.SKR03, nonCashPaymentTypes = emptyList())
-            ShopConfigurationTable.upsert {
-                it[ShopConfigurationTable.shopId] = shopId
-                it[ShopConfigurationTable.key] = ConfigKey.DATEV_ACCOUNT_MAPPING.key
-                it[ShopConfigurationTable.value] = Json.encodeToJsonElement(mapping).jsonObject
-                it[ShopConfigurationTable.description] = "test"
-                it[ShopConfigurationTable.updatedAt] = null
-            }
-        }
-        runBlocking { ShopConfigurationManager.refreshConfiguration() }
+        val shopId = db.fx.firstShopId()
+        db.seed.datevSetting(
+            shopId,
+            ConfigKey.DATEV_XML_CONFIG,
+            buildJsonObject {
+                put("enabled", true)
+                put("consultantNumber", "12345")
+                put("clientNumber", "67890")
+            },
+        )
+        val mapping = DatevAccountMappingDefaults.seed(Kontenrahmen.SKR03, nonCashPaymentTypes = emptyList())
+        db.seed.datevSetting(shopId, ConfigKey.DATEV_ACCOUNT_MAPPING, Json.encodeToJsonElement(mapping).jsonObject)
     }
 
     private fun seedCreditor() {
-        transaction {
-            suppliers.create(name = umlautName, vatId = "DE123456789").creditorNo = "70001"
+        db.seed.write {
+            suppliers.withCreditorNo(suppliers.createSupplier(name = umlautName, vatId = "DE123456789"), "70001")
         }
     }
 
@@ -122,46 +106,31 @@ class DatevStammdatenRouteTest {
      * it the login flow, not the gate, is what would fail.
      */
     private fun seedCreditorReadOnlyGroup() {
-        transaction {
-            val now = currentTimeStamp()
-            val groupId =
-                PermissionGroupTable.insertAndGetId {
-                    it[code] = "CREDITOR_READ_ONLY"
-                    it[name] = "Creditor read only"
-                    it[description] = "holds CREDITOR_READ and deliberately not DEBTOR_READ"
-                    it[isSystem] = false
-                    it[isDeletable] = true
-                    it[createdAt] = now
-                    it[updatedAt] = now
-                }
-            listOf(
-                Capability.SELF_READ,
-                Capability.CREDITOR_READ,
-            ).forEach { capability ->
-                PermissionGroupCapabilityTable.insert {
-                    it[group] = groupId
-                    it[this.capability] = capability.name
-                }
-            }
+        db.seed.write {
+            check(
+                db.seed.repository<PermissionGroupRepository>().createGroup(
+                    "CREDITOR_READ_ONLY",
+                    "Creditor read only",
+                    "holds CREDITOR_READ and deliberately not DEBTOR_READ",
+                    setOf(Capability.SELF_READ, Capability.CREDITOR_READ),
+                ),
+            )
         }
     }
 
     private fun employeeId(username: String): String =
-        transaction {
-            Employee
-                .find { EmployeeTable.username eq username }
-                .first()
-                .id.value
-                .toString()
-        }
+        db.seed
+            .employeeByUsername(username)
+            .id
+            .toString()
 
     @Test
     fun `a caller holding both read capabilities downloads the file`() =
-        testApp(
-            setupData = {
-                baseData()
+        testDbApp(
+            setupData = { db ->
+                baseData(db)
             },
-        ) { client ->
+        ) { client, _ ->
             seedDatevConfig()
             seedCreditor()
             // MANAGER carries CREDITOR_READ and DEBTOR_READ both.
@@ -201,13 +170,13 @@ class DatevStammdatenRouteTest {
 
     @Test
     fun `a caller holding only CREDITOR_READ is refused`() =
-        testApp(
-            setupData = {
-                baseData()
-                TestData.createManager(employeeNumber = "CRD002", username = "creditorreadonly")
+        testDbApp(
+            setupData = { db ->
+                baseData(db)
+                db.seed.manager(employeeNumber = "CRD002", username = "creditorreadonly")
                 seedCreditorReadOnlyGroup()
             },
-        ) { client ->
+        ) { client, _ ->
             seedDatevConfig()
             seedCreditor()
 

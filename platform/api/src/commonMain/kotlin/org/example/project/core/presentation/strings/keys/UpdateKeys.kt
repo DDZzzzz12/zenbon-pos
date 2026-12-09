@@ -87,7 +87,7 @@ object UpdateKeys {
     // Preflight — one sentence per PreflightVerdict.Reason
     val stateBlockedTitle = StringKey("update.state_blocked_title")
 
-    // The nightly counterpart. Same six reason sentences, one different frame around them: nobody
+    // The nightly counterpart. Same five reason sentences, one different frame around them: nobody
     // was watching, and tonight will go the same way unless the condition changes.
     val stateAutoBlockedTitle = StringKey("update.state_auto_blocked_title")
     val stateAutoBlockedDetail = StringKey("update.state_auto_blocked_detail")

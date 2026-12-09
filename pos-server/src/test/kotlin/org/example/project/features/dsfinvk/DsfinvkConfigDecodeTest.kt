@@ -3,25 +3,18 @@ package org.example.project.features.dsfinvk
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonPrimitive
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.features.setup.database.tables.ConfigKey
-import org.example.project.features.setup.database.tables.ShopConfigurationTable
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.zBon.domain.models.ZBon
+import org.example.project.features.setup.domain.models.ShopInfoRecord
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.rawSetting
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertFailsWith
@@ -34,78 +27,73 @@ import kotlin.test.assertTrue
  * NOT silently swap in that fabricated serial (it would corrupt the fiscal identity); the export must
  * fail loudly instead.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K generateExport — Kassenmeldung config decode failure vs absent (STAM-5b)")
 class DsfinvkConfigDecodeTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     /** Seeds a minimal exportable closing (one ZBon + one paid Bill) against the given shop. */
-    private fun seedClosing(shop: ShopInfo) {
-        transaction {
-            val admin = TestData.createAdmin()
-            val tws = TestData.createTableWithSession("CFG1")
-            val now = currentTimeStamp()
+    private fun seedClosing(shop: ShopInfoRecord) {
+        val admin = db.seed.admin()
+        val tws = db.seed.tableSession("CFG1")
+        val now = currentTimeStamp()
 
-            val zBon =
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = 1L
-                }
-            val session = TableSession.findById(tws.session.id)!!
-            Bill.new {
-                this.employeeId = admin
-                this.tableSession = session
-                this.billNumber = "CFG-1"
-                this.billAmount = BigDecimal("10.00")
-                this.paidAmount = BigDecimal("10.00")
-                this.tips = BigDecimal.ZERO
-                this.startTime = now
-                this.endTime = now
-                this.zBon = zBon
-            }
-        }
+        val zBon =
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = now,
+                endTime = now,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = now,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = 1L,
+            )
+        val session = tws.sessionId
+        db.fiscal.bill(
+            employeeId = admin.id,
+            tableSessionId = session,
+            billNumber = "CFG-1",
+            billAmount = BigDecimal("10.00"),
+            paidAmount = BigDecimal("10.00"),
+            tips = BigDecimal.ZERO,
+            startTime = now,
+            endTime = now,
+            zBonId = zBon,
+        )
     }
 
     private val request = DsfinvkExportDto.ExportRequestDto(startDate = "2000-01-01", endDate = "2100-01-01")
 
     @Test
     fun `corrupt KASSEN_MELDUNG_CONFIG - generateExport fails loudly`() {
-        val shop = transaction { TestData.createShopInfo(shopTaxNumber = "12345/67890", ustIdNr = null) }
+        val shop = run { db.seed.shop(shopTaxNumber = "12345/67890", ustIdNr = null) }
         seedClosing(shop)
         // Seed a config ROW whose stored value cannot be decoded into KassenMeldungConfigDto.
         // getSettingAsString returns the raw "{not valid json" primitive content; decoding it throws.
-        transaction {
-            ShopConfigurationTable.insert {
-                it[ShopConfigurationTable.shopId] = shop.id.value
-                it[ShopConfigurationTable.key] = ConfigKey.KASSEN_MELDUNG_CONFIG.key
-                it[ShopConfigurationTable.value] = JsonPrimitive("{not valid json")
-            }
-        }
+        db.seed.rawSetting(shop.shopId, ConfigKey.KASSEN_MELDUNG_CONFIG, JsonPrimitive("{not valid json").toString())
 
         val ex =
             assertFailsWith<PosException> {
@@ -120,7 +108,7 @@ class DsfinvkConfigDecodeTest {
 
     @Test
     fun `absent KASSEN_MELDUNG_CONFIG - generateExport succeeds with SN fallback`() {
-        val shop = transaction { TestData.createShopInfo(shopTaxNumber = "12345/67890", ustIdNr = null) }
+        val shop = run { db.seed.shop(shopTaxNumber = "12345/67890", ustIdNr = null) }
         seedClosing(shop)
         // No config row seeded — the register-sanctioned SN-<shopId> fallback applies.
 
@@ -136,16 +124,9 @@ class DsfinvkConfigDecodeTest {
         // a banned character corrupts every join in the package. The default generator is safe;
         // this guards the value the export actually emits, wherever it came from (a restored
         // hand-edited backup, a future edit endpoint, direct DB manipulation).
-        val shop = transaction { TestData.createShopInfo(shopTaxNumber = "12345/67890", ustIdNr = null) }
+        val shop = run { db.seed.shop(shopTaxNumber = "12345/67890", ustIdNr = null) }
         seedClosing(shop)
-        transaction {
-            ShopConfigurationTable.insert {
-                it[ShopConfigurationTable.shopId] = shop.id.value
-                it[ShopConfigurationTable.key] = ConfigKey.KASSEN_MELDUNG_CONFIG.key
-                it[ShopConfigurationTable.value] =
-                    testJson.parseToJsonElement("""{"kasseSeriennr":"POS_1/A"}""")
-            }
-        }
+        db.seed.rawSetting(shop.shopId, ConfigKey.KASSEN_MELDUNG_CONFIG, """{"kasseSeriennr":"POS_1/A"}""")
 
         val ex =
             assertFailsWith<PosException> {
@@ -160,16 +141,9 @@ class DsfinvkConfigDecodeTest {
 
     @Test
     fun `valid KASSEN_MELDUNG_CONFIG - generateExport succeeds`() {
-        val shop = transaction { TestData.createShopInfo(shopTaxNumber = "12345/67890", ustIdNr = null) }
+        val shop = run { db.seed.shop(shopTaxNumber = "12345/67890", ustIdNr = null) }
         seedClosing(shop)
-        transaction {
-            ShopConfigurationTable.insert {
-                it[ShopConfigurationTable.shopId] = shop.id.value
-                it[ShopConfigurationTable.key] = ConfigKey.KASSEN_MELDUNG_CONFIG.key
-                it[ShopConfigurationTable.value] =
-                    testJson.parseToJsonElement("""{"kasseSeriennr":"TSE-SERIAL-001"}""")
-            }
-        }
+        db.seed.rawSetting(shop.shopId, ConfigKey.KASSEN_MELDUNG_CONFIG, """{"kasseSeriennr":"TSE-SERIAL-001"}""")
 
         val zip = runBlocking { service.generateExport(request) }
         assertTrue(zip.isNotEmpty(), "export ZIP must not be empty for a decodable config")

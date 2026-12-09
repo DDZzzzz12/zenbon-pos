@@ -568,6 +568,9 @@ object EnglishSettingsStrings {
             TseSettingsKeys.cancelEntryReasonLabel to "Reason (required)",
             TseSettingsKeys.cancelEntryReasonRequired to "A reason is required",
             TseSettingsKeys.cancelEntryConfirm to "Abandon signing",
+            TseSettingsKeys.retryEntrySigned to "Entry signed",
+            TseSettingsKeys.retryEntryNotSigned to "Not signed – the entry stays in the queue",
+            TseSettingsKeys.entryCancelled to "Signing abandoned",
             // --- TSE 2.0 (SDK 6.0) ---
             TseSettingsKeys.tseGeneration to "TSE generation",
             TseSettingsKeys.tseGenerationV2 to "TSE 2.0",
@@ -617,6 +620,7 @@ object EnglishSettingsStrings {
             SettingsKeys.openTime to "Open",
             SettingsKeys.closeTime to "Close",
             SettingsKeys.noOverrides to "No date overrides configured",
+            SettingsKeys.overrideExistsForDate to "There is already an override for {0}. Edit it instead.",
             SettingsKeys.saveSchedule to "Save Schedule",
             SettingsKeys.openingMustPrecedeClosing to
                 "Opening time must be before closing time. For hours past midnight, add two slots (e.g. 18:00–23:59 and 00:00–02:00 on the next day).",

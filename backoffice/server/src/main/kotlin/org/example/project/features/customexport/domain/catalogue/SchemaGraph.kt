@@ -1,17 +1,12 @@
 package org.example.project.features.customexport.domain.catalogue
 
-import org.example.project.database.CrossAreaForeignKeyCatalog
-import org.example.project.database.ManagedTables
-import org.jetbrains.exposed.v1.core.Column
-import org.jetbrains.exposed.v1.core.Table
-
 /**
- * Derives what an export may reach from Exposed's own metadata.
+ * Derives what an export may reach from the declared foreign-key graph, [ExportForeignKeys].
  *
- * Nothing here is declared by hand. The foreign keys say which tables are connected and by which
- * columns; the unique indexes say how many rows sit at the far end. Both are already true of the
- * database, which is what makes them a better source than a second statement of the same facts in a
- * catalogue that can drift.
+ * The foreign keys say which tables are connected and by which columns; their `unique` flag says how
+ * many rows sit at the far end. Both are facts of the database, declared once and checked against it
+ * by `ExportForeignKeysTest` and `ExportForeignKeysPostgresTest`, so the catalogue cannot drift from
+ * the schema without a failing test.
  */
 object SchemaGraph {
     /**
@@ -20,51 +15,35 @@ object SchemaGraph {
      * Always [Cardinality.ONE]: a foreign key column holds one value, so it points at one row.
      */
     fun cardinalityOfOutgoing(
-        @Suppress("UNUSED_PARAMETER") foreignKeyColumn: Column<*>,
+        @Suppress("UNUSED_PARAMETER") foreignKey: ExportForeignKey,
     ): Cardinality = Cardinality.ONE
 
     /**
      * Following a foreign key **backwards** — from a referenced row to the rows referencing it.
      *
-     * [Cardinality.ONE] only when the database guarantees at most one such row, i.e. the child column
-     * is covered by a unique index of its own. Anything else is [Cardinality.MANY], including the
-     * common case of a plain non-unique index, which looks identical in a schema diagram and is the
-     * distinction the whole design rests on.
+     * [Cardinality.ONE] only when the database guarantees at most one such row, i.e. the key column is
+     * unique on its own ([ExportForeignKey.unique]). Anything else is [Cardinality.MANY], including
+     * the common case of a plain non-unique index, which looks identical in a schema diagram and is
+     * the distinction the whole design rests on.
      */
-    fun cardinalityOfIncoming(foreignKeyColumn: Column<*>): Cardinality =
-        if (isUnique(foreignKeyColumn)) {
+    fun cardinalityOfIncoming(foreignKey: ExportForeignKey): Cardinality =
+        if (foreignKey.unique) {
             Cardinality.ONE
         } else {
             Cardinality.MANY
         }
 
-    /**
-     * Whether [column] alone is guaranteed unique.
-     *
-     * A **single-column** unique index or a single-column primary key. A composite unique index does
-     * not qualify: `UNIQUE (partner_id, iban)` permits many rows per partner, which is precisely the
-     * `supplier_bank_account` case, and reading it as a uniqueness guarantee on `partner_id` would
-     * reintroduce the row multiplication this method exists to prevent.
-     */
-    fun isUnique(column: Column<*>): Boolean {
-        val table = column.table
-        val singleColumnPk = table.primaryKey?.columns?.singleOrNull() == column
-        val singleColumnUniqueIndex =
-            table.indices.any { index -> index.unique && index.columns.singleOrNull() == column }
-        return singleColumnPk || singleColumnUniqueIndex
-    }
-
     /** How many hops a path may take from the subject's root. */
     const val MAX_DEPTH = 2
 
     /** Whether the export registry knows [table] — and therefore whether the walk may enter it. */
-    fun isRegistered(table: Table): Boolean = ExportTableRegistry.entryFor(table) != null
+    fun isRegistered(table: String): Boolean = ExportTableRegistry.entryFor(table) != null
 
     /**
      * Every relation path reachable from [root], breadth-first, to [MAX_DEPTH].
      *
-     * Ordering is `ManagedTables.all`' dependency order, then column order within a table —
-     * both fixed — so the same catalogue produces the same SQL on every run.
+     * Ordering is [ExportForeignKeys.all]' order — fixed — so the same catalogue produces the same SQL
+     * on every run.
      *
      * Bounded two ways. [MAX_DEPTH] caps the length — `business_partner.merged_into_partner_id`
      * makes this graph genuinely cyclic, so an unbounded walk would not terminate. Separately, **a
@@ -73,7 +52,7 @@ object SchemaGraph {
      * Note that a table may still appear on two *different* paths and contribute to both — the
      * restriction is within one path, not across the result.
      */
-    fun pathsFrom(root: Table): List<ExportRelationPath> {
+    fun pathsFrom(root: String): List<ExportRelationPath> {
         val rootCapability = ExportTableRegistry.entryFor(root)?.capability
         val drafts = mutableListOf<Draft>()
         // Each frontier entry is a partial path: where it ended, the hops taken, and whether any of
@@ -165,7 +144,7 @@ object SchemaGraph {
     private fun labelOfHop(hop: RelationHop): String =
         ExportRelationLabels.forSegment(segmentOf(hop))
             ?: ExportTableRegistry.entryFor(hop.target)?.label
-            ?: hop.target.tableName
+            ?: hop.target
 
     /** Between two hops of one heading. An arrow, because a heading is a route and reads as one. */
     const val HOP_SEPARATOR = " → "
@@ -181,8 +160,8 @@ object SchemaGraph {
      * Whether following an edge to [candidate] would re-enter a table the path already stands on.
      *
      * This is a **joinability** rule, not a tidiness one, which is why it lives in the walk rather
-     * than in the query builder that will consume these paths. `ExportRelationPath.applyTo` folds
-     * hops on with Exposed's `leftJoin`, which names the table and nothing else: a second visit
+     * than in the query builder that will consume these paths. The runner joins each hop by naming
+     * the table and nothing else — no alias: a second visit
      * would emit the same table twice in one FROM clause with no alias. That is invalid SQL — the
      * run fails outright rather than returning a wrong answer. A path we cannot join is a path we
      * must not *offer*: it would sit in the operator's picker, get ticked, get saved, and then
@@ -200,14 +179,14 @@ object SchemaGraph {
      * is the thing to do if a genuine two-hop relation through a shared table is ever wanted.
      */
     private fun reentersATableAlreadyOnThePath(
-        root: Table,
+        root: String,
         hops: List<RelationHop>,
-        candidate: Table,
+        candidate: String,
     ): Boolean = candidate == root || hops.any { it.target == candidate }
 
     /** A path under construction: where it has reached, how, and whether it is already to-many. */
     private data class PartialPath(
-        val near: Table,
+        val near: String,
         val hops: List<RelationHop>,
         val cardinality: Cardinality,
     )
@@ -221,41 +200,43 @@ object SchemaGraph {
     /**
      * Every hop leaving [table]: its outgoing foreign keys, then every foreign key pointing at it.
      *
-     * Incoming edges need the whole table list — a table cannot report who references it.
+     * Outgoing edges come first, then incoming ones, each in [ExportForeignKeys.all]' order.
      *
      * Edges [NonTraversableForeignKeys] names are dropped here rather than filtered out of the
      * finished paths, so a banned key cannot appear as a *prefix* of a longer path either: a route
      * the walk may not take at one hop is not one it may take on the way to somewhere else.
      */
-    private fun edgesFrom(table: Table): List<Edge> {
+    private fun edgesFrom(table: String): List<Edge> {
         val outgoing =
-            table.columns.mapNotNull { column ->
-                val referee = refereeOf(column) ?: return@mapNotNull null
+            ExportForeignKeys.all.filter { it.table == table }.map { fk ->
                 Edge(
-                    hop = RelationHop(target = referee.table, from = column, to = referee),
-                    cardinality = cardinalityOfOutgoing(column),
+                    hop =
+                        RelationHop(
+                            target = fk.refTable,
+                            fromTable = fk.table,
+                            fromColumn = fk.column,
+                            toTable = fk.refTable,
+                            toColumn = fk.refColumn,
+                        ),
+                    cardinality = cardinalityOfOutgoing(fk),
                 )
             }
         val incoming =
-            ManagedTables.all.flatMap { candidate ->
-                candidate.columns.mapNotNull { column ->
-                    val referee = refereeOf(column) ?: return@mapNotNull null
-                    if (referee.table != table) return@mapNotNull null
-                    Edge(
-                        hop = RelationHop(target = candidate, from = referee, to = column),
-                        cardinality = cardinalityOfIncoming(column),
-                    )
-                }
+            ExportForeignKeys.all.filter { it.refTable == table }.map { fk ->
+                Edge(
+                    hop =
+                        RelationHop(
+                            target = fk.table,
+                            fromTable = fk.refTable,
+                            fromColumn = fk.refColumn,
+                            toTable = fk.table,
+                            toColumn = fk.column,
+                        ),
+                    cardinality = cardinalityOfIncoming(fk),
+                )
             }
         return (outgoing + incoming).filterNot { NonTraversableForeignKeys.bans(segmentOf(it.hop)) }
     }
-
-    /**
-     * The column [column] references: its Exposed foreign key, or else the declared cross-area
-     * foreign key on it ([CrossAreaForeignKeyCatalog]). A cross-area key is a plain id column to Exposed, but
-     * the database holds the constraint all the same, so the walk treats it as the edge it always was.
-     */
-    private fun refereeOf(column: Column<*>): Column<*>? = column.referee ?: CrossAreaForeignKeyCatalog.refereeOf(column)
 
     /**
      * The path segment a hop contributes: the far table, the direction, and the foreign-key column.
@@ -276,10 +257,10 @@ object SchemaGraph {
      * uniquely, because a table cannot have two columns of one name.
      */
     internal fun segmentOf(hop: RelationHop): String {
-        val outgoing = refereeOf(hop.from) == hop.to
+        val outgoing = ExportForeignKeys.isForward(hop)
         val direction = if (outgoing) "via" else "by"
-        val foreignKeyColumn = if (outgoing) hop.from else hop.to
-        return "${hop.target.tableName.lowercase()}:$direction:${foreignKeyColumn.name.lowercase()}"
+        val foreignKeyColumn = if (outgoing) hop.fromColumn else hop.toColumn
+        return "${hop.target.lowercase()}:$direction:${foreignKeyColumn.lowercase()}"
     }
 
     /**
@@ -295,11 +276,12 @@ object SchemaGraph {
     ): List<ExportField> =
         entry.columns.map { registered ->
             ExportField(
-                key = "$pathKey.${registered.column.name}",
+                key = "$pathKey.${registered.name}",
                 label = registered.label,
                 type = registered.type,
                 capability = entry.capability,
-                column = registered.column,
+                table = entry.table,
+                column = registered.name,
                 group = group,
                 // Verbatim, not prefixed with [pathKey] — see `ExportField.legacyKey`.
                 legacyKey = registered.legacyKey,

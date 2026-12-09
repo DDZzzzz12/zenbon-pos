@@ -7,13 +7,14 @@ import org.example.project.core.domain.enums.zBon.TipPayoutMethod
 import org.example.project.core.error.PosErrorCode
 import org.example.project.features.zBon.domain.OpenPeriodTips
 import org.example.project.infrastructure.errors.PosException
+import org.example.project.utils.formatter.toDecimalString
 import java.math.BigDecimal
 import java.util.UUID
 
 /**
  * The employee-tip payouts a Z-Bon request asks to book INSIDE the closing (F58): parsed and
  * authorised up front, before anything is read, then checked inside the closing's transaction under
- * `pg_advisory_xact_lock(1)` against the very bills the closing is built from, before anything is
+ * `FiscalLocks.CASH_LEDGER` against the very bills the closing is built from, before anything is
  * written. A refusal there rolls back the whole closing, the drawer count included.
  */
 internal class ClosingTipPayoutPlan private constructor(
@@ -65,7 +66,7 @@ internal class ClosingTipPayoutPlan private constructor(
      * [PosErrorCode.ZBON_TIP_PAYOUT_EXCEEDS_REMAINING] for more than they hold.
      */
     fun requireWithin(open: List<OpenPeriodTips.Position>) {
-        val byEmployee = open.associateBy { it.employee.id.value }
+        val byEmployee = open.associateBy { it.employee.id }
         payouts.forEach { payout ->
             val position =
                 byEmployee[payout.employeeId]
@@ -78,7 +79,7 @@ internal class ClosingTipPayoutPlan private constructor(
                 throw PosException(
                     PosErrorCode.ZBON_TIP_PAYOUT_EXCEEDS_REMAINING,
                     HttpStatusCode.Conflict,
-                    "Tip payout ${payout.amount.toPlainString()} exceeds the ${position.total.toPlainString()} " +
+                    "Tip payout ${payout.amount.toDecimalString()} exceeds the ${position.total.toDecimalString()} " +
                         "of employee tips employee ${payout.employeeId} holds in the period being closed",
                 )
             }

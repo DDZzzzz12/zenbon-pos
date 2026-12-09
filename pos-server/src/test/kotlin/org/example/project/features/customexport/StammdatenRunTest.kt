@@ -1,30 +1,18 @@
 package org.example.project.features.customexport
 
-import kotlinx.coroutines.runBlocking
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.customexport.CustomExportDto
 import org.example.project.core.domain.enums.auth.Capability
 import org.example.project.core.domain.enums.order.ItemStatus
-import org.example.project.core.domain.enums.product.ProductType
-import org.example.project.core.domain.enums.salesinvoice.RevenueOrigin
-import org.example.project.core.domain.enums.salesinvoice.SalesInvoiceStatus
 import org.example.project.core.domain.enums.voucher.VoucherStatus
-import org.example.project.features.customer.database.tables.CustomerTable
-import org.example.project.features.customexport.data.service.CustomExportServiceImpl
-import org.example.project.features.debtor.database.tables.DebtorTable
-import org.example.project.features.order.database.tables.OrderItemTable
-import org.example.project.features.partner.database.tables.BusinessPartnerTable
-import org.example.project.features.product.database.tables.ProductCategoryTable
-import org.example.project.features.product.database.tables.ProductTable
-import org.example.project.features.salesinvoice.database.tables.SalesInvoiceTable
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.voucher.database.tables.VoucherTable
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.dao.id.EntityID
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.features.customer.domain.models.NewCustomer
+import org.example.project.features.customer.domain.repository.CustomerRepository
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.documents.debtorRow
+import org.example.project.testutils.seed.documents.partnerRow
+import org.example.project.testutils.seed.documents.salesInvoiceRow
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import java.util.UUID
@@ -44,10 +32,9 @@ import kotlin.test.assertEquals
  * `ORDER BY` — the column order is the definition's and is asserted, the row order is the database's
  * and is not something to pin.
  */
+@Tag("testdb")
 @DisplayName("Stammdaten subjects, end to end")
 class StammdatenRunTest {
-    private val service = CustomExportServiceImpl()
-
     /**
      * Produkte: the article list with its Warengruppe, which is the point of registering the category
      * table rather than the `category_id` column — the file says "Speisen", not "17".
@@ -58,30 +45,29 @@ class StammdatenRunTest {
      */
     @Test
     fun `a Produkte export writes the article list with its category and a money column`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                val speisen = category("Speisen")
-                val getraenke = category("Getränke")
-                product(speisen, number = "ART-1", name = "Wiener Schnitzel", price = "23.8000")
-                product(getraenke, number = "ART-2", name = "Apfelschorle", price = "4.5000")
+        exportTest { shop ->
+            val service = customExportService()
+            val speisen = category("Speisen")
+            val getraenke = category("Getränke")
+            product(speisen, number = "ART-1", name = "Wiener Schnitzel", price = "23.8000")
+            product(getraenke, number = "ART-2", name = "Apfelschorle", price = "4.5000")
 
-                val saved = service.save(productRequest(), setOf(Capability.CATALOG_READ), "admin")
-                val result = service.run(saved.id, setOf(Capability.CATALOG_READ))
-                val lines = result.bytes.asCsvLines()
+            val saved = service.save(productRequest(), setOf(Capability.CATALOG_READ), "admin")
+            val result = service.run(saved.id, setOf(Capability.CATALOG_READ))
+            val lines = result.bytes.asCsvLines()
 
-                assertEquals(2, result.rowCount, "one row per article")
-                assertEquals(3, lines.size, "heading plus two data rows, counted in the produced file")
-                assertEquals("Artikelnummer;Bezeichnung;Preis;Warengruppe", lines.first())
-                assertEquals(
-                    setOf(
-                        "ART-1;Wiener Schnitzel;23,80;Speisen",
-                        "ART-2;Apfelschorle;4,50;Getränke",
-                    ),
-                    lines.drop(1).toSet(),
-                    "the price is scale 2 with a decimal comma, and the category arrives by name " +
-                        "through the join rather than as its id",
-                )
-            }
+            assertEquals(2, result.rowCount, "one row per article")
+            assertEquals(3, lines.size, "heading plus two data rows, counted in the produced file")
+            assertEquals("Artikelnummer;Bezeichnung;Preis;Warengruppe", lines.first())
+            assertEquals(
+                setOf(
+                    "ART-1;Wiener Schnitzel;23,80;Speisen",
+                    "ART-2;Apfelschorle;4,50;Getränke",
+                ),
+                lines.drop(1).toSet(),
+                "the price is scale 2 with a decimal comma, and the category arrives by name " +
+                    "through the join rather than as its id",
+            )
         }
     }
 
@@ -101,30 +87,28 @@ class StammdatenRunTest {
     @Test
     fun `a Kunden export stays one row per customer and carries the summed revenue`() {
         val held = setOf(Capability.CUSTOMER_LIST, Capability.DEBTOR_READ, Capability.INVOICE_READ)
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                val shop = firstShop()
-                val anna = customer(number = "K-1", first = "Anna", last = "Berger")
-                customer(number = "K-2", first = "Bruno", last = "Claus")
-                val partner = partner(shop, "Berger GmbH")
-                val debtor = debtor(shop, partner, anna)
-                salesInvoice(shop, debtor, number = "AR-1", gross = "100.00")
-                salesInvoice(shop, debtor, number = "AR-2", gross = "20.50")
+        exportTest { shop ->
+            val service = customExportService()
+            val anna = customer(number = "K-1", first = "Anna", last = "Berger")
+            customer(number = "K-2", first = "Bruno", last = "Claus")
+            val partner = partner(shop, "Berger GmbH")
+            val debtor = debtor(shop, partner, anna)
+            salesInvoice(shop, debtor, number = "AR-1", gross = "100.00")
+            salesInvoice(shop, debtor, number = "AR-2", gross = "20.50")
 
-                val saved = service.save(customerRequest(), held, "admin")
-                val result = service.run(saved.id, held)
-                val lines = result.bytes.asCsvLines()
+            val saved = service.save(customerRequest(), held, "admin")
+            val result = service.run(saved.id, held)
+            val lines = result.bytes.asCsvLines()
 
-                assertEquals(2, result.rowCount, "two customers, and the two invoices must not add a row")
-                assertEquals(3, lines.size)
-                assertEquals("Kundennummer;Nachname;Anzahl;Umsatz", lines.first())
-                assertEquals(
-                    setOf("K-1;Berger;2;120,50", "K-2;Claus;0;"),
-                    lines.drop(1).toSet(),
-                    "the customer with invoices carries a decimal-comma total; the one without reads " +
-                        "0 and an empty cell, never 0,00",
-                )
-            }
+            assertEquals(2, result.rowCount, "two customers, and the two invoices must not add a row")
+            assertEquals(3, lines.size)
+            assertEquals("Kundennummer;Nachname;Anzahl;Umsatz", lines.first())
+            assertEquals(
+                setOf("K-1;Berger;2;120,50", "K-2;Claus;0;"),
+                lines.drop(1).toSet(),
+                "the customer with invoices carries a decimal-comma total; the one without reads " +
+                    "0 and an empty cell, never 0,00",
+            )
         }
     }
 
@@ -144,29 +128,28 @@ class StammdatenRunTest {
     @Test
     fun `a Gutscheine export writes the issued and remaining values`() {
         val held = setOf(Capability.VOUCHER_REPORT)
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                val item = orderItem()
-                voucher(item, number = "GS-1", original = "50.00", remaining = "50.00", VoucherStatus.ACTIVE)
-                voucher(item, number = "GS-2", original = "25.00", remaining = "0.00", VoucherStatus.ACTIVE)
+        exportTest { shop ->
+            val service = customExportService()
+            val item = orderItem()
+            voucher(item, number = "GS-1", original = "50.00", remaining = "50.00", VoucherStatus.ACTIVE)
+            voucher(item, number = "GS-2", original = "25.00", remaining = "0.00", VoucherStatus.ACTIVE)
 
-                val saved = service.save(voucherRequest(), held, "admin")
-                val result = service.run(saved.id, held)
-                val lines = result.bytes.asCsvLines()
+            val saved = service.save(voucherRequest(), held, "admin")
+            val result = service.run(saved.id, held)
+            val lines = result.bytes.asCsvLines()
 
-                assertEquals(2, result.rowCount)
-                assertEquals(3, lines.size)
-                assertEquals("Nummer;Status;Ausgabewert;Restwert;Ausgegeben am", lines.first())
-                assertEquals(
-                    setOf(
-                        "GS-1;ACTIVE;50,00;50,00;2026-03-01",
-                        "GS-2;ACTIVE;25,00;0,00;2026-03-01",
-                    ),
-                    lines.drop(1).toSet(),
-                    "both money columns carry a decimal comma at scale 2, and the issue date is a " +
-                        "date rather than the driver's timestamp",
-                )
-            }
+            assertEquals(2, result.rowCount)
+            assertEquals(3, lines.size)
+            assertEquals("Nummer;Status;Ausgabewert;Restwert;Ausgegeben am", lines.first())
+            assertEquals(
+                setOf(
+                    "GS-1;ACTIVE;50,00;50,00;2026-03-01",
+                    "GS-2;ACTIVE;25,00;0,00;2026-03-01",
+                ),
+                lines.drop(1).toSet(),
+                "both money columns carry a decimal comma at scale 2, and the issue date is a " +
+                    "date rather than the driver's timestamp",
+            )
         }
     }
 
@@ -210,148 +193,78 @@ class StammdatenRunTest {
                 ),
         )
 
-    private fun firstShop(): ShopInfo = transaction { ShopInfo.all().first() }
+    /** A product category through `ProductCategoryRepository.create` (sort position 1, as the old row had). */
+    private fun TestDbScope.category(name: String): Int = seed.category(name).id
 
-    private fun category(name: String): EntityID<Int> =
-        transaction {
-            ProductCategoryTable
-                .insert {
-                    it[ProductCategoryTable.name] = name
-                    it[ProductCategoryTable.sortPosition] = BigDecimal("1.00000")
-                    it[ProductCategoryTable.updatedAt] = STAMP
-                }[ProductCategoryTable.id]
-        }
-
-    private fun product(
-        category: EntityID<Int>,
+    private fun TestDbScope.product(
+        category: Int,
         number: String,
         name: String,
         price: String,
     ) {
-        transaction {
-            ProductTable.insert {
-                it[ProductTable.productNumber] = number
-                it[ProductTable.name] = name
-                it[ProductTable.price] = BigDecimal(price)
-                it[ProductTable.categoryId] = category
-                it[ProductTable.productType] = ProductType.FOOD
-                it[ProductTable.updatedAt] = STAMP
-            }
-        }
+        seed.product(category, name = name, productNumber = number, price = price)
     }
 
-    private fun customer(
+    /** Through `CustomerRepository.create`; `created_at` is no column the customer export writes. */
+    private fun TestDbScope.customer(
         number: String,
         first: String,
         last: String,
-    ): EntityID<UUID> =
-        transaction {
-            CustomerTable
-                .insert {
-                    it[CustomerTable.customerNumber] = number
-                    it[CustomerTable.firstName] = first
-                    it[CustomerTable.lastName] = last
-                    it[CustomerTable.createdAt] = STAMP
-                    it[CustomerTable.updatedAt] = STAMP
-                }[CustomerTable.id]
+    ): UUID =
+        seed.write {
+            seed
+                .repository<CustomerRepository>()
+                .create(NewCustomer(number, first, last, email = null, phone = null, notes = null, marketingConsent = false, dataProcessingConsent = true))
+                .id
         }
 
-    private fun partner(
-        shop: ShopInfo,
+    private fun TestDbScope.partner(
+        shop: Long,
         name: String,
-    ): EntityID<Long> =
-        transaction {
-            BusinessPartnerTable
-                .insert {
-                    it[BusinessPartnerTable.shopId] = shop.id
-                    it[BusinessPartnerTable.name] = name
-                    it[BusinessPartnerTable.isActive] = true
-                    it[BusinessPartnerTable.createdAt] = STAMP
-                }[BusinessPartnerTable.id]
-        }
+    ): Long = seed.partnerRow(shop, name, createdAt = STAMP)
 
     /** The debtor role is the middle table the customer's revenue aggregate correlates through. */
-    private fun debtor(
-        shop: ShopInfo,
-        partner: EntityID<Long>,
-        customer: EntityID<UUID>,
-    ): EntityID<Long> =
-        transaction {
-            DebtorTable
-                .insert {
-                    it[DebtorTable.shopId] = shop.id
-                    it[DebtorTable.partnerId] = partner
-                    it[DebtorTable.customerId] = customer
-                }[DebtorTable.id]
-        }
+    private fun TestDbScope.debtor(
+        shop: Long,
+        partner: Long,
+        customer: UUID,
+    ): Long = seed.debtorRow(shop, partner, customer)
 
-    private fun salesInvoice(
-        shop: ShopInfo,
-        debtor: EntityID<Long>,
+    private fun TestDbScope.salesInvoice(
+        shop: Long,
+        debtor: Long,
         number: String,
         gross: String,
     ) {
-        transaction {
-            SalesInvoiceTable.insert {
-                it[SalesInvoiceTable.shopId] = shop.id
-                it[SalesInvoiceTable.invoiceNumber] = number
-                it[SalesInvoiceTable.status] = SalesInvoiceStatus.ISSUED
-                it[SalesInvoiceTable.revenueOrigin] = RevenueOrigin.STANDALONE
-                it[SalesInvoiceTable.debtorId] = debtor
-                it[SalesInvoiceTable.buyerName] = "Kunde $number"
-                it[SalesInvoiceTable.issueDate] = STAMP
-                it[SalesInvoiceTable.serviceDate] = STAMP
-                it[SalesInvoiceTable.taxInclusiveTotal] = BigDecimal(gross)
-                it[SalesInvoiceTable.createdAt] = STAMP
-            }
-        }
+        seed.salesInvoiceRow(shop, number, debtorId = debtor, buyerName = "Kunde $number", gross = gross, stamp = STAMP)
     }
 
     /** `voucher.order_item_id` is NOT NULL, so a voucher needs a sold line to hang off. */
-    private fun orderItem(): EntityID<Long> {
-        val vat = TestData.createDefaultVatRates().first()
+    private fun TestDbScope.orderItem(): Long {
+        val vat = seed.defaultVatRates().first()
         val category = category("Gutscheine")
-        val session = TestData.createTableWithSession(tableNumber = "GS1").session
-        return transaction {
-            val product =
-                ProductTable
-                    .insert {
-                        it[ProductTable.productNumber] = "GS-PRD"
-                        it[ProductTable.name] = "Gutschein"
-                        it[ProductTable.price] = BigDecimal("50.0000")
-                        it[ProductTable.categoryId] = category
-                        it[ProductTable.productType] = ProductType.FOOD
-                        it[ProductTable.updatedAt] = STAMP
-                    }[ProductTable.id]
-            OrderItemTable
-                .insert {
-                    it[OrderItemTable.sessionId] = session.id
-                    it[OrderItemTable.productId] = product
-                    it[OrderItemTable.unitPrice] = BigDecimal("50.0000")
-                    it[OrderItemTable.itemStatus] = ItemStatus.PAID
-                    it[OrderItemTable.vatId] = vat.id
-                    it[OrderItemTable.takeAway] = false
-                }[OrderItemTable.id]
-        }
+        val session = seed.tableWithSession(tableNumber = "GS1")
+        val product = seed.product(category, name = "Gutschein", productNumber = "GS-PRD", price = "50.0000")
+        return seed.orderItem(session.sessionId, product.id, price = "50.0000", vatId = vat, status = ItemStatus.PAID)
     }
 
-    private fun voucher(
-        orderItem: EntityID<Long>,
+    /** A row, not `VoucherRepository.create`: the issue date and the remaining value are the fixture's. */
+    private fun TestDbScope.voucher(
+        orderItem: Long,
         number: String,
         original: String,
         remaining: String,
         status: VoucherStatus,
     ) {
-        transaction {
-            VoucherTable.insert {
-                it[VoucherTable.orderItem] = orderItem
-                it[VoucherTable.voucherNumber] = number
-                it[VoucherTable.originalValue] = BigDecimal(original)
-                it[VoucherTable.remainingValue] = BigDecimal(remaining)
-                it[VoucherTable.status] = status
-                it[VoucherTable.createdAt] = STAMP
-            }
-        }
+        seed.rows.insert(
+            "voucher",
+            "order_item_id" to orderItem,
+            "voucher_number" to number,
+            "original_value" to BigDecimal(original),
+            "remaining_value" to BigDecimal(remaining),
+            "status" to status,
+            "created_at" to STAMP,
+        )
     }
 
     private companion object {

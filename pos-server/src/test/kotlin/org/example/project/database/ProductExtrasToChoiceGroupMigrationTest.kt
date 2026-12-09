@@ -38,11 +38,11 @@ import kotlin.test.assertTrue
  * [MigrationChainTest] runs the whole chain and so does execute this migration — but its seed
  * carries no `product_extras_assignment` rows, so the conversion loop never iterates there and
  * proves nothing about what the conversion produces. The fixture below is the point: four products
- * spanning active, inactive and absent extras. The default H2 suite builds its schema from Exposed
+ * spanning active, inactive and absent extras. The former default H2 suite built its schema from Exposed
  * with `runMigrations = false`, so no migration SQL executes there either.
  *
  * Same approach as [MigrationChainTest] and for the same documented reason: the migrations are
- * incremental `ALTER`s over an Exposed-created base, so a from-empty run fails long before this
+ * incremental `ALTER`s over a base created outside the migrations, so a from-empty run fails long before this
  * point. [seedPreCarryOverState] hand-materialises the pre-migration shape of every table the
  * carrying migration touches — which, since the squash, is more than the extras tables alone: the
  * merged file also indexes `item_transfer`, re-points the `employees`/`employee_info` FK and adds a
@@ -427,7 +427,7 @@ class ProductExtrasToChoiceGroupMigrationTest {
      * Retargeting this test at the merged file therefore means the whole file executes, and a
      * missing precondition would abort it before the conversion ran.
      *
-     * All of them are Exposed base-schema tables that no migration creates, so a stub carrying only
+     * All of them are base-schema tables that no migration creates, so a stub carrying only
      * the columns the migration names is the correct fixture — the same reasoning as
      * [MigrationChainTest]'s seed, from which these shapes are copied. `employees` carries a real
      * FK on `info_id` so the migration's lookup-and-drop has something to find; `promotion` is a

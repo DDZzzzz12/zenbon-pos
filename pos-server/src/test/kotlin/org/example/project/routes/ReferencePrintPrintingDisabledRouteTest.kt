@@ -13,10 +13,10 @@ import io.ktor.http.content.TextContent
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.error.ProblemDetail
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
@@ -26,6 +26,7 @@ import kotlin.test.assertNotEquals
  * 409 `PRINTING_DISABLED` — the server half of the till/station panel withholding „Referenzdruck“
  * (rule 8: guards at both levels). The refusal comes before the table or the items are read.
  */
+@Tag("testdb")
 @DisplayName("Reference print is refused while printing is disabled")
 class ReferencePrintPrintingDisabledRouteTest {
     private suspend fun HttpClient.referencePrint(token: String): HttpResponse =
@@ -56,13 +57,13 @@ class ReferencePrintPrintingDisabledRouteTest {
 
     @Test
     fun `a cashier's reference print is refused with 409 PRINTING_DISABLED while printing is off`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createCashier()
-                TestData.createShopInfo()
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.cashier()
+                db.seed.shop()
             },
-        ) { client ->
+        ) { client, db ->
             val admin = TestAuthHelper.loginAsAdmin(client)
             client.setPrinting(admin, enabled = false)
 
@@ -73,12 +74,12 @@ class ReferencePrintPrintingDisabledRouteTest {
 
     @Test
     fun `the refusal follows the setting - with printing on the request reaches the table lookup`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createShopInfo()
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.shop()
             },
-        ) { client ->
+        ) { client, db ->
             val admin = TestAuthHelper.loginAsAdmin(client)
             client.setPrinting(admin, enabled = false)
             val off = client.referencePrint(admin)

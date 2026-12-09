@@ -4,24 +4,15 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.setup.TseMode
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.tse.domain.models.TseTransaction
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShopOrNull
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -37,95 +28,96 @@ import kotlin.test.assertTrue
  * those fields per the DECLARED format, so a mismatch (declaring `unixTime` while
  * emitting an ISO datetime string) makes every TSE row misread.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K tse.csv / transactions_tse.csv — TSE_ZEITFORMAT agreement")
 class DsfinvkTseCsvTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
     fun `TSE_TA_START and TSE_TA_ENDE parse under the declared TSE_ZEITFORMAT`() {
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
-            val cash = TestData.createPaymentType("Cash", isCash = true)
-            val tws = TestData.createTableWithSession("TSE1")
-            val now = currentTimeStamp()
+        val admin = db.seed.admin()
+        val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
+        val cash = db.seed.paymentType("Cash", isCash = true)
+        val tws = db.seed.tableSession("TSE1")
+        val now = currentTimeStamp()
 
-            Terminal.new {
-                deviceId = "unknown"
-                clientId = "TERM-TSE-TEST"
-                registeredAt = now
-                lastSeenAt = now
-            }
+        db.fiscal.terminal(
+            deviceId = "unknown",
+            clientId = "TERM-TSE-TEST",
+            registeredAt = now,
+            lastSeenAt = now,
+        )
 
-            val zBon =
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = 1L
-                }
-            val session = TableSession.findById(tws.session.id)!!
+        val zBon =
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = now,
+                endTime = now,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = now,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = 1L,
+            )
+        val session = tws.sessionId
 
-            val tseTransaction =
-                TseTransaction.new {
-                    this.tseSerialNumber = "TSE-TEST-SERIAL"
-                    this.transactionNumber = 42L
-                    this.processType = "Kassenbeleg-V1"
-                    this.processDataHash = "hash"
-                    this.signature = "signature-bytes"
-                    this.signatureCounter = 7L
-                    this.signatureAlgorithm = "ecdsa-plain-SHA384"
-                    this.startTime = now
-                    this.endTime = now
-                    this.tseMode = TseMode.NORMAL // tests model a REAL device (H8: SIMULATION rows are no longer genuine Absicherung)
-                }
+        val tseTransaction =
+            db.fiscal.tseTransaction(
+                tseSerialNumber = "TSE-TEST-SERIAL",
+                transactionNumber = 42L,
+                processType = "Kassenbeleg-V1",
+                processDataHash = "hash",
+                signature = "signature-bytes",
+                signatureCounter = 7L,
+                signatureAlgorithm = "ecdsa-plain-SHA384",
+                startTime = now,
+                endTime = now,
+                tseMode = TseMode.NORMAL, // tests model a REAL device (H8: SIMULATION rows are no longer genuine Absicherung)
+            )
 
-            val sale =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "TSE-A"
-                    this.billAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                    this.tseTransaction = tseTransaction
-                }
-            Payment.new {
-                this.bill = sale
-                this.paymentType = cash
-                this.amount = BigDecimal("10.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
-        }
+        val sale =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "TSE-A",
+                billAmount = BigDecimal("10.00"),
+                paidAmount = BigDecimal("10.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+                tseTransactionId = tseTransaction,
+            )
+        db.fiscal.payment(
+            billId = sale,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("10.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
         val zip =
             runBlocking {
@@ -169,79 +161,77 @@ class DsfinvkTseCsvTest {
     fun `TSE_SIG_ALGO reflects the persisted signatureAlgorithm, not a hardcoded literal`() {
         val storedAlgorithm = "ecdsa-plain-SHA256"
 
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
-            val cash = TestData.createPaymentType("Cash", isCash = true)
-            val tws = TestData.createTableWithSession("TSE2")
-            val now = currentTimeStamp()
+        val admin = db.seed.admin()
+        val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
+        val cash = db.seed.paymentType("Cash", isCash = true)
+        val tws = db.seed.tableSession("TSE2")
+        val now = currentTimeStamp()
 
-            Terminal.new {
-                deviceId = "unknown"
-                clientId = "TERM-TSE-SIGALGO-TEST"
-                registeredAt = now
-                lastSeenAt = now
-            }
+        db.fiscal.terminal(
+            deviceId = "unknown",
+            clientId = "TERM-TSE-SIGALGO-TEST",
+            registeredAt = now,
+            lastSeenAt = now,
+        )
 
-            val zBon =
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = 1L
-                }
-            val session = TableSession.findById(tws.session.id)!!
+        val zBon =
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = now,
+                endTime = now,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = now,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = 1L,
+            )
+        val session = tws.sessionId
 
-            val tseTransaction =
-                TseTransaction.new {
-                    this.tseSerialNumber = "TSE-TEST-SERIAL-2"
-                    this.transactionNumber = 43L
-                    this.processType = "Kassenbeleg-V1"
-                    this.processDataHash = "hash"
-                    this.signature = "signature-bytes"
-                    this.signatureCounter = 8L
-                    this.signatureAlgorithm = storedAlgorithm
-                    this.startTime = now
-                    this.endTime = now
-                    this.tseMode = TseMode.NORMAL // tests model a REAL device (H8: SIMULATION rows are no longer genuine Absicherung)
-                }
+        val tseTransaction =
+            db.fiscal.tseTransaction(
+                tseSerialNumber = "TSE-TEST-SERIAL-2",
+                transactionNumber = 43L,
+                processType = "Kassenbeleg-V1",
+                processDataHash = "hash",
+                signature = "signature-bytes",
+                signatureCounter = 8L,
+                signatureAlgorithm = storedAlgorithm,
+                startTime = now,
+                endTime = now,
+                tseMode = TseMode.NORMAL, // tests model a REAL device (H8: SIMULATION rows are no longer genuine Absicherung)
+            )
 
-            val sale =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "TSE-B"
-                    this.billAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                    this.tseTransaction = tseTransaction
-                }
-            Payment.new {
-                this.bill = sale
-                this.paymentType = cash
-                this.amount = BigDecimal("10.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
-        }
+        val sale =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "TSE-B",
+                billAmount = BigDecimal("10.00"),
+                paidAmount = BigDecimal("10.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+                tseTransactionId = tseTransaction,
+            )
+        db.fiscal.payment(
+            billId = sale,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("10.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
         val zip =
             runBlocking {
@@ -271,80 +261,78 @@ class DsfinvkTseCsvTest {
                 (0 until 2000).map { alphabet[it % alphabet.size] }.joinToString("")
             }
 
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
-            val cash = TestData.createPaymentType("Cash", isCash = true)
-            val tws = TestData.createTableWithSession("TSE3")
-            val now = currentTimeStamp()
+        val admin = db.seed.admin()
+        val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
+        val cash = db.seed.paymentType("Cash", isCash = true)
+        val tws = db.seed.tableSession("TSE3")
+        val now = currentTimeStamp()
 
-            Terminal.new {
-                deviceId = "unknown"
-                clientId = "TERM-TSE-CERT-TEST"
-                registeredAt = now
-                lastSeenAt = now
-            }
+        db.fiscal.terminal(
+            deviceId = "unknown",
+            clientId = "TERM-TSE-CERT-TEST",
+            registeredAt = now,
+            lastSeenAt = now,
+        )
 
-            val zBon =
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = 1L
-                }
-            val session = TableSession.findById(tws.session.id)!!
+        val zBon =
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = now,
+                endTime = now,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = now,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = 1L,
+            )
+        val session = tws.sessionId
 
-            val tseTransaction =
-                TseTransaction.new {
-                    this.tseSerialNumber = "TSE-TEST-SERIAL-3"
-                    this.transactionNumber = 44L
-                    this.processType = "Kassenbeleg-V1"
-                    this.processDataHash = "hash"
-                    this.signature = "signature-bytes"
-                    this.signatureCounter = 9L
-                    this.signatureAlgorithm = "ecdsa-plain-SHA384"
-                    this.startTime = now
-                    this.endTime = now
-                    this.tseMode = TseMode.NORMAL // tests model a REAL device (H8: SIMULATION rows are no longer genuine Absicherung)
-                    this.certificate = certificate
-                }
+        val tseTransaction =
+            db.fiscal.tseTransaction(
+                tseSerialNumber = "TSE-TEST-SERIAL-3",
+                transactionNumber = 44L,
+                processType = "Kassenbeleg-V1",
+                processDataHash = "hash",
+                signature = "signature-bytes",
+                signatureCounter = 9L,
+                signatureAlgorithm = "ecdsa-plain-SHA384",
+                startTime = now,
+                endTime = now,
+                tseMode = TseMode.NORMAL, // tests model a REAL device (H8: SIMULATION rows are no longer genuine Absicherung)
+                certificate = certificate,
+            )
 
-            val sale =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "TSE-C"
-                    this.billAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                    this.tseTransaction = tseTransaction
-                }
-            Payment.new {
-                this.bill = sale
-                this.paymentType = cash
-                this.amount = BigDecimal("10.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
-        }
+        val sale =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "TSE-C",
+                billAmount = BigDecimal("10.00"),
+                paidAmount = BigDecimal("10.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+                tseTransactionId = tseTransaction,
+            )
+        db.fiscal.payment(
+            billId = sale,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("10.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
         val zip =
             runBlocking {
@@ -381,80 +369,78 @@ class DsfinvkTseCsvTest {
                 (0 until 4316).map { alphabet[it % alphabet.size] }.joinToString("")
             }
 
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
-            val cash = TestData.createPaymentType("Cash", isCash = true)
-            val tws = TestData.createTableWithSession("TSE4")
-            val now = currentTimeStamp()
+        val admin = db.seed.admin()
+        val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
+        val cash = db.seed.paymentType("Cash", isCash = true)
+        val tws = db.seed.tableSession("TSE4")
+        val now = currentTimeStamp()
 
-            Terminal.new {
-                deviceId = "unknown"
-                clientId = "TERM-TSE-CERT-OVERFLOW-TEST"
-                registeredAt = now
-                lastSeenAt = now
-            }
+        db.fiscal.terminal(
+            deviceId = "unknown",
+            clientId = "TERM-TSE-CERT-OVERFLOW-TEST",
+            registeredAt = now,
+            lastSeenAt = now,
+        )
 
-            val zBon =
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = 1L
-                }
-            val session = TableSession.findById(tws.session.id)!!
+        val zBon =
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = now,
+                endTime = now,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = now,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = 1L,
+            )
+        val session = tws.sessionId
 
-            val tseTransaction =
-                TseTransaction.new {
-                    this.tseSerialNumber = "TSE-TEST-SERIAL-4"
-                    this.transactionNumber = 45L
-                    this.processType = "Kassenbeleg-V1"
-                    this.processDataHash = "hash"
-                    this.signature = "signature-bytes"
-                    this.signatureCounter = 10L
-                    this.signatureAlgorithm = "ecdsa-plain-SHA384"
-                    this.startTime = now
-                    this.endTime = now
-                    this.tseMode = TseMode.NORMAL // tests model a REAL device (H8: SIMULATION rows are no longer genuine Absicherung)
-                    this.certificate = certificate
-                }
+        val tseTransaction =
+            db.fiscal.tseTransaction(
+                tseSerialNumber = "TSE-TEST-SERIAL-4",
+                transactionNumber = 45L,
+                processType = "Kassenbeleg-V1",
+                processDataHash = "hash",
+                signature = "signature-bytes",
+                signatureCounter = 10L,
+                signatureAlgorithm = "ecdsa-plain-SHA384",
+                startTime = now,
+                endTime = now,
+                tseMode = TseMode.NORMAL, // tests model a REAL device (H8: SIMULATION rows are no longer genuine Absicherung)
+                certificate = certificate,
+            )
 
-            val sale =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "TSE-D"
-                    this.billAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                    this.tseTransaction = tseTransaction
-                }
-            Payment.new {
-                this.bill = sale
-                this.paymentType = cash
-                this.amount = BigDecimal("10.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
-        }
+        val sale =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "TSE-D",
+                billAmount = BigDecimal("10.00"),
+                paidAmount = BigDecimal("10.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+                tseTransactionId = tseTransaction,
+            )
+        db.fiscal.payment(
+            billId = sale,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("10.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
         val zip =
             runBlocking {
@@ -512,116 +498,114 @@ class DsfinvkTseCsvTest {
                 (0 until 4316).map { alphabet[it % alphabet.size] }.joinToString("")
             }
 
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
-            val cash = TestData.createPaymentType("Cash", isCash = true)
-            val now = currentTimeStamp()
+        val admin = db.seed.admin()
+        val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
+        val cash = db.seed.paymentType("Cash", isCash = true)
+        val now = currentTimeStamp()
 
-            Terminal.new {
-                deviceId = "unknown"
-                clientId = "TERM-TSE-MIX-TEST"
-                registeredAt = now
-                lastSeenAt = now
-            }
+        db.fiscal.terminal(
+            deviceId = "unknown",
+            clientId = "TERM-TSE-MIX-TEST",
+            registeredAt = now,
+            lastSeenAt = now,
+        )
 
-            val zBon =
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = 1L
-                }
+        val zBon =
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = now,
+                endTime = now,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = now,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = 1L,
+            )
 
-            val tseA =
-                TseTransaction.new {
-                    this.tseSerialNumber = "TSE-MIX-SERIAL-A"
-                    this.transactionNumber = 60L
-                    this.processType = "Kassenbeleg-V1"
-                    this.processDataHash = "hash"
-                    this.signature = "signature-bytes"
-                    this.signatureCounter = 60L
-                    this.signatureAlgorithm = "ecdsa-plain-SHA384"
-                    this.startTime = now
-                    this.endTime = now
-                    this.tseMode = TseMode.NORMAL
-                    this.certificate = certA
-                }
-            val tseB =
-                TseTransaction.new {
-                    this.tseSerialNumber = "TSE-MIX-SERIAL-B"
-                    this.transactionNumber = 61L
-                    this.processType = "Kassenbeleg-V1"
-                    this.processDataHash = "hash"
-                    this.signature = "signature-bytes"
-                    this.signatureCounter = 61L
-                    this.signatureAlgorithm = "ecdsa-plain-SHA384"
-                    this.startTime = now
-                    this.endTime = now
-                    this.tseMode = TseMode.NORMAL
-                    this.certificate = certB
-                }
+        val tseA =
+            db.fiscal.tseTransaction(
+                tseSerialNumber = "TSE-MIX-SERIAL-A",
+                transactionNumber = 60L,
+                processType = "Kassenbeleg-V1",
+                processDataHash = "hash",
+                signature = "signature-bytes",
+                signatureCounter = 60L,
+                signatureAlgorithm = "ecdsa-plain-SHA384",
+                startTime = now,
+                endTime = now,
+                tseMode = TseMode.NORMAL,
+                certificate = certA,
+            )
+        val tseB =
+            db.fiscal.tseTransaction(
+                tseSerialNumber = "TSE-MIX-SERIAL-B",
+                transactionNumber = 61L,
+                processType = "Kassenbeleg-V1",
+                processDataHash = "hash",
+                signature = "signature-bytes",
+                signatureCounter = 61L,
+                signatureAlgorithm = "ecdsa-plain-SHA384",
+                startTime = now,
+                endTime = now,
+                tseMode = TseMode.NORMAL,
+                certificate = certB,
+            )
 
-            val sessionA = TableSession.findById(TestData.createTableWithSession("MIXA").session.id)!!
-            val sessionB = TableSession.findById(TestData.createTableWithSession("MIXB").session.id)!!
+        val sessionA = db.seed.tableSession("MIXA").sessionId
+        val sessionB = db.seed.tableSession("MIXB").sessionId
 
-            val saleA =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = sessionA
-                    this.billNumber = "MIX-A"
-                    this.billAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                    this.tseTransaction = tseA
-                }
-            Payment.new {
-                this.bill = saleA
-                this.paymentType = cash
-                this.amount = BigDecimal("10.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
-            val saleB =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = sessionB
-                    this.billNumber = "MIX-B"
-                    this.billAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                    this.tseTransaction = tseB
-                }
-            Payment.new {
-                this.bill = saleB
-                this.paymentType = cash
-                this.amount = BigDecimal("10.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
-        }
+        val saleA =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = sessionA,
+                billNumber = "MIX-A",
+                billAmount = BigDecimal("10.00"),
+                paidAmount = BigDecimal("10.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+                tseTransactionId = tseA,
+            )
+        db.fiscal.payment(
+            billId = saleA,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("10.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
+        val saleB =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = sessionB,
+                billNumber = "MIX-B",
+                billAmount = BigDecimal("10.00"),
+                paidAmount = BigDecimal("10.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+                tseTransactionId = tseB,
+            )
+        db.fiscal.payment(
+            billId = saleB,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("10.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
         val zip =
             runBlocking {
@@ -663,82 +647,80 @@ class DsfinvkTseCsvTest {
         // (the server clock) so the test can distinguish which one the export actually used.
         val tseHardwareLogTimeSeconds = 1_700_000_000L
 
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
-            val cash = TestData.createPaymentType("Cash", isCash = true)
-            val tws = TestData.createTableWithSession("TSE5")
-            val now = currentTimeStamp()
+        val admin = db.seed.admin()
+        val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
+        val cash = db.seed.paymentType("Cash", isCash = true)
+        val tws = db.seed.tableSession("TSE5")
+        val now = currentTimeStamp()
 
-            Terminal.new {
-                deviceId = "unknown"
-                clientId = "TERM-TSE-LOGTIME-TEST"
-                registeredAt = now
-                lastSeenAt = now
-            }
+        db.fiscal.terminal(
+            deviceId = "unknown",
+            clientId = "TERM-TSE-LOGTIME-TEST",
+            registeredAt = now,
+            lastSeenAt = now,
+        )
 
-            val zBon =
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = 1L
-                }
-            val session = TableSession.findById(tws.session.id)!!
+        val zBon =
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = now,
+                endTime = now,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = now,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = 1L,
+            )
+        val session = tws.sessionId
 
-            val tseTransaction =
-                TseTransaction.new {
-                    this.tseSerialNumber = "TSE-TEST-SERIAL-5"
-                    this.transactionNumber = 46L
-                    this.processType = "Kassenbeleg-V1"
-                    this.processDataHash = "hash"
-                    this.signature = "signature-bytes"
-                    this.signatureCounter = 11L
-                    this.signatureAlgorithm = "ecdsa-plain-SHA384"
-                    // Server clock times — deliberately different from tseTimestamp below.
-                    this.startTime = now
-                    this.endTime = now
-                    this.tseMode = TseMode.NORMAL // tests model a REAL device (H8: SIMULATION rows are no longer genuine Absicherung)
-                    // The TSE hardware's own FinishTransaction log time.
-                    this.tseTimestamp = tseHardwareLogTimeSeconds
-                }
+        val tseTransaction =
+            db.fiscal.tseTransaction(
+                tseSerialNumber = "TSE-TEST-SERIAL-5",
+                transactionNumber = 46L,
+                processType = "Kassenbeleg-V1",
+                processDataHash = "hash",
+                signature = "signature-bytes",
+                signatureCounter = 11L,
+                signatureAlgorithm = "ecdsa-plain-SHA384",
+                // Server clock times — deliberately different from tseTimestamp below.
+                startTime = now,
+                endTime = now,
+                tseMode = TseMode.NORMAL, // tests model a REAL device (H8: SIMULATION rows are no longer genuine Absicherung)
+                // The TSE hardware's own FinishTransaction log time.
+                tseTimestamp = tseHardwareLogTimeSeconds,
+            )
 
-            val sale =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "TSE-E"
-                    this.billAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                    this.tseTransaction = tseTransaction
-                }
-            Payment.new {
-                this.bill = sale
-                this.paymentType = cash
-                this.amount = BigDecimal("10.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
-        }
+        val sale =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "TSE-E",
+                billAmount = BigDecimal("10.00"),
+                paidAmount = BigDecimal("10.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+                tseTransactionId = tseTransaction,
+            )
+        db.fiscal.payment(
+            billId = sale,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("10.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
         val zip =
             runBlocking {
@@ -765,80 +747,78 @@ class DsfinvkTseCsvTest {
 
     @Test
     fun `TSE_TA_ENDE falls back to the server clock when no TSE hardware log time is stored`() {
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
-            val cash = TestData.createPaymentType("Cash", isCash = true)
-            val tws = TestData.createTableWithSession("TSE6")
-            val now = currentTimeStamp()
+        val admin = db.seed.admin()
+        val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
+        val cash = db.seed.paymentType("Cash", isCash = true)
+        val tws = db.seed.tableSession("TSE6")
+        val now = currentTimeStamp()
 
-            Terminal.new {
-                deviceId = "unknown"
-                clientId = "TERM-TSE-LOGTIME-FALLBACK-TEST"
-                registeredAt = now
-                lastSeenAt = now
-            }
+        db.fiscal.terminal(
+            deviceId = "unknown",
+            clientId = "TERM-TSE-LOGTIME-FALLBACK-TEST",
+            registeredAt = now,
+            lastSeenAt = now,
+        )
 
-            val zBon =
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = 1L
-                }
-            val session = TableSession.findById(tws.session.id)!!
+        val zBon =
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = now,
+                endTime = now,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = now,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = 1L,
+            )
+        val session = tws.sessionId
 
-            val tseTransaction =
-                TseTransaction.new {
-                    this.tseSerialNumber = "TSE-TEST-SERIAL-6"
-                    this.transactionNumber = 47L
-                    this.processType = "Kassenbeleg-V1"
-                    this.processDataHash = "hash"
-                    this.signature = "signature-bytes"
-                    this.signatureCounter = 12L
-                    this.signatureAlgorithm = "ecdsa-plain-SHA384"
-                    this.startTime = now
-                    this.endTime = now
-                    this.tseMode = TseMode.NORMAL // tests model a REAL device (H8: SIMULATION rows are no longer genuine Absicherung)
-                    // tseTimestamp intentionally left null (e.g. legacy/simulated transaction).
-                }
+        val tseTransaction =
+            db.fiscal.tseTransaction(
+                tseSerialNumber = "TSE-TEST-SERIAL-6",
+                transactionNumber = 47L,
+                processType = "Kassenbeleg-V1",
+                processDataHash = "hash",
+                signature = "signature-bytes",
+                signatureCounter = 12L,
+                signatureAlgorithm = "ecdsa-plain-SHA384",
+                startTime = now,
+                endTime = now,
+                tseMode = TseMode.NORMAL, // tests model a REAL device (H8: SIMULATION rows are no longer genuine Absicherung)
+                // tseTimestamp intentionally left null (e.g. legacy/simulated transaction).
+            )
 
-            val sale =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "TSE-F"
-                    this.billAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                    this.tseTransaction = tseTransaction
-                }
-            Payment.new {
-                this.bill = sale
-                this.paymentType = cash
-                this.amount = BigDecimal("10.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
-        }
+        val sale =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "TSE-F",
+                billAmount = BigDecimal("10.00"),
+                paidAmount = BigDecimal("10.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+                tseTransactionId = tseTransaction,
+            )
+        db.fiscal.payment(
+            billId = sale,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("10.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
         val zip =
             runBlocking {
@@ -865,82 +845,80 @@ class DsfinvkTseCsvTest {
         // startTime (the server clock) so the test can distinguish which one the export used.
         val tseHardwareStartLogTimeSeconds = 1_650_000_000L
 
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
-            val cash = TestData.createPaymentType("Cash", isCash = true)
-            val tws = TestData.createTableWithSession("TSE7")
-            val now = currentTimeStamp()
+        val admin = db.seed.admin()
+        val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
+        val cash = db.seed.paymentType("Cash", isCash = true)
+        val tws = db.seed.tableSession("TSE7")
+        val now = currentTimeStamp()
 
-            Terminal.new {
-                deviceId = "unknown"
-                clientId = "TERM-TSE-START-LOGTIME-TEST"
-                registeredAt = now
-                lastSeenAt = now
-            }
+        db.fiscal.terminal(
+            deviceId = "unknown",
+            clientId = "TERM-TSE-START-LOGTIME-TEST",
+            registeredAt = now,
+            lastSeenAt = now,
+        )
 
-            val zBon =
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = 1L
-                }
-            val session = TableSession.findById(tws.session.id)!!
+        val zBon =
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = now,
+                endTime = now,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = now,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = 1L,
+            )
+        val session = tws.sessionId
 
-            val tseTransaction =
-                TseTransaction.new {
-                    this.tseSerialNumber = "TSE-TEST-SERIAL-7"
-                    this.transactionNumber = 48L
-                    this.processType = "Kassenbeleg-V1"
-                    this.processDataHash = "hash"
-                    this.signature = "signature-bytes"
-                    this.signatureCounter = 13L
-                    this.signatureAlgorithm = "ecdsa-plain-SHA384"
-                    // Server clock times — deliberately different from tseStartTimestamp below.
-                    this.startTime = now
-                    this.endTime = now
-                    this.tseMode = TseMode.NORMAL // tests model a REAL device (H8: SIMULATION rows are no longer genuine Absicherung)
-                    // The TSE hardware's own StartTransaction log time.
-                    this.tseStartTimestamp = tseHardwareStartLogTimeSeconds
-                }
+        val tseTransaction =
+            db.fiscal.tseTransaction(
+                tseSerialNumber = "TSE-TEST-SERIAL-7",
+                transactionNumber = 48L,
+                processType = "Kassenbeleg-V1",
+                processDataHash = "hash",
+                signature = "signature-bytes",
+                signatureCounter = 13L,
+                signatureAlgorithm = "ecdsa-plain-SHA384",
+                // Server clock times — deliberately different from tseStartTimestamp below.
+                startTime = now,
+                endTime = now,
+                tseMode = TseMode.NORMAL, // tests model a REAL device (H8: SIMULATION rows are no longer genuine Absicherung)
+                // The TSE hardware's own StartTransaction log time.
+                tseStartTimestamp = tseHardwareStartLogTimeSeconds,
+            )
 
-            val sale =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "TSE-G"
-                    this.billAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                    this.tseTransaction = tseTransaction
-                }
-            Payment.new {
-                this.bill = sale
-                this.paymentType = cash
-                this.amount = BigDecimal("10.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
-        }
+        val sale =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "TSE-G",
+                billAmount = BigDecimal("10.00"),
+                paidAmount = BigDecimal("10.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+                tseTransactionId = tseTransaction,
+            )
+        db.fiscal.payment(
+            billId = sale,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("10.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
         val zip =
             runBlocking {
@@ -967,80 +945,78 @@ class DsfinvkTseCsvTest {
 
     @Test
     fun `TSE_TA_START falls back to the server clock when no TSE hardware start log time is stored`() {
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
-            val cash = TestData.createPaymentType("Cash", isCash = true)
-            val tws = TestData.createTableWithSession("TSE8")
-            val now = currentTimeStamp()
+        val admin = db.seed.admin()
+        val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
+        val cash = db.seed.paymentType("Cash", isCash = true)
+        val tws = db.seed.tableSession("TSE8")
+        val now = currentTimeStamp()
 
-            Terminal.new {
-                deviceId = "unknown"
-                clientId = "TERM-TSE-START-LOGTIME-FALLBACK-TEST"
-                registeredAt = now
-                lastSeenAt = now
-            }
+        db.fiscal.terminal(
+            deviceId = "unknown",
+            clientId = "TERM-TSE-START-LOGTIME-FALLBACK-TEST",
+            registeredAt = now,
+            lastSeenAt = now,
+        )
 
-            val zBon =
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = 1L
-                }
-            val session = TableSession.findById(tws.session.id)!!
+        val zBon =
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = now,
+                endTime = now,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = now,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = 1L,
+            )
+        val session = tws.sessionId
 
-            val tseTransaction =
-                TseTransaction.new {
-                    this.tseSerialNumber = "TSE-TEST-SERIAL-8"
-                    this.transactionNumber = 49L
-                    this.processType = "Kassenbeleg-V1"
-                    this.processDataHash = "hash"
-                    this.signature = "signature-bytes"
-                    this.signatureCounter = 14L
-                    this.signatureAlgorithm = "ecdsa-plain-SHA384"
-                    this.startTime = now
-                    this.endTime = now
-                    this.tseMode = TseMode.NORMAL // tests model a REAL device (H8: SIMULATION rows are no longer genuine Absicherung)
-                    // tseStartTimestamp intentionally left null (e.g. legacy/quickSign transaction).
-                }
+        val tseTransaction =
+            db.fiscal.tseTransaction(
+                tseSerialNumber = "TSE-TEST-SERIAL-8",
+                transactionNumber = 49L,
+                processType = "Kassenbeleg-V1",
+                processDataHash = "hash",
+                signature = "signature-bytes",
+                signatureCounter = 14L,
+                signatureAlgorithm = "ecdsa-plain-SHA384",
+                startTime = now,
+                endTime = now,
+                tseMode = TseMode.NORMAL, // tests model a REAL device (H8: SIMULATION rows are no longer genuine Absicherung)
+                // tseStartTimestamp intentionally left null (e.g. legacy/quickSign transaction).
+            )
 
-            val sale =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "TSE-H"
-                    this.billAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                    this.tseTransaction = tseTransaction
-                }
-            Payment.new {
-                this.bill = sale
-                this.paymentType = cash
-                this.amount = BigDecimal("10.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
-        }
+        val sale =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "TSE-H",
+                billAmount = BigDecimal("10.00"),
+                paidAmount = BigDecimal("10.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+                tseTransactionId = tseTransaction,
+            )
+        db.fiscal.payment(
+            billId = sale,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("10.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
         val zip =
             runBlocking {
@@ -1089,83 +1065,81 @@ class DsfinvkTseCsvTest {
         // The stored serial deliberately does NOT match SHA-256(publicKey) — the export must
         // still emit the stored, vendor-provided value unchanged rather than substituting the
         // derived hash (fiscal identifiers must never be guessed).
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
-            val cash = TestData.createPaymentType("Cash", isCash = true)
-            val tws = TestData.createTableWithSession("TSE7")
-            val now = currentTimeStamp()
+        val admin = db.seed.admin()
+        val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
+        val cash = db.seed.paymentType("Cash", isCash = true)
+        val tws = db.seed.tableSession("TSE7")
+        val now = currentTimeStamp()
 
-            Terminal.new {
-                deviceId = "unknown"
-                clientId = "TERM-TSE-SERIAL-TEST"
-                registeredAt = now
-                lastSeenAt = now
-            }
+        db.fiscal.terminal(
+            deviceId = "unknown",
+            clientId = "TERM-TSE-SERIAL-TEST",
+            registeredAt = now,
+            lastSeenAt = now,
+        )
 
-            val zBon =
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = 1L
-                }
-            val session = TableSession.findById(tws.session.id)!!
+        val zBon =
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = now,
+                endTime = now,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = now,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = 1L,
+            )
+        val session = tws.sessionId
 
-            val tseTransaction =
-                TseTransaction.new {
-                    this.tseSerialNumber = "TSE-TEST-SERIAL-7-NOT-A-HASH"
-                    this.transactionNumber = 48L
-                    this.processType = "Kassenbeleg-V1"
-                    this.processDataHash = "hash"
-                    this.signature = "signature-bytes"
-                    this.signatureCounter = 13L
-                    this.signatureAlgorithm = "ecdsa-plain-SHA384"
-                    this.startTime = now
-                    this.endTime = now
-                    this.tseMode = TseMode.NORMAL // tests model a REAL device (H8: SIMULATION rows are no longer genuine Absicherung)
-                    this.publicKey =
-                        java.util.Base64
-                            .getEncoder()
-                            .encodeToString("some-ec-public-key".toByteArray())
-                }
+        val tseTransaction =
+            db.fiscal.tseTransaction(
+                tseSerialNumber = "TSE-TEST-SERIAL-7-NOT-A-HASH",
+                transactionNumber = 48L,
+                processType = "Kassenbeleg-V1",
+                processDataHash = "hash",
+                signature = "signature-bytes",
+                signatureCounter = 13L,
+                signatureAlgorithm = "ecdsa-plain-SHA384",
+                startTime = now,
+                endTime = now,
+                tseMode = TseMode.NORMAL, // tests model a REAL device (H8: SIMULATION rows are no longer genuine Absicherung)
+                publicKey =
+                    java.util.Base64
+                        .getEncoder()
+                        .encodeToString("some-ec-public-key".toByteArray()),
+            )
 
-            val sale =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "TSE-G"
-                    this.billAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                    this.tseTransaction = tseTransaction
-                }
-            Payment.new {
-                this.bill = sale
-                this.paymentType = cash
-                this.amount = BigDecimal("10.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
-        }
+        val sale =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "TSE-G",
+                billAmount = BigDecimal("10.00"),
+                paidAmount = BigDecimal("10.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+                tseTransactionId = tseTransaction,
+            )
+        db.fiscal.payment(
+            billId = sale,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("10.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
         val zip =
             runBlocking {

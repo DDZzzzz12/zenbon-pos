@@ -6,27 +6,26 @@ import io.ktor.http.*
 import io.ktor.http.content.*
 import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.testutils.testKassenbuchDocuments
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.fiscal.kassenbuchEntry
+import org.example.project.testutils.seed.fiscal.nextBelegNr
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 @DisplayName("Kassenbuch Routes")
+@Tag("testdb")
 class KassenbuchRoutesTest {
     @Nested
     @DisplayName("POST /api/v1/kassenbuch")
     inner class CreateKassenbuchEntry {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response =
                     client.post("/api/v1/kassenbuch") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -36,9 +35,9 @@ class KassenbuchRoutesTest {
 
         @Test
         fun `returns 403 for cashier role`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response =
                     client.post("/api/v1/kassenbuch") {
@@ -50,9 +49,9 @@ class KassenbuchRoutesTest {
 
         @Test
         fun `returns 400 for invalid request body`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/v1/kassenbuch") {
@@ -64,9 +63,9 @@ class KassenbuchRoutesTest {
 
         @Test
         fun `returns 400 for empty lines`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val json =
                     """
@@ -86,9 +85,9 @@ class KassenbuchRoutesTest {
 
         @Test
         fun `returns 400 for blank belegtext`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val json =
                     """
@@ -108,9 +107,9 @@ class KassenbuchRoutesTest {
 
         @Test
         fun `returns 400 for invalid vatRate`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val json =
                     """
@@ -130,9 +129,9 @@ class KassenbuchRoutesTest {
 
         @Test
         fun `returns 400 for invalid amount`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val json =
                     """
@@ -152,9 +151,9 @@ class KassenbuchRoutesTest {
 
         @Test
         fun `returns 400 for invalid currency code`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val json =
                     """
@@ -179,16 +178,16 @@ class KassenbuchRoutesTest {
     inner class GetBalance {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/v1/kassenbuch/balance")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 403 for cashier role`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response = client.get("/api/v1/kassenbuch/balance") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.Forbidden, response.status)
@@ -196,12 +195,12 @@ class KassenbuchRoutesTest {
 
         @Test
         fun `returns 200 with valid auth`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/kassenbuch/balance") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -209,27 +208,25 @@ class KassenbuchRoutesTest {
 
         @Test
         fun `defaults to the FISCAL book's balance, not the sum of all books`() =
-            testApp(
-                setupData = {
-                    val shop = TestData.createShopInfo()
-                    val employee = TestData.createAdmin()
-                    transaction {
-                        val books = CashBookRepositoryImpl()
-                        val kassenbuch = KassenbuchRepositoryImpl(testKassenbuchDocuments())
-                        val fiscal = books.fiscalBookFor(shop)
-                        val tresor = books.create(shop, "Tresor", false, "1010")
+            testDbApp(
+                setupData = { db ->
+                    val shop = db.seed.shop()
+                    val employee = db.seed.admin()
+                    run {
+                        val fiscal = db.seed.fiscalBook(shop.shopId)
+                        val tresor = db.seed.cashBook(shop.shopId, "Tresor", false, "1010")
 
                         fun deposit(
                             bookId: Long,
                             amount: String,
                         ) {
-                            kassenbuch.createEntry(
-                                shop = shop,
-                                employee = employee,
+                            db.seed.kassenbuchEntry(
+                                shopId = shop.shopId,
+                                employeeId = employee.id,
                                 headerData =
                                     KassenbuchDto.KassenbuchData(
                                         entryType = KassenbuchEntryType.CASH_DEPOSIT,
-                                        belegNr = kassenbuch.nextBelegNrBlocking(bookId),
+                                        belegNr = db.seed.nextBelegNr(shop.shopId, bookId),
                                         vorzBetrag = amount,
                                         belegDatum = "01.08.2026",
                                         belegtext = "Test deposit",
@@ -243,11 +240,11 @@ class KassenbuchRoutesTest {
                         // regressed to summing all books, this would fail (100.00 != 600.00), and
                         // if it regressed to reading the largest/most-recent book, it would also
                         // fail (100.00 != 500.00) — only the fiscal-book default produces 100,00.
-                        deposit(fiscal.id.value, "100.00")
-                        deposit(tresor.id.value, "500.00")
+                        deposit(fiscal.id, "100.00")
+                        deposit(tresor.id, "500.00")
                     }
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/kassenbuch/balance") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -266,30 +263,29 @@ class KassenbuchRoutesTest {
          */
         @Test
         fun `answers a canonical decimal without grouping, never the German display form`() =
-            testApp(
-                setupData = {
-                    val shop = TestData.createShopInfo()
-                    val employee = TestData.createAdmin()
-                    transaction {
-                        val kassenbuch = KassenbuchRepositoryImpl(testKassenbuchDocuments())
-                        val fiscal = CashBookRepositoryImpl().fiscalBookFor(shop)
-                        kassenbuch.createEntry(
-                            shop = shop,
-                            employee = employee,
+            testDbApp(
+                setupData = { db ->
+                    val shop = db.seed.shop()
+                    val employee = db.seed.admin()
+                    run {
+                        val fiscal = db.seed.fiscalBook(shop.shopId)
+                        db.seed.kassenbuchEntry(
+                            shopId = shop.shopId,
+                            employeeId = employee.id,
                             headerData =
                                 KassenbuchDto.KassenbuchData(
                                     entryType = KassenbuchEntryType.CASH_DEPOSIT,
-                                    belegNr = kassenbuch.nextBelegNrBlocking(fiscal.id.value),
+                                    belegNr = db.seed.nextBelegNr(shop.shopId, fiscal.id),
                                     vorzBetrag = "5524.72",
                                     belegDatum = "01.08.2026",
                                     belegtext = "Test deposit",
-                                    cashBookId = fiscal.id.value,
+                                    cashBookId = fiscal.id,
                                 ),
                             lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = "5524.72", ustSatz = null)),
                         )
                     }
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val body = client.get("/api/v1/kassenbuch/balance") { bearerAuth(token) }.bodyAsText()
                 assertEquals("5524.72", body)
@@ -297,12 +293,12 @@ class KassenbuchRoutesTest {
 
         @Test
         fun `an unknown cashBookId is 404, not an empty book`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
 
                 // The live defect (checklist 21.2): 200 "0,00" for a book that does not exist.
@@ -319,16 +315,16 @@ class KassenbuchRoutesTest {
     inner class GetEntries {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/v1/kassenbuch/entries?startDate=2026-01-01&endDate=2026-12-31")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 403 for cashier role`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response = client.get("/api/v1/kassenbuch/entries?startDate=2026-01-01&endDate=2026-12-31") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.Forbidden, response.status)
@@ -336,9 +332,9 @@ class KassenbuchRoutesTest {
 
         @Test
         fun `returns 400 when startDate missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/kassenbuch/entries?endDate=2026-12-31") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -346,9 +342,9 @@ class KassenbuchRoutesTest {
 
         @Test
         fun `returns 400 when endDate missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/kassenbuch/entries?startDate=2026-01-01") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -356,12 +352,12 @@ class KassenbuchRoutesTest {
 
         @Test
         fun `returns 200 with valid date params`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/kassenbuch/entries?startDate=2026-01-01&endDate=2026-12-31") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -373,16 +369,16 @@ class KassenbuchRoutesTest {
     inner class GetRecentEntries {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/v1/kassenbuch/entries/recent")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 403 for cashier role`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response = client.get("/api/v1/kassenbuch/entries/recent") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.Forbidden, response.status)
@@ -390,12 +386,12 @@ class KassenbuchRoutesTest {
 
         @Test
         fun `returns 200 with valid auth`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/kassenbuch/entries/recent?limit=5") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -403,12 +399,12 @@ class KassenbuchRoutesTest {
 
         @Test
         fun `returns 200 with default limit`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/kassenbuch/entries/recent") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -420,16 +416,16 @@ class KassenbuchRoutesTest {
     inner class GetEntryById {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/v1/kassenbuch/entries/1")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 for invalid entry ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/kassenbuch/entries/invalid") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -441,16 +437,16 @@ class KassenbuchRoutesTest {
     inner class GetGroupedEntryDetail {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/v1/kassenbuch/entries/grouped/1")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 for invalid header ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/kassenbuch/entries/grouped/invalid") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -462,16 +458,16 @@ class KassenbuchRoutesTest {
     inner class ExportDatevXml {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/v1/kassenbuch/export/datev-xml?startDate=2026-01-01&endDate=2026-12-31")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 when startDate missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/kassenbuch/export/datev-xml?endDate=2026-12-31") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -479,9 +475,9 @@ class KassenbuchRoutesTest {
 
         @Test
         fun `returns 400 when endDate missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/kassenbuch/export/datev-xml?startDate=2026-01-01") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -493,16 +489,16 @@ class KassenbuchRoutesTest {
     inner class ExportBuchungsstapel {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/v1/kassenbuch/export/buchungsstapel?startDate=2026-01-01&endDate=2026-12-31")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 when startDate missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/kassenbuch/export/buchungsstapel?endDate=2026-12-31") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -510,9 +506,9 @@ class KassenbuchRoutesTest {
 
         @Test
         fun `returns 400 when endDate missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/kassenbuch/export/buchungsstapel?startDate=2026-01-01") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -524,16 +520,16 @@ class KassenbuchRoutesTest {
     inner class GetDatevXmlStatistics {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/v1/kassenbuch/export/datev-xml/statistics?startDate=2026-01-01&endDate=2026-12-31")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 when startDate missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/kassenbuch/export/datev-xml/statistics?endDate=2026-12-31") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -541,9 +537,9 @@ class KassenbuchRoutesTest {
 
         @Test
         fun `returns 400 when endDate missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/kassenbuch/export/datev-xml/statistics?startDate=2026-01-01") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -555,7 +551,7 @@ class KassenbuchRoutesTest {
     inner class LinkInvoice {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response =
                     client.put("/api/v1/kassenbuch/entries/1/link-document") {
                         setBody(TextContent("""{"documentId": 1}""", ContentType.Application.Json))
@@ -565,9 +561,9 @@ class KassenbuchRoutesTest {
 
         @Test
         fun `returns 400 for invalid header ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.put("/api/v1/kassenbuch/entries/invalid/link-document") {
@@ -579,9 +575,9 @@ class KassenbuchRoutesTest {
 
         @Test
         fun `returns 400 for invalid request body`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.put("/api/v1/kassenbuch/entries/1/link-document") {
@@ -597,16 +593,16 @@ class KassenbuchRoutesTest {
     inner class UnlinkInvoice {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.delete("/api/v1/kassenbuch/entries/1/link-document")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 for invalid header ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.delete("/api/v1/kassenbuch/entries/invalid/link-document") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)

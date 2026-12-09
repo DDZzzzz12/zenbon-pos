@@ -6,7 +6,7 @@ package org.example.project.core.domain.enums.setup
  * These four names have never been renamed, so — unlike
  * `org.example.project.core.domain.enums.websocket.ChangeEntityType` — no historical spelling needs
  * retaining. The exposure is still identical in kind: the column is read back into this enum, and
- * an unmatched string throws out of Exposed's column type and fails the whole change-log query, not
+ * an unmatched string threw out of the former Exposed column type and failed the whole change-log query, not
  * just the offending row. [fromStored] closes that.
  */
 enum class LogOperation {

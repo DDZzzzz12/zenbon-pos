@@ -1,39 +1,30 @@
 package org.example.project.features.tse.findings
 
-import org.example.project.core.domain.enums.setup.TseMode
-import org.example.project.features.tse.database.tables.TseTransactionTable
+import org.example.project.db.DatabaseEngine
+import org.example.project.fiscal.db.FiscalDatabases
+import org.example.project.fiscal.db.SelectNormalTanrs
 import org.example.project.utils.formatter.TseSerialFormat
-import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.core.isNotNull
-import org.jetbrains.exposed.v1.jdbc.select
 
-/** Every NORMAL-mode TANR the POS recorded, keyed by hex serial. Requires an ambient transaction. */
-class TseTanrRepository {
-    fun rows(): List<TanrRow> =
-        TseTransactionTable
-            .select(
-                TseTransactionTable.tseSerialHex,
-                TseTransactionTable.tseSerialNumber,
-                TseTransactionTable.transactionNumber,
-                TseTransactionTable.startTime,
-                TseTransactionTable.clientId,
-            ).where { (TseTransactionTable.tseMode eq TseMode.NORMAL) and TseTransactionTable.transactionNumber.isNotNull() }
-            .mapNotNull { r ->
-                val serial =
-                    r[TseTransactionTable.tseSerialHex]
-                        ?: TseSerialFormat.normalizeToHex(r[TseTransactionTable.tseSerialNumber])
-                val tanr = r[TseTransactionTable.transactionNumber]
-                if (serial.isNullOrBlank() ||
-                    tanr == null
-                ) {
-                    null
-                } else {
-                    TanrRow(serial.uppercase(), tanr, r[TseTransactionTable.startTime], r[TseTransactionTable.clientId])
-                }
-            }
+/**
+ * Every NORMAL-mode TANR the POS recorded, keyed by hex serial, on any [DatabaseEngine]. A row's serial is
+ * `tse_serial_hex`, else the normalised `tse_serial_number`, upper-cased; a row with neither is dropped.
+ * Never opens a transaction: every call needs an ambient one.
+ */
+class TseTanrRepository(
+    engine: DatabaseEngine,
+) {
+    private val queries = FiscalDatabases.create(engine.driver).tseTanrQueries
+
+    fun rows(): List<TanrRow> = queries.selectNormalTanrs().executeAsList().mapNotNull { it.toRow() }
 
     fun knownTanrsBySerial(): Map<String, Set<Long>> = rows().bySerial()
+
+    private fun SelectNormalTanrs.toRow(): TanrRow? {
+        val serial = tse_serial_hex ?: TseSerialFormat.normalizeToHex(tse_serial_number)
+        val tanr = transaction_number
+        if (serial.isNullOrBlank() || tanr == null) return null
+        return TanrRow(serial.uppercase(), tanr, start_time, client_id)
+    }
 
     companion object {
         /** [rows] as TANR sets keyed by hex serial — the shape [knownTanrsBySerial] returns. */

@@ -9,18 +9,18 @@ import org.example.project.core.domain.enums.kassenbuch.KassenbuchLineKind
 import org.example.project.core.utils.datev.DatevAccountMappingDefaults
 import org.example.project.export.datevbuchungsstapel.model.BuchungsstapelRowInput
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
 import org.example.project.features.kassenbuch.data.service.KassenbuchBuchungsstapelRowMapper
-import org.example.project.features.setup.domain.models.ShopInfo
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TippedDayFixture
-import org.example.project.testutils.TippedDayFixture.Sale
-import org.example.project.testutils.testApp
-import org.example.project.testutils.testKassenbuchDocuments
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.SeededTippedDay.Sale
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.billRecord
+import org.example.project.testutils.seed.closing.ClosingTippedDay
+import org.example.project.testutils.seed.closing.kassenbuchExportViews
+import org.example.project.testutils.seed.firstShop
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -39,15 +39,18 @@ import java.time.LocalDate as JavaLocalDate
  * — and the payout after the closing books the opposite leg on the same account, so it nets to zero.
  *
  * **The closing is created by the real service, not hand-seeded**, so the gate is coupled to what
- * `ZBonServiceImpl` actually writes. The pipeline (`getEntriesByDateRange` → `mapHeader`) is what
+ * `ZBonServiceImpl` actually writes. The pipeline (`KassenbuchExportSource` → `mapHeader`) is what
  * `DatevBuchungsstapelExportServiceImpl.generate` runs, minus the disk write and the export log. The
  * mapping is passed straight to the mapper: the `ShopConfigurationManager` cache is process-wide
  * and leaks between tests (the read-side backfill has its own test, DatevAccountMappingBackfillTest).
  */
 @DisplayName("DATEV Buchungsstapel — employee tips book on Durchlaufende Posten, not revenue (F51)")
+@Tag("testdb")
 class DatevBuchungsstapelEmployeeTipTest {
+    private lateinit var db: TestDbScope
+
     private val deviceId = "datev-tip-device"
-    private val fixture = TippedDayFixture(deviceId, "DBT")
+    private val fixture by lazy { ClosingTippedDay(db.seed, deviceId, "DBT") }
 
     private fun skr03(): DatevAccountMappingDto.MappingDto =
         DatevAccountMappingDefaults.seed(
@@ -60,11 +63,14 @@ class DatevBuchungsstapelEmployeeTipTest {
 
     @Test
     fun `a cash tip books on 1590 (SKR03), not on revenue`() =
-        testApp(setupData = { fixture.seed(listOf(Sale("anna", "3.00"))) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(listOf(Sale("anna", "3.00")))
+        }) { client, _ ->
             assertFixtureIsAnEmployeeTip()
             fixture.close(client)
 
-            transaction {
+            run {
                 val rows = exportPeriodRows(skr03())
                 val tipRow = tipRow(rows, "TE:Trinkgeld (AN)")
                 assertEquals(0, BigDecimal("3.00").compareTo(tipRow.umsatz), "the Trinkgeld row carries the full tip")
@@ -76,10 +82,13 @@ class DatevBuchungsstapelEmployeeTipTest {
 
     @Test
     fun `a cash tip books on 1370 under SKR04`() =
-        testApp(setupData = { fixture.seed(listOf(Sale("anna", "3.00"))) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(listOf(Sale("anna", "3.00")))
+        }) { client, _ ->
             fixture.close(client)
 
-            transaction {
+            run {
                 // The unmodified SKR04 seed: a cash-only closing's aggregate needs no payment-type
                 // cell, and the seed's special slots are complete.
                 val rows = exportPeriodRows(DatevAccountMappingDefaults.seed(Kontenrahmen.SKR04, emptyList()))
@@ -96,10 +105,13 @@ class DatevBuchungsstapelEmployeeTipTest {
      */
     @Test
     fun `a card tip books on 1590 too, and the day nets to an unchanged drawer`() =
-        testApp(setupData = { fixture.seed(listOf(Sale("anna", "3.00", byCard = true))) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(listOf(Sale("anna", "3.00", byCard = true)))
+        }) { client, _ ->
             fixture.close(client)
 
-            transaction {
+            run {
                 val rows = exportPeriodRows(skr03())
                 val tipRow = tipRow(rows, "TE:Trinkgeld (AN)")
                 assertEquals(0, BigDecimal("3.00").compareTo(tipRow.umsatz))
@@ -114,7 +126,10 @@ class DatevBuchungsstapelEmployeeTipTest {
     /** The payout books the opposite leg on the same account: after it, 1590 holds nothing for that tip. */
     @Test
     fun `the tip payout books Kasse against 1590 and clears it`() =
-        testApp(setupData = { fixture.seed(listOf(Sale("anna", "3.00", byCard = true))) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(listOf(Sale("anna", "3.00", byCard = true)))
+        }) { client, _ ->
             val zBon = fixture.close(client)
             // F59: a card-only day leaves nothing in the drawer, and the Kassenminus guard refuses a
             // payout it cannot cover. Put 3.00 in first — a CASH_DEPOSIT, which books on its own
@@ -123,7 +138,7 @@ class DatevBuchungsstapelEmployeeTipTest {
             val response = fixture.payOut(client, zBon.id, fixture.waiters.getValue("anna").toString(), "3.00")
             assertEquals(HttpStatusCode.Created, response.status, response.bodyAsText())
 
-            transaction {
+            run {
                 val rows = exportPeriodRows(skr03())
                 val payoutRow = tipRow(rows, "TA:Trinkgeld-Auszahlung")
                 assertEquals(0, BigDecimal("-3.00").compareTo(payoutRow.umsatz), "the payout is cash OUT")
@@ -144,7 +159,10 @@ class DatevBuchungsstapelEmployeeTipTest {
      */
     @Test
     fun `tips paid out in the closing net 1590 to zero for the day`() =
-        testApp(setupData = { fixture.seed(listOf(Sale("anna", "3.00"), Sale("anna", "2.00", byCard = true))) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(listOf(Sale("anna", "3.00"), Sale("anna", "2.00", byCard = true)))
+        }) { client, _ ->
             val anna = fixture.waiters.getValue("anna").toString()
             val response =
                 fixture.closeWith(
@@ -159,7 +177,7 @@ class DatevBuchungsstapelEmployeeTipTest {
                 )
             assertEquals(HttpStatusCode.Created, response.status, response.bodyAsText())
 
-            transaction {
+            run {
                 val rows = exportPeriodRows(skr03())
                 assertEquals(0, BigDecimal("5.00").compareTo(tipRow(rows, "TE:Trinkgeld (AN)").umsatz), "cash + card tip credited")
                 val payoutRow = tipRow(rows, "TA:Trinkgeld-Auszahlung")
@@ -182,7 +200,10 @@ class DatevBuchungsstapelEmployeeTipTest {
     /** Negative control: a partial in-closing payout leaves exactly the unpaid tip on 1590. */
     @Test
     fun `negative control - a partial payout in the closing leaves the rest held on 1590`() =
-        testApp(setupData = { fixture.seed(listOf(Sale("anna", "3.00"))) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(listOf(Sale("anna", "3.00")))
+        }) { client, _ ->
             val anna = fixture.waiters.getValue("anna").toString()
             val response =
                 fixture.closeWith(
@@ -197,7 +218,7 @@ class DatevBuchungsstapelEmployeeTipTest {
                 )
             assertEquals(HttpStatusCode.Created, response.status, response.bodyAsText())
 
-            transaction {
+            run {
                 val rows = exportPeriodRows(skr03())
                 assertEquals(0, BigDecimal("2.00").compareTo(rows.filter { it.gegenkonto == 1590 }.sumOf { it.umsatz }), "$rows")
             }
@@ -206,7 +227,10 @@ class DatevBuchungsstapelEmployeeTipTest {
     /** A storno of the payout books Kasse an 1590 again — the tip is held on the account until paid anew. */
     @Test
     fun `a payout storno books 1590 against Kasse, cash back in`() =
-        testApp(setupData = { fixture.seed(listOf(Sale("anna", "3.00"))) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(listOf(Sale("anna", "3.00")))
+        }) { client, _ ->
             val zBon = fixture.close(client)
             val payout =
                 org.example.project.testutils.testJson.decodeFromString(
@@ -216,7 +240,7 @@ class DatevBuchungsstapelEmployeeTipTest {
                 )
             assertEquals(HttpStatusCode.Created, fixture.reverse(client, zBon.id, payout.kassenbuchHeaderId!!).status)
 
-            transaction {
+            run {
                 val rows = exportPeriodRows(skr03())
                 val stornoRow = tipRow(rows, "Storno zu")
                 assertEquals(0, BigDecimal("3.00").compareTo(stornoRow.umsatz), "the storno is cash IN")
@@ -233,10 +257,13 @@ class DatevBuchungsstapelEmployeeTipTest {
     /** The pre-F51 invariant, kept: one tipped day must not cost the operator the period's export. */
     @Test
     fun `the tipped day's rows still sum to the takings actually booked`() =
-        testApp(setupData = { fixture.seed(listOf(Sale("anna", "3.00"))) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(listOf(Sale("anna", "3.00")))
+        }) { client, _ ->
             fixture.close(client)
 
-            transaction {
+            run {
                 val rows = exportPeriodRows(skr03())
                 assertEquals(
                     0,
@@ -261,21 +288,21 @@ class DatevBuchungsstapelEmployeeTipTest {
 
     /**
      * Runs the production Buchungsstapel pipeline over a window around today (the aggregate is
-     * stamped with the current instant and `getEntriesByDateRange` filters on `createdAt`). A
+     * stamped with the current instant and `KassenbuchExportSource` filters on `createdAt`). A
      * [PosException] here is the defect this test exists to catch, so it is reported as such.
      */
     private fun exportPeriodRows(mapping: DatevAccountMappingDto.MappingDto): List<BuchungsstapelRowInput> {
-        val shop = ShopInfo.all().first()
+        val shop = db.seed.firstShop()
         val today = JavaLocalDate.now()
         val headers =
-            KassenbuchRepositoryImpl(testKassenbuchDocuments()).getEntriesByDateRange(
-                shop = shop,
+            db.seed.kassenbuchExportViews(
+                shopId = shop.shopId,
                 startDate = today.minusDays(1).toString(),
                 endDate = today.plusDays(1).toString(),
             )
-        val aggregate = headers.single { it.isZbonAggregate }
+        val aggregate = headers.single { it.header.isZbonAggregate }
         assertTrue(
-            aggregate.lineItems.any { it.kind == KassenbuchLineKind.EMPLOYEE_TIP },
+            aggregate.lines.any { it.kind == KassenbuchLineKind.EMPLOYEE_TIP },
             "fixture sanity: the closing must have written an EMPLOYEE_TIP line",
         )
         return try {
@@ -287,11 +314,12 @@ class DatevBuchungsstapelEmployeeTipTest {
 
     /** Only a TrinkgeldAN produces the line under test; an owner tip is folded into the item rates. */
     private fun assertFixtureIsAnEmployeeTip() {
-        transaction {
-            val bill = Bill.all().single()
+        run {
+            val bill = db.seed.billRecord(db.sql.long("SELECT id FROM bill"))
             assertEquals(TipRecipient.EMPLOYEE, bill.tipRecipient, "fixture sanity: a MANAGER closer yields TrinkgeldAN")
+            val rates = db.sql.rows("SELECT v.vat_rate FROM bill_vat_detail d JOIN vat v ON v.id = d.vat_id WHERE d.bill_id = ?", bill.id)
             assertTrue(
-                bill.vatDetails.none { it.vat.vatRate.compareTo(BigDecimal.ZERO) == 0 },
+                rates.none { (it["vat_rate"] as BigDecimal).compareTo(BigDecimal.ZERO) == 0 },
                 "fixture sanity: after P1.1 the employee tip is NOT a 0 % VAT row",
             )
         }

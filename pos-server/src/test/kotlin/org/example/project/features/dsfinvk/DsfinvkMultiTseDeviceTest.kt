@@ -4,21 +4,16 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.domain.enums.tse.TseSigningStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.tse.domain.models.TseTransaction
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.adminOrNew
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShopOrNull
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -36,9 +31,12 @@ import kotlin.test.assertTrue
  * (TSE_ID 1 and 2) and each bill's transactions_tse row must carry the id of the device that
  * actually signed THAT bill.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K multi-device tse.csv: TSE_ID per serial (STAM-1)")
 class DsfinvkMultiTseDeviceTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     // Two distinct 64-hex serials — the two physical devices.
     private val serialA = "A1B2C3D4".repeat(8)
@@ -46,75 +44,68 @@ class DsfinvkMultiTseDeviceTest {
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     private fun seedTse(
         serialHex: String,
         txNumber: Long,
         suffix: String,
-    ): TseTransaction =
-        transaction {
-            TseTransaction.new {
-                this.transactionNumber = txNumber
-                this.signatureCounter = txNumber
-                this.signature = "sig-$suffix"
-                this.signatureAlgorithm = "ecdsa-plain-SHA$suffix"
-                this.publicKey = "pubkey-$suffix"
-                this.certificate = "cert-$suffix"
-                this.tseSerialNumber = serialHex
-                this.clientId = "POS-1"
-                this.processType = "Kassenbeleg-V1"
-                this.processDataHash = "hash-$suffix"
-                this.startTime = currentTimeStamp()
-                this.endTime = currentTimeStamp()
-                this.tseTimestamp = 1751234570L
-                this.tseStartTimestamp = 1751234560L
-                this.tseMode = TseMode.NORMAL
-            }
+    ): Long =
+        run {
+            db.fiscal.tseTransaction(
+                transactionNumber = txNumber,
+                signatureCounter = txNumber,
+                signature = "sig-$suffix",
+                signatureAlgorithm = "ecdsa-plain-SHA$suffix",
+                publicKey = "pubkey-$suffix",
+                certificate = "cert-$suffix",
+                tseSerialNumber = serialHex,
+                clientId = "POS-1",
+                processType = "Kassenbeleg-V1",
+                processDataHash = "hash-$suffix",
+                startTime = currentTimeStamp(),
+                endTime = currentTimeStamp(),
+                tseTimestamp = 1751234570L,
+                tseStartTimestamp = 1751234560L,
+                tseMode = TseMode.NORMAL,
+            )
         }
 
     private fun seedBill(
         number: String,
-        tse: TseTransaction,
+        tse: Long,
         zBonNummer: Long = 1L,
     ): Long =
-        transaction {
+        run {
             val admin =
-                org.example.project.features.employee.domain.models.Employee
-                    .find { org.example.project.features.employee.database.tables.EmployeeTable.username eq "admin" }
-                    .firstOrNull() ?: TestData.createAdmin()
+                db.seed.adminOrNew()
             val shop =
-                org.example.project.features.setup.domain.models.ShopInfo
-                    .all()
-                    .firstOrNull() ?: TestData.createShopInfo()
+                db.seed.firstShopOrNull() ?: db.seed.shop()
             val zBon =
-                org.example.project.features.zBon.domain.models.ZBon
-                    .all()
-                    .firstOrNull { it.zbonNummer == zBonNummer }
-                    ?: TestData.createZBonFullDay(shop, admin, nummer = zBonNummer)
-            val tws = TestData.createTableWithSession("MTD-$number")
-            val session = TableSession.findById(tws.session.id)!!
+                db.sql.longs("SELECT zbon_id FROM zbon WHERE zbon_nummer = ? ORDER BY zbon_id LIMIT 1", zBonNummer).firstOrNull()
+                    ?: db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = zBonNummer)
+            val tws = db.seed.tableSession("MTD-$number")
+            val session = tws.sessionId
             val now = currentTimeStamp()
-            Bill
-                .new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = number
-                    this.billAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                    this.tseTransaction = tse
-                    this.tseSigningStatus = TseSigningStatus.SIGNED
-                }.id.value
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = number,
+                billAmount = BigDecimal("10.00"),
+                paidAmount = BigDecimal("10.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+                tseTransactionId = tse,
+                tseSigningStatus = TseSigningStatus.SIGNED,
+            )
         }
 
     private fun export(): ByteArray =

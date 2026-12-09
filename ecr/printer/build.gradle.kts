@@ -11,8 +11,13 @@ dependencies {
     // The printer core (ESC/POS emitter, enums, utils, BaseDocumentFormatter); re-exported so formatter subclasses elsewhere still compile
     api(projects.ecrPrinterCore)
 
-    // The ecr data tier (tables, entities, repositories; re-exports :ecr-api, :platform-data and Exposed)
+    // The ecr data tier (record models, repository and service interfaces; re-exports :ecr-api and :platform-data)
     implementation(projects.ecrData)
+
+    // The ecr SQLDelight database (the printer repositories run its queries) and the :platform-db framework
+    // (Transactor the service runs in); pos-server binds them over the database engine.
+    implementation(projects.ecrSqldelight)
+    implementation(projects.platformDb)
 
     // IPP Printer Discovery & Communication
     implementation(libs.ipp.client)

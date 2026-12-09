@@ -1,22 +1,17 @@
 package org.example.project.features.allocation
 
-import org.example.project.features.allocation.data.repository.AllocationRepositoryImpl
 import org.example.project.features.allocation.data.service.AllocationWriter
 import org.example.project.features.allocation.data.service.residualOf
-import org.example.project.features.allocation.database.tables.PaymentAllocationTable
 import org.example.project.features.allocation.domain.models.AllocationMatchedBy
 import org.example.project.features.allocation.domain.models.AllocationSourceKind
 import org.example.project.features.allocation.domain.models.AllocationTargetKind
 import org.example.project.features.allocation.domain.models.NewAllocation
-import org.example.project.features.contract.domain.models.ContractInstalment
-import org.example.project.features.document.domain.models.BankStatementTransaction
-import org.example.project.features.document.domain.models.Invoice
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.jdbc.*
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.accounting.AccountingScopeTest
+import org.example.project.testutils.seed.accounting.allocation
+import org.example.project.testutils.seed.accounting.bankTransaction
+import org.example.project.testutils.seed.accounting.instalment
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -32,104 +27,101 @@ import kotlin.test.assertTrue
  * wrong over a sequence of edits is what actually degrades in production; nothing else here catches
  * it.
  */
+@Tag("testdb")
 @DisplayName("every stored residual still equals a from-scratch recomputation")
-class ResidualInvariantTest {
-    private val writer = AllocationWriter(AllocationRepositoryImpl())
+class ResidualInvariantTest : AccountingScopeTest() {
+    private val writer by lazy { repository<AllocationWriter>() }
 
     @Test
     fun `a mixed batch of allocations leaves no residual drifted`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) {
-            val ids = transaction { seedFixtures() }
+        seed.admin()
+        val ids = tx { seedFixtures() }
 
-            // A deliberately untidy sequence: a split invoice, a full settlement, a document-less
-            // fee, a cash-paid invoice whose amount_due differs from its gross, and one undo.
-            transaction { writer.allocate(bankToInvoice(ids.tx1, ids.invoiceA, BigDecimal("40.00"))) }
-            transaction { writer.allocate(bankToInvoice(ids.tx1, ids.invoiceA, BigDecimal("60.00"))) }
-            val undone =
-                transaction {
-                    writer.allocate(bankToInvoice(ids.tx2, ids.invoiceB, BigDecimal("250.00"))).id.value
-                }
-            transaction {
-                writer.allocate(
-                    NewAllocation(
-                        sourceKind = AllocationSourceKind.BANK_TRANSACTION,
-                        targetKind = AllocationTargetKind.FEE,
-                        amount = BigDecimal("15.00"),
-                        matchedBy = AllocationMatchedBy.MANUAL,
-                        bankTransactionId = ids.tx3,
-                        accountNo = "6855",
-                        bookingText = "Kontoführungsgebühr",
-                    ),
-                )
+        // A deliberately untidy sequence: a split invoice, a full settlement, a document-less
+        // fee, a cash-paid invoice whose amount_due differs from its gross, and one undo.
+        tx { writer.allocate(bankToInvoice(ids.tx1, ids.invoiceA, BigDecimal("40.00"))) }
+        tx { writer.allocate(bankToInvoice(ids.tx1, ids.invoiceA, BigDecimal("60.00"))) }
+        val undone =
+            tx {
+                writer.allocate(bankToInvoice(ids.tx2, ids.invoiceB, BigDecimal("250.00"))).id
             }
-            transaction {
-                writer.allocate(
-                    NewAllocation(
-                        sourceKind = AllocationSourceKind.CASH_BOOK_ENTRY,
-                        targetKind = AllocationTargetKind.INVOICE,
-                        amount = BigDecimal("55.00"),
-                        matchedBy = AllocationMatchedBy.MANUAL,
-                        kassenbuchHeaderId = ids.cashHeader,
-                        invoiceId = ids.invoiceC,
-                    ),
-                )
-            }
-            transaction {
-                writer.allocate(
-                    NewAllocation(
-                        sourceKind = AllocationSourceKind.BANK_TRANSACTION,
-                        targetKind = AllocationTargetKind.CONTRACT_INSTALMENT,
-                        amount = BigDecimal("70.00"),
-                        matchedBy = AllocationMatchedBy.MANUAL,
-                        bankTransactionId = ids.tx3,
-                        contractInstalmentId = ids.instalment,
-                    ),
-                )
-            }
-            transaction { writer.remove(undone) }
-
-            transaction { assertNoResidualHasDrifted() }
+        tx {
+            writer.allocate(
+                NewAllocation(
+                    sourceKind = AllocationSourceKind.BANK_TRANSACTION,
+                    targetKind = AllocationTargetKind.FEE,
+                    amount = BigDecimal("15.00"),
+                    matchedBy = AllocationMatchedBy.MANUAL,
+                    bankTransactionId = ids.tx3,
+                    accountNo = "6855",
+                    bookingText = "Kontoführungsgebühr",
+                ),
+            )
         }
+        tx {
+            writer.allocate(
+                NewAllocation(
+                    sourceKind = AllocationSourceKind.CASH_BOOK_ENTRY,
+                    targetKind = AllocationTargetKind.INVOICE,
+                    amount = BigDecimal("55.00"),
+                    matchedBy = AllocationMatchedBy.MANUAL,
+                    kassenbuchHeaderId = ids.cashHeader,
+                    invoiceId = ids.invoiceC,
+                ),
+            )
+        }
+        tx {
+            writer.allocate(
+                NewAllocation(
+                    sourceKind = AllocationSourceKind.BANK_TRANSACTION,
+                    targetKind = AllocationTargetKind.CONTRACT_INSTALMENT,
+                    amount = BigDecimal("70.00"),
+                    matchedBy = AllocationMatchedBy.MANUAL,
+                    bankTransactionId = ids.tx3,
+                    contractInstalmentId = ids.instalment,
+                ),
+            )
+        }
+        tx { writer.remove(undone) }
+
+        tx { assertNoResidualHasDrifted() }
     }
 
     /**
      * Recomputes both residuals for every row from the allocation table and compares with what is
-     * stored. Reads the amounts through the DSL so a bug in the repository's sums cannot make the
+     * stored. Reads the amounts with plain SQL so a bug in the repository's sums cannot make the
      * comparison agree with itself.
      */
     private fun assertNoResidualHasDrifted() {
         var compared = 0
 
-        Invoice.all().forEach { invoice ->
+        fx.invoices.all().forEach { invoice ->
             val expected =
                 residualOf(
                     invoice.amountDue ?: invoice.taxInclusiveTotal,
-                    amountsFor(PaymentAllocationTable.invoiceId eq invoice.id.value),
+                    amountsFor("invoice_id", invoice.id),
                 )
-            assertEquals(expected, invoice.openAmount, "invoice ${invoice.id.value} residual drifted")
+            assertEquals(expected, invoice.openAmount, "invoice ${invoice.id} residual drifted")
             compared++
         }
 
-        BankStatementTransaction.all().forEach { bankTransaction ->
+        fx.transactions.all().forEach { bankTransaction ->
             val expected =
                 residualOf(
                     bankTransaction.amount,
-                    amountsFor(PaymentAllocationTable.bankTransactionId eq bankTransaction.id.value),
+                    amountsFor("bank_transaction_id", bankTransaction.id),
                 )
-            assertEquals(expected, bankTransaction.openAmount, "transaction ${bankTransaction.id.value} residual drifted")
+            assertEquals(expected, bankTransaction.openAmount, "transaction ${bankTransaction.id} residual drifted")
             compared++
         }
 
-        ContractInstalment.all().forEach { instalment ->
+        fx.instalments.all().forEach { instalment ->
             val expected =
                 residualOf(
                     instalment.expectedAmount,
-                    amountsFor(PaymentAllocationTable.contractInstalmentId eq instalment.id.value),
+                    amountsFor("contract_instalment_id", instalment.id),
                 )
-            assertEquals(expected, instalment.openAmount, "instalment ${instalment.id.value} residual drifted")
+            assertEquals(expected, instalment.openAmount, "instalment ${instalment.id} residual drifted")
             compared++
         }
 
@@ -140,30 +132,29 @@ class ResidualInvariantTest {
             "the batch must have touched three invoices, three transactions and one instalment",
         )
         assertTrue(
-            PaymentAllocationTable.selectAll().count() == 5L,
+            alloc.count() == 5L,
             "five allocations must survive the removal",
         )
     }
 
-    private fun amountsFor(condition: Op<Boolean>): List<BigDecimal> =
-        PaymentAllocationTable
-            .select(PaymentAllocationTable.amount)
-            .where(condition)
-            .map { it[PaymentAllocationTable.amount] }
+    private fun amountsFor(
+        column: String,
+        id: Long,
+    ): List<BigDecimal> = db.sql.rows("SELECT amount FROM payment_allocation WHERE $column = ?", id).map { it.getValue("amount") as BigDecimal }
 
     private fun seedFixtures(): Fixtures =
         Fixtures(
-            invoiceA = AllocationFixtures.newInvoice(BigDecimal("100.0000"), "RE-A").id.value,
-            invoiceB = AllocationFixtures.newInvoice(BigDecimal("250.0000"), "RE-B").id.value,
+            invoiceA = alloc.newInvoice(BigDecimal("100.0000"), "RE-A").id,
+            invoiceB = alloc.newInvoice(BigDecimal("250.0000"), "RE-B").id,
             invoiceC =
-                AllocationFixtures
+                alloc
                     .newInvoiceWithAmountDue(BigDecimal("60.0000"), BigDecimal("55.0000"), "RE-C")
-                    .id.value,
-            tx1 = AllocationFixtures.newBankTransaction(BigDecimal("100.0000")).id.value,
-            tx2 = AllocationFixtures.newBankTransaction(BigDecimal("250.0000")).id.value,
-            tx3 = AllocationFixtures.newBankTransaction(BigDecimal("40.0000")).id.value,
-            cashHeader = AllocationFixtures.newKassenbuchHeader(BigDecimal("55.0000")).id.value,
-            instalment = ContractFixtures.newInstalment(BigDecimal("120.0000")).id.value,
+                    .id,
+            tx1 = alloc.newBankTransaction(BigDecimal("100.0000")).id,
+            tx2 = alloc.newBankTransaction(BigDecimal("250.0000")).id,
+            tx3 = alloc.newBankTransaction(BigDecimal("40.0000")).id,
+            cashHeader = alloc.newKassenbuchHeader(BigDecimal("55.0000")),
+            instalment = alloc.newInstalment(BigDecimal("120.0000")).id,
         )
 
     private fun bankToInvoice(

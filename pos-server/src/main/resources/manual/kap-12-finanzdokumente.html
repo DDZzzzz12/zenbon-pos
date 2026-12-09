@@ -312,7 +312,7 @@
         <li>Beide Seiten buchen gegen das DATEV-Konto 1460 (Geldtransit), das sich dadurch wieder ausgleicht</li>
     </ul>
 
-    <p>Es kann nicht mehr Geld umgebucht werden, als die abgebende Kasse hält (<a href="#kap-12-kassenminus">Kassenminus-Sperre</a>; bei der Ladenkasse zählen die noch nicht abgeschlossenen Bareinnahmen mit). Der Server lehnt eine zu hohe Umbuchung mit <code>409 KASSENBUCH_INSUFFICIENT_CASH</code> ab &ndash; keine der beiden Seiten wird gebucht. Eine Korrektur erfolgt immer für den <strong>gesamten</strong> Vorgang (beide Seiten zugleich) &ndash; nur eine Seite zu stornieren würde die beiden Kassenbücher dauerhaft widersprüchlich machen.</p>
+    <p>Es kann nicht mehr Geld umgebucht werden, als die abgebende Kasse hält (<a href="#kap-12-kassenminus">Kassenminus-Sperre</a>; bei der Ladenkasse zählen die noch nicht abgeschlossenen Bareinnahmen mit). Das Geldtransit-Formular der Kassen-App zeigt genau diesen Betrag als <em>Verfügbar</em> und sperrt das Bestätigen, sobald der Betrag darüber liegt. Der Server lehnt eine zu hohe Umbuchung mit <code>409 KASSENBUCH_INSUFFICIENT_CASH</code> ab &ndash; keine der beiden Seiten wird gebucht. Bucht w&auml;hrend der Erstellung der Eigenbelege jemand anderes in eine der beiden Kassen, rechnet der Server den Vorgang neu und erstellt die Eigenbelege erneut; gelingt das f&uuml;nfmal hintereinander nicht, lehnt er mit <code>409 VALIDATION_FAILED</code> (&bdquo;&hellip; changed while its Eigenbeleg was rendered; please try again&ldquo;) ab, ohne etwas zu buchen &ndash; dann einfach erneut versuchen. Das gilt auch f&uuml;r den Storno eines Geldtransits. Eine Korrektur erfolgt immer für den <strong>gesamten</strong> Vorgang (beide Seiten zugleich) &ndash; nur eine Seite zu stornieren würde die beiden Kassenbücher dauerhaft widersprüchlich machen.</p>
 
     <h4 id="kap-12-transit-automatisch">Die Tageseinnahme wird automatisch umgebucht</h4>
 
@@ -383,7 +383,7 @@
 
     <p>Die Zeiträume schließen lückenlos aneinander an; der nächste beginnt am Tag nach dem letzten Abschluss. Ein abgeschlossener Zeitraum kann <strong>nicht wieder geöffnet</strong> werden &ndash; ein Fehler wird, wie bei jedem Kassenbucheintrag, über eine Stornobuchung im Folgezeitraum korrigiert.</p>
 
-    <p><strong>Zweiter Kassensturz am selben Tag.</strong> Wurde nach einem Kassensturz noch am selben Tag in dieser Kasse gebucht, ist ein weiterer Kassensturz möglich; er deckt den heutigen Tag erneut ab und sperrt die seitdem gebuchten Einträge. Ohne neue Buchung wird er dagegen abgelehnt (&bdquo;nichts Neues abzuschließen&ldquo;), damit eine Zählung nicht beliebig oft wiederholt und der Bestand jedes Mal erneut verschoben werden kann.</p>
+    <p><strong>Zweiter Kassensturz am selben Tag.</strong> Wurde nach einem Kassensturz noch am selben Tag in dieser Kasse gebucht, ist ein weiterer Kassensturz möglich; er deckt den heutigen Tag erneut ab und sperrt die seitdem gebuchten Einträge. Ohne neue Buchung wird er dagegen abgelehnt (&bdquo;nichts Neues abzuschließen&ldquo;), damit eine Zählung nicht beliebig oft wiederholt und der Bestand jedes Mal erneut verschoben werden kann. Wird w&auml;hrend des Kassensturzes in dieser Kasse gebucht, rechnet der Server Zeitraum, Buchbestand und Differenz neu; gelingt das f&uuml;nfmal hintereinander nicht, lehnt er mit <code>409 VALIDATION_FAILED</code> ab, ohne etwas zu buchen oder zu sperren.</p>
 
     <div class="alert alert-warning">
         <p><strong>Achtung:</strong> Solange eine Kasse einen nicht abgeschlossenen Zeitraum hat, lassen sich die <strong>Stammdaten des Betriebs</strong> (Name, Steuernummer, Anschrift) nicht ändern. Das gilt für alle Kassen, nicht nur die Ladenkasse. Wird die Änderung abgelehnt, nennt die Meldung die betroffene Kasse und den passenden Abschluss &ndash; für die Ladenkasse den Z-Bon, für einen Tresor oder eine andere Nebenkasse deren Kassensturz (ein Z-Bon schließt eine Nebenkasse nicht ab).</p>
@@ -589,7 +589,7 @@
         <li><strong>Im Tagesabschluss</strong> hat die Sammelbuchung die Bareinnahmen bereits gebucht; dort gilt allein der Buchbestand.</li>
     </ul>
 
-    <p>Die Eingabemasken (Kasse und Backoffice) zeigen bei einer Entnahme <em>Verfügbares Bargeld</em> und sperren das Bestätigen, sobald der Betrag darüber liegt. Der Server prüft unabhängig davon unter derselben Sperre (<code>pg_advisory_xact_lock(1)</code>), die jede Kassenbuch-Buchung und jeder Abschluss nimmt: Zwei gleichzeitige Entnahmen können also nicht beide auf denselben Bestand gebucht werden. Eine zu hohe Entnahme lehnt er mit <code>409 KASSENBUCH_INSUFFICIENT_CASH</code> ab; die Meldung nennt den verfügbaren Betrag, gebucht wird nichts. Abfrage: <code>GET /api/v1/kassenbuch/available-cash?cashBookId=</code> (ohne Angabe: die Ladenkasse).</p>
+    <p>Die Eingabemasken (Kasse und Backoffice) zeigen bei einer Entnahme <em>Verfügbares Bargeld</em> und sperren das Bestätigen, sobald der Betrag darüber liegt. Der Server prüft unabhängig davon unter derselben Sperre (<code>FiscalLocks.CASH_LEDGER</code>, Lock-ID 5000, <code>fiscal.cash-ledger</code>), die jede Kassenbuch-Buchung und jeder Abschluss nimmt: Zwei gleichzeitige Entnahmen können also nicht beide auf denselben Bestand gebucht werden. Eine zu hohe Entnahme lehnt er mit <code>409 KASSENBUCH_INSUFFICIENT_CASH</code> ab; die Meldung nennt den verfügbaren Betrag, gebucht wird nichts. Abfrage: <code>GET /api/v1/kassenbuch/available-cash?cashBookId=</code> (ohne Angabe: die Ladenkasse).</p>
 
     <p><strong>Was tun?</strong> Das fehlende Geld zuerst einbuchen &ndash; meist ein Geldtransit aus dem Tresor oder eine Einlage &ndash;, dann die Entnahme buchen.</p>
 
@@ -1027,7 +1027,9 @@
             konnten. Kann eine Ausstellung oder Gutschrift ihre Nummer wegen einer gleichzeitigen
             Ausstellung dennoch nicht ziehen, antwortet der Server mit <strong>409
             <code>SALES_INVOICE_NUMBER_COLLISION</code></strong>; es wurde nichts verbraucht, der Vorgang
-            kann einfach wiederholt werden.</li>
+            kann einfach wiederholt werden. Wird <strong>derselbe Entwurf</strong> zweimal gleichzeitig
+            ausgestellt (z.&nbsp;B. aus zwei Browserfenstern), gewinnt die erste Ausstellung; die zweite wird mit
+            <strong>409 <code>SALES_INVOICE_IMMUTABLE</code></strong> abgelehnt und verbraucht keine Nummer.</li>
         <li><strong>Land als ISO-Code.</strong> EN&nbsp;16931 verlangt f&uuml;r Verk&auml;ufer und K&auml;ufer den
             zweistelligen L&auml;ndercode (<code>DE</code>, <code>AT</code>, &hellip;). G&auml;ngige Schreibweisen in den
             Gesch&auml;ftsdaten oder beim Kunden (&bdquo;Germany&ldquo;, &bdquo;Deutschland&ldquo;,

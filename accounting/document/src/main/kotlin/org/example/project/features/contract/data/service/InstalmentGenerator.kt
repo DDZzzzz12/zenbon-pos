@@ -5,8 +5,9 @@ import kotlinx.datetime.LocalDate
 import kotlinx.datetime.atTime
 import kotlinx.datetime.minus
 import kotlinx.datetime.plus
-import org.example.project.features.contract.domain.models.Contract
+import org.example.project.db.Transactor
 import org.example.project.features.contract.domain.models.ContractInterval
+import org.example.project.features.contract.domain.models.ContractRecord
 import org.example.project.features.contract.domain.models.ScheduleStep
 import org.example.project.features.contract.domain.repository.ContractRepository
 
@@ -17,11 +18,18 @@ import org.example.project.features.contract.domain.repository.ContractRepositor
  * Generating ahead is the whole point: an instalment that only appears once its due date arrives
  * cannot be *missing*, and a payment that never came is exactly what this feature exists to notice.
  *
- * Idempotent per `(contract_id, due_date)`, so a second run after a restart is a no-op. Requires an
- * ambient transaction.
+ * Owns the run's one write transaction (the scheduler calls the executor outside any), so a failed run
+ * leaves no half-generated window behind.
+ *
+ * Idempotent per `(contract_id, due_date)`, so a second run after a restart is a no-op. No lock guards the
+ * check-then-insert: the unique key on `(contract_id, due_date)` is the guarantee. Two interleaved runs can
+ * only make the second `INSERT` hit that key, which aborts its transaction (the scheduler records the run
+ * as failed), the first run's rows stand, and the next run reports zero. On SQLite a write transaction is
+ * `BEGIN IMMEDIATE`, so runs serialise and the check always sees the other's rows.
  */
 class InstalmentGenerator(
     private val repository: ContractRepository,
+    private val tx: Transactor,
 ) {
     /**
      * [today] is a parameter rather than a `now()` call, for the same reason [InstalmentSchedule]
@@ -29,10 +37,10 @@ class InstalmentGenerator(
      *
      * Returns the number of instalments actually created, which is what the job reports.
      */
-    fun generate(today: LocalDate): Int = repository.activeContracts().sumOf { generateFor(it, today) }
+    suspend fun generate(today: LocalDate): Int = tx.run(write = true) { repository.activeContracts().sumOf { generateFor(it, today) } }
 
     private fun generateFor(
-        contract: Contract,
+        contract: ContractRecord,
         today: LocalDate,
     ): Int {
         val interval = ContractInterval.valueOf(contract.interval)
@@ -60,7 +68,7 @@ class InstalmentGenerator(
             )
         return dueDates.count { dueDate ->
             repository.createInstalmentIfAbsent(
-                contractId = contract.id.value,
+                contractId = contract.id,
                 dueDate = dueDate.atTime(0, 0),
                 expectedAmount = contract.expectedAmount,
             ) != null

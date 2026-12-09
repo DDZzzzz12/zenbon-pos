@@ -21,10 +21,11 @@ import org.example.project.features.kassenbuch.domain.service.DatevBuchungsstape
 import org.example.project.features.kassenbuch.domain.service.DatevXmlExportService
 import org.example.project.features.kassenbuch.domain.service.TransientExportResult
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestDatabase
-import org.example.project.utils.dbQuery
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.utils.formatter.currentTimeStamp
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.util.UUID
 import kotlin.test.assertEquals
@@ -32,19 +33,22 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlin.time.ExperimentalTime
 
+@Tag("testdb")
 @OptIn(ExperimentalTime::class)
 class DatevExportCatchupServiceTest {
+    private lateinit var db: TestDbScope
+
     private lateinit var repo: DatevExportLogRepositoryImpl
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
-        repo = DatevExportLogRepositoryImpl()
+        db = TestDbScope.open()
+        repo = DatevExportLogRepositoryImpl(db.engine, ::currentTimeStamp)
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     // -------------------------------------------------------------------------
@@ -218,6 +222,7 @@ class DatevExportCatchupServiceTest {
             val svc =
                 DatevExportCatchupServiceImpl(
                     logRepo = repo,
+                    tx = db.engine.transactor,
                     xmlExport = successStub(),
                     apExport = stubApExport(),
                     buchExport = stubBuchExport(),
@@ -243,7 +248,7 @@ class DatevExportCatchupServiceTest {
             val periodStart = LocalDateTime(lastMonthStart, LocalTime(0, 0))
             val periodEnd = LocalDateTime(currentMonthStart, LocalTime(0, 0))
 
-            dbQuery {
+            db.engine.transactor.run(write = true) {
                 repo.insert(
                     exportType = DatevExportType.KASSENBUCH,
                     periodStart = periodStart,
@@ -261,6 +266,7 @@ class DatevExportCatchupServiceTest {
             val svc =
                 DatevExportCatchupServiceImpl(
                     logRepo = repo,
+                    tx = db.engine.transactor,
                     xmlExport = successStub(),
                     apExport = stubApExport(),
                     buchExport = stubBuchExport(),
@@ -282,6 +288,7 @@ class DatevExportCatchupServiceTest {
             val svc =
                 DatevExportCatchupServiceImpl(
                     logRepo = repo,
+                    tx = db.engine.transactor,
                     xmlExport =
                         ConfigurableXmlStub { s, e, u, _ ->
                             exporterCalls++
@@ -338,6 +345,7 @@ class DatevExportCatchupServiceTest {
             val svc =
                 DatevExportCatchupServiceImpl(
                     logRepo = repo,
+                    tx = db.engine.transactor,
                     xmlExport = configurableStub,
                     apExport = stubApExport(),
                     buchExport = stubBuchExport(),
@@ -370,12 +378,13 @@ class DatevExportCatchupServiceTest {
                         failNext = false
                         throw IllegalStateException("disk full")
                     }
-                    runBlocking { dbQuery { insertLog(s, e) } }
+                    runBlocking { db.engine.transactor.run(write = true) { insertLog(s, e) } }
                     dummyDto(s, e, u)
                 }
             val svc =
                 DatevExportCatchupServiceImpl(
                     logRepo = repo,
+                    tx = db.engine.transactor,
                     xmlExport = writingStub,
                     apExport = stubApExport(),
                     buchExport = stubBuchExport(),
@@ -406,7 +415,7 @@ class DatevExportCatchupServiceTest {
         val cursorMonthStart = currentMonthStart.plus(DatePeriod(months = -months))
         val cursorLdt = LocalDateTime(cursorMonthStart, LocalTime(0, 0))
         val seedPeriodStart = LocalDateTime(cursorMonthStart.plus(DatePeriod(months = -1)), LocalTime(0, 0))
-        dbQuery {
+        db.engine.transactor.run(write = true) {
             repo.insert(
                 exportType = DatevExportType.KASSENBUCH,
                 periodStart = seedPeriodStart,
@@ -424,7 +433,7 @@ class DatevExportCatchupServiceTest {
     }
 
     /** Logs a period the way `DatevXmlExportServiceImpl` does: up to 23:59:59 of [endDate], the last included day. */
-    private suspend fun insertLog(
+    private fun insertLog(
         startDate: String,
         endDate: String,
     ) {

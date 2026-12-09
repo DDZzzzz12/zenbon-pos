@@ -1,23 +1,28 @@
 package org.example.project.repository
 
-import org.example.project.features.allocation.data.repository.AllocationRepositoryImpl
+import org.example.project.core.domain.dto.document.DocumentDto
 import org.example.project.features.allocation.domain.models.AllocationMatchedBy
 import org.example.project.features.allocation.domain.models.AllocationSourceKind
 import org.example.project.features.allocation.domain.models.AllocationTargetKind
-import org.example.project.features.allocation.domain.models.PaymentAllocation
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
+import org.example.project.features.allocation.domain.repository.AllocationRepository
+import org.example.project.features.document.data.repository.BankStatementRecordRepositoryImpl
+import org.example.project.features.document.data.service.DocumentViewLoader
+import org.example.project.features.document.data.service.InvoiceAggregateLoader
+import org.example.project.features.document.data.service.InvoiceStornoResolver
+import org.example.project.features.document.domain.mapper.DocumentViewParts
 import org.example.project.features.document.domain.mapper.toListItemDto
-import org.example.project.features.document.domain.models.BankStatement
-import org.example.project.features.document.domain.models.BankStatementTransaction
-import org.example.project.features.document.domain.models.Invoice
+import org.example.project.features.document.domain.repository.DocumentRecordRepository
+import org.example.project.features.document.domain.repository.InvoiceRecordRepository
 import org.example.project.features.document.domain.service.DocumentKassenbuchLinkResolver
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.documents.documentRow
+import org.example.project.testutils.seed.documents.invoice
+import org.example.project.testutils.seed.documents.legacyInvoiceMetadata
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import java.util.UUID
@@ -25,147 +30,145 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 /**
- * `DocumentRepository.getAllocationCountsByDocuments`: how many bank transactions are allocated to each
+ * `AllocationRepository.bankTransactionCountsByDocuments`: how many bank transactions are allocated to each
  * document's invoice, for a whole page in one go. A reversed allocation is a **deleted row**
  * (`ReversalProcessor` and *Rückgängig* both delete), so the count needs no reversal filter — the test
  * reverses the way production does and expects the count to drop.
+ *
+ * On TestDb since step 5 S4j: documents and invoices through the production repositories; the bank transactions,
+ * allocations and the frozen legacy invoice metadata are rows (shapes these tests choose; the allocation's
+ * `created_at`, an Exposed client default, is written as now).
  */
-@DisplayName("DocumentRepository — allocation counts by document")
+@Tag("testdb")
+@DisplayName("AllocationRepository — allocation counts by document")
 class AllocationCountsByDocumentTest {
-    private val repo = DocumentRepositoryImpl()
-    private val allocations = AllocationRepositoryImpl()
+    private lateinit var db: TestDbScope
+    private val allocations by lazy { db.seed.repository<AllocationRepository>() }
     private lateinit var adminId: UUID
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
-        adminId = TestData.createAdmin().id.value
+        db = TestDbScope.open()
+        adminId = db.seed.admin().id
     }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
-    private fun document(filename: String): Long =
-        repo
-            .create(
-                filename = filename,
-                fileType = "INVOICE",
-                filePath = "/nonexistent/$filename",
-                fileSize = 1024L,
-                uploadedAt = currentTimeStamp(),
-                uploadedBy = adminId,
-                contentHash = "hash-${System.nanoTime()}",
-                mediaType = "application/pdf",
-            ).id.value
+    private fun document(filename: String): Long = db.seed.documentRow(filename = filename, uploadedBy = adminId)
 
-    private fun transactionRow(): BankStatementTransaction {
-        val statement =
-            BankStatement.new {
-                accountIban = "DE89370400440532013000"
-                createdAt = currentTimeStamp()
-            }
-        return BankStatementTransaction.new {
-            this.statement = statement
-            bookingDate = currentTimeStamp()
-            valueDate = currentTimeStamp()
-            amount = BigDecimal("50.0000")
-            creditDebit = "DEBIT"
-        }
+    private fun invoice(
+        documentId: Long,
+        number: String,
+    ): Long = db.seed.invoice(sourceDocumentId = documentId, invoiceNumber = number).id
+
+    /** A DEBIT of 50.00 on a fresh statement of `DE89370400440532013000`; its id. */
+    private fun transactionRow(): Long {
+        val now = currentTimeStamp()
+        val statement = db.seed.rows.insert("bank_statement", "account_iban" to "DE89370400440532013000", "created_at" to now)
+        return db.seed.rows.insert(
+            "bank_statement_transaction",
+            "statement_id" to statement,
+            "booking_date" to now,
+            "value_date" to now,
+            "amount" to BigDecimal("50.0000"),
+            "credit_debit" to "DEBIT",
+        )
     }
 
     private fun allocate(
         invoiceId: Long,
-        transaction: BankStatementTransaction,
+        transactionId: Long,
     ): Long =
-        PaymentAllocation
-            .new {
-                sourceKind = AllocationSourceKind.BANK_TRANSACTION.name
-                bankTransaction = transaction
-                targetKind = AllocationTargetKind.INVOICE.name
-                invoice = Invoice.findById(invoiceId)
-                amount = BigDecimal("50.0000")
-                matchedBy = AllocationMatchedBy.MANUAL.name
-                createdBy = "admin"
-            }.id.value
+        db.seed.rows.insert(
+            "payment_allocation",
+            "source_kind" to AllocationSourceKind.BANK_TRANSACTION.name,
+            "bank_transaction_id" to transactionId,
+            "target_kind" to AllocationTargetKind.INVOICE.name,
+            "invoice_id" to invoiceId,
+            "amount" to BigDecimal("50.0000"),
+            "matched_by" to AllocationMatchedBy.MANUAL.name,
+            "created_by" to "admin",
+            "created_at" to currentTimeStamp(),
+        )
+
+    private fun counts(ids: List<Long>): Map<Long, Int> = db.seed.read { allocations.bankTransactionCountsByDocuments(ids) }
 
     @Test
     fun `no invoice, an unallocated invoice, one allocation and two allocations are told apart in one batch`() {
-        var none = 0L
-        var unallocated = 0L
-        var one = 0L
-        var two = 0L
-        transaction {
-            none = document("keine.pdf")
-            unallocated = document("offen.pdf")
-            one = document("eine.pdf")
-            two = document("zwei.pdf")
-            repo.createInvoice(sourceDocumentId = unallocated, invoiceNumber = "RE-0")
-            val oneInvoice = repo.createInvoice(sourceDocumentId = one, invoiceNumber = "RE-1").id.value
-            val twoInvoice = repo.createInvoice(sourceDocumentId = two, invoiceNumber = "RE-2").id.value
-            allocate(oneInvoice, transactionRow())
-            allocate(twoInvoice, transactionRow())
-            allocate(twoInvoice, transactionRow())
-        }
-        transaction {
-            val counts = repo.getAllocationCountsByDocuments(listOf(none, unallocated, one, two))
-            assertEquals(0, counts[none] ?: 0, "a document without an invoice has no allocations")
-            assertEquals(0, counts[unallocated] ?: 0, "an invoice nobody paid has none")
-            assertEquals(1, counts[one])
-            assertEquals(2, counts[two])
-        }
+        val none = document("keine.pdf")
+        val unallocated = document("offen.pdf")
+        val one = document("eine.pdf")
+        val two = document("zwei.pdf")
+        invoice(unallocated, "RE-0")
+        val oneInvoice = invoice(one, "RE-1")
+        val twoInvoice = invoice(two, "RE-2")
+        allocate(oneInvoice, transactionRow())
+        allocate(twoInvoice, transactionRow())
+        allocate(twoInvoice, transactionRow())
+
+        val counts = counts(listOf(none, unallocated, one, two))
+        assertEquals(0, counts[none] ?: 0, "a document without an invoice has no allocations")
+        assertEquals(0, counts[unallocated] ?: 0, "an invoice nobody paid has none")
+        assertEquals(1, counts[one])
+        assertEquals(2, counts[two])
     }
 
     @Test
     fun `a transaction split across the same invoice counts once`() {
-        var doc = 0L
-        transaction {
-            doc = document("split.pdf")
-            val invoice = repo.createInvoice(sourceDocumentId = doc, invoiceNumber = "RE-S").id.value
-            val tx = transactionRow()
-            allocate(invoice, tx)
-            allocate(invoice, tx)
-        }
-        transaction { assertEquals(1, repo.getAllocationCountsByDocuments(listOf(doc))[doc]) }
+        val doc = document("split.pdf")
+        val invoice = invoice(doc, "RE-S")
+        val tx = transactionRow()
+        allocate(invoice, tx)
+        allocate(invoice, tx)
+
+        assertEquals(1, counts(listOf(doc))[doc])
     }
 
     @Test
     fun `a reversed allocation no longer counts`() {
-        var doc = 0L
-        var allocationId = 0L
-        transaction {
-            doc = document("storniert.pdf")
-            val invoice = repo.createInvoice(sourceDocumentId = doc, invoiceNumber = "RE-R").id.value
-            allocationId = allocate(invoice, transactionRow())
-        }
-        transaction { assertEquals(1, repo.getAllocationCountsByDocuments(listOf(doc))[doc]) }
-        transaction { assertTrue(allocations.delete(allocationId)) }
-        transaction { assertEquals(0, repo.getAllocationCountsByDocuments(listOf(doc))[doc] ?: 0) }
+        val doc = document("storniert.pdf")
+        val invoice = invoice(doc, "RE-R")
+        val allocationId = allocate(invoice, transactionRow())
+
+        assertEquals(1, counts(listOf(doc))[doc])
+        assertTrue(db.seed.write { allocations.delete(allocationId) })
+        assertEquals(0, counts(listOf(doc))[doc] ?: 0)
     }
 
     @Test
     fun `an empty id list returns an empty map`() {
-        transaction { assertTrue(repo.getAllocationCountsByDocuments(emptyList()).isEmpty()) }
+        assertTrue(counts(emptyList()).isEmpty())
     }
 
     @Test
     fun `the list item says hasInvoice only for a normalized invoice, not for the legacy metadata fallback`() {
-        var normalized = 0L
-        var legacyOnly = 0L
-        transaction {
-            normalized = document("normalisiert.pdf")
-            legacyOnly = document("legacy.pdf")
-            repo.createInvoice(sourceDocumentId = normalized, invoiceNumber = "RE-N")
-            repo.createInvoiceMetadata(documentId = legacyOnly, invoiceNumber = "RE-L")
-        }
-        transaction {
-            val resolver = DocumentKassenbuchLinkResolver { null }
-            val ids = listOf(normalized, legacyOnly)
-            val invoices = repo.getInvoicesBySourceDocuments(ids)
-            val counts = repo.getAllocationCountsByDocuments(ids)
+        val normalized = document("normalisiert.pdf")
+        val legacyOnly = document("legacy.pdf")
+        invoice(normalized, "RE-N")
+        db.seed.legacyInvoiceMetadata(documentId = legacyOnly, invoiceNumber = "RE-L")
 
-            fun item(id: Long) = repo.findById(id)!!.toListItemDto(resolver, invoices[id], null, counts[id] ?: 0)
-            assertTrue(item(normalized).hasInvoice)
-            assertEquals(false, item(legacyOnly).hasInvoice, "the legacy fallback fills the columns but is not an invoice row")
-        }
+        val documents = db.seed.repository<DocumentRecordRepository>()
+        val invoices = db.seed.repository<InvoiceRecordRepository>()
+        val aggregates = InvoiceAggregateLoader(invoices, InvoiceStornoResolver(invoices))
+        val statements = BankStatementRecordRepositoryImpl(db.engine, ::currentTimeStamp)
+        val views =
+            DocumentViewLoader(
+                documents,
+                allocations,
+                invoices,
+                aggregates,
+                statements,
+                db.seed.repository(),
+                DocumentKassenbuchLinkResolver { null },
+            )
+
+        fun item(id: Long): DocumentDto.DocumentListItemDto =
+            db.seed.read {
+                val record = documents.findById(id)!!
+                record.toListItemDto(views.load(listOf(record), DocumentViewParts.LIST).getValue(id))
+            }
+        assertTrue(item(normalized).hasInvoice)
+        assertEquals(false, item(legacyOnly).hasInvoice, "the legacy fallback fills the columns but is not an invoice row")
     }
 }

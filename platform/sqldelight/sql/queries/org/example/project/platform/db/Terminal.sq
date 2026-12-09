@@ -1,0 +1,115 @@
+-- terminals (TerminalTable). Shared SQL: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). Every column is
+-- named and table-qualified. Lists are ordered by id. Partial updates are single UPDATEs: a NULL parameter keeps
+-- the stored value (COALESCE); in updateDetails '' clears a text column. A new terminal belongs to the lowest
+-- shop id, or to none while no shop exists. Client ids are allocated by the repository under a write lock.
+-- "name" and "role" are quoted as Exposed quotes them (H2 stores those two case-sensitively, in lower case).
+
+selectById:
+SELECT terminals.id, terminals.device_id, terminals.terminal_id, terminals."name", terminals.terminal_brand, terminals.terminal_model, terminals.terminal_serial_nr, terminals.terminal_sw_brand, terminals.terminal_sw_version, terminals.is_active, terminals.tse_client_registered, terminals."role", terminals.client_kind, terminals.fiscal, terminals.device_token_hash, terminals.device_token_expires_at, terminals.bound_at, terminals.location, terminals.display_config, terminals.shop_info_id, terminals.registered_at, terminals.last_seen_at
+FROM terminals
+WHERE terminals.id = :id;
+
+selectByDeviceId:
+SELECT terminals.id, terminals.device_id, terminals.terminal_id, terminals."name", terminals.terminal_brand, terminals.terminal_model, terminals.terminal_serial_nr, terminals.terminal_sw_brand, terminals.terminal_sw_version, terminals.is_active, terminals.tse_client_registered, terminals."role", terminals.client_kind, terminals.fiscal, terminals.device_token_hash, terminals.device_token_expires_at, terminals.bound_at, terminals.location, terminals.display_config, terminals.shop_info_id, terminals.registered_at, terminals.last_seen_at
+FROM terminals
+WHERE terminals.device_id = :deviceId;
+
+selectByDeviceTokenHash:
+SELECT terminals.id, terminals.device_id, terminals.terminal_id, terminals."name", terminals.terminal_brand, terminals.terminal_model, terminals.terminal_serial_nr, terminals.terminal_sw_brand, terminals.terminal_sw_version, terminals.is_active, terminals.tse_client_registered, terminals."role", terminals.client_kind, terminals.fiscal, terminals.device_token_hash, terminals.device_token_expires_at, terminals.bound_at, terminals.location, terminals.display_config, terminals.shop_info_id, terminals.registered_at, terminals.last_seen_at
+FROM terminals
+WHERE terminals.device_token_hash = :deviceTokenHash
+ORDER BY terminals.id ASC
+LIMIT 1;
+
+selectAll:
+SELECT terminals.id, terminals.device_id, terminals.terminal_id, terminals."name", terminals.terminal_brand, terminals.terminal_model, terminals.terminal_serial_nr, terminals.terminal_sw_brand, terminals.terminal_sw_version, terminals.is_active, terminals.tse_client_registered, terminals."role", terminals.client_kind, terminals.fiscal, terminals.device_token_hash, terminals.device_token_expires_at, terminals.bound_at, terminals.location, terminals.display_config, terminals.shop_info_id, terminals.registered_at, terminals.last_seen_at
+FROM terminals
+ORDER BY terminals.id ASC;
+
+selectActive:
+SELECT terminals.id, terminals.device_id, terminals.terminal_id, terminals."name", terminals.terminal_brand, terminals.terminal_model, terminals.terminal_serial_nr, terminals.terminal_sw_brand, terminals.terminal_sw_version, terminals.is_active, terminals.tse_client_registered, terminals."role", terminals.client_kind, terminals.fiscal, terminals.device_token_hash, terminals.device_token_expires_at, terminals.bound_at, terminals.location, terminals.display_config, terminals.shop_info_id, terminals.registered_at, terminals.last_seen_at
+FROM terminals
+WHERE terminals.is_active = TRUE
+ORDER BY terminals.id ASC;
+
+selectBoundBrowser:
+SELECT terminals.id, terminals.device_id, terminals.terminal_id, terminals."name", terminals.terminal_brand, terminals.terminal_model, terminals.terminal_serial_nr, terminals.terminal_sw_brand, terminals.terminal_sw_version, terminals.is_active, terminals.tse_client_registered, terminals."role", terminals.client_kind, terminals.fiscal, terminals.device_token_hash, terminals.device_token_expires_at, terminals.bound_at, terminals.location, terminals.display_config, terminals.shop_info_id, terminals.registered_at, terminals.last_seen_at
+FROM terminals
+WHERE terminals.device_id IS NOT NULL AND terminals.client_kind = 'BROWSER'
+ORDER BY terminals.id ASC;
+
+selectAllClientIds:
+SELECT terminals.terminal_id
+FROM terminals;
+
+selectClientIdsByDeviceIds:
+SELECT terminals.device_id, terminals.terminal_id
+FROM terminals
+WHERE terminals.device_id IN ?;
+
+insertBound:
+INSERT INTO terminals (device_id, terminal_id, terminal_brand, terminal_model, terminal_serial_nr, terminal_sw_brand, terminal_sw_version, is_active, shop_info_id, registered_at, last_seen_at)
+VALUES (:deviceId, :clientId, :brand, :model, :serialNr, 'POS-KMP', :swVersion, TRUE, (SELECT MIN(shop_info.shop_id) FROM shop_info), :now, :now);
+
+insertUnbound:
+INSERT INTO terminals (device_id, terminal_id, "name", "role", fiscal, terminal_sw_brand, is_active, shop_info_id, registered_at, last_seen_at)
+VALUES (NULL, :clientId, :name, :role, :fiscal, 'POS-KMP', TRUE, (SELECT MIN(shop_info.shop_id) FROM shop_info), :now, :now);
+
+updateHardware:
+UPDATE terminals
+SET terminal_model = COALESCE(CAST(:model AS TEXT), terminal_model),
+    terminal_brand = COALESCE(CAST(:brand AS TEXT), terminal_brand),
+    terminal_serial_nr = COALESCE(CAST(:serialNr AS TEXT), terminal_serial_nr),
+    terminal_sw_version = COALESCE(CAST(:swVersion AS TEXT), terminal_sw_version),
+    last_seen_at = :lastSeenAt
+WHERE terminals.id = :id;
+
+updateLastSeen:
+UPDATE terminals
+SET last_seen_at = :lastSeenAt
+WHERE terminals.device_id = :deviceId;
+
+setActive:
+UPDATE terminals
+SET is_active = :active
+WHERE terminals.id = :id;
+
+updateDetails:
+UPDATE terminals
+SET "name" = CASE WHEN CAST(:name AS TEXT) IS NULL THEN terminals."name" WHEN CAST(:name AS TEXT) = '' THEN NULL ELSE CAST(:name AS TEXT) END,
+    location = CASE WHEN CAST(:location AS TEXT) IS NULL THEN location WHEN CAST(:location AS TEXT) = '' THEN NULL ELSE CAST(:location AS TEXT) END,
+    "role" = COALESCE(CAST(:role AS TEXT), terminals."role")
+WHERE terminals.id = :id;
+
+bindDevice:
+UPDATE terminals
+SET device_id = :deviceId,
+    terminal_model = COALESCE(CAST(:model AS TEXT), terminal_model),
+    terminal_brand = COALESCE(CAST(:brand AS TEXT), terminal_brand),
+    terminal_serial_nr = COALESCE(CAST(:serialNr AS TEXT), terminal_serial_nr),
+    terminal_sw_version = COALESCE(CAST(:swVersion AS TEXT), terminal_sw_version),
+    device_token_hash = :deviceTokenHash,
+    device_token_expires_at = :tokenExpiresAt,
+    bound_at = :now,
+    last_seen_at = :now,
+    is_active = TRUE,
+    client_kind = :clientKind
+WHERE terminals.id = :id;
+
+clearBinding:
+UPDATE terminals
+SET device_id = NULL,
+    device_token_hash = NULL,
+    device_token_expires_at = NULL,
+    bound_at = NULL
+WHERE terminals.id = :id;
+
+setTseClientRegistered:
+UPDATE terminals
+SET tse_client_registered = :registered
+WHERE terminals.id = :id;
+
+clearAllTseClientRegistered:
+UPDATE terminals
+SET tse_client_registered = FALSE
+WHERE terminals.tse_client_registered = TRUE;

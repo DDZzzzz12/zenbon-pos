@@ -1,0 +1,1 @@
+id|reference_id|open_tse_transaction_number|entity_type|process_type|process_data|client_id|signing_status|retry_count|max_retries|last_error|last_error_code|created_at|last_attempt_at|signed_at|next_retry_at|priority|tse_transaction_id

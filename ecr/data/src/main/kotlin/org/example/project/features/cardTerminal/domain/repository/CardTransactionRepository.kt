@@ -1,46 +1,30 @@
 package org.example.project.features.cardTerminal.domain.repository
 
 import kotlinx.datetime.LocalDateTime
-import org.example.project.features.cardTerminal.domain.models.CardTransaction
+import org.example.project.features.cardTerminal.domain.models.CardTransactionRecord
+import org.example.project.features.cardTerminal.domain.models.NewCardTransaction
 
 /**
- * Repository interface for CardTransaction data operations.
- *
- * Defines the contract for card payment transaction data access.
- * Returns plain entities or nullable types; exceptions propagate to the service layer.
+ * Data access for `card_transaction`. Returns records; never opens a transaction, the calling service owns it.
+ * Amounts stay in cents (parity).
  */
 interface CardTransactionRepository {
-    fun getById(id: Long): CardTransaction?
+    /** Records an authorization with no payment yet. An unknown terminal is a foreign-key violation. */
+    fun create(new: NewCardTransaction): CardTransactionRecord
 
-    fun getByPaymentId(paymentId: Long): CardTransaction?
-
-    fun getByTerminalId(terminalId: Long): List<CardTransaction>
-
-    fun getByTerminalIdSinceLastSettlement(
+    /** The terminal's transactions strictly after [since] (all of them for `null`), ordered by id. */
+    fun listByTerminalSince(
         terminalId: Long,
-        lastSettlementTime: LocalDateTime?,
-    ): List<CardTransaction>
+        since: LocalDateTime?,
+    ): List<CardTransactionRecord>
 
-    fun create(
-        cardTerminalId: Long,
-        traceNumber: String,
-        receiptNumber: String?,
-        amountCents: Long,
-        currency: String,
-        cardType: Int?,
-        cardTypeName: String?,
-        panLast4: String?,
-        expiryDate: String?,
-        aid: String?,
-        paymentType: String,
-        resultCode: Int,
-        receiptTextMerchant: String?,
-        receiptTextCustomer: String?,
-        transactionTime: LocalDateTime,
-    ): CardTransaction
+    fun exists(id: Long): Boolean
 
-    fun linkToPayment(
-        cardTransactionId: Long,
+    fun paymentExists(paymentId: Long): Boolean
+
+    /** Links the transaction to its bill payment; the caller checks both ids exist first. */
+    fun setPayment(
+        id: Long,
         paymentId: Long,
     )
 }

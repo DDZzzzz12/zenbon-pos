@@ -18,17 +18,14 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.dto.document.DocumentDto
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
-import org.example.project.features.document.database.tables.BankStatementTable
-import org.example.project.features.document.domain.models.BankStatement
-import org.example.project.features.document.domain.models.Document
 import org.example.project.features.document.domain.service.DocumentManagementService
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.documents.processingStatus
+import org.example.project.testutils.seed.documents.statementOf
+import org.example.project.testutils.seed.documents.transactionsOf
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.io.File
@@ -54,10 +51,9 @@ import kotlin.test.assertTrue
  * [Mt940UploadGateTest]; their provenance is recorded once in `accounting/banking/src/test/resources/corpus/
  * README.md`.
  */
+@Tag("testdb")
 @DisplayName("Bank statement import — end to end through the upload route")
 class StatementImportEndToEndTest {
-    private val repository = DocumentRepositoryImpl()
-
     private fun fixture(name: String): ByteArray =
         checkNotNull(javaClass.getResourceAsStream("/corpus/$name")) {
             "missing test fixture /corpus/$name"
@@ -143,28 +139,26 @@ class StatementImportEndToEndTest {
     fun `a real camt file imports end to end and the client sees its transactions`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 val documentId =
                     uploadAndGetDocumentId(client, "kontoauszug.xml", fixture("camt053-statement.xml"))
 
-                transaction {
-                    val statement =
-                        assertNotNull(
-                            repository.getBankStatementBySourceDocument(documentId),
-                            "the uploaded CAMT file must have produced a statement",
-                        )
-                    assertEquals("camt053", statement.format)
-                    assertEquals(
-                        "COMPLETED",
-                        Document.findById(documentId)!!.processingStatus,
-                        "a document read as a bank statement must report COMPLETED",
+                val statement =
+                    assertNotNull(
+                        db.statementOf(documentId),
+                        "the uploaded CAMT file must have produced a statement",
                     )
-                }
+                assertEquals("camt053", statement.format)
+                assertEquals(
+                    "COMPLETED",
+                    db.processingStatus(documentId),
+                    "a document read as a bank statement must report COMPLETED",
+                )
 
                 // The client's view: the same service the detail route calls.
                 val metadata =
@@ -200,32 +194,30 @@ class StatementImportEndToEndTest {
     fun `a real MT940 file imports end to end`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 val documentId =
                     uploadAndGetDocumentId(client, "kontoauszug.sta", fixture("mt940-statement.sta"))
 
-                transaction {
-                    val statement =
-                        assertNotNull(
-                            repository.getBankStatementBySourceDocument(documentId),
-                            "the uploaded MT940 file must have produced a statement",
-                        )
-                    assertEquals("mt940", statement.format)
-                    assertEquals(
-                        4,
-                        repository.getTransactions(statement.id.value).size,
-                        "all four :61:/:86: pairs of the fixture must be stored",
+                val statement =
+                    assertNotNull(
+                        db.statementOf(documentId),
+                        "the uploaded MT940 file must have produced a statement",
                     )
-                    assertEquals(
-                        "COMPLETED",
-                        Document.findById(documentId)!!.processingStatus,
-                    )
-                }
+                assertEquals("mt940", statement.format)
+                assertEquals(
+                    4,
+                    db.transactionsOf(statement.id).size,
+                    "all four :61:/:86: pairs of the fixture must be stored",
+                )
+                assertEquals(
+                    "COMPLETED",
+                    db.processingStatus(documentId),
+                )
             }
         } finally {
             root.deleteRecursively()
@@ -236,11 +228,11 @@ class StatementImportEndToEndTest {
     fun `a byte-identical re-upload is rejected before any parsing happens`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 val bytes = fixture("camt053-statement.xml")
                 uploadAndGetDocumentId(client, "januar.xml", bytes)
@@ -253,15 +245,11 @@ class StatementImportEndToEndTest {
                     "the content-hash check must reject identical bytes before the parser runs",
                 )
 
-                transaction {
-                    assertEquals(
-                        1,
-                        BankStatement
-                            .find { BankStatementTable.accountIban eq "DE87200500001234567890" }
-                            .count(),
-                        "a rejected upload must not have produced a second statement for the account",
-                    )
-                }
+                assertEquals(
+                    1,
+                    db.sql.long("SELECT count(*) FROM bank_statement WHERE account_iban = ?", "DE87200500001234567890"),
+                    "a rejected upload must not have produced a second statement for the account",
+                )
             }
         } finally {
             root.deleteRecursively()
@@ -277,11 +265,11 @@ class StatementImportEndToEndTest {
     fun `an overlapping re-export of a CAMT file with no stated period is still marked`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 val bytes = fixture("camt053-statement.xml")
                 // A comment in the XML epilog is legal and changes nothing about the parse, but it
@@ -295,33 +283,31 @@ class StatementImportEndToEndTest {
                 val firstDocumentId = uploadAndGetDocumentId(client, "kontoauszug.xml", bytes)
                 val secondDocumentId = uploadAndGetDocumentId(client, "kontoauszug-nachtrag.xml", reExport)
 
-                transaction {
-                    val first = assertNotNull(repository.getBankStatementBySourceDocument(firstDocumentId))
-                    val second =
-                        assertNotNull(
-                            repository.getBankStatementBySourceDocument(secondDocumentId),
-                            "the re-export must be stored too — nothing is dropped for overlapping",
-                        )
-                    assertNull(
-                        second.periodStart,
-                        "the fixture states no period, and no derived period may be written back",
+                val first = assertNotNull(db.statementOf(firstDocumentId))
+                val second =
+                    assertNotNull(
+                        db.statementOf(secondDocumentId),
+                        "the re-export must be stored too — nothing is dropped for overlapping",
                     )
-                    assertEquals(
-                        first.id.value,
-                        second.overlappingStatement?.id?.value,
-                        "the entry dates must decide the overlap when the file states no period",
-                    )
+                assertNull(
+                    second.periodStart,
+                    "the fixture states no period, and no derived period may be written back",
+                )
+                assertEquals(
+                    first.id,
+                    second.overlappingStatementId,
+                    "the entry dates must decide the overlap when the file states no period",
+                )
 
-                    val firstRows = repository.getTransactions(first.id.value)
-                    val secondRows = repository.getTransactions(second.id.value)
-                    assertTrue(secondRows.isNotEmpty(), "the fixture must contribute entries to compare")
-                    assertEquals(firstRows.size, secondRows.size, "a repeated entry is marked, never removed")
-                    assertEquals(
-                        secondRows.size,
-                        secondRows.count { it.duplicateOfTransaction != null },
-                        "a full re-import repeats every entry, so every entry must be marked",
-                    )
-                }
+                val firstRows = db.transactionsOf(first.id)
+                val secondRows = db.transactionsOf(second.id)
+                assertTrue(secondRows.isNotEmpty(), "the fixture must contribute entries to compare")
+                assertEquals(firstRows.size, secondRows.size, "a repeated entry is marked, never removed")
+                assertEquals(
+                    secondRows.size,
+                    secondRows.count { it.duplicateOfTransactionId != null },
+                    "a full re-import repeats every entry, so every entry must be marked",
+                )
             }
         } finally {
             root.deleteRecursively()
@@ -336,11 +322,11 @@ class StatementImportEndToEndTest {
     fun `an overlapping later export has its repeated transactions marked but keeps them all`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 val bytes = fixture("mt940-statement.sta")
                 // A different file carrying the same statement: SWIFT's end-of-message marker changes
@@ -355,36 +341,34 @@ class StatementImportEndToEndTest {
                 val firstDocumentId = uploadAndGetDocumentId(client, "februar.sta", bytes)
                 val secondDocumentId = uploadAndGetDocumentId(client, "februar-nachtrag.sta", reExport)
 
-                transaction {
-                    val first =
-                        assertNotNull(
-                            repository.getBankStatementBySourceDocument(firstDocumentId),
-                            "the first upload must keep its own statement",
-                        )
-                    val second =
-                        assertNotNull(
-                            repository.getBankStatementBySourceDocument(secondDocumentId),
-                            "the re-export must be stored too — nothing is dropped for overlapping",
-                        )
-                    assertEquals(
-                        first.id.value,
-                        second.overlappingStatement?.id?.value,
-                        "the later statement must point at the one it overlaps",
+                val first =
+                    assertNotNull(
+                        db.statementOf(firstDocumentId),
+                        "the first upload must keep its own statement",
                     )
+                val second =
+                    assertNotNull(
+                        db.statementOf(secondDocumentId),
+                        "the re-export must be stored too — nothing is dropped for overlapping",
+                    )
+                assertEquals(
+                    first.id,
+                    second.overlappingStatementId,
+                    "the later statement must point at the one it overlaps",
+                )
 
-                    val firstRows = repository.getTransactions(first.id.value)
-                    val secondRows = repository.getTransactions(second.id.value)
-                    assertEquals(
-                        firstRows.size,
-                        secondRows.size,
-                        "a repeated entry is marked, never removed",
-                    )
-                    assertEquals(
-                        secondRows.size,
-                        secondRows.count { it.duplicateOfTransaction != null },
-                        "a full re-import repeats every entry, so every entry must be marked",
-                    )
-                }
+                val firstRows = db.transactionsOf(first.id)
+                val secondRows = db.transactionsOf(second.id)
+                assertEquals(
+                    firstRows.size,
+                    secondRows.size,
+                    "a repeated entry is marked, never removed",
+                )
+                assertEquals(
+                    secondRows.size,
+                    secondRows.count { it.duplicateOfTransactionId != null },
+                    "a full re-import repeats every entry, so every entry must be marked",
+                )
             }
         } finally {
             root.deleteRecursively()

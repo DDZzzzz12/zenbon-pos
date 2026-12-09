@@ -5,14 +5,15 @@ import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.http.content.*
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
+@Tag("testdb")
 @DisplayName("Product Extras Assignment Routes")
 class ProductExtrasAssignmentRoutesTest {
     @Nested
@@ -20,16 +21,16 @@ class ProductExtrasAssignmentRoutesTest {
     inner class GetAllAssignments {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/product-extras-assignment")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 200 with valid auth`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/product-extras-assignment") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -37,9 +38,9 @@ class ProductExtrasAssignmentRoutesTest {
 
         @Test
         fun `returns 200 for cashier role`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response = client.get("/api/product-extras-assignment") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -51,16 +52,16 @@ class ProductExtrasAssignmentRoutesTest {
     inner class GetAssignmentsForProduct {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/product-extras-assignment/product/1")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 for invalid product ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/product-extras-assignment/product/invalid") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -68,9 +69,9 @@ class ProductExtrasAssignmentRoutesTest {
 
         @Test
         fun `returns 200 for valid product ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/product-extras-assignment/product/1") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -78,9 +79,9 @@ class ProductExtrasAssignmentRoutesTest {
 
         @Test
         fun `returns 200 for cashier role`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response = client.get("/api/product-extras-assignment/product/1") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -92,16 +93,16 @@ class ProductExtrasAssignmentRoutesTest {
     inner class SyncAssignments {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/product-extras-assignment/sync/2026-01-01T00:00:00")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 200 for valid sync time`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/product-extras-assignment/sync/2026-01-01T00:00:00") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -109,9 +110,9 @@ class ProductExtrasAssignmentRoutesTest {
 
         @Test
         fun `returns 200 for cashier role`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response = client.get("/api/product-extras-assignment/sync/2026-01-01T00:00:00") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -123,7 +124,7 @@ class ProductExtrasAssignmentRoutesTest {
     inner class AssignExtrasToProduct {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/product-extras-assignment") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -133,9 +134,9 @@ class ProductExtrasAssignmentRoutesTest {
 
         @Test
         fun `returns 400 for invalid request body`() =
-            testApp(
-                setupData = { TestData.createManager() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.manager() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response =
                     client.post("/api/product-extras-assignment") {
@@ -151,7 +152,7 @@ class ProductExtrasAssignmentRoutesTest {
     inner class BulkAssignToCategory {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/product-extras-assignment/bulk-category") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -161,9 +162,9 @@ class ProductExtrasAssignmentRoutesTest {
 
         @Test
         fun `returns 400 for invalid request body`() =
-            testApp(
-                setupData = { TestData.createManager() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.manager() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response =
                     client.post("/api/product-extras-assignment/bulk-category") {
@@ -179,16 +180,16 @@ class ProductExtrasAssignmentRoutesTest {
     inner class RemoveExtrasFromProduct {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.delete("/api/product-extras-assignment/1/1")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 for invalid product ID`() =
-            testApp(
-                setupData = { TestData.createManager() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.manager() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response = client.delete("/api/product-extras-assignment/invalid/1") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -196,9 +197,9 @@ class ProductExtrasAssignmentRoutesTest {
 
         @Test
         fun `returns 400 for invalid extras ID`() =
-            testApp(
-                setupData = { TestData.createManager() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.manager() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response = client.delete("/api/product-extras-assignment/1/invalid") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -207,9 +208,9 @@ class ProductExtrasAssignmentRoutesTest {
         // emu20 FAIL-A: an unknown pair escaped the service as NoSuchElementException → 500.
         @Test
         fun `returns 404 for an assignment that does not exist`() =
-            testApp(
-                setupData = { TestData.createManager() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.manager() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response = client.delete("/api/product-extras-assignment/999999/999999") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.NotFound, response.status)
@@ -222,16 +223,16 @@ class ProductExtrasAssignmentRoutesTest {
     inner class BulkRemoveFromCategory {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.delete("/api/product-extras-assignment/bulk-category/1/1")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 for invalid category ID`() =
-            testApp(
-                setupData = { TestData.createManager() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.manager() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response = client.delete("/api/product-extras-assignment/bulk-category/invalid/1") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -239,9 +240,9 @@ class ProductExtrasAssignmentRoutesTest {
 
         @Test
         fun `returns 400 for invalid extras ID`() =
-            testApp(
-                setupData = { TestData.createManager() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.manager() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response = client.delete("/api/product-extras-assignment/bulk-category/1/invalid") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)

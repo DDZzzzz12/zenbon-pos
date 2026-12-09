@@ -1,10 +1,9 @@
 package org.example.project.features.customexport.domain.catalogue
 
-import org.jetbrains.exposed.v1.core.Column
-
 /**
  * One column of a registered table, as an operator sees it.
  *
+ * @property name the column's SQL name, on the table the entry registers.
  * @property label the German heading offered in the picker. Written by hand, never derived from the
  *   column name: a German admin panel offering "Default account no" is a panel nobody uses, and
  *   deriving would also expose every internal flag and timestamp the moment a table is registered.
@@ -16,7 +15,7 @@ import org.jetbrains.exposed.v1.core.Column
  *   old key breaks. Unused until a column is actually renamed.
  */
 data class ExportColumn(
-    val column: Column<*>,
+    val name: String,
     val label: String,
     val type: ExportFieldType = ExportFieldType.TEXT,
     val legacyKey: String? = null,

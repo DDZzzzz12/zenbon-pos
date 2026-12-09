@@ -11,14 +11,14 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import org.example.project.core.domain.dto.allocation.AllocationDto
 import org.example.project.core.domain.dto.matching.MatchTelemetryDto
-import org.example.project.features.allocation.AllocationFixtures
 import org.example.project.features.allocation.domain.models.AllocationMatchedBy
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.accounting.alloc
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -31,24 +31,32 @@ import kotlin.test.assertTrue
  * pinning are that a manual assignment can never claim one, and that a signal nobody has used yet
  * reads as a zero rather than a gap.
  */
+@Tag("testdb")
 @DisplayName("Match telemetry")
 class MatchTelemetryRoutesTest {
-    private fun setup() {
-        TestData.createShopInfo()
-        TestData.createManager()
-        TestData.createCashier()
+    private lateinit var db: TestDbScope
+
+    private fun bind(scope: TestDbScope) {
+        db = scope
+    }
+
+    private fun setup(scope: TestDbScope) {
+        db = scope
+        scope.seed.shop()
+        scope.seed.manager()
+        scope.seed.cashier()
     }
 
     @Test
     fun `telemetry without a token is 401`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             assertEquals(HttpStatusCode.Unauthorized, client.get("/api/allocations/telemetry").status)
         }
     }
 
     @Test
     fun `telemetry as a cashier is 403`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsCashier(client)
             assertEquals(
                 HttpStatusCode.Forbidden,
@@ -63,7 +71,7 @@ class MatchTelemetryRoutesTest {
      */
     @Test
     fun `every matched-by constant is present with a zero when nothing has been allocated`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
 
             val body = client.telemetry(token)
@@ -81,12 +89,12 @@ class MatchTelemetryRoutesTest {
 
     @Test
     fun `an accepted suggestion is counted under its signal and a manual one is not`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val transactionId =
-                transaction { AllocationFixtures.newResolvedBankTransaction(BigDecimal("300.0000")).id.value }
-            val invoiceA = transaction { AllocationFixtures.newInvoice(BigDecimal("100.0000"), "RE-A").id.value }
-            val invoiceB = transaction { AllocationFixtures.newInvoice(BigDecimal("100.0000"), "RE-B").id.value }
-            val invoiceC = transaction { AllocationFixtures.newInvoice(BigDecimal("100.0000"), "RE-C").id.value }
+                db.seed.write { db.alloc.newResolvedBankTransaction(BigDecimal("300.0000")).id }
+            val invoiceA = db.seed.write { db.alloc.newInvoice(BigDecimal("100.0000"), "RE-A").id }
+            val invoiceB = db.seed.write { db.alloc.newInvoice(BigDecimal("100.0000"), "RE-B").id }
+            val invoiceC = db.seed.write { db.alloc.newInvoice(BigDecimal("100.0000"), "RE-C").id }
             val token = TestAuthHelper.loginAsManager(client)
 
             client.allocate(token, request(transactionId, invoiceA, "SUGGESTION_ACCEPTED", "STRUCTURED_REFERENCE"))
@@ -110,10 +118,10 @@ class MatchTelemetryRoutesTest {
      */
     @Test
     fun `a manual allocation claiming a signal is 400`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val transactionId =
-                transaction { AllocationFixtures.newResolvedBankTransaction(BigDecimal("300.0000")).id.value }
-            val invoiceId = transaction { AllocationFixtures.newInvoice(BigDecimal("100.0000"), "RE-A").id.value }
+                db.seed.write { db.alloc.newResolvedBankTransaction(BigDecimal("300.0000")).id }
+            val invoiceId = db.seed.write { db.alloc.newInvoice(BigDecimal("100.0000"), "RE-A").id }
             val token = TestAuthHelper.loginAsManager(client)
 
             val response =

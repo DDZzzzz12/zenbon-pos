@@ -1,0 +1,83 @@
+[
+    {
+        "headerId": 17,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0016",
+        "entryType": "CASH_TRANSFER_OUT",
+        "belegtext": "Geldtransit an Tresor",
+        "belegDatum": "02.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "-335.0500",
+        "lineItems": [
+            {
+                "id": 27,
+                "vorzBetrag": "-335.05",
+                "ustSatz": null,
+                "belegtext": "Geldtransit an Tresor",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "0.0000",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": true,
+        "createdAt": "2026-03-02T22:00",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 14,
+        "cashBookId": 1,
+        "belegNr": "2026-03-0001",
+        "entryType": "CASH_TRANSFER_IN",
+        "belegtext": "Geldtransit von Ladenkasse",
+        "belegDatum": "02.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "50.0000",
+        "lineItems": [
+            {
+                "id": 16,
+                "vorzBetrag": "50.00",
+                "ustSatz": null,
+                "belegtext": "Geldtransit von Ladenkasse",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "50.0000",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": true,
+        "createdAt": "2026-03-02T16:40",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 13,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0013",
+        "entryType": "CASH_TRANSFER_OUT",
+        "belegtext": "Geldtransit an Tresor",
+        "belegDatum": "02.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "-50.0000",
+        "lineItems": [
+            {
+                "id": 15,
+                "vorzBetrag": "-50.00",
+                "ustSatz": null,
+                "belegtext": "Geldtransit an Tresor",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "160.4500",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": true,
+        "createdAt": "2026-03-02T16:40",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    }
+]

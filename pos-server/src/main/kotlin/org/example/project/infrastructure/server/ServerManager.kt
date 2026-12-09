@@ -24,13 +24,13 @@ import org.example.project.core.config.DataDirectoryRebaseStep
 import org.example.project.core.config.RestoredPathPolicy
 import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.database.DatabaseFactory
+import org.example.project.db.Transactor
 import org.example.project.features.maintenance.MaintenancePolicy
 import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.features.zBon.domain.KassenSwVersionSync
 import org.example.project.infrastructure.plugins.*
 import org.example.project.infrastructure.plugins.configureAccessControl
 import org.example.project.infrastructure.plugins.configureStatusPages
-import org.example.project.utils.dbQuery
 import org.koin.core.context.GlobalContext
 import org.koin.java.KoinJavaComponent.inject
 import org.slf4j.LoggerFactory
@@ -268,21 +268,6 @@ object ServerManager {
     }
 
     /**
-     * Restarts the server with the current or new configuration.
-     *
-     * @param config Optional new configuration, uses current if not provided
-     * @return true if server restarted successfully, false otherwise
-     */
-    fun restartServer(config: ServerConfig? = null): Boolean {
-        val restartConfig = config ?: currentConfig ?: ServerConfig()
-
-        logger.info("Restarting server...")
-        stopServer()
-        Thread.sleep(2000) // Wait for complete shutdown
-        return startServer(restartConfig)
-    }
-
-    /**
      * Gets the current server configuration.
      */
     fun getCurrentConfig(): ServerConfig? = currentConfig
@@ -297,16 +282,17 @@ object ServerManager {
     /** Rebases `DOCUMENT_STORAGE_PATH`, `BACKUP_PATH` and `DATEV_EXPORT_PATH` after `--migrate-data-dir`. */
     private suspend fun rebaseDataDirectoryPaths() {
         val configRepo by inject<ConfigurationRepository>(ConfigurationRepository::class.java)
+        val tx by inject<Transactor>(Transactor::class.java)
         val shopId = 1L
         val changed =
             DataDirectoryRebaseStep(
                 readPath = { setting ->
-                    val json = dbQuery { configRepo.getSetting(shopId, RestoredPathPolicy.configKeyOf(setting).key) } as? JsonObject
+                    val json = tx.run { configRepo.getSetting(shopId, RestoredPathPolicy.configKeyOf(setting).key) } as? JsonObject
                     (json?.get(RestoredPathPolicy.fieldOf(setting)) as? JsonPrimitive)?.contentOrNull
                 },
                 writePath = { setting, value ->
                     val key = RestoredPathPolicy.configKeyOf(setting)
-                    dbQuery {
+                    tx.run(write = true) {
                         val existing = configRepo.getSetting(shopId, key.key) as? JsonObject ?: JsonObject(emptyMap())
                         configRepo.setSetting(shopId, key, JsonObject(existing + (RestoredPathPolicy.fieldOf(setting) to JsonPrimitive(value))))
                     }
@@ -320,8 +306,8 @@ object ServerManager {
      * [KassenSwVersionSync], which a backup restore into the running server also calls.
      */
     private suspend fun updateKassenSwVersion() {
-        val configRepo by inject<ConfigurationRepository>(ConfigurationRepository::class.java)
-        KassenSwVersionSync(configRepo).syncToRunningBinary()
+        val sync by inject<KassenSwVersionSync>(KassenSwVersionSync::class.java)
+        sync.syncToRunningBinary()
     }
 }
 
@@ -330,12 +316,12 @@ object ServerManager {
  *
  * Sets up database connections, configures routing, and initializes all
  * application components. Called by Ktor during server startup.
- * Uses PostgreSQL database for all environments.
+ * Runs on the engine selected by `database.engine` (PostgreSQL by default).
  *
  * @receiver Application instance for configuration
  */
 fun Application.module(enabled: Boolean) {
-    logger.info("Starting application with PostgreSQL database")
+    logger.info("Starting application (database engine per database.engine)")
 
     // Initialize dependency injection for Ktor server
     // Note: Only configure Koin plugin if running standalone (not embedded in desktop app)

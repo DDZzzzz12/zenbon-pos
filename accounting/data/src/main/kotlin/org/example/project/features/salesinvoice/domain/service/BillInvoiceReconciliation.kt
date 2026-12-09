@@ -19,7 +19,7 @@ import java.math.RoundingMode
  *
  * Only STORED data: the order items' `final_price`, the `bill_promotion.deducted_amount` rows and the
  * `bill_vat_detail` rows. No promotion rule is re-evaluated. The per-key split of the deductions is
- * [PromotionGroupApportionment] — THE function `createBillInternal` signed the rows with — so an
+ * [PromotionGroupApportionment] — THE function `BillServiceImpl.writeSale` signed the rows with — so an
  * item-specific deduction sits on its item's VAT key and the bill-wide ones are apportioned exactly as
  * the bill apportioned them.
  *

@@ -4,15 +4,13 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
 import kotlinx.serialization.json.Json
-import org.example.project.features.audit.data.repository.TransactionAuditRepositoryImpl
 import org.example.project.features.audit.data.service.TransactionAuditServiceImpl
-import org.example.project.features.audit.domain.models.TransactionAuditLog
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.TestDbScope
 import org.example.project.utils.formatter.TimeProvider
 import org.example.project.utils.formatter.registerTimeProvider
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -30,8 +28,9 @@ import java.util.TimeZone as JavaTimeZone
  *
  * Three zones are in play on purpose: the JVM default is Tokyo, the shop is Berlin, and the instant
  * is UTC. Only a row written through `currentTimeStamp()` reads Berlin, so the test cannot pass by
- * accident on a machine that happens to run in the shop's zone.
+ * accident on a machine that happens to run in the shop's zone. On TestDb.
  */
+@Tag("testdb")
 class AuditTimestampZoneTest {
     private val berlin = TimeZone.of("Europe/Berlin")
 
@@ -39,12 +38,13 @@ class AuditTimestampZoneTest {
     private val shopWallTime = LocalDateTime(2026, 9, 23, 10, 11, 12, 123_456_000)
 
     private var savedJvmDefault: JavaTimeZone? = null
+    private lateinit var db: TestDbScope
 
     @BeforeEach
     fun setup() {
         savedJvmDefault = JavaTimeZone.getDefault()
         JavaTimeZone.setDefault(JavaTimeZone.getTimeZone("Asia/Tokyo"))
-        TestDatabase.setup()
+        db = TestDbScope.open()
         registerTimeProvider(
             object : TimeProvider {
                 override fun now(): LocalDateTime = shopWallTime
@@ -57,13 +57,13 @@ class AuditTimestampZoneTest {
     @AfterEach
     fun teardown() {
         registerTimeProvider(TimeProvider.SYSTEM_DEFAULT)
-        TestDatabase.teardown()
+        db.close()
         savedJvmDefault?.let { JavaTimeZone.setDefault(it) }
     }
 
     private fun writeOneRow() =
         runBlocking {
-            TransactionAuditServiceImpl(TransactionAuditRepositoryImpl(), Json).logTransaction(
+            TransactionAuditServiceImpl(db.seed.repository(), db.seed.repository(), db.engine.transactor, Json).logTransaction(
                 employeeId = "SYSTEM",
                 employeeNumber = "SYSTEM",
                 authorizationType = "AUTOMATIC",
@@ -74,7 +74,16 @@ class AuditTimestampZoneTest {
             )
         }
 
-    private fun storedRow(): TransactionAuditLog = transaction { TransactionAuditLog.all().first() }
+    /** The one stored row's two stamps, as text (both columns are varchar). */
+    private fun storedRow(): StoredStamps =
+        db.sql.rows("SELECT timestamp, created_at FROM transaction_audit_log").first().let {
+            StoredStamps(it["timestamp"] as String, it["created_at"] as String)
+        }
+
+    private data class StoredStamps(
+        val timestamp: String,
+        val createdAt: String,
+    )
 
     @Test
     fun `the timestamp is the shop's wall time, not the UTC instant`() {

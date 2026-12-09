@@ -4,20 +4,17 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.domain.dto.tse.TseDto
 import org.example.project.core.domain.enums.setup.TseMode
-import org.example.project.features.terminal.data.repository.TerminalPairingCodeRepositoryImpl
-import org.example.project.features.terminal.data.repository.TerminalRepositoryImpl
-import org.example.project.features.terminal.data.service.BrowserStationPolicy
-import org.example.project.features.terminal.data.service.TerminalCapabilityResolver
 import org.example.project.features.terminal.data.service.TerminalServiceImpl
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.tse.data.service.TseTerminalFiscalGateway
 import org.example.project.features.tse.domain.provider.TseAdminProvider
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.services.closeAudited
+import org.example.project.testutils.seed.services.openAuditedScope
+import org.example.project.testutils.seed.services.terminalService
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Proxy
 import kotlin.test.assertEquals
@@ -26,15 +23,20 @@ import kotlin.test.assertTrue
 /**
  * E2E round 4, R4-6: after a restore or a TSE swap the database flags a terminal registered that the
  * attached device has never seen. `tse-register` answered from the flag — 200, "already registered" —
- * and registered nothing, so the station's queued Vorgänge kept failing with CLIENT_NOT_REGISTERED.
+ * and registered nothing, so the station's queued Vorgänge kept failing with CLIENT_NOT_REGISTERED. On TestDb.
  */
+@Tag("testdb")
 @DisplayName("tse-register — the device, not the database flag, says whether a client is registered")
 class TerminalTseRegisterStaleFlagTest {
+    private lateinit var db: TestDbScope
+
     @BeforeEach
-    fun setup() = TestDatabase.setup()
+    fun setup() {
+        db = openAuditedScope()
+    }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.closeAudited()
 
     private val registered = mutableListOf<String>()
 
@@ -71,31 +73,20 @@ class TerminalTseRegisterStaleFlagTest {
             }
         } as IShopConfigurationManager
 
-    private fun service(knownClients: List<String>): TerminalServiceImpl {
-        val repository = TerminalRepositoryImpl()
-        return TerminalServiceImpl(
-            repository = repository,
-            pairingCodeRepository = TerminalPairingCodeRepositoryImpl(),
-            fiscalGateway = TseTerminalFiscalGateway(device(knownClients)),
-            configManager = normalMode(),
-            capabilityResolver = TerminalCapabilityResolver(repository),
-            browserStationPolicy = BrowserStationPolicy(normalMode()),
-        )
-    }
+    private fun service(knownClients: List<String>): TerminalServiceImpl = db.terminalService(device(knownClients), normalMode())
 
     /** A station the database believes is registered — the restored-archive shape. */
-    private fun flaggedStation(): Long =
-        transaction {
-            val now = currentTimeStamp()
-            Terminal
-                .new {
-                    deviceId = "station-device"
-                    clientId = "TER-002"
-                    registeredAt = now
-                    lastSeenAt = now
-                    tseClientRegistered = true
-                }.id.value
-        }
+    private fun flaggedStation(): Long {
+        val now = currentTimeStamp()
+        return db.seed.rows.insert(
+            "terminals",
+            "device_id" to "station-device",
+            "terminal_id" to "TER-002",
+            "registered_at" to now,
+            "last_seen_at" to now,
+            "tse_client_registered" to true,
+        )
+    }
 
     @Test
     fun `a flagged client the device does not know is registered for real`() {

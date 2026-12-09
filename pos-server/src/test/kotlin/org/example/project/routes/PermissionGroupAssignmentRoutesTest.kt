@@ -9,19 +9,13 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
 import org.example.project.core.error.ProblemDetail
-import org.example.project.features.employee.database.tables.EmployeePermissionGroupTable
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.database.tables.PermissionGroupTable
-import org.example.project.features.employee.domain.models.Employee
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
 import org.example.project.testutils.assertStatus
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.util.UUID
 import kotlin.test.assertEquals
@@ -42,44 +36,38 @@ import kotlin.test.assertTrue
  * between. Stage 5 must add its test along with the widening.
  */
 @DisplayName("Permission group assignment")
+@Tag("testdb")
 class PermissionGroupAssignmentRoutesTest {
-    private fun idOf(username: String) =
-        transaction {
-            Employee
-                .find { EmployeeTable.username eq username }
-                .first()
-                .id.value
-        }
+    private fun idOf(
+        db: TestDbScope,
+        username: String,
+    ) = db.seed.employeeByUsername(username).id
 
-    private fun groupCodeOf(employeeId: UUID): String? =
-        transaction {
-            val groupId =
-                EmployeePermissionGroupTable
-                    .selectAll()
-                    .firstOrNull { it[EmployeePermissionGroupTable.employee].value == employeeId }
-                    ?.get(EmployeePermissionGroupTable.group)
-                    ?: return@transaction null
-            PermissionGroupTable
-                .selectAll()
-                .firstOrNull { it[PermissionGroupTable.id] == groupId }
-                ?.get(PermissionGroupTable.code)
-        }
+    private fun groupCodeOf(
+        db: TestDbScope,
+        employeeId: UUID,
+    ): String? =
+        db.sql
+            .strings(
+                "SELECT g.code FROM employee_permission_group m JOIN permission_group g ON g.id = m.group_id WHERE m.employee_id = ?",
+                employeeId,
+            ).singleOrNull()
 
     private fun body(code: String) = TextContent("""{"groupCode":"$code"}""", ContentType.Application.Json)
 
     @Test
     fun `an admin can move an employee into a purpose-built group`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createManager(employeeNumber = "ACC001", username = "bookkeeper")
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.manager(employeeNumber = "ACC001", username = "bookkeeper")
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
-            val target = idOf("bookkeeper")
+            val target = idOf(db, "bookkeeper")
 
             // Created as a MANAGER, so the role-derived assignment put them in MANAGER.
-            assertEquals("MANAGER", groupCodeOf(target))
+            assertEquals("MANAGER", groupCodeOf(db, target))
 
             val response =
                 client.put("/api/employees/$target/permission-group") {
@@ -89,25 +77,25 @@ class PermissionGroupAssignmentRoutesTest {
             assertEquals(HttpStatusCode.OK, response.status)
             assertTrue(response.bodyAsText().contains("ACCOUNTANT"))
 
-            assertEquals("ACCOUNTANT", groupCodeOf(target), "the assignment must be persisted")
+            assertEquals("ACCOUNTANT", groupCodeOf(db, target), "the assignment must be persisted")
         }
 
     @Test
     fun `an explicit assignment survives an unrelated employee edit`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createManager(employeeNumber = "ACC002", username = "bookkeeper2")
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.manager(employeeNumber = "ACC002", username = "bookkeeper2")
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
-            val target = idOf("bookkeeper2")
+            val target = idOf(db, "bookkeeper2")
 
             client.put("/api/employees/$target/permission-group") {
                 bearerAuth(token)
                 setBody(body("AUDITOR"))
             }
-            assertEquals("AUDITOR", groupCodeOf(target))
+            assertEquals("AUDITOR", groupCodeOf(db, target))
 
             // The defect this guards: `assignPermissionGroup` used to re-derive the group from `role`
             // on EVERY update, so changing a note would silently revoke the auditor's access with
@@ -118,19 +106,19 @@ class PermissionGroupAssignmentRoutesTest {
                     setBody(TextContent("""{"notes":"unrelated edit"}""", ContentType.Application.Json))
                 }
             assertEquals(HttpStatusCode.OK, edit.status)
-            assertEquals("AUDITOR", groupCodeOf(target), "an unrelated edit must not reset the group")
+            assertEquals("AUDITOR", groupCodeOf(db, target), "an unrelated edit must not reset the group")
         }
 
     @Test
     fun `a genuine role change still wins over an explicit assignment`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createManager(employeeNumber = "ACC003", username = "bookkeeper3")
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.manager(employeeNumber = "ACC003", username = "bookkeeper3")
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
-            val target = idOf("bookkeeper3")
+            val target = idOf(db, "bookkeeper3")
 
             client.put("/api/employees/$target/permission-group") {
                 bearerAuth(token)
@@ -145,19 +133,19 @@ class PermissionGroupAssignmentRoutesTest {
                     setBody(TextContent("""{"role":"CASHIER"}""", ContentType.Application.Json))
                 }
             assertEquals(HttpStatusCode.OK, edit.status)
-            assertEquals("CASHIER", groupCodeOf(target), "a role change must re-derive the group")
+            assertEquals("CASHIER", groupCodeOf(db, target), "a role change must re-derive the group")
         }
 
     @Test
     fun `an unknown group code is rejected rather than silently unassigning`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createManager(employeeNumber = "ACC004", username = "bookkeeper4")
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.manager(employeeNumber = "ACC004", username = "bookkeeper4")
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
-            val target = idOf("bookkeeper4")
+            val target = idOf(db, "bookkeeper4")
 
             assertStatus(HttpStatusCode.BadRequest) {
                 client.put("/api/employees/$target/permission-group") {
@@ -167,14 +155,14 @@ class PermissionGroupAssignmentRoutesTest {
             }
             // An unassigned employee resolves to NO capabilities and can reach nothing — failing
             // closed, but with nothing for an operator to go on. Rejecting is the kinder failure.
-            assertEquals("MANAGER", groupCodeOf(target), "a rejected assignment must change nothing")
+            assertEquals("MANAGER", groupCodeOf(db, target), "a rejected assignment must change nothing")
         }
 
     @Test
     fun `an admin cannot change their own group`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
-            val self = idOf("admin")
+            val self = idOf(db, "admin")
 
             // Escalation is not the hazard — only ADMIN reaches this route and ADMIN already holds
             // everything. Self-DEMOTION is: undoing it needs the PERMISSION_ADMIN just given away.
@@ -184,19 +172,19 @@ class PermissionGroupAssignmentRoutesTest {
                     setBody(body("ORDER_ONLY"))
                 }
             }
-            assertEquals("ADMIN", groupCodeOf(self))
+            assertEquals("ADMIN", groupCodeOf(db, self))
         }
 
     @Test
     fun `a manager cannot hand out permission groups`() =
-        testApp(
-            setupData = {
-                TestData.createManager()
-                TestData.createManager(employeeNumber = "ACC005", username = "bookkeeper5")
+        testDbApp(
+            setupData = { db ->
+                db.seed.manager()
+                db.seed.manager(employeeNumber = "ACC005", username = "bookkeeper5")
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
-            val target = idOf("bookkeeper5")
+            val target = idOf(db, "bookkeeper5")
 
             // PERMISSION_ADMIN is RESERVED, so only ADMIN holds it. Deliberately not EMPLOYEE_WRITE:
             // a manager who may edit staff records must not thereby be able to grant capabilities.
@@ -210,14 +198,14 @@ class PermissionGroupAssignmentRoutesTest {
 
     @Test
     fun `the employee response reports which group they belong to`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createManager(employeeNumber = "ACC006", username = "bookkeeper6")
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.manager(employeeNumber = "ACC006", username = "bookkeeper6")
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
-            val target = idOf("bookkeeper6")
+            val target = idOf(db, "bookkeeper6")
 
             // Without this the adminApp staff screen has nothing to display: the group is the
             // authority for what an employee may reach, and the response used to omit it entirely.
@@ -238,7 +226,7 @@ class PermissionGroupAssignmentRoutesTest {
 
     @Test
     fun `assigning an unknown employee is a 404`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             assertStatus(HttpStatusCode.NotFound) {
                 client.put("/api/employees/${UUID.randomUUID()}/permission-group") {
@@ -250,14 +238,14 @@ class PermissionGroupAssignmentRoutesTest {
 
     @Test
     fun `the terminal-device group cannot be handed to a person`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createManager(employeeNumber = "ACC007", username = "bookkeeper7")
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.manager(employeeNumber = "ACC007", username = "bookkeeper7")
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
-            val target = idOf("bookkeeper7")
+            val target = idOf(db, "bookkeeper7")
 
             // The ROLE half of this pair is already guarded (`guardRoleChange`). Without the matching
             // GROUP guard the same identity stayed reachable by the other half: the group is what
@@ -271,19 +259,19 @@ class PermissionGroupAssignmentRoutesTest {
 
             assertEquals(HttpStatusCode.BadRequest, response.status, response.bodyAsText())
             assertEquals("VALIDATION_FAILED", testJson.decodeFromString<ProblemDetail>(response.bodyAsText()).code)
-            assertEquals("MANAGER", groupCodeOf(target), "a rejected assignment must change nothing")
+            assertEquals("MANAGER", groupCodeOf(db, target), "a rejected assignment must change nothing")
         }
 
     @Test
     fun `the terminal-device group is refused whatever case it is written in`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createManager(employeeNumber = "ACC008", username = "bookkeeper8")
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.manager(employeeNumber = "ACC008", username = "bookkeeper8")
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
-            val target = idOf("bookkeeper8")
+            val target = idOf(db, "bookkeeper8")
 
             val response =
                 client.put("/api/employees/$target/permission-group") {
@@ -300,19 +288,19 @@ class PermissionGroupAssignmentRoutesTest {
                 problem.detail.orEmpty().contains("reserved for the shared order-station account"),
                 "expected the reservation guard, got: ${problem.detail}",
             )
-            assertEquals("MANAGER", groupCodeOf(target))
+            assertEquals("MANAGER", groupCodeOf(db, target))
         }
 
     @Test
     fun `ORDER_ONLY stays assignable to a person`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createManager(employeeNumber = "ACC009", username = "bookkeeper9")
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.manager(employeeNumber = "ACC009", username = "bookkeeper9")
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
-            val target = idOf("bookkeeper9")
+            val target = idOf(db, "bookkeeper9")
 
             // ORDER_ONLY is a strict SUBSET of TERMINAL_DEVICE (CapabilityBundles), so a guard keyed on
             // capability overlap rather than on the group code would refuse this one too — and
@@ -324,6 +312,6 @@ class PermissionGroupAssignmentRoutesTest {
                 }
 
             assertEquals(HttpStatusCode.OK, response.status, response.bodyAsText())
-            assertEquals("ORDER_ONLY", groupCodeOf(target))
+            assertEquals("ORDER_ONLY", groupCodeOf(db, target))
         }
 }

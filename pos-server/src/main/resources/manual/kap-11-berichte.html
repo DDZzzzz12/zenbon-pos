@@ -266,6 +266,15 @@
         Sie sich an den Support. Vorher erschien hier &bdquo;Unerwarteter Fehler&ldquo; (500).
     </p>
 
+    <h4>Ladenkasse während des Abschlusses geändert</h4>
+    <p>
+        Bucht jemand anderes in die Ladenkasse, während der Server die Eigenbelege des Abschlusses erstellt
+        (etwa eine Ausgabe an einer zweiten Kasse), erstellt er sie neu und beginnt den Abschluss von vorn.
+        Gelingt das fünfmal hintereinander nicht, lehnt er mit 409 <code>VALIDATION_FAILED</code>
+        (&bdquo;The Ladenkasse changed while the closing's Eigenbelege were rendered; please try again&ldquo;) ab.
+        Es wird nichts gebucht und keine Z-Nummer verbraucht &ndash; dann einfach erneut abschließen.
+    </p>
+
     <h4>Nichts abzuschließen</h4>
     <p>
         Gibt es seit dem letzten Z-Bon weder Umsatz noch Kassenbuch-Buchung noch Trinkgeld-Auszahlung, lehnt der

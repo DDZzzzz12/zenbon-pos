@@ -4,11 +4,12 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.utils.dbQuery
+import org.example.project.db.Transactor
+import org.example.project.features.setup.domain.repository.ShopInfoRepository
 import org.example.project.utils.formatter.TimeProvider
 import org.example.project.utils.formatter.registerTimeProvider
-import org.jetbrains.exposed.v1.exceptions.ExposedSQLException
+import org.koin.core.component.KoinComponent
+import org.koin.core.component.get
 import org.slf4j.LoggerFactory
 import kotlin.time.Clock
 import kotlin.time.ExperimentalTime
@@ -32,7 +33,13 @@ private val logger = LoggerFactory.getLogger(TimezoneConfig::class.java)
  * Determines the correct timezone to use by checking ShopInfo configuration
  * first, then falling back to system timezone if no shop configuration exists.
  */
-object TimezoneConfig {
+object TimezoneConfig : KoinComponent {
+    // Resolved from the running Koin on every use, not captured once (see ShopConfigurationManager): a host test that
+    // starts a Koin application per test database must not keep the first one's engine.
+    private val tx: Transactor get() = get()
+    private val shopInfoRepository: ShopInfoRepository get() = get()
+
+    @Volatile
     private var cachedTimeZone: TimeZone? = null
 
     /**
@@ -51,53 +58,36 @@ object TimezoneConfig {
         return runBlocking { timeZone() }
     }
 
-    private suspend fun timeZone(): TimeZone =
-        dbQuery {
-            // Try to get timezone from ShopInfo table
-            val shopTimezone =
+    private suspend fun timeZone(): TimeZone {
+        // Try to get timezone from the first shop; a missing table (initial startup) or any other failure
+        // falls back to the system default for THIS call only and is not cached, so the next call reads
+        // again. The read joins a caller's open transaction, and on PostgreSQL an aborted one answers every
+        // statement with 25P02: caching that fallback would stamp wrong-zone times until clearCache().
+        val shopTimezone =
+            try {
+                tx.run { shopInfoRepository.first()?.shopTimezone }
+            } catch (e: Exception) {
+                logger.warn("Shop timezone unavailable, using the system timezone for now: {}", e.message)
+                return TimeZone.currentSystemDefault()
+            }
+        val timeZone =
+            if (!shopTimezone.isNullOrBlank()) {
                 try {
-                    ShopInfo.Companion
-                        .all()
-                        .firstOrNull()
-                        ?.shopTimezone
-                } catch (e: ExposedSQLException) {
-                    // 1. Catch the specific exception type thrown by Exposed/PostgreSQL or H2
-                    val message = e.cause?.message ?: ""
-                    if (message.contains("relation \"shop_info\" does not exist") ||
-                        message.contains("Table \"SHOP_INFO\" not found")
-                    ) {
-                        // 2. Log a warning instead of an error, as this is expected during initial setup
-                        logger.warn("ShopInfo table does not exist. Returning null for timezone during initial startup.")
-                        // 3. Return null when the table is missing
-                        null
-                    } else {
-                        // 4. Re-throw other, unexpected database errors (e.g., connection failure)
-                        logger.error("Unexpected database error while fetching timezone.", e)
-                        throw e
-                    }
+                    TimeZone.of(shopTimezone)
                 } catch (e: Exception) {
-                    // Catch any other unexpected exceptions (non-database errors)
-                    logger.error("Unexpected error in getTimezoneFromDb.", e)
-                    null
-                }
-            val timeZone =
-                if (!shopTimezone.isNullOrBlank()) {
-                    try {
-                        TimeZone.of(shopTimezone)
-                    } catch (e: Exception) {
-                        // If shop timezone is invalid, log and fall back to system
-                        println("Invalid shop timezone '$shopTimezone', using system timezone")
-                        TimeZone.currentSystemDefault()
-                    }
-                } else {
-                    // No shop timezone configured, use system default
+                    // If shop timezone is invalid, log and fall back to system
+                    println("Invalid shop timezone '$shopTimezone', using system timezone")
                     TimeZone.currentSystemDefault()
                 }
+            } else {
+                // No shop timezone configured, use system default
+                TimeZone.currentSystemDefault()
+            }
 
-            // Cache the timezone for future use
-            cachedTimeZone = timeZone
-            timeZone
-        }
+        // Cache the timezone for future use
+        cachedTimeZone = timeZone
+        return timeZone
+    }
 
     /**
      * Get current timestamp in the application's configured timezone.

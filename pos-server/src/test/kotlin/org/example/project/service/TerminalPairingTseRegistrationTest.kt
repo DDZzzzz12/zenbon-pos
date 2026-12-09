@@ -7,24 +7,19 @@ import org.example.project.core.domain.dto.terminal.TerminalDto
 import org.example.project.core.domain.dto.tse.TseDto
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.terminal.data.repository.TerminalPairingCodeRepositoryImpl
-import org.example.project.features.terminal.data.repository.TerminalRepositoryImpl
-import org.example.project.features.terminal.data.service.BrowserStationPolicy
-import org.example.project.features.terminal.data.service.TerminalCapabilityResolver
 import org.example.project.features.terminal.data.service.TerminalServiceImpl
-import org.example.project.features.terminal.database.tables.TerminalPairingCodeTable
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.terminal.domain.models.TerminalPairingCode
-import org.example.project.features.tse.data.service.TseTerminalFiscalGateway
 import org.example.project.features.tse.domain.provider.TseAdminProvider
 import org.example.project.features.tse.domain.session.TseAdminSession
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestDatabase
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscal.fiscal
+import org.example.project.testutils.seed.services.closeAudited
+import org.example.project.testutils.seed.services.openAuditedScope
+import org.example.project.testutils.seed.services.terminalService
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.lang.reflect.InvocationHandler
 import java.lang.reflect.Proxy
@@ -38,8 +33,9 @@ import kotlin.test.assertTrue
 /**
  * F42: pairing registers the terminal's TSE client — but only for a code the back office issued
  * with `registerTseClient`. The fake device behaves like `LocalTseAdminProvider`: listing and
- * registering clients both need the Admin login, so they answer 423 while the sitting is locked.
+ * registering clients both need the Admin login, so they answer 423 while the sitting is locked. On TestDb.
  */
+@Tag("testdb")
 @DisplayName("Pairing registers the TSE client only when the code asks for it")
 class TerminalPairingTseRegistrationTest {
     private var mode = TseMode.NORMAL
@@ -50,16 +46,18 @@ class TerminalPairingTseRegistrationTest {
     /** Every TSE method the service called, in order. */
     private val tseCalls = mutableListOf<String>()
 
+    private lateinit var db: TestDbScope
+
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = openAuditedScope()
         TseAdminSession.clear()
     }
 
     @AfterEach
     fun teardown() {
         TseAdminSession.clear()
-        TestDatabase.teardown()
+        db.closeAudited()
     }
 
     private fun locked() = PosException(PosErrorCode.TSE_ADMIN_LOCKED, HttpStatusCode.Locked, "locked")
@@ -107,36 +105,32 @@ class TerminalPairingTseRegistrationTest {
             }
         } as IShopConfigurationManager
 
-    private val service: TerminalServiceImpl by lazy {
-        val repository = TerminalRepositoryImpl()
-        TerminalServiceImpl(
-            repository = repository,
-            pairingCodeRepository = TerminalPairingCodeRepositoryImpl(),
-            fiscalGateway = TseTerminalFiscalGateway(device),
-            configManager = config,
-            capabilityResolver = TerminalCapabilityResolver(repository),
-            browserStationPolicy = BrowserStationPolicy(config),
-        )
-    }
+    private val service: TerminalServiceImpl by lazy { db.terminalService(device, config) }
 
     private fun terminal(
         fiscal: Boolean = true,
         registered: Boolean = false,
     ): Long =
-        transaction {
-            TerminalRepositoryImpl()
-                .createUnbound("Till", "CASHIER", fiscal)
-                .also { it.tseClientRegistered = registered }
-                .id.value
+        db.seed.write {
+            val repository = db.fiscal.terminalRepository()
+            val id = repository.createUnbound("Till", "CASHIER", fiscal).id
+            repository.setTseClientRegistered(id, registered)
+            id
         }
 
-    private fun clientIdOf(id: Long): String = transaction { Terminal.findById(id)!!.clientId }
+    private fun terminalColumn(
+        id: Long,
+        column: String,
+    ): Any? = db.sql.rows("SELECT $column FROM terminals WHERE id = ?", id).single()[column]
 
-    private fun isRegistered(id: Long): Boolean = transaction { Terminal.findById(id)!!.tseClientRegistered }
+    private fun clientIdOf(id: Long): String = terminalColumn(id, "terminal_id") as String
 
-    private fun boundDevice(id: Long): String? = transaction { Terminal.findById(id)!!.deviceId }
+    private fun isRegistered(id: Long): Boolean = (terminalColumn(id, "tse_client_registered").let { it as? Boolean ?: ((it as Number).toLong() != 0L) })
 
-    private fun storedCode(code: String): TerminalPairingCode = transaction { TerminalPairingCode.find { TerminalPairingCodeTable.code eq code }.single() }
+    private fun boundDevice(id: Long): String? = terminalColumn(id, "device_id") as String?
+
+    /** The stored pairing-code row, column → value. */
+    private fun storedCode(code: String): Map<String, Any?> = db.sql.rows("SELECT * FROM terminal_pairing_codes WHERE code = ?", code).single()
 
     private fun issue(
         id: Long,
@@ -162,7 +156,7 @@ class TerminalPairingTseRegistrationTest {
         assertEquals(emptyList(), tseCalls, "a code that registers nothing must not reach the TSE")
         assertEquals("device-1", boundDevice(id))
         assertFalse(isRegistered(id), "the terminal stays unregistered; TSE registrieren is the manual path")
-        assertNull(storedCode(code).adminSessionEpoch, "a code that registers nothing is bound to no sitting")
+        assertNull(storedCode(code)["admin_session_epoch"], "a code that registers nothing is bound to no sitting")
     }
 
     @Test
@@ -237,7 +231,7 @@ class TerminalPairingTseRegistrationTest {
 
         val code = issue(id, registerTseClient = true)
 
-        assertNull(storedCode(code).adminSessionEpoch)
+        assertNull(storedCode(code)["admin_session_epoch"])
     }
 
     // ---- registerTseClient = true: pairing registers ------------------------------------------
@@ -253,7 +247,7 @@ class TerminalPairingTseRegistrationTest {
 
         assertFalse("registerClient" in tseCalls, "a listed client needs no second registration")
         assertTrue(isRegistered(id))
-        assertNull(storedCode(code).adminSessionEpoch, "a listed client needs no sitting")
+        assertNull(storedCode(code)["admin_session_epoch"], "a listed client needs no sitting")
     }
 
     @Test
@@ -265,7 +259,7 @@ class TerminalPairingTseRegistrationTest {
         // Negative control: issuing the code registered nothing and flipped no flag — only pairing does.
         assertFalse("registerClient" in tseCalls)
         assertFalse(isRegistered(id))
-        assertNotNull(storedCode(code).adminSessionEpoch, "a code that registers is bound to the sitting")
+        assertNotNull(storedCode(code)["admin_session_epoch"], "a code that registers is bound to the sitting")
 
         pair(code)
 
@@ -300,7 +294,7 @@ class TerminalPairingTseRegistrationTest {
         assertEquals(HttpStatusCode.FailedDependency, e.httpStatus)
         assertNull(boundDevice(id), "nothing may be bound when the TSE refused")
         assertFalse(isRegistered(id))
-        assertNull(storedCode(code).consumedAt, "the code must stay unconsumed")
+        assertNull(storedCode(code)["consumed_at"], "the code must stay unconsumed")
 
         registerFailure = null
         pair(code)

@@ -3,6 +3,7 @@ package org.example.project.database
 import org.example.project.testutils.PostgresTestDatabase
 import org.flywaydb.core.Flyway
 import org.flywaydb.core.api.MigrationState
+import org.flywaydb.core.api.MigrationVersion
 import org.flywaydb.core.api.output.MigrateResult
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
@@ -12,19 +13,21 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
 import org.slf4j.LoggerFactory
 import java.sql.Connection
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
  * Runs the real Flyway migrations against a real PostgreSQL (zonky embedded PG), closing the
- * round-6 coverage gap #2: the default H2 suite runs [org.example.project.testutils.TestDatabase]
+ * round-6 coverage gap #2: the former default H2 suite ran [org.example.project.testutils.TestDatabase]
  * with `initDB(runMigrations = false)`, so the actual migration SQL never executes in CI.
  *
  * ## Why this is NOT a from-empty V1..Vmax run
  *
  * The migrations on disk are **V33..V{max}**, and they are incremental `ALTER`/`UPDATE` statements
- * layered on a base schema that **Exposed** creates at install time — no migration `CREATE`s the
+ * layered on a base schema that installs of that era created outside the migrations — no migration `CREATE`s the
  * fiscal base tables (`zbon`, `shop_info`, `entry_log`, `kassenbuch_header`, `table_session`);
  * V33 itself immediately `CREATE`s an index *on* `kassenbuch_header`, assuming it already exists.
  * A Flyway run against a truly empty database therefore fails at the first migration, and
@@ -51,7 +54,10 @@ class MigrationChainTest {
     private lateinit var pg: PostgresTestDatabase
     private lateinit var migrate: MigrateResult
 
-    /** Highest migration version present on disk — computed, never hard-coded (97 drifts). */
+    /**
+     * Highest migration version on disk below V142 — computed, never hard-coded (97 drifts). The chain on this
+     * hand-seeded base stops short of V142: the seed plants rows V142 refuses on purpose (see [LAST_ON_SEEDED_BASE]).
+     */
     private var maxVersion: String = ""
 
     @BeforeAll
@@ -256,6 +262,34 @@ class MigrationChainTest {
     }
 
     @Test
+    @DisplayName("V142 refuses this base's deliberate duplicates (V82's tolerated TSE serial, two VOUCHER tables) and changes nothing")
+    fun v142_refusesThePlantedDuplicates() {
+        val failure =
+            assertFailsWith<Exception> {
+                Flyway
+                    .configure()
+                    .dataSource(pg.dataSource)
+                    .locations(migrationLocation)
+                    .baselineOnMigrate(true)
+                    .baselineVersion("77")
+                    .load()
+                    .migrate()
+            }
+        val message = generateSequence(failure as Throwable?) { it.cause?.takeIf { cause -> cause !== it } }.mapNotNull { it.message }.joinToString("\n")
+        assertContains(message, "V142 Schemaabgleich: Das Update wurde angehalten, es wurde nichts geändert.", message = message)
+        assertContains(message, "tse_transaction: 1 Wert(e) von (tse_serial_hex, transaction_number) kommen mehrfach vor", message = message)
+        assertContains(message, "r_table: 1 Wert(e) von (table_number) kommen mehrfach vor", message = message)
+        pg.dataSource.connection.use { conn ->
+            conn.createStatement().use { st ->
+                st.executeQuery("SELECT MAX(version::INT) FROM flyway_schema_history WHERE success").use { rs ->
+                    assertTrue(rs.next())
+                    assertEquals(maxVersion, rs.getString(1), "the refused V142 is not recorded")
+                }
+            }
+        }
+    }
+
+    @Test
     @DisplayName("V78 backfills the Stammdaten snapshot; the PLZ repair preserves a >5-digit PLZ (no truncation)")
     fun v78BackfillAndPlzNotTruncated() {
         pg.dataSource.connection.use { conn ->
@@ -352,17 +386,38 @@ class MigrationChainTest {
 
     companion object {
         /**
+         * The last migration a chain on [seedPreV78State]'s base can reach. V142 aligns the schema with a fresh install
+         * and refuses duplicates under the fresh install's unique rules; this base plants two on purpose (the TSE serial
+         * in two encodings that pins V82's tolerant branch, and two `VOUCHER` tables in an `r_table` without its unique
+         * constraint that pins V131's location-type criterion), so V142 refuses here, as it should
+         * ([v142_refusesThePlantedDuplicates]). V142 itself runs on the full v76 schema in
+         * `FreshVsUpgradedSchemaParityTest` and `SchemaAlignmentGuardTest`; a chain on this base that needs migrations
+         * above V142 first removes the two rows with [removePlantedDuplicates].
+         */
+        val LAST_ON_SEEDED_BASE: MigrationVersion = MigrationVersion.fromVersion("141")
+
+        /** Removes the two duplicates [seedPreV78State] plants for V82 and V131, so V142 and later can run on the base. */
+        fun removePlantedDuplicates(conn: Connection) {
+            conn.createStatement().use { st ->
+                st.execute(
+                    "DELETE FROM tse_transaction WHERE tse_serial_number = '2d2f88fbc30bbc9aceb75c28e212105996786c7a0a08b2c6cf74306edc75ec48'",
+                )
+                st.execute("DELETE FROM r_table WHERE table_number = 'VOUCHER' AND location_type_id = 6")
+            }
+        }
+
+        /**
          * Was shared with the migration-squash equivalence harness (retired before the v1.1.0 tag,
          * after the v1.0.10 upgrade rehearsal passed) so both chains it compared started from an
          * identical seed.
          *
          * Materialises the PRE-V78 shape of exactly the tables/columns the consolidated migrations
          * touch. The three timestamp columns carry a LITERAL default (reproducing the frozen
-         * `currentTimeStamp()` instant Exposed baked in) so V78's `DROP DEFAULT` has something real to
+         * `currentTimeStamp()` instant the old Exposed default baked in) so V78's `DROP DEFAULT` has something real to
          * drop; `shop_info.zip_code` is a 6-digit value so the V78 backfill's `LPAD` truncates it and
          * the V78 PLZ repair restores it. `kassenbuch_header.tse_transaction_id`,
          * `tse_transaction.tse_timestamp`/`end_time` and `shop_info.shop_timezone` are present
-         * pre-V78 (they exist in the real Exposed schema) so the V78 created_at-realignment UPDATE
+         * pre-V78 (they exist in the real pre-baseline schema) so the V78 created_at-realignment UPDATE
          * has join keys, a TSE clock and a timezone to use.
          */
         fun seedPreV78State(conn: Connection) {
@@ -379,6 +434,8 @@ class MigrationChainTest {
                         -- matched nothing would keep a NULL and fail that ALTER, so the seeded row
                         -- below sets it explicitly rather than relying on a default.
                         shop_id             BIGINT NOT NULL,
+                        -- Every real pre-V78 install has it (V61). V139 groups on (cash_book_id, beleg_nr).
+                        beleg_nr            VARCHAR(20) NOT NULL DEFAULT 'SEED-0001',
                         created_at          TIMESTAMP NOT NULL DEFAULT TIMESTAMP '2020-01-01 00:00:00'
                     )
                     """.trimIndent(),
@@ -541,8 +598,8 @@ class MigrationChainTest {
 
                 // V86 creates the e-invoice / bank-statement model, whose two roots carry an
                 // ON DELETE SET NULL FK to documents(id). Only the key column matters here.
-                // processing_status and uploaded_at carry V89's composite index. Both come from Exposed's
-                // DocumentTable, not from any migration, so a bare id column leaves V89 nothing to index.
+                // processing_status and uploaded_at carry V89's composite index. Both come from the base
+                // `documents` table, not from any migration, so a bare id column leaves V89 nothing to index.
                 st.execute(
                     """
                     CREATE TABLE documents (
@@ -657,7 +714,7 @@ class MigrationChainTest {
                 // `choice_group` and the two link tables are created by V77 itself, which
                 // `baselineVersion = 77` marks as already applied — so nothing in the run creates
                 // them. `item_transfer`, `item_extras`, `product` and `product_extras` come from
-                // Exposed's base schema, which no migration creates at all.
+                // The base schema, which no migration creates at all.
                 //
                 // Shapes are copied from V77 rather than invented: a column narrower than the real
                 // one would let a migration pass here against a table production does not have.
@@ -707,7 +764,7 @@ class MigrationChainTest {
                 )
                 st.execute("CREATE TABLE order_item (id BIGSERIAL PRIMARY KEY)")
                 // ------------------------------------------------------------------------------
-                // Tables Exposed creates in production that migrations V99..V104 reach for.
+                // Tables production installs created outside the migrations that migrations V99..V104 reach for.
                 //
                 // Without them the chain aborts at V99 (`relation "customers" does not exist`), and
                 // that is how this test came to be dead: the moment the AR work landed, every
@@ -715,8 +772,8 @@ class MigrationChainTest {
                 // assertions included — and nothing said so. The failure looked like one broken test
                 // rather than a guard that had silently stopped guarding sixteen migrations.
                 //
-                // Only the columns the migrations actually touch are declared. These stand in for an
-                // Exposed-created schema, not for the real one.
+                // Only the columns the migrations actually touch are declared. These stand in for a
+                // base schema created outside the migrations, not for the real one.
                 // ------------------------------------------------------------------------------
                 st.execute(
                     """
@@ -770,7 +827,7 @@ class MigrationChainTest {
                     """.trimIndent(),
                 )
                 // Deliberately WITHOUT defaults on the two snapshot columns: that is the
-                // Exposed-created shape V82 exists to repair, so V82 does real work here instead of
+                // install-created shape V82 exists to repair, so V82 does real work here instead of
                 // re-setting a default V77 already applied.
                 st.execute(
                     """
@@ -870,6 +927,7 @@ class MigrationChainTest {
             .info()
             .all()
             .mapNotNull { it.version }
+            .filter { it <= LAST_ON_SEEDED_BASE }
             .maxOrNull()
             ?.version
             ?: error("No migrations found on classpath at $migrationLocation")

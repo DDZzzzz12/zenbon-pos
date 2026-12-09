@@ -6,44 +6,36 @@ import org.example.project.core.domain.dto.setup.EntryLogDto
 import org.example.project.core.domain.enums.setup.LogOperation
 import org.example.project.core.domain.enums.websocket.ChangeEntityType
 import org.example.project.features.audit.data.repository.EntryLogRepositoryImpl
-import org.example.project.features.audit.database.tables.EntryLogTable
-import org.example.project.testutils.TestDatabase
-import org.example.project.utils.dbQuery
-import org.jetbrains.exposed.v1.jdbc.insert
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.services.entryLogRow
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 
-/** Verifies case-insensitive global search across entityName, entityId, message. */
+/** Verifies case-insensitive global search across entityName, entityId, message. On TestDb. */
+@Tag("testdb")
 class EntryLogSearchFilterTest {
-    private val repository = EntryLogRepositoryImpl()
+    private lateinit var db: TestDbScope
+    private val repository by lazy { EntryLogRepositoryImpl(db.engine) }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
     }
 
     @AfterEach
-    fun tearDown() = TestDatabase.teardown()
+    fun tearDown() = db.close()
 
-    private suspend fun insert(
+    private fun insert(
         entityId: String,
         entityName: String,
         message: String?,
-    ) = dbQuery {
-        EntryLogTable.insert {
-            it[type] = ChangeEntityType.PRODUCT
-            it[operation] = LogOperation.CREATE
-            it[EntryLogTable.entityId] = entityId
-            it[EntryLogTable.entityName] = entityName
-            it[EntryLogTable.message] = message
-            it[createdAt] = LocalDateTime(2026, 6, 1, 10, 0, 0)
-        }
-    }
+    ) = db.entryLogRow(ChangeEntityType.PRODUCT, LogOperation.CREATE, entityId, entityName, LocalDateTime(2026, 6, 1, 10, 0, 0), message)
 
-    private suspend fun searchIds(term: String?): List<String> =
-        dbQuery {
+    private fun searchIds(term: String?): List<String> =
+        db.seed.read {
             repository
                 .findPaginated(EntryLogDto.EntryLogQueryDto(search = term))
                 .second

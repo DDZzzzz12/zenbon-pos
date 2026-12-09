@@ -1,36 +1,37 @@
 package org.example.project.features.zBon
 
 import kotlinx.coroutines.runBlocking
+import kotlinx.datetime.LocalDateTime
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.toInstant
+import kotlinx.datetime.toLocalDateTime
 import org.example.project.core.domain.dto.setup.ShopInfoDto
-import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.setup.data.repository.ShopInfoRepositoryImpl
-import org.example.project.features.setup.data.service.ShopInfoServiceImpl
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.table.domain.models.TableSession
+import org.example.project.features.setup.domain.repository.ShopInfoRepository
 import org.example.project.features.zBon.domain.CashScope
-import org.example.project.features.zBon.domain.FiscalShopIdentityGuard
 import org.example.project.features.zBon.domain.OpenBusinessCheck
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.adminOrNew
+import org.example.project.testutils.seed.closing.fiscalRows
+import org.example.project.testutils.seed.firstShop
+import org.example.project.testutils.seed.openBusinessCheck
+import org.example.project.testutils.seed.shopInfoService
+import org.example.project.testutils.seed.zbon.HeaderSpec
+import org.example.project.testutils.seed.zbon.LegacyOpenBusinessSql
+import org.example.project.testutils.seed.zbon.headerRow
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.minutes
 
 /**
  * Round-7 C9 — [OpenBusinessCheck] reasoned only over bills, so a booked Kassenbuch Vorgang
@@ -44,7 +45,7 @@ import kotlin.test.assertTrue
  *
  * The predicate has **two callers with opposite polarity**, so every test here fixes one of them:
  *
- *  * [ShopInfoServiceImpl.updateShopInfo] refuses a fiscal edit while something IS open, and
+ *  * `ShopInfoServiceImpl.updateShopInfo` refuses a fiscal edit while something IS open, and
  *  * `ZBonServiceImpl.createReport` refuses a closing while NOTHING is open
  *    (covered by `ZBonCreateReportKassenbuchOnlyTest`, which needs the HTTP stack).
  *
@@ -58,16 +59,25 @@ import kotlin.test.assertTrue
  * treating it as open business would deadlock both callers.
  */
 @DisplayName("OpenBusinessCheck — Kassenbuch entries are open business (C9)")
+@Tag("testdb")
 class OpenBusinessCheckTest {
+    private lateinit var db: TestDbScope
+
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
+
+    private fun <T> tx(block: () -> T): T = db.seed.write(block)
+
+    private fun openBusiness(): OpenBusinessCheck = db.seed.openBusinessCheck()
+
+    private fun lock(headerId: Long) = db.seed.rows.update("kassenbuch_header", mapOf("is_locked" to true), mapOf("id" to headerId))
 
     // ------------------------------------------------------------ the predicate
 
@@ -77,7 +87,7 @@ class OpenBusinessCheckTest {
         seedKassenbuchEntry()
 
         assertTrue(
-            transaction { OpenBusinessCheck.hasOpenBusiness(CashScope.ALL_BOOKS) },
+            openBusiness().let { c -> tx { c.hasOpenBusiness(CashScope.ALL_BOOKS) } },
             "a booked Kassenbuch Vorgang not yet swept into a Kassenabschluss is open business",
         )
     }
@@ -86,10 +96,10 @@ class OpenBusinessCheckTest {
     fun `a locked Kassenbuch entry is NOT open business`() {
         seedShop()
         val id = seedKassenbuchEntry()
-        transaction { KassenbuchHeader.findById(id)!!.isLocked = true }
+        lock(id)
 
         assertFalse(
-            transaction { OpenBusinessCheck.hasOpenBusiness(CashScope.ALL_BOOKS) },
+            openBusiness().let { c -> tx { c.hasOpenBusiness(CashScope.ALL_BOOKS) } },
             "an entry already swept into a closing must not keep the shop permanently open",
         )
     }
@@ -99,7 +109,7 @@ class OpenBusinessCheckTest {
         seedShop()
 
         assertFalse(
-            transaction { OpenBusinessCheck.hasOpenBusiness(CashScope.ALL_BOOKS) },
+            openBusiness().let { c -> tx { c.hasOpenBusiness(CashScope.ALL_BOOKS) } },
             "widening the predicate must not make every shop permanently open",
         )
     }
@@ -110,7 +120,62 @@ class OpenBusinessCheckTest {
         seedShop()
         seedOpenBill()
 
-        assertTrue(transaction { OpenBusinessCheck.hasOpenBusiness(CashScope.ALL_BOOKS) })
+        assertTrue(openBusiness().let { c -> tx { c.hasOpenBusiness(CashScope.ALL_BOOKS) } })
+    }
+
+    // ----------------------------------------------- record check vs base's entity check
+
+    @Test
+    fun `record check equals entity check for each scope`() {
+        val shopId = seedShop()
+        val record = openBusiness()
+        val legacy = LegacyOpenBusinessSql(db.sql)
+        val states = mutableListOf<String>()
+
+        fun same(state: String) {
+            states += state
+            CashScope.entries.forEach { scope ->
+                assertEquals(
+                    legacy.hasOpenBusiness(scope),
+                    tx { record.hasOpenBusiness(scope) },
+                    "$state, $scope",
+                )
+            }
+            val book = tx { record.blockingBook() }
+            assertEquals(legacy.blockingBook()?.first, book?.id, "$state, blockingBook")
+            assertEquals(legacy.blockingBook()?.second, book?.name, "$state, blockingBook name")
+        }
+
+        same("nothing booked")
+        val tresorEntry = seedKassenbuchEntry(tresorName = "Tresor")
+        same("an unlocked Tresor entry")
+        assertEquals(listOf(false, true), tx { listOf(record.hasOpenBusiness(CashScope.FISCAL_ONLY), record.hasOpenBusiness(CashScope.ALL_BOOKS)) })
+        val fiscalEntry = seedKassenbuchEntry()
+        same("an unlocked Tresor and Ladenkasse entry")
+        lock(tresorEntry)
+        same("only the Ladenkasse entry unlocked")
+        lock(fiscalEntry)
+        same("every entry locked")
+        seedOpenBill()
+        same("an unassigned bill, no closing")
+        assertTrue(tx { record.hasOpenBusiness(CashScope.FISCAL_ONLY) })
+
+        // A closing ending after the bill started: the bill is pre-boundary, so no longer open business.
+        val now = currentTimeStamp()
+        val admin = db.seed.employeeByUsername("admin").id
+        val shop = shopId
+        db.fiscalRows.zBonOver(shop, admin, start = now.shifted(-120), end = now.shifted(60), nummer = 1)
+        same("the bill before the last closing's end")
+        assertFalse(tx { record.hasOpenBusiness(CashScope.FISCAL_ONLY) })
+
+        // Two shops tie on the highest Z-Nr: the lower id is the boundary (base's maxByOrNull over id order).
+        val other = db.seed.shop(shopName = "Zweitladen").shopId
+        db.fiscalRows.zBonOver(shop, admin, start = now.shifted(-60), end = now.shifted(-30), nummer = 2)
+        db.fiscalRows.zBonOver(other, admin, start = now.shifted(-60), end = now.shifted(120), nummer = 2)
+        same("two shops tie on Z-Nr 2, the lower id ends before the bill")
+        assertTrue(tx { record.hasOpenBusiness(CashScope.FISCAL_ONLY) }, "the lower-id closing of the tie is the boundary")
+
+        assertEquals(8, states.size, "every state was compared")
     }
 
     // -------------------------------------------- ShopInfo direction (blocks the edit)
@@ -123,7 +188,7 @@ class OpenBusinessCheckTest {
         val ex =
             assertFailsWith<PosException> {
                 runBlocking {
-                    ShopInfoServiceImpl(ShopInfoRepositoryImpl(), FiscalShopIdentityGuard()).updateShopInfo(
+                    db.seed.shopInfoService().updateShopInfo(
                         employeeId = adminId(),
                         shopId = shopId,
                         request = ShopInfoDto.UpdateShopInfoRequestDto(shopName = "Neu GmbH"),
@@ -133,7 +198,7 @@ class OpenBusinessCheckTest {
         assertEquals(PosErrorCode.SHOP_INFO_CLOSING_REQUIRED, ex.code)
         assertEquals(
             "Alt GmbH",
-            transaction { ShopInfo.findById(shopId)!!.shopName },
+            shopName(shopId),
             "the rejected edit must not have been applied",
         )
         Unit
@@ -143,16 +208,16 @@ class OpenBusinessCheckTest {
     fun `a fiscal shop edit is allowed once the Kassenbuch entry is locked`() {
         val shopId = seedShop()
         val id = seedKassenbuchEntry()
-        transaction { KassenbuchHeader.findById(id)!!.isLocked = true }
+        lock(id)
 
         runBlocking {
-            ShopInfoServiceImpl(ShopInfoRepositoryImpl(), FiscalShopIdentityGuard()).updateShopInfo(
+            db.seed.shopInfoService().updateShopInfo(
                 employeeId = adminId(),
                 shopId = shopId,
                 request = ShopInfoDto.UpdateShopInfoRequestDto(shopName = "Neu GmbH"),
             )
         }
-        assertEquals("Neu GmbH", transaction { ShopInfo.findById(shopId)!!.shopName })
+        assertEquals("Neu GmbH", shopName(shopId))
     }
 
     @Test
@@ -165,7 +230,7 @@ class OpenBusinessCheckTest {
         val ex =
             assertFailsWith<PosException> {
                 runBlocking {
-                    ShopInfoServiceImpl(ShopInfoRepositoryImpl(), FiscalShopIdentityGuard()).updateShopInfo(
+                    db.seed.shopInfoService().updateShopInfo(
                         employeeId = adminId(),
                         shopId = shopId,
                         request = ShopInfoDto.UpdateShopInfoRequestDto(shopName = "Neu GmbH"),
@@ -179,60 +244,55 @@ class OpenBusinessCheckTest {
 
     // ---------------------------------------------------------------- helpers
 
-    private fun seedShop(): Long =
-        transaction {
-            Employee.find { EmployeeTable.username eq "admin" }.firstOrNull() ?: TestData.createAdmin()
-            TestData.createShopInfo(shopName = "Alt GmbH").id.value
+    private fun LocalDateTime.shifted(minutes: Int): LocalDateTime = (toInstant(TimeZone.UTC) + minutes.minutes).toLocalDateTime(TimeZone.UTC)
+
+    private fun shopName(shopId: Long): String =
+        db.seed.read {
+            db.seed
+                .repository<ShopInfoRepository>()
+                .findById(shopId)!!
+                .shopName
         }
+
+    private fun seedShop(): Long {
+        db.seed.adminOrNew()
+        return db.seed.shop(shopName = "Alt GmbH").shopId
+    }
 
     private fun adminId(): String =
-        transaction {
-            (Employee.find { EmployeeTable.username eq "admin" }.firstOrNull() ?: TestData.createAdmin())
-                .id.value
-                .toString()
-        }
+        db.seed
+            .adminOrNew()
+            .id
+            .toString()
 
     /** One ordinary operator-booked Kassenbuch Vorgang, not yet swept into any closing. */
-    private fun seedKassenbuchEntry(tresorName: String? = null): Long =
-        transaction {
-            val admin = Employee.find { EmployeeTable.username eq "admin" }.first()
-            val shop = ShopInfo.all().first()
-            val books = CashBookRepositoryImpl()
-            val book =
-                tresorName?.let { books.create(shop, it, isFiscal = false, datevAccount = "1010") }
-                    ?: books.fiscalBookFor(shop)
-            KassenbuchHeader
-                .new {
-                    this.shop = shop
-                    this.cashBook = book
-                    this.employee = admin
-                    this.entryType = KassenbuchEntryType.CASH_DEPOSIT
-                    this.belegNr = "2026-07-0001"
-                    this.belegDatum = "19.07.2026"
-                    this.belegtext = "Privateinlage"
-                    this.waehrung = "EUR"
-                    this.totalAmount = BigDecimal("100.00")
-                    this.currentBalance = BigDecimal("100.00")
-                    this.createdAt = currentTimeStamp()
-                }.id.value
-        }
+    private fun seedKassenbuchEntry(tresorName: String? = null): Long {
+        val admin = db.seed.employeeByUsername("admin").id
+        val shop = db.seed.firstShop().shopId
+        val book =
+            tresorName?.let { db.seed.cashBook(shop, it, isFiscal = false, datevAccount = "1010").id }
+                ?: db.seed.fiscalBook(shop).id
+        return db.headerRow(
+            shop,
+            book,
+            admin,
+            HeaderSpec("2026-07-0001", "19.07.2026", "Privateinlage", BigDecimal("100.00"), BigDecimal("100.00"), createdAt = currentTimeStamp()),
+        )
+    }
 
-    private fun seedOpenBill() =
-        transaction {
-            val admin = Employee.find { EmployeeTable.username eq "admin" }.first()
-            val tws = TestData.createTableWithSession("OPEN")
-            val session = TableSession.findById(tws.session.id)!!
-            val now = currentTimeStamp()
-            Bill.new {
-                this.employeeId = admin
-                this.tableSession = session
-                this.billNumber = "OPEN-1"
-                this.billAmount = BigDecimal("10.00")
-                this.paidAmount = BigDecimal("10.00")
-                this.tips = BigDecimal.ZERO
-                this.startTime = now
-                this.endTime = now
-            }
-            Unit
-        }
+    private fun seedOpenBill() {
+        val admin = db.seed.employeeByUsername("admin").id
+        val tws = db.seed.tableWithSession("OPEN")
+        val now = currentTimeStamp()
+        db.fiscalRows.bill(
+            employeeId = admin,
+            tableSessionId = tws.sessionId,
+            billNumber = "OPEN-1",
+            billAmount = BigDecimal("10.00"),
+            paidAmount = BigDecimal("10.00"),
+            tips = BigDecimal.ZERO,
+            startTime = now,
+            endTime = now,
+        )
+    }
 }

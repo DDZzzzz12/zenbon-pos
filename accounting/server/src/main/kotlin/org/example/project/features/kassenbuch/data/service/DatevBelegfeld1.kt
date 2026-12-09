@@ -1,6 +1,6 @@
 package org.example.project.features.kassenbuch.data.service
 
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
+import org.example.project.features.kassenbuch.domain.models.KassenbuchEntryView
 
 /**
  * The document number a Kassenbuch entry carries in a DATEV export (Buchungsstapel Belegfeld 1,
@@ -26,9 +26,10 @@ object DatevBelegfeld1 {
     /** Used when a book's name contains no letter `A`–`Z` at all (umlauts are skipped, not transliterated). */
     private const val FALLBACK_LETTER = 'K'
 
-    fun of(header: KassenbuchHeader): String {
-        val book = header.cashBook
-        return of(belegNr = header.belegNr, book = Book(id = book.id.value, name = book.name, isFiscal = book.isFiscal))
+    /** The Belegfeld 1 of [view]: its Beleg number, prefixed by its own book unless that book is fiscal. */
+    fun of(view: KassenbuchEntryView): String {
+        val book = view.cashBook
+        return of(belegNr = view.header.belegNr, book = Book(id = book.id, name = book.name, isFiscal = book.isFiscal))
     }
 
     /** The parts of a cash book the prefix is derived from — kept apart so the rule is testable without a DB. */

@@ -1,8 +1,7 @@
 /**
- * OrderItem entity to DTO mapping functions.
+ * Order-line to DTO mapping functions.
  *
- * Provides conversion methods for OrderItem entities to their corresponding DTOs
- * for API responses and data transfer operations.
+ * The DTOs are built from [OrderLineView]s (an `OrderItemRecord` converts with `toLineView`).
  *
  * @since 1.0.0
  * @author Generated with Claude Code
@@ -11,24 +10,23 @@ package org.example.project.features.order.mapper
 
 import org.example.project.core.domain.dto.order.OrderItemDto
 import org.example.project.core.domain.dto.product.ProductDto
-import org.example.project.features.order.domain.models.OrderItem
 import org.example.project.utils.formatter.formatDecimal
 import org.example.project.utils.formatter.toFormattedDouble
 import java.math.BigDecimal
 
 /**
- * Converts OrderItem entity to OrderItemResponseDto.
+ * Converts one order line to OrderItemResponseDto.
  */
-fun OrderItem.toOrderItemResponseDto(): OrderItemDto.OrderItemResponseDto =
+fun OrderLineView.toOrderItemResponseDto(): OrderItemDto.OrderItemResponseDto =
     OrderItemDto.OrderItemResponseDto(
-        orderItemIds = listOf(this.id.value),
-        ordersId = this.order?.let { setOf(it.id.value) } ?: emptySet(),
+        orderItemIds = listOf(this.id),
+        ordersId = this.orderId?.let { setOf(it) } ?: emptySet(),
         product =
             ProductDto.OrderItemProductDto(
-                productId = this.product.id.value,
-                productNumber = this.product.productNumber,
-                productName = this.product.name,
-                productType = this.product.productType.name,
+                productId = this.productId,
+                productNumber = this.productNumber,
+                productName = this.productName,
+                productType = this.productType.name,
             ),
         unitPrice = formatDecimal(this.unitPrice),
         finalPrice = formatDecimal(this.finalPrice),
@@ -36,74 +34,63 @@ fun OrderItem.toOrderItemResponseDto(): OrderItemDto.OrderItemResponseDto =
         // it to 2dp (TSER-6); NOT formatDecimal (HALF_UP) which would pre-round it.
         chargedUnitPrice = this.finalPrice.toPlainString(),
         itemStatus = this.itemStatus.name,
-        vatClass = this.vat.id.value,
-        vatRate = formatDecimal(this.vat.vatRate),
+        vatClass = this.vatId,
+        vatRate = formatDecimal(this.vatRate),
         discount = toFormattedDouble(this.discount),
         customPrice = this.customPrice,
         takeAway = this.takeAway,
         transferred = this.transferred,
         sideNotes = this.sideNotes,
-        extras =
-            this.itemExtras
-                .map { ie ->
-                    OrderItemDto.SelectedOptionDto(
-                        optionId = ie.productExtras?.id?.value,
-                        name = ie.optionNameSnapshot,
-                        priceDelta = ie.priceDeltaSnapshot.toPlainString(),
-                        groupName = ie.groupNameSnapshot,
-                        groupId = ie.groupIdSnapshot?.value,
-                        quantity = ie.quantity,
-                    )
-                }.ifEmpty { null },
+        extras = this.extras.map { it.toSelectedOptionDto() }.ifEmpty { null },
         quantity = 1, // Single item has quantity 1
     )
 
 /**
- * Converts a list of OrderItem entities to grouped OrderItemResponseDto list.
+ * Converts a list of order lines to grouped OrderItemResponseDto list.
  * Groups items by identical properties (except ID) and calculates quantity.
  */
-fun List<OrderItem>.toGroupedOrderItemResponseDto(): List<OrderItemDto.OrderItemResponseDto> =
+@JvmName("toGroupedOrderLineResponseDto")
+fun List<OrderLineView>.toGroupedOrderItemResponseDto(): List<OrderItemDto.OrderItemResponseDto> =
     this
         .groupBy { item ->
             // Create a grouping key based on all properties except ID
             GroupingKey(
-                productId = item.product.id.value,
+                productId = item.productId,
                 unitPrice = item.unitPrice,
                 // Key on the CHARGED per-unit price (finalPrice = base+extras after discount) so two
                 // items with the same base/extras but different discount never collapse into one line
                 // and get signed with a single representative's charged price (audit TSER-6).
                 finalPrice = item.finalPrice,
                 itemStatus = item.itemStatus.name,
-                vatClass = item.vat.vatClass,
-                vatRate = item.vat.vatRate,
+                vatClass = item.vatClass,
+                vatRate = item.vatRate,
                 customPrice = item.customPrice,
                 takeAway = item.takeAway,
                 transferred = item.transferred,
                 sideNotes = item.sideNotes,
                 extras =
-                    item.itemExtras.map { ie ->
+                    item.extras.map { ie ->
                         // groupId is part of the identity, not decoration: the same option in two groups
                         // carries two different deltas, so two lines that agree on everything else must
                         // still not collapse into one representative.
-                        "${ie.productExtras?.id?.value}|${ie.optionNameSnapshot}|${ie.priceDeltaSnapshot.toPlainString()}|${ie.groupNameSnapshot}|${ie.groupIdSnapshot?.value}|${ie.quantity}"
+                        "${ie.optionId}|${ie.name}|${ie.priceDelta.toPlainString()}|${ie.groupName}|${ie.groupId}|${ie.quantity}"
                     },
             )
         }.map { (groupingKey, groupedItems) ->
             // Take the first item as representative for the group
             val representative = groupedItems.first()
-            val product = representative.product
 
             OrderItemDto.OrderItemResponseDto(
-                orderItemIds = groupedItems.map { it.id.value },
-                ordersId = groupedItems.mapNotNull { it.order?.id?.value }.toSet(),
+                orderItemIds = groupedItems.map { it.id },
+                ordersId = groupedItems.mapNotNull { it.orderId }.toSet(),
                 product =
                     ProductDto.OrderItemProductDto(
-                        productId = representative.product.id.value,
-                        productNumber = representative.product.productNumber,
-                        productName = product.name,
-                        en = product.enName,
-                        ch = product.chName,
-                        productType = representative.product.productType.name,
+                        productId = representative.productId,
+                        productNumber = representative.productNumber,
+                        productName = representative.productName,
+                        en = representative.productEnName,
+                        ch = representative.productChName,
+                        productType = representative.productType.name,
                     ),
                 unitPrice = formatDecimal(representative.unitPrice),
                 finalPrice =
@@ -117,25 +104,14 @@ fun List<OrderItem>.toGroupedOrderItemResponseDto(): List<OrderItemDto.OrderItem
                 // finalPrice, so every item in a group shares this exact charged price.
                 chargedUnitPrice = representative.finalPrice.toPlainString(),
                 itemStatus = representative.itemStatus.name,
-                vatClass = representative.vat.id.value,
-                vatRate = formatDecimal(representative.vat.vatRate),
+                vatClass = representative.vatId,
+                vatRate = formatDecimal(representative.vatRate),
                 discount = toFormattedDouble(representative.discount),
                 customPrice = representative.customPrice,
                 takeAway = representative.takeAway,
                 transferred = representative.transferred,
                 sideNotes = representative.sideNotes,
-                extras =
-                    representative.itemExtras
-                        .map { ie ->
-                            OrderItemDto.SelectedOptionDto(
-                                optionId = ie.productExtras?.id?.value,
-                                name = ie.optionNameSnapshot,
-                                priceDelta = ie.priceDeltaSnapshot.toPlainString(),
-                                groupName = ie.groupNameSnapshot,
-                                groupId = ie.groupIdSnapshot?.value,
-                                quantity = ie.quantity,
-                            )
-                        }.ifEmpty { null },
+                extras = representative.extras.map { it.toSelectedOptionDto() }.ifEmpty { null },
                 quantity = groupedItems.size, // Number of items in this group
             )
         }
@@ -147,8 +123,18 @@ fun List<OrderItemDto.OrderItemResponseDto>.negativeItemQuantity(): List<OrderIt
         )
     }
 
+private fun OrderLineExtraView.toSelectedOptionDto(): OrderItemDto.SelectedOptionDto =
+    OrderItemDto.SelectedOptionDto(
+        optionId = optionId,
+        name = name,
+        priceDelta = priceDelta.toPlainString(),
+        groupName = groupName,
+        groupId = groupId,
+        quantity = quantity,
+    )
+
 /**
- * Data class for grouping OrderItems by their properties (excluding ID).
+ * Data class for grouping order lines by their properties (excluding ID).
  */
 private data class GroupingKey(
     val productId: Long,

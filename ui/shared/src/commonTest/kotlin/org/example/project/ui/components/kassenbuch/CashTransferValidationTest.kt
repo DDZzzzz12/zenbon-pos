@@ -37,19 +37,19 @@ class CashTransferValidationTest {
 
     @Test
     fun `a valid transfer passes`() {
-        assertNull(validateCashTransfer(till, safe, "100.00"))
+        assertNull(validateCashTransfer(till, safe, "100.00", fiscalAvailableCash = "500.00"))
     }
 
     @Test
     fun `the same book on both sides is refused`() {
-        assertEquals(CashTransferError.SAME_BOOK, validateCashTransfer(till, till, "100.00"))
+        assertEquals(CashTransferError.SAME_BOOK, validateCashTransfer(till, till, "100.00", fiscalAvailableCash = "500.00"))
     }
 
     @Test
     fun `an amount above the source balance is refused`() {
         assertEquals(
             CashTransferError.AMOUNT_EXCEEDS_SOURCE_BALANCE,
-            validateCashTransfer(till, safe, "500.01"),
+            validateCashTransfer(till, safe, "500.01", fiscalAvailableCash = "500.00"),
         )
     }
 
@@ -59,46 +59,85 @@ class CashTransferValidationTest {
         // comparing against a fixed book would let this through to an unexplainable server error.
         assertEquals(
             CashTransferError.AMOUNT_EXCEEDS_SOURCE_BALANCE,
-            validateCashTransfer(safe, till, "100.00"),
+            validateCashTransfer(safe, till, "100.00", fiscalAvailableCash = "500.00"),
         )
     }
 
     @Test
     fun `exactly the full balance is allowed`() {
-        assertNull(validateCashTransfer(till, safe, "500.00"))
+        assertNull(validateCashTransfer(till, safe, "500.00", fiscalAvailableCash = "500.00"))
     }
 
     @Test
     fun `zero and negative amounts are refused`() {
-        assertEquals(CashTransferError.AMOUNT_NOT_POSITIVE, validateCashTransfer(till, safe, "0.00"))
-        assertEquals(CashTransferError.AMOUNT_NOT_POSITIVE, validateCashTransfer(till, safe, "-5.00"))
+        assertEquals(CashTransferError.AMOUNT_NOT_POSITIVE, validateCashTransfer(till, safe, "0.00", fiscalAvailableCash = "500.00"))
+        assertEquals(CashTransferError.AMOUNT_NOT_POSITIVE, validateCashTransfer(till, safe, "-5.00", fiscalAvailableCash = "500.00"))
     }
 
     @Test
     fun `an unparseable amount is refused`() {
-        assertEquals(CashTransferError.AMOUNT_NOT_POSITIVE, validateCashTransfer(till, safe, "abc"))
+        assertEquals(CashTransferError.AMOUNT_NOT_POSITIVE, validateCashTransfer(till, safe, "abc", fiscalAvailableCash = "500.00"))
     }
 
     @Test
     fun `a blank amount reports it as missing, not invalid`() {
         // The distinction drives the UI: an untouched form must not shout at the operator.
-        assertEquals(CashTransferError.AMOUNT_MISSING, validateCashTransfer(till, safe, "   "))
+        assertEquals(CashTransferError.AMOUNT_MISSING, validateCashTransfer(till, safe, "   ", fiscalAvailableCash = "500.00"))
     }
 
     @Test
     fun `a german decimal comma is accepted`() {
-        assertNull(validateCashTransfer(till, safe, "100,50"))
+        assertNull(validateCashTransfer(till, safe, "100,50", fiscalAvailableCash = "500.00"))
     }
 
     @Test
     fun `a missing source or target is reported before anything else`() {
-        assertEquals(CashTransferError.NO_SOURCE, validateCashTransfer(null, safe, "10.00"))
-        assertEquals(CashTransferError.NO_TARGET, validateCashTransfer(till, null, "10.00"))
+        assertEquals(CashTransferError.NO_SOURCE, validateCashTransfer(null, safe, "10.00", fiscalAvailableCash = "500.00"))
+        assertEquals(CashTransferError.NO_TARGET, validateCashTransfer(till, null, "10.00", fiscalAvailableCash = "500.00"))
     }
 
     @Test
     fun `inactive books are not selectable`() {
         val closed = book(3, "Alt", "0.00", isActive = false)
         assertEquals(listOf(till, safe), selectableBooks(listOf(till, safe, closed)))
+    }
+
+    /**
+     * rt66 BIL-08: the server lets the fiscal Ladenkasse pay out its book balance PLUS the cash takings no
+     * Z-Bon has booked yet (`KassenminusGuard`, the `available-cash` figure). The form must check against
+     * that figure, not the book balance alone, or it refuses a transfer the server would take.
+     */
+    @Test
+    fun `the fiscal till is checked against the server's available cash, not its book balance`() {
+        val bookOnly = book(1, "Ladenkasse", "78.10", isFiscal = true)
+
+        assertNull(validateCashTransfer(bookOnly, safe, "78,11", fiscalAvailableCash = "120.00"))
+        assertEquals(
+            CashTransferError.AMOUNT_EXCEEDS_SOURCE_BALANCE,
+            validateCashTransfer(bookOnly, safe, "120,01", fiscalAvailableCash = "120.00"),
+        )
+    }
+
+    @Test
+    fun `an unknown fiscal figure skips the pre-check and leaves the refusal to the server`() {
+        assertNull(validateCashTransfer(till, safe, "9999.00", fiscalAvailableCash = null))
+    }
+
+    @Test
+    fun `a non-fiscal source keeps its own balance, whatever the fiscal figure says`() {
+        val tresor = book(2, "Tresor", "10.00")
+
+        assertEquals(
+            CashTransferError.AMOUNT_EXCEEDS_SOURCE_BALANCE,
+            validateCashTransfer(tresor, till, "10.01", fiscalAvailableCash = "9999.00"),
+        )
+        assertNull(validateCashTransfer(tresor, till, "10.00", fiscalAvailableCash = null))
+    }
+
+    @Test
+    fun `availableCashOf names the figure the form shows and checks`() {
+        assertEquals("120.00", availableCashOf(till, fiscalAvailableCash = "120.00")?.toPlainString())
+        assertNull(availableCashOf(till, fiscalAvailableCash = null))
+        assertEquals("0.00", availableCashOf(safe, fiscalAvailableCash = "120.00")?.toPlainString())
     }
 }

@@ -3,24 +3,25 @@ package org.example.project.features.statistics
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.atTime
 import org.example.project.core.domain.enums.bill.PaymentStatus
-import org.example.project.features.bill.data.service.MapperBillSummaries
-import org.example.project.features.bill.database.tables.BillVatDetailTable
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.payment.database.tables.PaymentTable
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.statistics.data.repository.StatisticsRepositoryImpl
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.billRow
+import org.example.project.testutils.seed.platform.row
+import org.example.project.testutils.seed.platform.statisticsRepository
+import org.example.project.testutils.seed.platform.tableWithSessionRef
+import org.example.project.testutils.seed.platform.zBonRef
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
 
+@Tag("testdb")
 @DisplayName("Financial overview Z-Bon attribution")
 class StatisticsFinancialAttributionTest {
-    private val repo = StatisticsRepositoryImpl(MapperBillSummaries(SalesInvoiceBillInvoiceLink()))
+    private lateinit var db: TestDbScope
+
+    private val repo by lazy { db.statisticsRepository() }
 
     private val zbonStart = LocalDate(2026, 5, 31).atTime(23, 0, 0)
     private val zbonEnd = LocalDate(2026, 6, 1).atTime(22, 0, 0)
@@ -33,53 +34,57 @@ class StatisticsFinancialAttributionTest {
 
     @Test
     fun `a late bill's VAT and payment book to its Z-Bon's month, not its own`() =
-        testApp(
-            setupData = {
-                val admin = TestData.createAdmin()
-                val shop = TestData.createShopInfo()
-                val vat = TestData.createDefaultVatRates().first { it.vatRate == BigDecimal("0.1900") }
-                val cash = TestData.createPaymentType(name = "Cash")
-                val tws = TestData.createTableWithSession("FINATTR")
+        testDbApp(
+            setupData = { scope ->
+                db = scope
+
+                val admin = db.seed.admin()
+                val shop = db.seed.shop()
+                val vat = db.seed.defaultVatRates()[0]
+                val cash = db.seed.paymentType(name = "Cash")
+                val tws = db.seed.tableWithSessionRef("FINATTR")
                 val zbon =
-                    TestData.createZBon(
+                    db.seed.zBonRef(
                         shop = shop,
                         employee = admin,
                         start = zbonStart,
                         end = zbonEnd,
                         nummer = 1L,
                     )
-                transaction {
+                run {
                     val bill =
-                        Bill.new {
-                            this.employeeId = tws.session.employeeId
-                            this.tableSession = tws.session
-                            this.billNumber = "FIN-LATE"
-                            this.billAmount = BigDecimal("11.9000")
-                            this.paidAmount = BigDecimal("11.9000")
-                            this.startTime = LocalDate(2026, 5, 31).atTime(23, 30, 0)
-                            this.endTime = LocalDate(2026, 5, 31).atTime(23, 30, 0)
-                            this.isTraining = false
-                            this.zBon = zbon
-                        }
-                    PaymentTable.insert {
-                        it[billId] = bill.id
-                        it[paymentTypeId] = cash.id
-                        it[amount] = BigDecimal("11.9000")
-                        it[paymentStatus] = PaymentStatus.COMPLETED
-                        it[paymentTime] = LocalDate(2026, 5, 31).atTime(23, 30, 0)
-                        it[currency] = "EUR"
-                    }
-                    BillVatDetailTable.insert {
-                        it[billId] = bill.id
-                        it[vatId] = vat.id
-                        it[netAmount] = BigDecimal("10.0000")
-                        it[vatAmount] = BigDecimal("1.9000")
-                        it[totalAmount] = BigDecimal("11.9000")
-                    }
+                        db.seed.billRow(
+                            "employee_id" to tws.session.employeeId,
+                            "table_session" to tws.session.id,
+                            "bill_number" to "FIN-LATE",
+                            "bill_amount" to BigDecimal("11.9000"),
+                            "paid_amount" to BigDecimal("11.9000"),
+                            "start_time" to LocalDate(2026, 5, 31).atTime(23, 30, 0),
+                            "end_time" to LocalDate(2026, 5, 31).atTime(23, 30, 0),
+                            "is_training" to false,
+                            "zbon_id" to zbon.id,
+                        )
+                    db.seed.row(
+                        "payment",
+                        "bill_id" to bill.id,
+                        "payment_type_id" to cash.id,
+                        "amount" to BigDecimal("11.9000"),
+                        "payment_status" to PaymentStatus.COMPLETED,
+                        "payment_time" to LocalDate(2026, 5, 31).atTime(23, 30, 0),
+                        "currency" to "EUR",
+                    )
+                    db.seed.row(
+                        "bill_vat_detail",
+                        "bill_id" to bill.id,
+                        "vat_id" to vat,
+                        "net_amount" to BigDecimal("10.0000"),
+                        "vat_amount" to BigDecimal("1.9000"),
+                        "total_amount" to BigDecimal("11.9000"),
+                    )
                 }
             },
-        ) { _ ->
-            transaction {
+        ) { _, _ ->
+            db.seed.read {
                 val may = repo.getFinancialOverview(mayStart, mayEnd, "EUR", null, false)
                 assertEquals("0.00", may.grossRevenue, "May must not claim a bill whose Z-Bon closed in June")
 
@@ -108,46 +113,50 @@ class StatisticsFinancialAttributionTest {
      */
     @Test
     fun `an un-booked bill is attributed to its own endTime, not to now`() =
-        testApp(
-            setupData = {
-                val admin = TestData.createAdmin()
-                TestData.createShopInfo()
-                val vat = TestData.createDefaultVatRates().first { it.vatRate == BigDecimal("0.1900") }
-                val cash = TestData.createPaymentType(name = "Cash")
-                val tws = TestData.createTableWithSession("FINOPEN")
-                transaction {
+        testDbApp(
+            setupData = { scope ->
+                db = scope
+
+                val admin = db.seed.admin()
+                db.seed.shop()
+                val vat = db.seed.defaultVatRates()[0]
+                val cash = db.seed.paymentType(name = "Cash")
+                val tws = db.seed.tableWithSessionRef("FINOPEN")
+                run {
                     val bill =
-                        Bill.new {
-                            this.employeeId = tws.session.employeeId
-                            this.tableSession = tws.session
-                            this.billNumber = "FIN-OPEN"
-                            this.billAmount = BigDecimal("11.9000")
-                            this.paidAmount = BigDecimal("11.9000")
-                            this.startTime = openBillTime
-                            this.endTime = openBillTime
-                            this.isTraining = false
-                            // Deliberately no Z-Bon: this is the fallback leg.
-                        }
-                    PaymentTable.insert {
-                        it[billId] = bill.id
-                        it[paymentTypeId] = cash.id
-                        it[amount] = BigDecimal("11.9000")
-                        it[paymentStatus] = PaymentStatus.COMPLETED
-                        it[paymentTime] = openBillTime
-                        it[currency] = "EUR"
-                    }
-                    BillVatDetailTable.insert {
-                        it[billId] = bill.id
-                        it[vatId] = vat.id
-                        it[netAmount] = BigDecimal("10.0000")
-                        it[vatAmount] = BigDecimal("1.9000")
-                        it[totalAmount] = BigDecimal("11.9000")
-                    }
+                        // Deliberately no Z-Bon: this is the fallback leg.
+                        db.seed.billRow(
+                            "employee_id" to tws.session.employeeId,
+                            "table_session" to tws.session.id,
+                            "bill_number" to "FIN-OPEN",
+                            "bill_amount" to BigDecimal("11.9000"),
+                            "paid_amount" to BigDecimal("11.9000"),
+                            "start_time" to openBillTime,
+                            "end_time" to openBillTime,
+                            "is_training" to false,
+                        )
+                    db.seed.row(
+                        "payment",
+                        "bill_id" to bill.id,
+                        "payment_type_id" to cash.id,
+                        "amount" to BigDecimal("11.9000"),
+                        "payment_status" to PaymentStatus.COMPLETED,
+                        "payment_time" to openBillTime,
+                        "currency" to "EUR",
+                    )
+                    db.seed.row(
+                        "bill_vat_detail",
+                        "bill_id" to bill.id,
+                        "vat_id" to vat,
+                        "net_amount" to BigDecimal("10.0000"),
+                        "vat_amount" to BigDecimal("1.9000"),
+                        "total_amount" to BigDecimal("11.9000"),
+                    )
                 }
                 admin
             },
-        ) { _ ->
-            transaction {
+        ) { _, _ ->
+            db.seed.read {
                 val exact = repo.getFinancialOverview(juneStart, openBillTime, "EUR", null, false)
                 assertEquals(
                     "11.90",

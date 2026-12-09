@@ -12,9 +12,10 @@ import io.ktor.server.routing.routing
 import io.ktor.server.testing.testApplication
 import org.example.project.core.error.PosErrorCode
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.slf4j.LoggerFactory
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -25,6 +26,7 @@ import kotlin.test.assertTrue
  * server. It now goes to the dedicated `rejected` logger (-> rejected.log), with `traceId`, `method`
  * and `path` set explicitly because the refusal may be raised before CallLogging has filled the MDC.
  */
+@Tag("testdb")
 class RejectedLoggingTest {
     private val rejectedLogger = LoggerFactory.getLogger("rejected") as Logger
     private lateinit var appender: ListAppender<ILoggingEvent>
@@ -93,7 +95,7 @@ class RejectedLoggingTest {
 
     @Test
     fun `a refusal raised before routing still records the trace id`() =
-        testApp { client ->
+        testDbApp { client, _ ->
             // No bearer on a capability-gated route: RouteAuthorizationPlugin answers 401 in onCall,
             // before CallLogging (not installed in tests) could have set any MDC.
             val response = client.get("/api/admin/permissions") { header(TRACE_ID_HEADER, "trace-401-pre") }

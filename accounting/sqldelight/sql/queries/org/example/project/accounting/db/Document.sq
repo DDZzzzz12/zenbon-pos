@@ -1,0 +1,68 @@
+-- documents (DocumentRecordRepositoryImpl). No identifier of the table is quoted. processing_status is
+-- written only by updateProcessingStatus (the ProcessingStatus constant name); an insert leaves the 'NONE'
+-- default. processing_started_at (epoch millis), processing_retry_count and processing_error are read, never
+-- written. The employees read is the uploader check against the key column only. SUM(file_size) is a byte
+-- count, not money.
+
+selectEmployeeExists:
+SELECT employees.employee_id FROM employees WHERE employees.employee_id = :employeeId;
+
+insertDocument:
+INSERT INTO documents (filename, file_type, file_path, file_size, uploaded_at, uploaded_by, metadata_json, is_active,
+                       content_hash, ocr_text, media_type)
+VALUES (:filename, :fileType, :filePath, :fileSize, :uploadedAt, :uploadedBy, :metadataJson, TRUE,
+        :contentHash, :ocrText, :mediaType);
+
+selectById:
+SELECT documents.id, documents.filename, documents.file_type, documents.file_path, documents.file_size,
+       documents.uploaded_at, documents.updated_at, documents.uploaded_by, documents.metadata_json,
+       documents.is_active, documents.content_hash, documents.ocr_text, documents.media_type,
+       documents.processing_status, documents.processing_retry_count, documents.processing_error,
+       documents.processing_started_at
+FROM documents
+WHERE documents.id = :id;
+
+selectByIds:
+SELECT documents.id, documents.filename, documents.file_type, documents.file_path, documents.file_size,
+       documents.uploaded_at, documents.updated_at, documents.uploaded_by, documents.metadata_json,
+       documents.is_active, documents.content_hash, documents.ocr_text, documents.media_type,
+       documents.processing_status, documents.processing_retry_count, documents.processing_error,
+       documents.processing_started_at
+FROM documents
+WHERE documents.id IN ?;
+
+selectIdExists:
+SELECT documents.id FROM documents WHERE documents.id = :id;
+
+-- content_hash is indexed, not unique: several active rows may share it, so this is an existence check.
+selectActiveIdByContentHash:
+SELECT documents.id
+FROM documents
+WHERE documents.content_hash = :contentHash AND documents.is_active = TRUE
+ORDER BY documents.id
+LIMIT 1;
+
+setActive:
+UPDATE documents SET is_active = :active, updated_at = :updatedAt WHERE documents.id = :id;
+
+updateMetadataJson:
+UPDATE documents SET metadata_json = :metadataJson, updated_at = :updatedAt WHERE documents.id = :id;
+
+-- The only statement that writes processing_status.
+updateProcessingStatus:
+UPDATE documents SET processing_status = :processingStatus, updated_at = :updatedAt WHERE documents.id = :id;
+
+touchUpdatedAt:
+UPDATE documents SET updated_at = :updatedAt WHERE documents.id = :id;
+
+countActive:
+SELECT COUNT(documents.id) FROM documents WHERE documents.is_active = TRUE;
+
+countActiveByType:
+SELECT COUNT(documents.id) FROM documents WHERE documents.is_active = TRUE AND documents.file_type = :fileType;
+
+countActiveNotInTypes:
+SELECT COUNT(documents.id) FROM documents WHERE documents.is_active = TRUE AND documents.file_type NOT IN ?;
+
+sumActiveFileSize:
+SELECT COALESCE(SUM(documents.file_size), 0) FROM documents WHERE documents.is_active = TRUE;

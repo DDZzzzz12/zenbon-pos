@@ -1,6 +1,5 @@
 package org.example.project.service
 
-import com.zaxxer.hikari.HikariConfig
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
@@ -10,21 +9,16 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import org.example.project.core.config.ShopConfigurationManager
-import org.example.project.database.DatabaseFactory
-import org.example.project.features.employee.data.repository.EmployeeInfoRepositoryImpl
-import org.example.project.features.employee.data.repository.EmployeeRepositoryImpl
-import org.example.project.features.employee.data.repository.PermissionGroupRepositoryImpl
-import org.example.project.features.employee.domain.models.Employee
+import org.example.project.db.Isolation
 import org.example.project.features.order.data.service.RotationAssignmentServiceImpl
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.infrastructure.plugins.initDB
-import org.example.project.testutils.PostgresTestDatabase
-import org.example.project.testutils.TestData
-import org.example.project.utils.dbQuery
+import org.example.project.features.setup.domain.repository.ShopInfoRepository
+import org.example.project.infrastructure.di.reposModuleOn
+import org.example.project.infrastructure.di.serializationModule
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.services.rotationAssignmentService
+import org.example.project.testutils.seed.services.setRotationPool
 import org.example.project.utils.errorHandling.RetryConfig
 import org.example.project.utils.errorHandling.withRetryThrows
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.DisplayName
@@ -33,15 +27,13 @@ import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
 import org.koin.core.context.startKoin
 import org.koin.core.context.stopKoin
-import org.koin.dsl.module
-import java.sql.Connection
 import java.util.concurrent.CountDownLatch
 import kotlin.test.assertNotEquals
 
 /**
  * emu20 NOTE-r on real PostgreSQL: two station opens a second apart went to the same waiter.
  *
- * H2 cannot show this, because the danger is Postgres REPEATABLE READ — the isolation `createOrder`
+ * H2 could not show this, because the danger is Postgres REPEATABLE READ — the isolation `createOrder`
  * runs its table open under. A FOR UPDATE row lock alone does not refresh a REPEATABLE READ snapshot;
  * what makes the locked cursor read safe is that the first pick genuinely UPDATED the row, so the
  * second transaction's `SELECT … FOR UPDATE` fails with a serialization error (40001) and
@@ -56,51 +48,38 @@ import kotlin.test.assertNotEquals
  *  4. B picks while A is still open; then A commits.
  *
  * Before the fix B read the cursor from that reloaded cache and handed out A's employee again.
+ *
+ * On TestDb since step 5 (S4l; was `postgresTest` over an Exposed-built schema): the fresh-install baseline, each
+ * table open a REPEATABLE READ write transaction of the engine's transactor, and `ShopConfigurationManager` on a Koin
+ * of the repository layer over the same engine.
  */
-@Tag("postgres")
+@Tag("testdb")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @DisplayName("Round-robin picks are distinct on real PostgreSQL (emu20 NOTE-r)")
 class RotationPickPostgresConcurrencyTest {
-    private lateinit var pg: PostgresTestDatabase
-
-    private val service =
-        RotationAssignmentServiceImpl(
-            employeeRepository = EmployeeRepositoryImpl(),
-            configManager = ShopConfigurationManager,
-            permissionGroups = PermissionGroupRepositoryImpl(),
-            employeeInfoRepository = EmployeeInfoRepositoryImpl(),
-        )
+    private lateinit var db: TestDbScope
+    private lateinit var service: RotationAssignmentServiceImpl
 
     @BeforeAll
     fun startDatabase() {
-        pg = PostgresTestDatabase.start()
+        db = TestDbScope.open()
         stopKoin()
-        if (DatabaseFactory.isInitialized()) DatabaseFactory.close()
-        initDB(
-            HikariConfig().apply {
-                jdbcUrl = pg.jdbcUrl
-                driverClassName = "org.postgresql.Driver"
-                username = "postgres"
-                password = "postgres"
-                maximumPoolSize = 8
-                isAutoCommit = false
-            },
-            runMigrations = false,
-        )
-        startKoin { modules(module { single { ConfigurationRepository() } }) }
+        // ShopConfigurationManager takes its rotation-cursor advisory lock from the engine and resolves the first shop
+        // and its configuration through the repositories: the repository layer over the test engine.
+        startKoin { modules(serializationModule, reposModuleOn { db.engine }) }
+        service = db.rotationAssignmentService()
 
-        TestData.createShopInfo()
+        db.seed.shop()
         (1..3).forEach { n ->
-            val employee = TestData.createCashier(employeeNumber = "K00$n", username = "pool$n")
-            transaction { Employee.findById(employee.id)!!.inRotationPool = true }
+            val employee = db.seed.cashier(employeeNumber = "K00$n", username = "pool$n")
+            db.setRotationPool(employee.id, inPool = true)
         }
     }
 
     @AfterAll
     fun stopDatabase() {
         stopKoin()
-        DatabaseFactory.close()
-        pg.close()
+        db.close()
     }
 
     /** One table open's transaction: snapshot first, as `createOrder` reads config before it picks. */
@@ -111,14 +90,14 @@ class RotationPickPostgresConcurrencyTest {
         beforeCommit: CompletableDeferred<Unit>?,
     ): String =
         withRetryThrows(operationName = "rotationPickPostgresTest", config = RetryConfig.AGGRESSIVE) {
-            dbQuery(transactionIsolation = Connection.TRANSACTION_REPEATABLE_READ) {
-                ShopInfo.all().count()
+            db.engine.transactor.run(write = true, isolation = Isolation.REPEATABLE_READ) {
+                db.seed.repository<ShopInfoRepository>().findAll()
                 snapshotsTaken.countDown()
                 snapshotsTaken.await()
-                beforePick?.await()
-                val picked = service.pickNextEmployee().employeeNumber
+                runBlocking { beforePick?.await() }
+                val picked = service.pickInTransaction().employeeNumber
                 afterPick?.complete(Unit)
-                beforeCommit?.await()
+                runBlocking { beforeCommit?.await() }
                 picked
             }
         }

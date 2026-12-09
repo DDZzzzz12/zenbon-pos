@@ -1,0 +1,78 @@
+-- The match ladder's candidates (MatchCandidateRepositoryImpl). Reads of invoice, invoice_booking,
+-- sales_invoice, contract, contract_instalment, supplier, supplier_bank_account, business_partner and debtor,
+-- all read-only here: their writes belong to slices 5 and 7 (the residuals invoice.open_amount,
+-- sales_invoice.open_amount and contract_instalment.open_amount stay written by AllocationWriter).
+--
+-- The two "still open" predicates restate InvoiceResidual / SalesInvoiceResidual: COALESCE(open, due, gross) > 0
+-- is equivalent to their NULL cascade (COALESCE stops at the first non-NULL term, a settled zero included).
+-- MatchCandidateQueueParityTest pins them against the allocation queue on every NULL/zero/negative pattern.
+-- A decimal is compared only as (col + 0.0) > 0, so SQLite compares the TEXT column as a number; no money is
+-- summed and no decimal is ordered in SQL. business_partner."name" and contract."name" are the only quoted
+-- identifiers. NULLS LAST is written out as (col IS NULL) so all engines agree.
+
+-- :bookedFrom null = no Buchungsbeginn. An invoice with no issue date stays in (it cannot be shown to be out
+-- of scope). One invoice_booking row per invoice; no row at all is unpaid.
+selectOpenInvoices:
+SELECT invoice.id, invoice.invoice_number, invoice.payment_reference, invoice.supplier_id, invoice.issue_date,
+       invoice.due_date, invoice.open_amount, invoice.amount_due, invoice.tax_inclusive_total
+FROM invoice
+LEFT JOIN invoice_booking ON invoice_booking.invoice_id = invoice.id
+WHERE (COALESCE(invoice.open_amount, invoice.amount_due, invoice.tax_inclusive_total) + 0.0) > 0
+  AND invoice_booking.paid_at IS NULL
+  AND (CAST(:bookedFrom AS TEXT) IS NULL OR invoice.issue_date IS NULL OR invoice.issue_date >= :bookedFrom)
+ORDER BY (invoice.due_date IS NULL), invoice.due_date, invoice.id
+LIMIT :limit;
+
+-- Only ISSUED invoices are live obligations (sales_invoice has no paid_at). issue_date is NOT NULL.
+selectOpenSalesInvoices:
+SELECT sales_invoice.id, sales_invoice.invoice_number, sales_invoice.payment_reference, sales_invoice.debtor_id,
+       sales_invoice.issue_date, sales_invoice.due_date, sales_invoice.open_amount, sales_invoice.amount_due,
+       sales_invoice.tax_inclusive_total
+FROM sales_invoice
+WHERE (COALESCE(sales_invoice.open_amount, sales_invoice.amount_due, sales_invoice.tax_inclusive_total) + 0.0) > 0
+  AND sales_invoice.status = 'ISSUED'
+  AND (CAST(:bookedFrom AS TEXT) IS NULL OR sales_invoice.issue_date >= :bookedFrom)
+ORDER BY sales_invoice.issue_date, sales_invoice.id
+LIMIT :limit;
+
+-- A NULL open_amount is settleable: nothing writes one until an allocation is made. Newest due date first.
+selectSettleableInstalments:
+SELECT contract_instalment.id, contract_instalment.contract_id, contract."name", contract.supplier_id,
+       contract.sepa_mandate_id, contract_instalment.expected_amount, contract.expected_amount AS contract_expected_amount,
+       contract.tolerance_pct, contract.tolerance_abs, contract_instalment.due_date, contract_instalment.open_amount
+FROM contract_instalment
+JOIN contract ON contract.id = contract_instalment.contract_id
+WHERE contract.is_active = TRUE
+  AND (contract_instalment.open_amount IS NULL OR (contract_instalment.open_amount + 0.0) > 0)
+ORDER BY contract_instalment.due_date DESC, contract_instalment.id DESC
+LIMIT :limit;
+
+-- An IBAN belongs to the party; its creditor role is reached through supplier.partner_id. Lowest account id.
+selectSupplierIdForIban:
+SELECT supplier.id
+FROM supplier
+JOIN supplier_bank_account ON supplier_bank_account.partner_id = supplier.partner_id
+WHERE supplier_bank_account.iban = :iban
+ORDER BY supplier_bank_account.id, supplier.id
+LIMIT 1;
+
+selectSupplierIdForCreditorId:
+SELECT supplier.id
+FROM supplier
+WHERE supplier.sepa_creditor_id = :creditorId
+ORDER BY supplier.id
+LIMIT 1;
+
+selectSupplierNormalizedNames:
+SELECT supplier.id, business_partner.normalized_name
+FROM supplier
+JOIN business_partner ON business_partner.id = supplier.partner_id
+WHERE supplier.id IN ?
+ORDER BY supplier.id;
+
+selectDebtorNames:
+SELECT debtor.id, business_partner."name"
+FROM debtor
+JOIN business_partner ON business_partner.id = debtor.partner_id
+WHERE debtor.id IN ?
+ORDER BY debtor.id;

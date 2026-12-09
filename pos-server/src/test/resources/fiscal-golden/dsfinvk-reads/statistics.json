@@ -1,0 +1,13 @@
+{
+    "totalZBons": 1,
+    "totalTransactions": 14,
+    "totalLineItems": 16,
+    "totalPayments": 14,
+    "totalTseTransactions": 14,
+    "totalRevenue": "189.36",
+    "totalVatAmount": "24.40",
+    "currenciesIncluded": [
+        "EUR",
+        "CHF"
+    ]
+}

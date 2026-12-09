@@ -83,6 +83,16 @@ dependencies {
 
     // The ecr server tier (Stage B2-2): `api` so this host keeps seeing the ecr routes/services once they have moved out.
     api(projects.ecrServer)
+    // Catalog repository contract (:ecr-catalog-core), its SQLDelight implementation (:ecr-sqldelight) and
+    // the :platform-db framework, bound in ReposModule over the PostgreSQL engine.
+    implementation(projects.ecrCatalogCore)
+    implementation(projects.ecrSqldelight)
+    implementation(projects.platformDb)
+    // Every area's SQLite schema, combined into one installation file by InstallationSqliteSchema (step 3).
+    implementation(projects.platformSqldelight)
+    implementation(projects.fiscalSqldelight)
+    implementation(projects.accountingSqldelight)
+    implementation(projects.backofficeSqldelight)
     // The fiscal server tier (Stage B2-3): `api` so this host keeps seeing the fiscal routes/services once they have moved out.
     api(projects.fiscalServer)
     // The accounting server tier (Stage B2-4): `api` so this host keeps seeing the accounting routes/services once they have moved out.
@@ -138,12 +148,7 @@ dependencies {
     // Ktor Serialization
     implementation(libs.ktor.serializationKotlinxJson)
 
-    // Database and ORM
-    implementation(libs.exposed.core)
-    implementation(libs.exposed.dao)
-    implementation(libs.exposed.jdbc)
-    implementation(libs.exposed.kotlinDatetime)
-    implementation(libs.exposed.json)
+    // Database
     implementation(libs.hikaricp)
     implementation(libs.postgresql)
 
@@ -199,7 +204,6 @@ dependencies {
     testImplementation(libs.kotlin.test.junit5)
     testImplementation(libs.junit.jupiter)
     testImplementation(libs.kotlinx.coroutines.test)
-    testImplementation(libs.h2)
 
     // commons-compress writes the zip64 fixture JarStructureTest needs: no real artifact is zip64
     // yet, and java.util.zip offers no way to force the zip64 records on a small archive.
@@ -211,13 +215,14 @@ dependencies {
     // linux-amd64 covers CI runners; darwin-amd64 runs under Rosetta on Apple Silicon (there is NO
     // arm64 alias in the catalog). Both are declared so CI and local Mac both resolve a binary.
     // These are gated behind the "postgres"/"realdata" JUnit tags and the dedicated postgresTest/
-    // realdataTest Gradle tasks — the default `test` task stays H2-only, so a missing platform
+    // realdataTest Gradle tasks — the default `test` task excludes those tags, so a missing platform
     // binary can never turn the standard suite red.
     //
     // Deliberately NOT the main wiring: this declaration carries no excludes, so testRuntimeClasspath
     // still pulls the transitive linux-amd64-alpine artifact at 14.22.0. That is fine and left alone
     // — a test classpath is never shipped, so its size and its PG version skew reach no operator.
     // verifyDatabaseBinaries therefore inspects runtimeClasspath only and says nothing about this.
+    testImplementation(projects.platformDbTesting)
     testImplementation(libs.embedded.postgres)
     testRuntimeOnly(libs.embedded.postgres.binaries.linux.amd64)
     testRuntimeOnly(libs.embedded.postgres.binaries.darwin.amd64)
@@ -390,15 +395,32 @@ afterEvaluate {
 
 tasks.test {
     useJUnitPlatform {
-        // The default suite is H2-only. PostgreSQL-backed tests (zonky embedded PG, or a real
+        // PostgreSQL-backed tests (zonky embedded PG, or a real
         // backup restored into Docker) are opt-in via their own tasks below — excluding the tags
         // here keeps `./gradlew :pos-server:test` green even on a machine with no PG binary.
+        // The @Tag("testdb") classes (the step-5 folders on TestDb, embedded zonky PostgreSQL with a template database
+        // copied per test) run here since S7 T10; the default suite therefore needs the embedded binary, as
+        // PostgresBaselineTest and the TestDb proof tests already did.
         excludeTags("postgres", "realdata")
     }
     jvmArgs("-Djava.library.path=$tseNativeLibPath")
     environment("LD_LIBRARY_PATH", tseNativeLibPath)
-    // Restart test JVM periodically to prevent H2 in-memory database accumulation
-    forkEvery = 5
+    // Measured in S7 T10 (notes: docs/superpowers/plans/2026-11-22-database-engine-framework-step5-s7-t10-notes.md).
+    // The testdb classes at forkEvery 15 / 1g: 58 min, test JVM RSS peak 0.43 GiB; at forkEvery 40: 52 min, 0.46 GiB,
+    // and one order-dependent failure (TsePendingSweeperLinkTest, green alone) the regrouping exposed. 15 keeps the
+    // lower peak and the proven grouping. The 94 untagged classes alone cost 246 s at the old forkEvery 5 and 36 s with
+    // no forking; inside this task they now fork every 15 classes like the rest.
+    maxHeapSize = "1g"
+    forkEvery = 15
+}
+
+// Alias for one release (S7 T10): the @Tag("testdb") classes it used to run are part of `test` now. Kept so
+// scripts and habits naming it keep working; it runs `test` and has no tests of its own, so its result XMLs are
+// `build/test-results/test/`, not `testDbTest/`. Delete it in the release after the one that ships the fold.
+val testDbTest by tasks.registering {
+    group = "verification"
+    description = "Alias of :pos-server:test (the @Tag(\"testdb\") classes run there since S7 T10); kept for one release."
+    dependsOn(tasks.test)
 }
 
 // `Snapshots` re-records only when RECORD_SNAPSHOTS=true. A Test task captures its whole environment at
@@ -423,6 +445,60 @@ val postgresTest by tasks.registering(Test::class) {
     jvmArgs("-Djava.library.path=$tseNativeLibPath")
     environment("LD_LIBRARY_PATH", tseNativeLibPath)
     // One embedded PG per test class (JUnit PER_CLASS lifecycle) — no per-method forking needed.
+    shouldRunAfter(tasks.test)
+}
+
+// The fiscal goldens on SQLite (step 5, S8): the @Tag("testdb") classes of the fiscalgolden package run over an
+// installation SQLite file (`SqliteEngine` on `InstallationSqliteSchema`) instead of embedded PostgreSQL, against the
+// same unchanged golden files. `pos.test.engine=sqlite` is read by `TestDb.newGoldenDatabase()`. Deliberately NOT
+// wired into `check`/`test` (the default suite already takes close to an hour); CI invokes it explicitly
+// (`./gradlew :pos-server:sqliteGoldenTest`). Goldens are never recorded from this leg (`GoldenFiles` refuses).
+val sqliteGoldenTest by tasks.registering(Test::class) {
+    group = "verification"
+    description = "Runs the @Tag(\"testdb\") fiscal-golden classes on SQLite (pos.test.engine=sqlite) against the unchanged goldens."
+    testClassesDirs = sourceSets["test"].output.classesDirs
+    classpath = sourceSets["test"].runtimeClasspath
+    useJUnitPlatform {
+        includeTags("testdb")
+    }
+    filter {
+        includeTestsMatching("org.example.project.features.fiscalgolden.*")
+    }
+    systemProperty("pos.test.engine", "sqlite")
+    jvmArgs("-Djava.library.path=$tseNativeLibPath")
+    environment("LD_LIBRARY_PATH", tseNativeLibPath)
+    maxHeapSize = "1g"
+    shouldRunAfter(tasks.test)
+}
+
+// The ecr races on SQLite: the @Tag("testdb") concurrency classes of the till workflows (bill settlement, Storno, order
+// open, item and table transfers, order/bill lock ordering, rotation picks) run over an installation SQLite file
+// instead of embedded PostgreSQL (`pos.test.engine=sqlite`, read by `TestDb.newEngineDatabase()`), with the same
+// assertions. SQLite serialises writers on `BEGIN IMMEDIATE`, so this proves the services stay correct when callers
+// queue on the engine's lock instead of contending on row locks. The Postgres-only lock tests (`*Postgres*`, side
+// connections holding `FOR UPDATE` or advisory locks) are not in this list. Not wired into `check`/`test`, like
+// `sqliteGoldenTest`; run it explicitly (`./gradlew :pos-server:sqliteRaceTest`).
+val sqliteRaceTest by tasks.registering(Test::class) {
+    group = "verification"
+    description = "Runs the ecr concurrency (race) classes on SQLite (pos.test.engine=sqlite)."
+    testClassesDirs = sourceSets["test"].output.classesDirs
+    classpath = sourceSets["test"].runtimeClasspath
+    useJUnitPlatform {
+        includeTags("testdb")
+    }
+    filter {
+        includeTestsMatching("org.example.project.features.bill.BillSettleConcurrencyTest")
+        includeTestsMatching("org.example.project.features.bill.StornoConcurrencyTest")
+        includeTestsMatching("org.example.project.features.order.OrderOpenConcurrencyTest")
+        includeTestsMatching("org.example.project.features.order.ItemTransferConcurrencyTest")
+        includeTestsMatching("org.example.project.service.TableTransferConcurrencyTest")
+        includeTestsMatching("org.example.project.service.OrderBillLockOrderingConcurrencyTest")
+        includeTestsMatching("org.example.project.service.RotationAssignmentConcurrencyTest")
+    }
+    systemProperty("pos.test.engine", "sqlite")
+    jvmArgs("-Djava.library.path=$tseNativeLibPath")
+    environment("LD_LIBRARY_PATH", tseNativeLibPath)
+    maxHeapSize = "1g"
     shouldRunAfter(tasks.test)
 }
 
@@ -466,7 +542,7 @@ val fatjarTest by tasks.registering(Test::class) {
 }
 
 // Local-only real-data integration check: restores a real backup into PostgreSQL (into the CURRENT
-// Exposed schema), replays ONLY the round-5/7 DATA migrations V95..V97 over the real rows (a FULL
+// fresh-install schema), replays ONLY the round-5/7 DATA migrations V95..V97 over the real rows (a FULL
 // V77..Vmax replay is impossible from a data-only restore — see RealDataMigrationCheck's FINDING),
 // then runs a DSFinV-K export over the real closings. Defaults to an EMBEDDED zonky PG (no Docker
 // needed); uses Docker only when POS_TEST_PG_URL is set or one is already reachable. Skips loudly

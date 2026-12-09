@@ -1,0 +1,13 @@
+-- Read side of changelog_release (written only by release-marker migrations). Explicit column list in
+-- schema order; the JSON note columns are read as text (jsonb text on PostgreSQL, JSON text on H2).
+-- No ORDER BY or paging here: release_version is text, and text order ("1.0.9" above "1.0.11") is wrong
+-- for versions and differs between engines (Postgres collation vs SQLite byte order). The repository
+-- sorts by version number and pages in memory; there is one row per release, so the table stays small.
+selectAll:
+SELECT release_version, release_date, title_en, title_de, title_zh, summary_en, summary_de, summary_zh,
+       highlights_en, highlights_de, highlights_zh, known_issues_en, known_issues_de, known_issues_zh,
+       applied_at, applied_by, created_at
+FROM changelog_release;
+
+countAll:
+SELECT COUNT(*) FROM changelog_release;

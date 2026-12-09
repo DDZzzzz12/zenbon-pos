@@ -6,8 +6,6 @@ import org.example.project.features.customexport.domain.catalogue.ExportCatalogu
 import org.example.project.features.customexport.domain.catalogue.ExportField
 import org.example.project.features.customexport.domain.catalogue.ExportTableRegistry
 import org.example.project.features.customexport.domain.catalogue.SchemaGraph
-import org.example.project.features.partner.database.tables.BusinessPartnerTable
-import org.example.project.features.supplier.database.tables.SupplierBankAccountTable
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
@@ -39,13 +37,13 @@ class ManyRelationIsNotOfferedTest {
         setOf(Capability.CUSTOM_EXPORT_READ, Capability.CREDITOR_READ, Capability.DEBTOR_READ)
 
     /** The table name as it appears inside a field key, via `SchemaGraph.segmentOf`. */
-    private val bankAccount = SupplierBankAccountTable.tableName.lowercase()
+    private val bankAccount = "supplier_bank_account"
 
     @Test
     fun `the table is registered`() {
         val entry =
             assertNotNull(
-                ExportTableRegistry.entryFor(SupplierBankAccountTable),
+                ExportTableRegistry.entryFor("supplier_bank_account"),
                 "the rest of this class proves nothing if the table is simply absent from the registry",
             )
         assertEquals("Bankverbindung", entry.label)
@@ -114,7 +112,7 @@ class ManyRelationIsNotOfferedTest {
 
         assertTrue(offered.isEmpty(), "offered: ${offered.map { it.key }}")
         assertTrue(
-            ExportCatalogue.subjects.flatMap { it.allAggregates }.any { it.table == SupplierBankAccountTable },
+            ExportCatalogue.subjects.flatMap { it.allAggregates }.any { it.table == "supplier_bank_account" },
             "the table must be reachable as an aggregate, or the assertion above is passed by absence",
         )
     }
@@ -127,7 +125,7 @@ class ManyRelationIsNotOfferedTest {
     fun `the graph finds the path and marks it to-many`() {
         val path =
             assertNotNull(
-                SchemaGraph.pathsFrom(BusinessPartnerTable).firstOrNull { it.target == SupplierBankAccountTable },
+                SchemaGraph.pathsFrom("business_partner").firstOrNull { it.target == "supplier_bank_account" },
                 "registering the table must make its relation discoverable, or the later slice has nothing to build on",
             )
 
@@ -151,8 +149,8 @@ class ManyRelationIsNotOfferedTest {
     fun `it is the cardinality filter that removes it`() {
         val subject = assertNotNull(ExportCatalogue.subject("partner"))
 
-        assertTrue(SchemaGraph.pathsFrom(subject.root).any { it.target == SupplierBankAccountTable })
-        assertTrue(subject.paths.none { it.target == SupplierBankAccountTable })
+        assertTrue(SchemaGraph.pathsFrom(subject.root).any { it.target == "supplier_bank_account" })
+        assertTrue(subject.paths.none { it.target == "supplier_bank_account" })
         assertTrue(subject.paths.all { it.cardinality == Cardinality.ONE })
     }
 }

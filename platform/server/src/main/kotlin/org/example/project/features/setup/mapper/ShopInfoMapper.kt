@@ -1,7 +1,7 @@
 /**
  * Shop Information entity to DTO mapping functions.
  *
- * Provides conversion methods for ShopInfo entities to their corresponding DTOs
+ * Provides conversion methods for ShopInfoRecords to their corresponding DTOs
  * for API responses and data transfer operations.
  *
  * @since 1.0.0
@@ -10,14 +10,14 @@
 package org.example.project.features.setup.mapper
 
 import org.example.project.core.domain.dto.setup.ShopInfoDto
-import org.example.project.features.setup.domain.models.ShopInfo
+import org.example.project.features.setup.domain.models.ShopInfoRecord
 
 /**
- * Converts ShopInfo entity to ShopInfoResponseDto.
+ * Converts ShopInfoRecord to ShopInfoResponseDto.
  */
-fun ShopInfo.toResponse(): ShopInfoDto.ShopInfoResponseDto =
+fun ShopInfoRecord.toResponse(): ShopInfoDto.ShopInfoResponseDto =
     ShopInfoDto.ShopInfoResponseDto(
-        shopId = this.id.value,
+        shopId = this.shopId,
         shopName = this.shopName,
         companyName = this.companyName,
         shopAddress = this.shopAddress,
@@ -39,15 +39,15 @@ fun ShopInfo.toResponse(): ShopInfoDto.ShopInfoResponseDto =
         createAt = this.createAt.toString(),
     )
 
-fun ShopInfo.toEmployeeShopInfoResponseDto(): ShopInfoDto.EmployeeShopInfoDto =
+fun ShopInfoRecord.toEmployeeShopInfoResponseDto(): ShopInfoDto.EmployeeShopInfoDto =
     ShopInfoDto.EmployeeShopInfoDto(
-        shopId = this.id.value,
+        shopId = this.shopId,
         shopName = this.shopName,
         shopAddress = this.shopAddress,
         shopCity = this.shopCity,
     )
 
 /**
- * Extension function to create ShopInfoResponseDto.fromEntity() functionality.
+ * Extension function to create ShopInfoResponseDto.fromRecord() functionality.
  */
-fun ShopInfoDto.ShopInfoResponseDto.Companion.fromEntity(entity: ShopInfo): ShopInfoDto.ShopInfoResponseDto = entity.toResponse()
+fun ShopInfoDto.ShopInfoResponseDto.Companion.fromRecord(record: ShopInfoRecord): ShopInfoDto.ShopInfoResponseDto = record.toResponse()

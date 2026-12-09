@@ -6,26 +6,21 @@ import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.dto.payment.PaymentDto
 import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.database.tables.BillTable
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.bill.domain.models.BillVatDetail
 import org.example.project.features.bill.domain.service.BillService
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.domain.models.Vat
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.testutils.TestData
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.billRecord
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShop
+import org.example.project.testutils.seed.setSessionOwner
+import org.example.project.testutils.seed.stornoOf
+import org.example.project.testutils.seed.tableSession
 import org.example.project.testutils.testApp
-import org.example.project.testutils.testJson
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.io.ByteArrayInputStream
@@ -36,7 +31,7 @@ import kotlin.test.assertTrue
 
 /**
  * E2E-2026-09-15 N1 / plan 2026-09-16 P1.2: an EMPLOYEE tip (TrinkgeldAN) is non-taxable and is
- * NOT turnover, so P1.1 stopped storing it as a 0 % [org.example.project.features.bill.domain.models.BillVatDetail]
+ * NOT turnover, so P1.1 stopped storing it as a 0 % `bill_vat_detail`
  * row. `generateBonkopfUst` builds `transactions_vat.csv` FROM those rows, so without a
  * hand-built key-5 row of its own the per-Beleg gross is short by the tip while
  * `transactions.UMS_BRUTTO` (`billAmount − promotionAmount + tips − …`) is not — the exact
@@ -63,10 +58,21 @@ import kotlin.test.assertTrue
  *  - pre-upgrade bill: its own 0 % row already produced the key-5 row, so emitting another would
  *    double-count the tip.
  */
+@Tag("testdb")
 @DisplayName("transactions_vat carries the employee tip as key 5 (E2E-2026-09-15 N1)")
 class DsfinvkEmployeeTipBonkopfUstTest {
+    private lateinit var db: FiscalTestDb
+
+    @BeforeEach
+    fun openDb() {
+        db = FiscalTestDb.open()
+    }
+
+    @AfterEach
+    fun closeDb() = db.close()
+
     private val deviceId = "emptip-bonkopf-device"
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @AfterEach
     fun resetBillNumberTracker() = BillNumberTracker.clearAll()
@@ -88,6 +94,7 @@ class DsfinvkEmployeeTipBonkopfUstTest {
     fun `employee tip - per-Beleg BRUTTO reconciles and the tip is key 5`() {
         var billId = 0L
         testApp(
+            engine = { db.engine },
             setupData = {
                 // 20.00 item @19 %, 3.00 EMPLOYEE tip, 23.00 cash — closed by the real service.
                 billId = closeTippedBillThroughTheService(TippedBillSpec(item = BigDecimal("20.00"), tip = BigDecimal("3.00")))
@@ -96,19 +103,16 @@ class DsfinvkEmployeeTipBonkopfUstTest {
         ) { _ ->
             // Fixture shape FIRST: without this the assertions below would pass vacuously against a
             // pre-P1.1 bill, whose own 0 % row would produce the key-5 row through the normal loop.
-            transaction {
-                val bill = Bill.findById(billId)!!
-                assertTrue(
-                    bill.vatDetails.none { it.vat.vatRate.compareTo(BigDecimal.ZERO) == 0 },
-                    "fixture sanity: after P1.1 the employee tip is NOT a 0 % VAT row; got " +
-                        "${bill.vatDetails.map { it.vat.vatRate to it.totalAmount }}",
-                )
-                assertEquals(
-                    0,
-                    bill.vatDetails.sumOf { it.totalAmount }.compareTo(BigDecimal("20.00")),
-                    "fixture sanity: vatDetails carry the taxable turnover only, not the tip",
-                )
-            }
+            assertTrue(
+                vatDetailsOf(billId).none { it.first.compareTo(BigDecimal.ZERO) == 0 },
+                "fixture sanity: after P1.1 the employee tip is NOT a 0 % VAT row; got " +
+                    "${vatDetailsOf(billId).map { it.first to it.second }}",
+            )
+            assertEquals(
+                0,
+                vatDetailsOf(billId).sumOf { it.second }.compareTo(BigDecimal("20.00")),
+                "fixture sanity: vatDetails carry the taxable turnover only, not the tip",
+            )
 
             val zip = exportZip()
             val bonId = "B-$billId"
@@ -159,6 +163,7 @@ class DsfinvkEmployeeTipBonkopfUstTest {
     fun `zero-rated item plus employee tip - one key-5 row, not two`() {
         var billId = 0L
         testApp(
+            engine = { db.engine },
             setupData = {
                 // 5.00 item @0 %, 3.00 EMPLOYEE tip, 8.00 cash.
                 billId =
@@ -171,19 +176,16 @@ class DsfinvkEmployeeTipBonkopfUstTest {
             // Fixture shape FIRST: the claim is about a post-P1.1 bill whose SINGLE VAT row is the
             // 0 %-rated ITEM. On a pre-upgrade bill there would be a second 0 % row (the tip) and
             // the carrier would return ZERO, so the collision under test would not arise at all.
-            transaction {
-                val bill = Bill.findById(billId)!!
-                assertEquals(1, bill.vatDetails.count(), "fixture sanity: only the item's own 0 % row exists")
-                assertTrue(
-                    bill.vatDetails.all { it.vat.vatRate.compareTo(BigDecimal.ZERO) == 0 },
-                    "fixture sanity: the item really is 0 %-rated, so it maps to key 5 like the tip",
-                )
-                assertEquals(
-                    0,
-                    bill.vatDetails.sumOf { it.totalAmount }.compareTo(BigDecimal("5.00")),
-                    "fixture sanity: Σ vatDetails is the item alone (5.00), not 8.00 — the tip is carried outside",
-                )
-            }
+            assertEquals(1, vatDetailsOf(billId).count(), "fixture sanity: only the item's own 0 % row exists")
+            assertTrue(
+                vatDetailsOf(billId).all { it.first.compareTo(BigDecimal.ZERO) == 0 },
+                "fixture sanity: the item really is 0 %-rated, so it maps to key 5 like the tip",
+            )
+            assertEquals(
+                0,
+                vatDetailsOf(billId).sumOf { it.second }.compareTo(BigDecimal("5.00")),
+                "fixture sanity: Σ vatDetails is the item alone (5.00), not 8.00 — the tip is carried outside",
+            )
 
             val zip = exportZip()
             val bonId = "B-$billId"
@@ -228,6 +230,7 @@ class DsfinvkEmployeeTipBonkopfUstTest {
     fun `storno of a tipped bill - the key-5 tip is reversed exactly once`() {
         var reversalId = 0L
         testApp(
+            engine = { db.engine },
             setupData = {
                 val originalId =
                     closeTippedBillThroughTheService(TippedBillSpec(item = BigDecimal("20.00"), tip = BigDecimal("3.00")))
@@ -236,9 +239,9 @@ class DsfinvkEmployeeTipBonkopfUstTest {
                 attachToClosing(originalId, reversalId)
             },
         ) { _ ->
-            transaction {
-                val reversal = Bill.findById(reversalId)!!
-                assertTrue(reversal.deletedBill != null, "fixture sanity: this really is a reverse Beleg")
+            run {
+                val reversal = db.seed.billRecord(reversalId)
+                assertTrue(reversal.deletedBillId != null, "fixture sanity: this really is a reverse Beleg")
             }
 
             val zip = exportZip()
@@ -275,6 +278,7 @@ class DsfinvkEmployeeTipBonkopfUstTest {
     fun `pre-upgrade bill whose tip is still a 0pct row - one key-5 row, not double-counted`() {
         var billId = 0L
         testApp(
+            engine = { db.engine },
             setupData = {
                 billId = closeTippedBillThroughTheService(TippedBillSpec(item = BigDecimal("20.00"), tip = BigDecimal("3.00")))
                 addLegacyZeroRateTipRow(billId)
@@ -283,15 +287,13 @@ class DsfinvkEmployeeTipBonkopfUstTest {
         ) { _ ->
             // Assert the LEGACY fixture shape first — an ineffective rewrite would leave a
             // post-change bill, and every assertion below would then pass for the wrong reason.
-            transaction {
-                val bill = Bill.findById(billId)!!
-                assertEquals(2, bill.vatDetails.count(), "legacy shape: the 19 % row plus the 0 % tip row")
-                assertEquals(
-                    0,
-                    bill.vatDetails.sumOf { it.totalAmount }.compareTo(bill.paidAmount),
-                    "legacy shape: Σ vatDetails == paidAmount is exactly the discriminator the carrier keys on",
-                )
-            }
+            val bill = db.seed.billRecord(billId)
+            assertEquals(2, vatDetailsOf(billId).count(), "legacy shape: the 19 % row plus the 0 % tip row")
+            assertEquals(
+                0,
+                vatDetailsOf(billId).sumOf { it.second }.compareTo(BigDecimal(bill.paidAmount.toPlainString())),
+                "legacy shape: Σ vatDetails == paidAmount is exactly the discriminator the carrier keys on",
+            )
 
             val zip = exportZip()
             val bonId = "B-$billId"
@@ -331,47 +333,44 @@ class DsfinvkEmployeeTipBonkopfUstTest {
      * fixture can close, reverse, and then hang BOTH bills off one closing.
      */
     private fun closeTippedBillThroughTheService(spec: TippedBillSpec): Long {
-        val vat19 = TestData.createDefaultVatRates().first()
+        val vat19 = db.seed.defaultVatRates().first()
         // Always seed the 0 % rate, so its ABSENCE from a post-P1.1 bill's vatDetails is a real
         // finding rather than an artifact of no 0 % rate existing in this fixture.
         val zeroVat = ensureZeroRateVat()
         val itemVat = if (spec.zeroRated) zeroVat else vat19
-        TestData.createShopInfo()
-        val closer = TestData.createManager(employeeNumber = "ETB_MGR", username = "etb_mgr")
-        val cash = TestData.createPaymentType("Cash_ETB", isCash = true)
-        val tws = TestData.createTableWithSession("ETB1")
-        val category = TestData.createCategory("Emp Tip Bonkopf Cat")
-        val product = TestData.createProduct(category.id.value, "Emp Tip Bonkopf Product", "ETB", spec.item)
+        db.seed.shop()
+        val closer = db.seed.manager(employeeNumber = "ETB_MGR", username = "etb_mgr")
+        val cash = db.seed.paymentType("Cash_ETB", isCash = true)
+        val tws = db.seed.tableSession("ETB1")
+        val category = db.seed.category("Emp Tip Bonkopf Cat")
+        val product = db.seed.createProduct(category.id, "Emp Tip Bonkopf Product", "ETB", spec.item)
 
-        transaction {
-            val now = currentTimeStamp()
-            Terminal.new {
-                this.deviceId = this@DsfinvkEmployeeTipBonkopfUstTest.deviceId
-                this.clientId = "TERM-ETB"
-                this.registeredAt = now
-                this.lastSeenAt = now
-            }
-        }
+        val now = currentTimeStamp()
+        db.fiscal.terminal(
+            deviceId = this@DsfinvkEmployeeTipBonkopfUstTest.deviceId,
+            clientId = "TERM-ETB",
+            registeredAt = now,
+            lastSeenAt = now,
+        )
 
         val itemId =
-            transaction {
-                val session = TableSession.findById(tws.session.id)!!
+            run {
+                val session = tws.sessionId
                 // Authorize the closer as the session owner.
-                session.employeeId = closer
-                OrderItem
-                    .new {
-                        this.session = session
-                        this.product = product
-                        this.unitPrice = spec.item
-                        this.finalPrice = spec.item
-                        this.itemStatus = ItemStatus.OPEN
-                        this.vat = itemVat
-                        this.discount = BigDecimal.ONE
-                        this.customPrice = false
-                        this.takeAway = false
-                        this.transferred = false
-                        this.sideNotes = null
-                    }.id.value
+                db.seed.setSessionOwner(session, closer.id)
+                db.fiscal.orderItem(
+                    sessionId = session,
+                    productId = product.id,
+                    unitPrice = spec.item,
+                    finalPrice = spec.item,
+                    itemStatus = ItemStatus.OPEN,
+                    vatId = itemVat,
+                    discount = BigDecimal.ONE,
+                    customPrice = false,
+                    takeAway = false,
+                    transferred = false,
+                    sideNotes = null,
+                )
             }
 
         return runBlocking {
@@ -379,11 +378,11 @@ class DsfinvkEmployeeTipBonkopfUstTest {
                 .get()
                 .get<BillService>()
                 .createBill(
-                    employeeId = closer.id.value.toString(),
+                    employeeId = closer.id.toString(),
                     deviceId = deviceId,
                     request =
                         BillDto.CreateBillRequestDto(
-                            tableSessionId = tws.session.id.value,
+                            tableSessionId = tws.sessionId,
                             orderItems = listOf(itemId),
                             billAmount = spec.item.toPlainString(),
                             tips = spec.tip.toPlainString(),
@@ -391,7 +390,7 @@ class DsfinvkEmployeeTipBonkopfUstTest {
                                 listOf(
                                     PaymentDto.PaymentRequest(
                                         amount = (spec.item + spec.tip).toPlainString(),
-                                        paymentTypeId = cash.id.value,
+                                        paymentTypeId = cash.id,
                                     ),
                                 ),
                         ),
@@ -406,9 +405,9 @@ class DsfinvkEmployeeTipBonkopfUstTest {
      */
     private fun stornoOf(billId: Long): Long {
         val closerId =
-            transaction {
-                val original = Bill.findById(billId)!!
-                original.employeeId.id.value
+            run {
+                val original = db.seed.billRecord(billId)
+                original.employeeId
             }
         runBlocking {
             GlobalContext
@@ -421,10 +420,7 @@ class DsfinvkEmployeeTipBonkopfUstTest {
                     deletingReason = "employee tip bonkopf_ust storno test",
                 )
         }
-        return transaction {
-            val reversal = Bill.find { BillTable.deletedBillId eq billId }.single()
-            reversal.id.value
-        }
+        return db.seed.stornoOf(billId)
     }
 
     /**
@@ -433,30 +429,28 @@ class DsfinvkEmployeeTipBonkopfUstTest {
      * simply absent from the package.
      */
     private fun attachToClosing(vararg billIds: Long) {
-        val shop = transaction { ShopInfo.all().first() }
-        val employee = transaction { Bill.findById(billIds.first())!!.employeeId }
-        val zBon = TestData.createZBonFullDay(shop, employee)
-        transaction { billIds.forEach { Bill.findById(it)!!.zBon = zBon } }
+        val shop = run { db.seed.firstShop() }
+        val employee = db.seed.billRecord(billIds.first()).employeeId
+        val zBon = db.fiscal.zBonFullDay(shop.shopId, employee)
+        billIds.forEach { db.fiscal.updateBill(it, "zbon_id" to zBon) }
     }
 
     /**
      * Rewrites [billId] into the shape a bill closed BEFORE the P1.1 change had: the employee tip
-     * stored as a 0 % [BillVatDetail] row, so `Σ vatDetails == paidAmount`. Mirrors
+     * stored as a 0 % `bill_vat_detail` row, so `Σ vatDetails == paidAmount`. Mirrors
      * `BillTipNotAVatRowTest.addLegacyZeroRateTipRow`, which pins the same shape at the signing
      * surface.
      */
     private fun addLegacyZeroRateTipRow(billId: Long) {
         val zeroVat = ensureZeroRateVat()
-        transaction {
-            val target = Bill.findById(billId)!!
-            BillVatDetail.new {
-                this.bill = target
-                this.totalAmount = target.tips
-                this.netAmount = target.tips
-                this.vatAmount = BigDecimal.ZERO
-                this.vat = zeroVat
-            }
-        }
+        val target = db.seed.billRecord(billId)
+        db.fiscal.billVatDetail(
+            billId = billId,
+            totalAmount = BigDecimal(target.tips.toPlainString()),
+            netAmount = BigDecimal(target.tips.toPlainString()),
+            vatAmount = BigDecimal.ZERO,
+            vatId = zeroVat,
+        )
     }
 
     /**
@@ -464,12 +458,16 @@ class DsfinvkEmployeeTipBonkopfUstTest {
      * at — seeded so its ABSENCE from a post-P1.1 bill's `vatDetails` is a real finding rather than
      * an artifact of no 0 % rate existing in this fixture.
      */
-    private fun ensureZeroRateVat(): Vat =
-        transaction {
-            Vat.findById("C") ?: Vat.new("C") {
-                this.vatClass = "Zero"
-                this.vatRate = BigDecimal("0.0000")
-            }
+
+    /** Bill [billId]'s VAT rows as (rate fraction, gross), in id order. */
+    private fun vatDetailsOf(billId: Long): List<Pair<BigDecimal, BigDecimal>> =
+        db.sql
+            .rows("SELECT v.vat_rate, d.total_amount FROM bill_vat_detail d JOIN vat v ON v.id = d.vat_id WHERE d.bill_id = ? ORDER BY d.id", billId)
+            .map { (it["vat_rate"] as BigDecimal) to (it["total_amount"] as BigDecimal) }
+
+    private fun ensureZeroRateVat(): String =
+        run {
+            db.seed.vat("C", "Zero", "0.0000")
         }
 
     // ============================================

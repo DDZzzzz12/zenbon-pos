@@ -4,26 +4,15 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.order.ItemStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.bill.domain.models.BillVatDetail
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.order.domain.models.ItemExtras
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.payment.domain.models.Vat
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -46,130 +35,128 @@ import kotlin.test.assertTrue
  * sources straight from a persisted `BillVatDetail`, seeded with the equivalent
  * 9.0050/0.9950/10.0000 triple to trigger the same drift there.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K export — brutto=netto+ust rounding invariant (M1)")
 class DsfinvkRoundingInvariantTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
     fun `every emitted VAT row satisfies BRUTTO equals NETTO plus UST at scale 2`() {
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            val cash = TestData.createPaymentType("Cash", isCash = true)
-            val tws = TestData.createTableWithSession("ROUND1")
-            val category = TestData.createCategory("Rounding Cat")
-            val product = TestData.createProduct(category.id.value, "Rounding Product", "RND001")
-            val now = currentTimeStamp()
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val cash = db.seed.paymentType("Cash", isCash = true)
+        val tws = db.seed.tableSession("ROUND1")
+        val category = db.seed.category("Rounding Cat")
+        val product = db.seed.createProduct(category.id, "Rounding Product", "RND001")
+        val now = currentTimeStamp()
 
-            // Custom VAT rate chosen so that 10.00 / (1 + rate), rounded HALF_UP to scale 4,
-            // lands exactly on an X.XY50 tie -> independent rounding of NETTO/UST drifts by 0.01
-            // against BRUTTO.
-            val vatDrift =
-                Vat.new("DRIFT") {
-                    this.vatClass = "Drift"
-                    this.vatRate = BigDecimal("0.1105")
-                }
+        // Custom VAT rate chosen so that 10.00 / (1 + rate), rounded HALF_UP to scale 4,
+        // lands exactly on an X.XY50 tie -> independent rounding of NETTO/UST drifts by 0.01
+        // against BRUTTO.
+        val vatDrift =
+            db.seed.vat("DRIFT", "Drift", "0.1105")
 
-            Terminal.new {
-                deviceId = "unknown"
-                clientId = "TERM-ROUND-TEST"
-                registeredAt = now
-                lastSeenAt = now
-            }
+        db.fiscal.terminal(
+            deviceId = "unknown",
+            clientId = "TERM-ROUND-TEST",
+            registeredAt = now,
+            lastSeenAt = now,
+        )
 
-            val zBon =
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = 1L
-                }
+        val zBon =
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = now,
+                endTime = now,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = now,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = 1L,
+            )
 
-            val session = TableSession.findById(tws.session.id)!!
+        val session = tws.sessionId
 
-            val bill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "ROUND-A"
-                    this.billAmount = BigDecimal("9.00")
-                    this.paidAmount = BigDecimal("9.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
+        val bill =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "ROUND-A",
+                billAmount = BigDecimal("9.00"),
+                paidAmount = BigDecimal("9.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
 
-            // transactions_vat.csv (Bonkopf_USt) is sourced directly from BillVatDetail, not
-            // re-derived from order items — seed the same drift triple explicitly.
-            BillVatDetail.new {
-                this.bill = bill
-                this.vat = vatDrift
-                this.netAmount = BigDecimal("9.0050")
-                this.vatAmount = BigDecimal("0.9950")
-                this.totalAmount = BigDecimal("10.0000")
-            }
+        // transactions_vat.csv (Bonkopf_USt) is sourced directly from BillVatDetail, not
+        // re-derived from order items — seed the same drift triple explicitly.
+        db.fiscal.billVatDetail(
+            billId = bill,
+            vatId = vatDrift,
+            netAmount = BigDecimal("9.0050"),
+            vatAmount = BigDecimal("0.9950"),
+            totalAmount = BigDecimal("10.0000"),
+        )
 
-            // unitPrice=10.00 with a discount (finalPrice=9.00): lines_vat.POS_BRUTTO,
-            // itemamounts.PF_BRUTTO (Basispreis) and businesscases.Z_UMS_BRUTTO all use the
-            // undiscounted unitPrice (10.00) as the gross for this item, so the same
-            // 11.05% rate reproduces the drift in each of those producers too.
-            val item =
-                OrderItem.new {
-                    this.session = session
-                    this.bill = bill
-                    this.product = product
-                    this.unitPrice = BigDecimal("10.00")
-                    this.finalPrice = BigDecimal("9.00")
-                    this.discount = BigDecimal("0.90")
-                    this.vat = vatDrift
-                    this.itemStatus = ItemStatus.PAID
-                    this.takeAway = false
-                }
+        // unitPrice=10.00 with a discount (finalPrice=9.00): lines_vat.POS_BRUTTO,
+        // itemamounts.PF_BRUTTO (Basispreis) and businesscases.Z_UMS_BRUTTO all use the
+        // undiscounted unitPrice (10.00) as the gross for this item, so the same
+        // 11.05% rate reproduces the drift in each of those producers too.
+        val item =
+            db.fiscal.orderItem(
+                sessionId = session,
+                billId = bill,
+                productId = product.id,
+                unitPrice = BigDecimal("10.00"),
+                finalPrice = BigDecimal("9.00"),
+                discount = BigDecimal("0.90"),
+                vatId = vatDrift,
+                itemStatus = ItemStatus.PAID,
+                takeAway = false,
+            )
 
-            // subitems.csv (ZI_BASISPREIS_*) inherits the parent item's VAT rate -> same drift.
-            ItemExtras.new {
-                this.orderItem = item
-                this.productExtras = null
-                this.optionNameSnapshot = "Drift Extra"
-                this.priceDeltaSnapshot = BigDecimal("10.0000")
-                this.groupNameSnapshot = "Add-ons"
-                this.quantity = 1
-            }
+        // subitems.csv (ZI_BASISPREIS_*) inherits the parent item's VAT rate -> same drift.
+        db.fiscal.itemExtra(
+            orderItemId = item,
+            productExtrasId = null,
+            optionNameSnapshot = "Drift Extra",
+            priceDeltaSnapshot = BigDecimal("10.0000"),
+            groupNameSnapshot = "Add-ons",
+            quantity = 1,
+        )
 
-            Payment.new {
-                this.bill = bill
-                this.paymentType = cash
-                this.amount = BigDecimal("9.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
-        }
+        db.fiscal.payment(
+            billId = bill,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("9.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
         val zip =
             runBlocking {

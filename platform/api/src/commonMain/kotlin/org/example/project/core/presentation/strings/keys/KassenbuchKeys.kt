@@ -88,6 +88,7 @@ object KassenbuchKeys {
     val showLinkedPdf = StringKey("kassenbuch.show_linked_pdf")
     val unlinkDocument = StringKey("kassenbuch.unlink_document")
     val linkedDocumentCount = StringKey("kassenbuch.linked_document_count")
+    val linkedDocumentCountOne = StringKey("kassenbuch.linked_document_count_one")
 
     /** Label for the single Beleg an entry is linked to. */
     val linkedDocument = StringKey("kassenbuch.linked_document")

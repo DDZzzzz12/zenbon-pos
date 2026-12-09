@@ -28,7 +28,7 @@ data class BuchungsstapelRow(
 
 /**
  * Input fields the server provides per line item. Lets the row generator stay
- * decoupled from the Exposed entity model — the server maps
+ * decoupled from the server's data model — the server maps
  * KassenbuchHeader + KassenbuchLineItem into this shape.
  */
 data class BuchungsstapelRowInput(

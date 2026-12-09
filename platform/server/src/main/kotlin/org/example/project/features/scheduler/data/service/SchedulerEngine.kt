@@ -10,6 +10,10 @@ import org.example.project.core.domain.enums.scheduler.JobStatus
 import org.example.project.core.domain.enums.scheduler.TriggerSource
 import org.example.project.core.domain.enums.setting.RestoredPathSetting
 import org.example.project.core.error.PosErrorCode
+import org.example.project.core.locks.PlatformLocks
+import org.example.project.db.Isolation
+import org.example.project.db.Transactor
+import org.example.project.db.WriteLock
 import org.example.project.features.scheduler.domain.models.JobExecution
 import org.example.project.features.scheduler.domain.models.ScheduledJob
 import org.example.project.features.scheduler.domain.repository.JobExecutionRepository
@@ -18,7 +22,6 @@ import org.example.project.features.scheduler.domain.service.JobPartiallyFailedE
 import org.example.project.features.scheduler.domain.service.ScheduledJobExecutor
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.utils.TestOnlyApi
-import org.example.project.utils.dbQuery
 import org.slf4j.LoggerFactory
 import java.time.Instant
 import java.time.ZoneId
@@ -27,10 +30,17 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+/**
+ * Runs the scheduled jobs: a tick every [TICK_INTERVAL_SECONDS] dispatches each due job. Every database
+ * step is its own [tx] transaction (the repositories never open one); the executor itself runs outside
+ * any transaction. [writeLock] serialises the scheduled dispatch (see [claimScheduledRun]).
+ */
 class SchedulerEngine(
     private val jobRepo: ScheduledJobRepository,
     private val execRepo: JobExecutionRepository,
     private val executors: List<ScheduledJobExecutor>,
+    private val tx: Transactor,
+    private val writeLock: WriteLock,
     private val calculator: NextRunCalculator = NextRunCalculator(),
     private val clock: () -> Instant = { Instant.now() },
     /**
@@ -96,7 +106,19 @@ class SchedulerEngine(
             )
         }
         val started = clock()
-        val running = dbQuery { execRepo.insertRunning(job.id, TriggerSource.MANUAL, started) }
+        val running =
+            tx.run(write = true) {
+                // Same lock as the scheduled dispatch, so a manual run and a tick cannot both see "nothing running".
+                writeLock.lock(PlatformLocks.SCHEDULER_DISPATCH)
+                if (execRepo.hasRunningFor(job.id)) {
+                    throw PosException(
+                        PosErrorCode.SCHEDULED_JOB_ALREADY_RUNNING,
+                        HttpStatusCode.Conflict,
+                        "Job ${job.name} (${job.type}) is already running",
+                    )
+                }
+                execRepo.insertRunning(job.id, TriggerSource.MANUAL, started)
+            }
         return runAndRecord(job, running, advanceSchedule = false)
     }
 
@@ -114,7 +136,7 @@ class SchedulerEngine(
     /** Exposed for testing. Queries due jobs and dispatches each one. */
     @TestOnlyApi
     suspend fun processDueJobs() {
-        val dueJobs = dbQuery { jobRepo.findDue(clock()) }
+        val dueJobs = tx.run { jobRepo.findDue(clock()) }
         dueJobs.forEach { job ->
             coroutineScope.launch { handleScheduledJob(job) }
         }
@@ -127,19 +149,46 @@ class SchedulerEngine(
             skipForRestoredPaths(job, blocked, now)
             return
         }
-        val running =
-            dbQuery {
-                if (execRepo.hasRunningFor(job.id)) {
-                    execRepo.insertSkipped(job.id, TriggerSource.SCHEDULED, now, "previous run still in progress")
-                    null
-                } else {
-                    execRepo.insertRunning(job.id, TriggerSource.SCHEDULED, now)
-                }
-            } ?: run {
-                advanceNextRun(job, JobStatus.SKIPPED)
-                return
-            }
-        runAndRecord(job, running, advanceSchedule = true)
+        // READ COMMITTED explicitly: after waiting on the lock, each statement must see what the previous
+        // lock holder committed (a REPEATABLE_READ snapshot taken before the wait would not).
+        val claim = tx.run(write = true, isolation = Isolation.READ_COMMITTED) { claimScheduledRun(job, now) }
+        when (claim) {
+            is ScheduledRunClaim.Started -> runAndRecord(job, claim.execution, advanceSchedule = true)
+            ScheduledRunClaim.Overlapping -> advanceNextRun(job, JobStatus.SKIPPED)
+            ScheduledRunClaim.AlreadyHandled ->
+                logger.debug("job {} ({}) was already dispatched by another tick; nothing to do", job.id, job.type)
+        }
+    }
+
+    /**
+     * Inside the dispatch write transaction: starts [job]'s scheduled run (a RUNNING execution), records it
+     * as SKIPPED while a previous run is still in progress, or does nothing when another dispatcher has
+     * already handled this due run.
+     *
+     * [job] is what `findDue` returned, possibly before another dispatcher (an overlapping tick, or a second
+     * server on one database) claimed it. The [PlatformLocks.SCHEDULER_DISPATCH] lock, held until this
+     * transaction ends, serialises the dispatchers; under it the job is re-read, and a run is started only
+     * while the job is still enabled and its `next_run_at` is still the due value [job] carries. That
+     * covers a dispatcher that gets the lock after the first one finished and advanced the job (nothing is
+     * RUNNING any more), as well as one that gets it while the first run is still in progress (the RUNNING
+     * row is then visible). The finish and the advance commit together (see [finishExecution]), so a
+     * dispatcher never sees a finished run whose schedule has not moved on. On SQLite the write transaction
+     * already serialises writers. A MANUAL "run now" ([runNow]) takes no lock and is not de-duplicated.
+     */
+    private fun claimScheduledRun(
+        job: ScheduledJob,
+        now: Instant,
+    ): ScheduledRunClaim {
+        writeLock.lock(PlatformLocks.SCHEDULER_DISPATCH)
+        val current = jobRepo.findById(job.id)
+        if (current == null || !current.enabled || current.nextRunAt != job.nextRunAt || current.nextRunAt > now) {
+            return ScheduledRunClaim.AlreadyHandled
+        }
+        if (execRepo.hasRunningFor(job.id)) {
+            execRepo.insertSkipped(job.id, TriggerSource.SCHEDULED, now, "previous run still in progress")
+            return ScheduledRunClaim.Overlapping
+        }
+        return ScheduledRunClaim.Started(execRepo.insertRunning(job.id, TriggerSource.SCHEDULED, now))
     }
 
     /**
@@ -169,7 +218,7 @@ class SchedulerEngine(
             job.type,
             blocked,
         )
-        dbQuery {
+        tx.run(write = true) {
             execRepo.insertSkipped(job.id, TriggerSource.SCHEDULED, now, "restored paths need review: $blocked")
         }
         advanceNextRun(job, JobStatus.SKIPPED)
@@ -199,7 +248,7 @@ class SchedulerEngine(
             }
 
         val finalExec = finishExecution(job, running, JobStatus.SUCCESS, output, null, advanceSchedule)
-        dbQuery { execRepo.pruneExceeding(job.id, executor.historyRetention) }
+        tx.run(write = true) { execRepo.pruneExceeding(job.id, executor.historyRetention) }
         return finalExec
     }
 
@@ -212,34 +261,60 @@ class SchedulerEngine(
         advanceSchedule: Boolean,
     ): JobExecution {
         val finishedAt = clock()
-        dbQuery { execRepo.markFinished(running.id, finishedAt, status, resultMessage, errorMessage) }
-        if (advanceSchedule) {
-            advanceNextRun(job, status)
-        } else {
-            // Manual run: record the outcome so the job card agrees with the executions list.
-            dbQuery { jobRepo.recordLastRun(job.id, finishedAt, status.name) }
+        val next = if (advanceSchedule) nextRunOrNull(job) else null
+        // One transaction: a dispatcher waiting on the dispatch lock must never see the run finished while
+        // the schedule still shows it due, or it would start the same run again.
+        try {
+            tx.run(write = true) {
+                execRepo.markFinished(running.id, finishedAt, status, resultMessage, errorMessage)
+                if (next != null) {
+                    jobRepo.updateScheduleState(job.id, next, clock(), status.name)
+                } else {
+                    // Manual run, or a schedule that cannot be computed: record the outcome so the job card
+                    // agrees with the executions list.
+                    jobRepo.recordLastRun(job.id, finishedAt, status.name)
+                }
+            }
+        } catch (e: Exception) {
+            // Never leave the run RUNNING: every later claim would see it in progress and skip the job
+            // until a restart. Record the finish on its own; the schedule is retried on the next run.
+            logger.error("could not record the finish and schedule of job ${job.id} together; recording the finish alone", e)
+            tx.run(write = true) { execRepo.markFinished(running.id, finishedAt, status, resultMessage, errorMessage) }
         }
         return running.copy(finishedAt = finishedAt, status = status, resultMessage = resultMessage, errorMessage = errorMessage)
     }
+
+    /** [nextRunOf], or null (logged) when the stored schedule is invalid, so the run's finish is still recorded. */
+    private fun nextRunOrNull(job: ScheduledJob): Instant? =
+        try {
+            nextRunOf(job)
+        } catch (e: IllegalArgumentException) {
+            logger.error("job {} ({}) has an invalid schedule; next run not advanced", job.id, job.type, e)
+            null
+        }
 
     private suspend fun advanceNextRun(
         job: ScheduledJob,
         status: JobStatus,
     ) {
+        val next = nextRunOf(job)
+        tx.run(write = true) { jobRepo.updateScheduleState(job.id, next, clock(), status.name) }
+    }
+
+    private fun nextRunOf(job: ScheduledJob): Instant {
         val zone = runCatching { ZoneId.of(job.timezone) }.getOrDefault(ZoneId.of("Europe/Berlin"))
-        val next = calculator.next(job.frequency, job.timeOfDay, job.dayOfWeek, job.dayOfMonth, zone, clock())
-        dbQuery { jobRepo.updateScheduleState(job.id, next, clock(), status.name) }
+        return calculator.next(job.frequency, job.timeOfDay, job.dayOfWeek, job.dayOfMonth, zone, clock())
     }
 
     @TestOnlyApi
     suspend fun recoverOrphans() {
-        val orphanCount = dbQuery { execRepo.markOrphanRunningAsFailed("interrupted by server restart") }
+        val orphanCount = tx.run(write = true) { execRepo.markOrphanRunningAsFailed("interrupted by server restart") }
         if (orphanCount > 0) logger.warn("recovered $orphanCount orphan RUNNING executions")
 
         val now = clock()
-        val missed = dbQuery { jobRepo.findDue(now) }
+        val missed = tx.run { jobRepo.findDue(now) }
         missed.forEach { job ->
-            dbQuery {
+            tx.run(write = true) {
                 execRepo.insertSkipped(job.id, TriggerSource.SCHEDULED, now, "missed while server was down")
             }
             advanceNextRun(job, JobStatus.SKIPPED)

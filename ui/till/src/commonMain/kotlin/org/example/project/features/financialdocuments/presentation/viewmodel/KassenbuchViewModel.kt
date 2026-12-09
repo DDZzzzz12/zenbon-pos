@@ -269,10 +269,12 @@ class KassenbuchViewModel(
 
     /**
      * Opens the manual transfer form, loading the shop's cash books so the pickers and the
-     * available-balance hint can render.
+     * available-balance hint can render, and the fiscal Ladenkasse's available cash — book balance plus
+     * unbooked takings, the figure the server's Kassenminus guard checks a transfer out of it against.
      */
     fun showTransferDialog() {
-        _kassenbuchState.update { it.copy(showTransferDialog = true) }
+        _kassenbuchState.update { it.copy(showTransferDialog = true, availableCash = null) }
+        loadAvailableCash()
         viewModelScope.launch {
             runCatchingApi { cashBookApiClient.listBooks() }
                 .onSuccess { books -> _kassenbuchState.update { it.copy(cashBooks = books) } }
@@ -554,8 +556,8 @@ class KassenbuchViewModel(
     }
 
     /**
-     * F59: what the fiscal Ladenkasse — where the till's form books — can pay out, for the form's
-     * Kassenminus check. Fails soft: without it the form does not pre-check, and the server still
+     * F59: what the fiscal Ladenkasse — where the till's entry form books, and the usual source of a
+     * Geldtransit — can pay out, for the forms' Kassenminus check. Fails soft: without it the form does not pre-check, and the server still
      * refuses an overdraft with KASSENBUCH_INSUFFICIENT_CASH.
      */
     private fun loadAvailableCash() {

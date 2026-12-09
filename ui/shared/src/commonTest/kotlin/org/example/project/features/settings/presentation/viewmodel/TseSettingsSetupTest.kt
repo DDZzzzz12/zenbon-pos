@@ -515,12 +515,12 @@ class TseSettingsSetupTest {
                     offset: Int,
                 ): List<TseSigningQueueDto.QueueEntryResponseDto> = TODO()
 
-                override suspend fun retryEntry(entryId: Long): TseSigningQueueDto.EntryOperationResponseDto = TODO()
+                override suspend fun retryEntry(entryId: Long): TseSigningQueueDto.QueueEntryResponseDto = TODO()
 
                 override suspend fun cancelEntry(
                     entryId: Long,
                     reason: String,
-                ): TseSigningQueueDto.EntryOperationResponseDto = TODO()
+                ): TseSigningQueueDto.QueueEntryResponseDto = TODO()
 
                 override suspend fun pauseService(): TseSigningQueueDto.ServiceControlResponseDto = TODO()
 

@@ -2,16 +2,18 @@ package org.example.project.features.monthlyclose.checks
 
 import kotlinx.coroutines.runBlocking
 import kotlinx.datetime.LocalDateTime
+import org.example.project.core.domain.dto.bill.BillDto
 import org.example.project.core.domain.dto.monthlyclose.MonthlyCloseDetailCodes
 import org.example.project.core.domain.dto.monthlyclose.MonthlyCloseDto
-import org.example.project.core.domain.enums.bill.TipRecipient
-import org.example.project.features.bill.domain.models.Bill
+import org.example.project.core.domain.enums.tse.TseSigningStatus
+import org.example.project.features.bill.domain.models.BillOwnLinks
+import org.example.project.features.bill.domain.models.BillRecord
+import org.example.project.features.bill.domain.models.BillSearchFilter
+import org.example.project.features.bill.domain.models.NewBill
 import org.example.project.features.bill.domain.repository.BillRepository
-import org.example.project.features.employee.domain.models.Employee
 import org.example.project.features.monthlyclose.data.service.checks.OpenBillsCheck
-import org.example.project.features.table.domain.models.TableSession
+import org.example.project.money.Decimal
 import org.junit.jupiter.api.Test
-import java.math.BigDecimal
 import kotlin.test.assertEquals
 
 class OpenBillsCheckTest {
@@ -68,86 +70,67 @@ class OpenBillsCheckTest {
             end: LocalDateTime,
         ) = false
 
-        override fun findAll() = emptyList<Bill>()
+        override fun findRecord(id: Long): BillRecord? = null
 
-        override fun findById(billId: Long) = null
+        override fun byNumber(number: String): BillRecord? = null
 
-        override fun findByBillNumber(billNumber: String) = null
+        override fun byIds(ids: Collection<Long>) = emptyList<BillRecord>()
 
-        override fun findByEmployee(employee: Employee) = emptyList<Bill>()
+        override fun bySession(sessionId: Long) = emptyList<BillRecord>()
 
-        override fun findByTableSessionId(tableSessionId: Long) = emptyList<Bill>()
+        override fun search(filter: BillSearchFilter) = emptyList<BillRecord>()
 
-        override fun findByDateRange(
-            startDate: LocalDateTime,
-            endDate: LocalDateTime,
-        ) = emptyList<Bill>()
+        override fun byTseTransactionNumber(transactionNumber: Long): BillRecord? = null
 
-        override fun findByTipRecipient(tipRecipient: TipRecipient) = emptyList<Bill>()
+        override fun ownLinks(ids: Collection<Long>) = emptyList<BillOwnLinks>()
 
-        override fun findByAmountRange(
-            minAmount: BigDecimal,
-            maxAmount: BigDecimal,
-        ) = emptyList<Bill>()
+        override fun reversalsOf(ids: Collection<Long>) = emptyMap<Long, BillDto.BillLinkDto>()
 
-        override fun findDeleted() = emptyList<Bill>()
+        override fun rebookedByOf(ids: Collection<Long>) = emptyMap<Long, BillDto.BillLinkDto>()
 
-        override fun create(
-            employee: Employee,
-            tableSession: TableSession,
-            billAmount: BigDecimal,
-            tips: BigDecimal,
-            billNumber: String?,
-            billSequence: Long?,
-        ) = throw UnsupportedOperationException()
+        override fun numbersOf(ids: Collection<Long>) = emptyMap<Long, String>()
 
-        override suspend fun count(includeDeleted: Boolean) = 0L
+        override fun generatedBillNumber() = "RE-260501-1"
 
-        override suspend fun countByEmployeeId(
-            employeeId: String,
-            includeDeleted: Boolean,
-        ) = 0L
+        override fun insert(bill: NewBill): Long = error("not used by the check")
 
-        override suspend fun countByDateRange(
-            startDate: LocalDateTime,
-            endDate: LocalDateTime,
-            includeDeleted: Boolean,
-        ) = 0L
+        override fun unclosedSince(start: LocalDateTime?) = emptyList<BillRecord>()
 
-        override suspend fun getTotalRevenue(
-            startDate: LocalDateTime,
-            endDate: LocalDateTime,
-            includeDeleted: Boolean,
-        ) = BigDecimal.ZERO
+        override fun hasUnclosedSince(start: LocalDateTime?) = false
 
-        override suspend fun getTotalTips(
-            startDate: LocalDateTime,
-            endDate: LocalDateTime,
-            includeDeleted: Boolean,
-        ) = BigDecimal.ZERO
+        override fun byZBons(zBonIds: Collection<Long>) = emptyList<BillRecord>()
 
-        override fun findWithPagination(
-            offset: Int,
-            limit: Int,
-            includeDeleted: Boolean,
-        ) = emptyList<Bill>()
+        override fun stampZBon(
+            ids: Collection<Long>,
+            zBonId: Long,
+        ) = 0
 
-        override fun searchBills(
-            employeeId: String?,
-            tableSessionId: Long?,
-            startDate: LocalDateTime?,
-            endDate: LocalDateTime?,
-            minAmount: BigDecimal?,
-            maxAmount: BigDecimal?,
-            tipRecipient: TipRecipient?,
-            includeDeleted: Boolean,
-            offset: Long,
-            limit: Int?,
-            includeTraining: Boolean,
-        ) = emptyList<Bill>()
+        override fun setTotals(
+            id: Long,
+            discount: Decimal,
+            promotion: Decimal,
+            paid: Decimal,
+            endTime: LocalDateTime,
+        ) = false
 
-        override fun findByTseTransactionNumber(transactionNumber: Long) = null
+        override fun recordSigning(
+            id: Long,
+            tseTransactionId: Long?,
+            status: TseSigningStatus,
+        ) = false
 
-        override suspend fun generatedBillNumber() = "RE-260501-1"
+        override fun markReversed(
+            id: Long,
+            reason: String,
+        ) = false
+
+        override fun setRebooks(
+            id: Long,
+            originalId: Long,
+        ) = false
+
+        override fun strandedPendingSales(before: LocalDateTime) = emptyList<Long>()
+
+        override fun hasPendingSigningOnTerminal(terminalId: Long) = false
     }
 }

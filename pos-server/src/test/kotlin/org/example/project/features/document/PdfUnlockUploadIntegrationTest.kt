@@ -30,12 +30,12 @@ import org.apache.pdfbox.pdmodel.encryption.InvalidPasswordException
 import org.apache.pdfbox.pdmodel.encryption.StandardProtectionPolicy
 import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.dto.document.DocumentDto
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.documents.invoiceOf
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.slf4j.LoggerFactory
 import java.io.ByteArrayOutputStream
@@ -48,6 +48,7 @@ import kotlin.test.assertTrue
  * Uploading a password-protected PDF with `unlockPassword` stores an unlocked copy; without the field
  * it is stored exactly as sent. The password must never decide anything but the unlock.
  */
+@Tag("testdb")
 @DisplayName("Document upload — unlocking password-protected PDFs")
 class PdfUnlockUploadIntegrationTest {
     private fun pdf(userPassword: String?): ByteArray {
@@ -119,16 +120,16 @@ class PdfUnlockUploadIntegrationTest {
         id: Long,
     ): ByteArray = client.get("/api/documents/$id/file") { bearerAuth(token) }.readRawBytes()
 
-    private fun withApp(block: suspend (HttpClient, String) -> Unit) {
+    private fun withApp(block: suspend TestDbScope.(HttpClient, String) -> Unit) {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
-                block(client, TestAuthHelper.loginAsManager(client))
+                db.block(client, TestAuthHelper.loginAsManager(client))
             }
         } finally {
             root.deleteRecursively()
@@ -222,10 +223,8 @@ class PdfUnlockUploadIntegrationTest {
 
             assertEquals(HttpStatusCode.Created, response.status)
             val id = response.body<DocumentDto.DocumentResponseDto>().id
-            transaction {
-                val invoice = DocumentRepositoryImpl().getInvoiceBySourceDocument(id)
-                assertEquals("EINVOICE_XML", invoice?.extractionSource, "the unlocked bytes must reach the parser")
-            }
+            val invoice = invoiceOf(id)
+            assertEquals("EINVOICE_XML", invoice?.header?.extractionSource, "the unlocked bytes must reach the parser")
         }
 
     @Test

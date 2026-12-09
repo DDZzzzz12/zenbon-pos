@@ -1,0 +1,121 @@
+-- employee_info (EmployeeInfoTable): the personnel record. employee_id is the authoritative, unique link;
+-- employees.info_id is the back-reference the Employee.employeeInfo DAO property traverses, so both are
+-- written here (create links, delete detaches). Every column is named and table-qualified. Exposed quotes
+-- "state" (an SQL:2003 keyword), so it is always written quoted (H2 would otherwise look for STATE).
+
+selectById:
+SELECT employee_info.employee_info_id, employee_info.employee_id, employee_info.first_name,
+       employee_info.last_name, employee_info.email, employee_info.phone_number, employee_info.date_of_birth,
+       employee_info.street, employee_info.city, employee_info."state", employee_info.zip_code,
+       employee_info.country, employee_info.hire_date, employee_info.job_title, employee_info.hourly_rate,
+       employee_info.salary, employee_info.contracted_hours, employee_info.contracted_hours_period,
+       employee_info.created_at, employee_info.updated_at
+FROM employee_info
+WHERE employee_info.employee_info_id = :id;
+
+selectByEmployeeId:
+SELECT employee_info.employee_info_id, employee_info.employee_id, employee_info.first_name,
+       employee_info.last_name, employee_info.email, employee_info.phone_number, employee_info.date_of_birth,
+       employee_info.street, employee_info.city, employee_info."state", employee_info.zip_code,
+       employee_info.country, employee_info.hire_date, employee_info.job_title, employee_info.hourly_rate,
+       employee_info.salary, employee_info.contracted_hours, employee_info.contracted_hours_period,
+       employee_info.created_at, employee_info.updated_at
+FROM employee_info
+WHERE employee_info.employee_id = :employeeId;
+
+selectPage:
+SELECT employee_info.employee_info_id, employee_info.employee_id, employee_info.first_name,
+       employee_info.last_name, employee_info.email, employee_info.phone_number, employee_info.date_of_birth,
+       employee_info.street, employee_info.city, employee_info."state", employee_info.zip_code,
+       employee_info.country, employee_info.hire_date, employee_info.job_title, employee_info.hourly_rate,
+       employee_info.salary, employee_info.contracted_hours, employee_info.contracted_hours_period,
+       employee_info.created_at, employee_info.updated_at
+FROM employee_info
+ORDER BY employee_info.employee_info_id ASC
+LIMIT :limit OFFSET :offset;
+
+-- Case-insensitive substring match on either name. The term is not LIKE-escaped (as before), so % and _
+-- in it act as wildcards. A NULL status means every status.
+searchByName:
+SELECT employee_info.employee_info_id, employee_info.employee_id, employee_info.first_name,
+       employee_info.last_name, employee_info.email, employee_info.phone_number, employee_info.date_of_birth,
+       employee_info.street, employee_info.city, employee_info."state", employee_info.zip_code,
+       employee_info.country, employee_info.hire_date, employee_info.job_title, employee_info.hourly_rate,
+       employee_info.salary, employee_info.contracted_hours, employee_info.contracted_hours_period,
+       employee_info.created_at, employee_info.updated_at
+FROM employee_info
+JOIN employees ON employees.employee_id = employee_info.employee_id
+WHERE (lower(employee_info.first_name) LIKE '%' || lower(CAST(:term AS TEXT)) || '%'
+       OR lower(employee_info.last_name) LIKE '%' || lower(CAST(:term AS TEXT)) || '%')
+  AND (CAST(:employmentStatus AS TEXT) IS NULL OR employees.employment_status = CAST(:employmentStatus AS TEXT))
+ORDER BY employee_info.employee_info_id ASC
+LIMIT :limit OFFSET :offset;
+
+selectNamesByEmployeeIds:
+SELECT employee_info.employee_id, employee_info.first_name, employee_info.last_name
+FROM employee_info
+WHERE employee_info.employee_id IN :employeeIds;
+
+countByEmployeeId:
+SELECT COUNT(*)
+FROM employee_info
+WHERE employee_info.employee_id = :employeeId;
+
+countAll:
+SELECT COUNT(*)
+FROM employee_info;
+
+countEmployee:
+SELECT COUNT(*)
+FROM employees
+WHERE employees.employee_id = :employeeId;
+
+insert:
+INSERT INTO employee_info (employee_id, first_name, last_name, email, phone_number, date_of_birth, street, city,
+                           "state", zip_code, country, hire_date, job_title, hourly_rate, salary, contracted_hours,
+                           contracted_hours_period, created_at, updated_at)
+VALUES (:employeeId, :firstName, :lastName, :email, :phoneNumber, :dateOfBirth, :street, :city,
+        :state, :zipCode, :country, :hireDate, :jobTitle, :hourlyRate, :salary, :contractedHours,
+        :contractedHoursPeriod, :createdAt, :updatedAt);
+
+-- Writes only what the request changes, against the row as stored at write time (not as the repository read
+-- it), so a concurrent edit to another column survives. A column a request cannot clear (the names, the
+-- hours period): NULL keeps it. A clearable column: written only when its :setX flag is TRUE, and a NULL
+-- value then clears it.
+updateById:
+UPDATE employee_info
+SET first_name = COALESCE(CAST(:firstName AS TEXT), employee_info.first_name),
+    last_name = COALESCE(CAST(:lastName AS TEXT), employee_info.last_name),
+    email = CASE WHEN :setEmail THEN :email ELSE employee_info.email END,
+    phone_number = CASE WHEN :setPhoneNumber THEN :phoneNumber ELSE employee_info.phone_number END,
+    date_of_birth = CASE WHEN :setDateOfBirth THEN :dateOfBirth ELSE employee_info.date_of_birth END,
+    street = CASE WHEN :setStreet THEN :street ELSE employee_info.street END,
+    city = CASE WHEN :setCity THEN :city ELSE employee_info.city END,
+    "state" = CASE WHEN :setState THEN :state ELSE employee_info."state" END,
+    zip_code = CASE WHEN :setZipCode THEN :zipCode ELSE employee_info.zip_code END,
+    country = CASE WHEN :setCountry THEN :country ELSE employee_info.country END,
+    hire_date = CASE WHEN :setHireDate THEN :hireDate ELSE employee_info.hire_date END,
+    job_title = CASE WHEN :setJobTitle THEN :jobTitle ELSE employee_info.job_title END,
+    hourly_rate = CASE WHEN :setHourlyRate THEN :hourlyRate ELSE employee_info.hourly_rate END,
+    salary = CASE WHEN :setSalary THEN :salary ELSE employee_info.salary END,
+    contracted_hours = CASE WHEN :setContractedHours THEN :contractedHours ELSE employee_info.contracted_hours END,
+    contracted_hours_period = COALESCE(CAST(:contractedHoursPeriod AS TEXT), employee_info.contracted_hours_period),
+    updated_at = :updatedAt
+WHERE employee_info.employee_info_id = :id;
+
+deleteById:
+DELETE FROM employee_info
+WHERE employee_info.employee_info_id = :id;
+
+-- The back-reference: written on create, cleared before a delete. Production Postgres has an ON DELETE SET
+-- NULL FK on info_id (Flyway V84) and SQLite one in its schema, but the Postgres test schema has none,
+-- so the detach is explicit and does not depend on it.
+linkEmployee:
+UPDATE employees
+SET info_id = :infoId
+WHERE employees.employee_id = :employeeId;
+
+detachEmployees:
+UPDATE employees
+SET info_id = NULL
+WHERE employees.info_id = :infoId;

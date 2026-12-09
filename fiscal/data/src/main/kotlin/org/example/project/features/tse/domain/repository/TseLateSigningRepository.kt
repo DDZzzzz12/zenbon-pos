@@ -30,6 +30,19 @@ interface TseLateSigningRepository {
         tseTransactionId: Long?,
     )
 
+    /** Stamps a Nachsignierung that ended FAILED (retries exhausted); a no-op when it was never queued. */
+    fun markFailed(
+        entityType: TseEntityType,
+        referenceId: String,
+        at: LocalDateTime,
+    )
+
+    /** Reopens a FAILED Nachsignierung for a manual retry; a no-op when it was never queued or never failed. */
+    fun clearFailed(
+        entityType: TseEntityType,
+        referenceId: String,
+    )
+
     /** Stamps an operator-cancelled Nachsignierung; a no-op when it was never queued. */
     fun markAbandoned(
         entityType: TseEntityType,

@@ -1,0 +1,42 @@
+-- wage_type (WageTypeTable). Shared SQL: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). On H2, Exposed
+-- quotes "name" (an H2 keyword, stored lower-case) but not code (stored upper-case, CODE), so "name" is written
+-- quoted and table-qualified and code is not: a quoted "code" is not found on H2. findAll is ordered by code and the default
+-- is the lowest-coded one (deterministic where the Exposed version had no ORDER BY). update is partial: a NULL
+-- parameter keeps the stored value (COALESCE).
+
+selectAll:
+SELECT wage_type.id, wage_type.code, wage_type."name", wage_type.description, wage_type.is_default
+FROM wage_type
+ORDER BY wage_type.code ASC;
+
+selectById:
+SELECT wage_type.id, wage_type.code, wage_type."name", wage_type.description, wage_type.is_default
+FROM wage_type
+WHERE wage_type.id = :id;
+
+selectByCode:
+SELECT wage_type.id, wage_type.code, wage_type."name", wage_type.description, wage_type.is_default
+FROM wage_type
+WHERE wage_type.code = :code;
+
+selectDefault:
+SELECT wage_type.id, wage_type.code, wage_type."name", wage_type.description, wage_type.is_default
+FROM wage_type
+WHERE wage_type.is_default = TRUE
+ORDER BY wage_type.code ASC
+LIMIT 1;
+
+insert:
+INSERT INTO wage_type (id, code, "name", description, is_default)
+VALUES (:id, :code, :name, :description, :isDefault);
+
+update:
+UPDATE wage_type
+SET code = COALESCE(:code, wage_type.code),
+    "name" = COALESCE(CAST(:name AS TEXT), wage_type."name"),
+    description = COALESCE(CAST(:description AS TEXT), description),
+    is_default = COALESCE(:isDefault, is_default)
+WHERE wage_type.id = :id;
+
+deleteById:
+DELETE FROM wage_type WHERE wage_type.id = :id;

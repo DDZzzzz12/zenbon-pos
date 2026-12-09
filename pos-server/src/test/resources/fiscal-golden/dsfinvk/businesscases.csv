@@ -1,0 +1,20 @@
+Z_KASSE_ID;Z_ERSTELLUNG;Z_NR;GV_TYP;GV_NAME;AGENTUR_ID;UST_SCHLUESSEL;Z_UMS_BRUTTO;Z_UMS_NETTO;Z_UST
+"SN-1";"2026-03-02T22:00:00";1;"Umsatz";"Verkauf";0;1;150,00;126,10;23,90
+"SN-1";"2026-03-02T22:00:00";1;"TrinkgeldAN";"Trinkgeld (AN)";0;5;6,50;6,50;0,00
+"SN-1";"2026-03-02T22:00:00";1;"Umsatz";"Verkauf";0;2;10,70;9,97;0,73
+"SN-1";"2026-03-02T22:00:00";1;"Rabatt";"Rabatt";0;1;-2,94;-2,47;-0,47
+"SN-1";"2026-03-02T22:00:00";1;"Rabatt";"Rabatt";0;2;-0,50;-0,47;-0,03
+"SN-1";"2026-03-02T22:00:00";1;"TrinkgeldAG";"Trinkgeld (AG)";0;2;0,75;0,70;0,05
+"SN-1";"2026-03-02T22:00:00";1;"TrinkgeldAG";"Trinkgeld (AG)";0;1;1,25;1,05;0,20
+"SN-1";"2026-03-02T22:00:00";1;"MehrzweckgutscheinEinloesung";"Gutscheineinlösung";0;5;-10,00;-10,00;0,00
+"SN-1";"2026-03-02T22:00:00";1;"MehrzweckgutscheinKauf";"Gutscheinkauf";0;5;30,00;30,00;0,00
+"SN-1";"2026-03-02T22:00:00";1;"Pfand";"Pfand";0;1;0,25;0,21;0,04
+"SN-1";"2026-03-02T22:00:00";1;"PfandRueckzahlung";"Pfandrückgabe";0;1;-0,15;-0,13;-0,02
+"SN-1";"2026-03-02T22:00:00";1;"Einzahlung";"Einzahlung";0;5;275,00;275,00;0,00
+"SN-1";"2026-03-02T22:00:00";1;"Auszahlung";"Auszahlung";0;1;-23,80;-20,00;-3,80
+"SN-1";"2026-03-02T22:00:00";1;"Auszahlung";"Auszahlung";0;5;-40,00;-40,00;0,00
+"SN-1";"2026-03-02T22:00:00";1;"Privatentnahme";"Privatentnahme";0;5;-15,00;-15,00;0,00
+"SN-1";"2026-03-02T22:00:00";1;"Auszahlung";"Auszahlung";0;2;-5,35;-5,00;-0,35
+"SN-1";"2026-03-02T22:00:00";1;"Privateinlage";"Privateinlage";0;5;40,00;40,00;0,00
+"SN-1";"2026-03-02T22:00:00";1;"DifferenzSollIst";"DifferenzSollIst";0;5;-0,40;-0,40;0,00
+"SN-1";"2026-03-02T22:00:00";1;"Geldtransit";"Geldtransit";0;5;-385,05;-385,05;0,00

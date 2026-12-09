@@ -2,7 +2,10 @@
  * Implementation of ProductExtrasAssignmentService.
  *
  * Throws [PosException] on errors; the global StatusPages handler converts to
- * application/problem+json. Migrated from Result<T, Error> in Stage B Batch 10.
+ * application/problem+json. Reads run in one [Transactor] transaction; each write runs in
+ * [OperationAuditor.mutate], which owns its transaction and writes the entry-log row (a refused write,
+ * such as the unknown pair's 404, still leaves its failure `ERROR` row). The data-change hint leaves
+ * only after `mutate` returns, i.e. after the commit.
  */
 package org.example.project.features.product.data.service
 
@@ -14,49 +17,34 @@ import org.example.project.core.domain.enums.websocket.ChangeEntityType
 import org.example.project.core.domain.enums.websocket.DataChangeOperation
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.websocket.NotificationService
-import org.example.project.features.product.database.tables.ProductTable
+import org.example.project.db.Transactor
+import org.example.project.features.product.domain.models.ProductExtrasAssignment
 import org.example.project.features.product.domain.repository.ProductExtrasAssignmentRepository
+import org.example.project.features.product.domain.repository.ProductRepository
 import org.example.project.features.product.domain.service.ProductExtrasAssignmentService
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
-import org.example.project.utils.errorHandling.ExceptionConverter
+import org.example.project.utils.errorHandling.AuditSpec
+import org.example.project.utils.errorHandling.OperationAuditor
 import org.example.project.utils.log.EntryLogConfig
 import org.example.project.utils.log.EntryLogData
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.slf4j.LoggerFactory
 
 class ProductExtrasAssignmentServiceImpl(
     private val repository: ProductExtrasAssignmentRepository,
+    private val products: ProductRepository,
+    private val tx: Transactor,
+    private val auditor: OperationAuditor,
 ) : ProductExtrasAssignmentService {
     private val logger = LoggerFactory.getLogger(ProductExtrasAssignmentServiceImpl::class.java)
 
     override suspend fun getAllAssignments(includeInactive: Boolean?): ProductExtrasAssignmentDto.ListResponseDto =
-        dbQuery {
-            val assignments = repository.getAll(includeInactive)
-            val items =
-                assignments.map { assignment ->
-                    ProductExtrasAssignmentDto.ResponseDto(
-                        productId = assignment.productId,
-                        extrasId = assignment.extrasId,
-                        updatedAt = "",
-                    )
-                }
-            ProductExtrasAssignmentDto.ListResponseDto(
-                items = items,
-                totalCount = items.size,
-            )
+        tx.run {
+            listResponse(repository.list(includeInactive))
         }
 
     override suspend fun getAssignmentsForProduct(productId: Long): List<ProductExtrasAssignmentDto.ResponseDto> =
-        dbQuery {
-            repository.getByProductId(productId).map { assignment ->
-                ProductExtrasAssignmentDto.ResponseDto(
-                    productId = assignment.productId,
-                    extrasId = assignment.extrasId,
-                    updatedAt = "",
-                )
-            }
+        tx.run {
+            repository.listForProduct(productId).map { it.toResponse() }
         }
 
     override suspend fun assignExtrasToProduct(
@@ -65,42 +53,26 @@ class ProductExtrasAssignmentServiceImpl(
         extrasIds: List<Int>,
     ): List<ProductExtrasAssignmentDto.ResponseDto> {
         logger.info("assignExtrasToProduct: productId={}, extrasCount={}, employeeId={}", productId, extrasIds.size, employeeId)
-        return ExceptionConverter.catchingThrows(
-            context = "assignExtrasToProduct(productId=$productId, employeeId=$employeeId)",
-            employeeId = employeeId,
-            entryLogConfig =
-                EntryLogConfig(
-                    logType = ChangeEntityType.PRODUCT_EXTRAS_ASSIGNMENT,
-                    logOperation = LogOperation.CREATE,
-                    extractLogData = { _ ->
-                        EntryLogData(
-                            productId.toString(),
-                            extrasIds.joinToString(";"),
-                            "Assigned ${extrasIds.size} extras to product #$productId",
-                        )
-                    },
-                ),
-        ) {
-            dbQuery {
-                val created =
-                    extrasIds.mapNotNull { extrasId ->
-                        repository.createIfNotExists(productId, extrasId)
-                    }
-                NotificationService.notifyDataChange(
-                    ChangeEntityType.PRODUCT_EXTRAS_ASSIGNMENT,
-                    DataChangeOperation.CREATED,
-                    entityId = productId.toString(),
-                    excludeEmployeeId = employeeId,
-                )
-                created.map { assignment ->
-                    ProductExtrasAssignmentDto.ResponseDto(
-                        productId = assignment.productId,
-                        extrasId = assignment.extrasId,
-                        updatedAt = "",
-                    )
-                }
+        val created =
+            auditor.mutate(
+                spec = AuditSpec(context = "assignExtrasToProduct(productId=$productId, employeeId=$employeeId)", employeeId = employeeId),
+                entryLog =
+                    EntryLogConfig(
+                        logType = ChangeEntityType.PRODUCT_EXTRAS_ASSIGNMENT,
+                        logOperation = LogOperation.CREATE,
+                        extractLogData = { _ ->
+                            EntryLogData(
+                                productId.toString(),
+                                extrasIds.joinToString(";"),
+                                "Assigned ${extrasIds.size} extras to product #$productId",
+                            )
+                        },
+                    ),
+            ) {
+                extrasIds.filter { extrasId -> repository.createIfAbsent(productId, extrasId) }
             }
-        }
+        notifyAssignmentChanged(DataChangeOperation.CREATED, productId.toString(), employeeId)
+        return created.map { extrasId -> ProductExtrasAssignment(productId, extrasId).toResponse() }
     }
 
     override suspend fun bulkAssignExtrasToCategory(
@@ -109,52 +81,34 @@ class ProductExtrasAssignmentServiceImpl(
         extrasIds: List<Int>,
     ): ProductExtrasAssignmentDto.BulkAssignResultDto {
         logger.info("bulkAssignExtrasToCategory: categoryId={}, extrasCount={}, employeeId={}", categoryId, extrasIds.size, employeeId)
-        return ExceptionConverter.catchingThrows(
-            context = "bulkAssignExtrasToCategory(categoryId=$categoryId, employeeId=$employeeId)",
-            employeeId = employeeId,
-            entryLogConfig =
-                EntryLogConfig(
-                    logType = ChangeEntityType.PRODUCT_EXTRAS_ASSIGNMENT,
-                    logOperation = LogOperation.CREATE,
-                    extractLogData = { _ ->
-                        EntryLogData(
-                            categoryId.toString(),
-                            extrasIds.joinToString(";"),
-                            "Bulk assigned ${extrasIds.size} extras to all products in category #$categoryId",
-                        )
-                    },
-                ),
-        ) {
-            dbQuery {
-                val productIds =
-                    ProductTable
-                        .selectAll()
-                        .where { ProductTable.categoryId eq categoryId }
-                        .map { it[ProductTable.id].value }
-
+        val result =
+            auditor.mutate(
+                spec = AuditSpec(context = "bulkAssignExtrasToCategory(categoryId=$categoryId, employeeId=$employeeId)", employeeId = employeeId),
+                entryLog =
+                    EntryLogConfig(
+                        logType = ChangeEntityType.PRODUCT_EXTRAS_ASSIGNMENT,
+                        logOperation = LogOperation.CREATE,
+                        extractLogData = { _ ->
+                            EntryLogData(
+                                categoryId.toString(),
+                                extrasIds.joinToString(";"),
+                                "Bulk assigned ${extrasIds.size} extras to all products in category #$categoryId",
+                            )
+                        },
+                    ),
+            ) {
+                val productIds = products.idsInCategory(categoryId)
                 var assigned = 0
                 var skipped = 0
-
                 for (productId in productIds) {
                     for (extrasId in extrasIds) {
-                        val result = repository.createIfNotExists(productId, extrasId)
-                        if (result != null) assigned++ else skipped++
+                        if (repository.createIfAbsent(productId, extrasId)) assigned++ else skipped++
                     }
                 }
-
-                NotificationService.notifyDataChange(
-                    ChangeEntityType.PRODUCT_EXTRAS_ASSIGNMENT,
-                    DataChangeOperation.CREATED,
-                    entityId = categoryId.toString(),
-                    excludeEmployeeId = employeeId,
-                )
-                ProductExtrasAssignmentDto.BulkAssignResultDto(
-                    assigned = assigned,
-                    skipped = skipped,
-                    totalProducts = productIds.size,
-                )
+                ProductExtrasAssignmentDto.BulkAssignResultDto(assigned = assigned, skipped = skipped, totalProducts = productIds.size)
             }
-        }
+        notifyAssignmentChanged(DataChangeOperation.CREATED, categoryId.toString(), employeeId)
+        return result
     }
 
     override suspend fun removeExtrasFromProduct(
@@ -163,10 +117,9 @@ class ProductExtrasAssignmentServiceImpl(
         extrasId: Int,
     ) {
         logger.info("removeExtrasFromProduct: productId={}, extrasId={}, employeeId={}", productId, extrasId, employeeId)
-        ExceptionConverter.catchingThrows(
-            context = "removeExtrasFromProduct(productId=$productId, extrasId=$extrasId, employeeId=$employeeId)",
-            employeeId = employeeId,
-            entryLogConfig =
+        auditor.mutate(
+            spec = AuditSpec(context = "removeExtrasFromProduct(productId=$productId, extrasId=$extrasId, employeeId=$employeeId)", employeeId = employeeId),
+            entryLog =
                 EntryLogConfig(
                     logType = ChangeEntityType.PRODUCT_EXTRAS_ASSIGNMENT,
                     logOperation = LogOperation.DELETE,
@@ -179,16 +132,9 @@ class ProductExtrasAssignmentServiceImpl(
                     },
                 ),
         ) {
-            dbQuery {
-                if (!repository.delete(productId, extrasId)) throw assignmentNotFound(productId, extrasId)
-                NotificationService.notifyDataChange(
-                    ChangeEntityType.PRODUCT_EXTRAS_ASSIGNMENT,
-                    DataChangeOperation.DELETED,
-                    entityId = productId.toString(),
-                    excludeEmployeeId = employeeId,
-                )
-            }
+            if (!repository.delete(productId, extrasId)) throw assignmentNotFound(productId, extrasId)
         }
+        notifyAssignmentChanged(DataChangeOperation.DELETED, productId.toString(), employeeId)
     }
 
     override suspend fun bulkRemoveExtrasFromCategory(
@@ -197,10 +143,13 @@ class ProductExtrasAssignmentServiceImpl(
         extrasId: Int,
     ) {
         logger.info("bulkRemoveExtrasFromCategory: categoryId={}, extrasId={}, employeeId={}", categoryId, extrasId, employeeId)
-        ExceptionConverter.catchingThrows(
-            context = "bulkRemoveExtrasFromCategory(categoryId=$categoryId, extrasId=$extrasId, employeeId=$employeeId)",
-            employeeId = employeeId,
-            entryLogConfig =
+        auditor.mutate(
+            spec =
+                AuditSpec(
+                    context = "bulkRemoveExtrasFromCategory(categoryId=$categoryId, extrasId=$extrasId, employeeId=$employeeId)",
+                    employeeId = employeeId,
+                ),
+            entryLog =
                 EntryLogConfig(
                     logType = ChangeEntityType.PRODUCT_EXTRAS_ASSIGNMENT,
                     logOperation = LogOperation.DELETE,
@@ -213,22 +162,9 @@ class ProductExtrasAssignmentServiceImpl(
                     },
                 ),
         ) {
-            dbQuery {
-                val productIds =
-                    ProductTable
-                        .selectAll()
-                        .where { ProductTable.categoryId eq categoryId }
-                        .map { it[ProductTable.id].value }
-
-                repository.deleteByProductIds(productIds, extrasId)
-                NotificationService.notifyDataChange(
-                    ChangeEntityType.PRODUCT_EXTRAS_ASSIGNMENT,
-                    DataChangeOperation.DELETED,
-                    entityId = categoryId.toString(),
-                    excludeEmployeeId = employeeId,
-                )
-            }
+            repository.deleteForProducts(products.idsInCategory(categoryId), extrasId)
         }
+        notifyAssignmentChanged(DataChangeOperation.DELETED, categoryId.toString(), employeeId)
     }
 
     override suspend fun getAssignmentsUpdatedAfter(lastSyncTime: String): ProductExtrasAssignmentDto.ListResponseDto {
@@ -238,22 +174,26 @@ class ProductExtrasAssignmentServiceImpl(
             } catch (e: IllegalArgumentException) {
                 throw validationFailed("lastSyncTime must be ISO-8601 datetime")
             }
-        return dbQuery {
-            val assignments = repository.getUpdatedAfter(localDateTime)
-            val items =
-                assignments.map { assignment ->
-                    ProductExtrasAssignmentDto.ResponseDto(
-                        productId = assignment.productId,
-                        extrasId = assignment.extrasId,
-                        updatedAt = "",
-                    )
-                }
-            ProductExtrasAssignmentDto.ListResponseDto(
-                items = items,
-                totalCount = items.size,
-            )
-        }
+        return tx.run { listResponse(repository.updatedAfter(localDateTime)) }
     }
+
+    private suspend fun notifyAssignmentChanged(
+        operation: DataChangeOperation,
+        entityId: String,
+        employeeId: String,
+    ) = NotificationService.notifyDataChange(
+        ChangeEntityType.PRODUCT_EXTRAS_ASSIGNMENT,
+        operation,
+        entityId = entityId,
+        excludeEmployeeId = employeeId,
+    )
+
+    private fun listResponse(assignments: List<ProductExtrasAssignment>): ProductExtrasAssignmentDto.ListResponseDto {
+        val items = assignments.map { it.toResponse() }
+        return ProductExtrasAssignmentDto.ListResponseDto(items = items, totalCount = items.size)
+    }
+
+    private fun ProductExtrasAssignment.toResponse() = ProductExtrasAssignmentDto.ResponseDto(productId = productId, extrasId = extrasId, updatedAt = "")
 
     // emu20 FAIL-A: an unknown pair used to escape as NoSuchElementException → 500 + ERROR log.
     private fun assignmentNotFound(

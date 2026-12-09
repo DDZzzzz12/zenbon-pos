@@ -1,14 +1,14 @@
 package org.example.project.features.customexport.domain.catalogue.subjects
 
 import org.example.project.core.domain.enums.auth.Capability
+import org.example.project.features.customexport.domain.catalogue.ExportPredicate
 import org.example.project.features.customexport.domain.catalogue.ExportSubject
-import org.example.project.features.employee.database.tables.EmployeeTable
 import org.example.project.features.terminal.domain.TerminalEmployee
 
 /**
  * Personal — the staff list: who works here, in what role, since when.
  *
- * The root is [EmployeeTable], which holds no name at all: the first and last name live in
+ * The root is `employees`, which holds no name at all: the first and last name live in
  * `employee_info`, one to-one hop away, and arrive through the graph under the "Personaldaten"
  * heading. Rooting the subject there instead would have been the shorter route to a name and the
  * wrong one — `employees.info_id` is nullable and a personnel record is optional, so a list rooted on
@@ -105,15 +105,15 @@ object StaffSubject {
         ExportSubject(
             key = "personal",
             label = "Personal",
-            root = EmployeeTable,
+            root = "employees",
             // The record's creation. `employee_info.hire_date` is the day somebody actually started,
             // but it is nullable, lives on the optional personnel record and is a `date` rather than a
             // `datetime` — none of which a Zeitraum bound can be built on. So the filter ranges over
             // the one timestamp every row has, and the Eintrittsdatum is offered as a column instead.
-            dateColumn = EmployeeTable.createdAt,
+            dateColumn = "created_at",
             shopColumn = null,
             // A device is not a member of staff. See the heading above.
-            basePredicate = { TerminalEmployee.isNotDeviceAccount() },
+            basePredicate = ExportPredicate.Neq("employees", "username", TerminalEmployee.USERNAME),
             // Deliberate, and the only false in the catalogue. See the heading above before changing it.
             offersAggregates = false,
         )

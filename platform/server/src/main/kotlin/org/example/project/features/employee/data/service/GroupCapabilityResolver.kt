@@ -1,15 +1,12 @@
 package org.example.project.features.employee.data.service
 
 import org.example.project.core.domain.enums.auth.Capability
-import org.example.project.features.employee.database.tables.EmployeePermissionGroupTable
-import org.example.project.features.employee.database.tables.PermissionGroupCapabilityTable
-import org.example.project.features.employee.database.tables.PermissionGroupTable
-import org.example.project.utils.dbQuery
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.selectAll
+import org.example.project.db.Transactor
+import org.example.project.features.employee.domain.repository.PermissionGroupRepository
 import org.slf4j.LoggerFactory
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Resolves an employee to the capability set their permission group confers, cached in memory.
@@ -29,7 +26,10 @@ import java.util.concurrent.ConcurrentHashMap
  * Replaces `CapabilityBundles.resolve` as the authority (Stage 2a). The bundles survive as the seed
  * source, the shadow comparator, and the client's role-backed policy until track C2.
  */
-class GroupCapabilityResolver {
+class GroupCapabilityResolver(
+    private val groups: PermissionGroupRepository,
+    private val tx: Transactor,
+) {
     private val logger = LoggerFactory.getLogger(GroupCapabilityResolver::class.java)
 
     /**
@@ -46,6 +46,15 @@ class GroupCapabilityResolver {
     )
 
     private val byEmployee = ConcurrentHashMap<UUID, Assignment>()
+
+    /**
+     * Bumped by every [invalidate] and [invalidateAll]. A load reads it BEFORE it queries and caches
+     * its result only if it is unchanged: otherwise a load that started before an invalidation, and
+     * read the old rows, would put its stale value back after the eviction and keep it until the next
+     * one. One global counter (not per key) is deliberately conservative: a spurious skip costs one
+     * extra read, a stale put costs a wrong permission. The loaded value is still returned to the caller that asked.
+     */
+    private val generation = AtomicLong()
 
     /**
      * Group code -> capabilities, for principals who have no employee row.
@@ -66,8 +75,12 @@ class GroupCapabilityResolver {
 
     private suspend fun assignmentFor(employeeId: UUID): Assignment {
         byEmployee[employeeId]?.let { return it }
-        val resolved = dbQuery { load(employeeId) }
+        val startedAt = generation.get()
+        val resolved = tx.run { load(employeeId) }
+        // Put first, then re-check: an invalidation landing between a check and the put would
+        // leave the stale value cached. Remove only our own entry, never a newer loader's.
         byEmployee[employeeId] = resolved
+        if (generation.get() != startedAt) byEmployee.remove(employeeId, resolved)
         return resolved
     }
 
@@ -80,32 +93,28 @@ class GroupCapabilityResolver {
      */
     suspend fun forGroupCode(code: String): Set<Capability>? {
         byGroupCode[code]?.let { return it }
-        val resolved = dbQuery { loadGroup(code) } ?: return null
+        val startedAt = generation.get()
+        val resolved = tx.run { loadGroup(code) } ?: return null
         byGroupCode[code] = resolved
+        if (generation.get() != startedAt) byGroupCode.remove(code, resolved)
         return resolved
     }
 
     private fun loadGroup(code: String): Set<Capability>? {
-        val groupId =
-            PermissionGroupTable
-                .selectAll()
-                .where { PermissionGroupTable.code eq code }
-                .firstOrNull()
-                ?.get(PermissionGroupTable.id)
-
-        if (groupId == null) {
+        val capabilities = groups.capabilitiesOfCode(code)
+        if (capabilities == null) {
             logger.error(
                 "No permission_group with code '{}'. Seeding did not run, or a group was deleted " +
                     "out from under a principal that depends on it.",
                 code,
             )
-            return null
         }
-        return capabilitiesOf(groupId)
+        return capabilities
     }
 
     /** Drop the cached set for one employee. Safe to call for an unknown id. */
     fun invalidate(employeeId: UUID) {
+        generation.incrementAndGet()
         byEmployee.remove(employeeId)
     }
 
@@ -117,23 +126,14 @@ class GroupCapabilityResolver {
      * the conditional eviction that once left revoked stations working until restart.
      */
     fun invalidateAll() {
+        generation.incrementAndGet()
         byEmployee.clear()
         byGroupCode.clear()
     }
 
-    // Indexed lookups, not `selectAll().filter {}`. The filtered form read every row of all three
-    // tables to answer a question about ONE employee — on a 200-staff shop that is 200 assignment
-    // rows plus ~330 capability rows per cache miss, and misses recur because `invalidate` runs on
-    // every employee update.
     private fun load(employeeId: UUID): Assignment {
-        val groupId =
-            EmployeePermissionGroupTable
-                .selectAll()
-                .where { EmployeePermissionGroupTable.employee eq employeeId }
-                .firstOrNull()
-                ?.get(EmployeePermissionGroupTable.group)
-
-        if (groupId == null) {
+        val assignment = groups.assignmentOf(employeeId)
+        if (assignment == null) {
             logger.warn(
                 "Employee {} belongs to no permission group — resolving to NO capabilities. " +
                     "They can reach nothing until assigned.",
@@ -141,29 +141,6 @@ class GroupCapabilityResolver {
             )
             return Assignment(groupCode = null, capabilities = emptySet())
         }
-
-        val code =
-            PermissionGroupTable
-                .selectAll()
-                .where { PermissionGroupTable.id eq groupId }
-                .firstOrNull()
-                ?.get(PermissionGroupTable.code)
-
-        return Assignment(code, capabilitiesOf(groupId))
+        return Assignment(assignment.groupCode, assignment.capabilities)
     }
-
-    private fun capabilitiesOf(groupId: org.jetbrains.exposed.v1.core.dao.id.EntityID<Int>): Set<Capability> =
-        PermissionGroupCapabilityTable
-            .selectAll()
-            .where { PermissionGroupCapabilityTable.group eq groupId }
-            .mapNotNull { row ->
-                val name = row[PermissionGroupCapabilityTable.capability]
-                val capability = Capability.entries.firstOrNull { it.name == name }
-                if (capability == null) {
-                    // The column deliberately has no FK to the enum, so an unknown value means the
-                    // database is ahead of this build. Drop it loudly rather than crash the request.
-                    logger.error("Unknown capability '{}' in permission_group_capability", name)
-                }
-                capability
-            }.toSet()
 }

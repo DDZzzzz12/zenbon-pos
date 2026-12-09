@@ -20,7 +20,7 @@ import kotlin.test.assertTrue
  * marker shipped 39 `**bold**` lead phrases that way before this test existed; GitHub rendered
  * them, the panel showed the asterisks.
  *
- * Reads every marker `SchemaManager` would seed, so a new release is covered without an edit. No
+ * Reads every marker `BootSeeds` would seed, so a new release is covered without an edit. No
  * marker is allow-listed: every one on disk (V80, V90, V92) is clean.
  *
  * Needs no database — the markers are classpath resources and the arrays are JSON literals.
@@ -29,7 +29,7 @@ import kotlin.test.assertTrue
 class ReleaseMarkerPlainTextTest {
     @Test
     fun `no release-note entry carries Markdown the panel would print literally`() {
-        val markers = SchemaManager.releaseMarkerScripts()
+        val markers = BootSeeds.releaseMarkerScripts()
         assertTrue(markers.isNotEmpty(), "no release markers found — this test has lost its subject")
 
         val findings =

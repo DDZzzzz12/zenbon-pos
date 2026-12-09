@@ -53,7 +53,7 @@ interface CashBookCloseService {
      * never TSE-signed: this path only ever runs against a non-fiscal book.
      *
      * Everything happens in one transaction, serialized against the Z-Bon closing via the same
-     * `pg_advisory_xact_lock(1)` used by [CashBookTransferService.createTransfer] and
+     * `FiscalLocks.CASH_LEDGER` used by [CashBookTransferService.createTransfer] and
      * `KassenbuchServiceImpl.createSignedEntry` — this path creates a Kassenbuch entry too.
      *
      * @throws org.example.project.infrastructure.errors.PosException under the same conditions as

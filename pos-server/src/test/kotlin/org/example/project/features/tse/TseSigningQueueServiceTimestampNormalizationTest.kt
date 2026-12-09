@@ -7,20 +7,17 @@ import org.example.project.core.domain.enums.tse.TseEntityType
 import org.example.project.core.domain.enums.tse.TseLateSigningReason
 import org.example.project.core.domain.enums.tse.TseSigningStatus
 import org.example.project.features.audit.domain.service.TransactionAuditService
-import org.example.project.features.tse.data.repository.TseSigningQueueRepositoryImpl
-import org.example.project.features.tse.data.repository.TseTransactionRepositoryImpl
-import org.example.project.features.tse.data.service.TseSigningQueueServiceImpl
-import org.example.project.features.tse.domain.models.TseTransaction
 import org.example.project.features.tse.domain.provider.TseSignProvider
 import org.example.project.infrastructure.di.httpClientModule
-import org.example.project.infrastructure.di.reposModule
+import org.example.project.infrastructure.di.reposModuleOn
 import org.example.project.infrastructure.di.serializationModule
 import org.example.project.infrastructure.di.servicesModule
-import org.example.project.testutils.TestDatabase
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscal.fiscal
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import org.koin.core.context.startKoin
@@ -40,20 +37,23 @@ import kotlin.test.assertNotNull
  *
  * Both write sites now delegate to the shared `TseTimestampNormalizer.toEpochSeconds`.
  */
+@Tag("testdb")
 @DisplayName("TseSigningQueueServiceImpl — TSE timestamp normalization (A3-5)")
 class TseSigningQueueServiceTimestampNormalizationTest {
+    private lateinit var db: TestDbScope
+
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
         startKoin {
-            modules(serializationModule, httpClientModule, reposModule, servicesModule)
+            modules(serializationModule, httpClientModule, reposModuleOn { db.engine }, servicesModule)
         }
     }
 
     @AfterEach
     fun teardown() {
         GlobalContext.stopKoin()
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
@@ -62,12 +62,7 @@ class TseSigningQueueServiceTimestampNormalizationTest {
         val expectedSeconds = 1_752_000_000L
 
         val service =
-            TseSigningQueueServiceImpl(
-                TseSigningQueueRepositoryImpl(),
-                TseTransactionRepositoryImpl(),
-                FakeTseSignProvider(timestamp = millisTimestamp),
-                NoOpTransactionAuditService(),
-            )
+            db.fiscal.queueService(FakeTseSignProvider(timestamp = millisTimestamp), NoOpTransactionAuditService())
 
         val entry =
             runBlocking {
@@ -87,9 +82,7 @@ class TseSigningQueueServiceTimestampNormalizationTest {
         assertNotNull(processed.tseTransactionId, "signed entry must reference a TseTransaction")
 
         val storedTseTimestamp =
-            transaction {
-                TseTransaction.findById(processed.tseTransactionId!!)!!.tseTimestamp
-            }
+            db.sql.rows("SELECT tse_timestamp FROM tse_transaction WHERE id = ?", processed.tseTransactionId!!).single()["tse_timestamp"] as Long?
 
         assertEquals(
             expectedSeconds,
@@ -104,12 +97,7 @@ class TseSigningQueueServiceTimestampNormalizationTest {
         val secondsTimestamp = 1_752_000_000L
 
         val service =
-            TseSigningQueueServiceImpl(
-                TseSigningQueueRepositoryImpl(),
-                TseTransactionRepositoryImpl(),
-                FakeTseSignProvider(timestamp = secondsTimestamp),
-                NoOpTransactionAuditService(),
-            )
+            db.fiscal.queueService(FakeTseSignProvider(timestamp = secondsTimestamp), NoOpTransactionAuditService())
 
         val entry =
             runBlocking {
@@ -129,9 +117,7 @@ class TseSigningQueueServiceTimestampNormalizationTest {
         assertNotNull(processed.tseTransactionId, "signed entry must reference a TseTransaction")
 
         val storedTseTimestamp =
-            transaction {
-                TseTransaction.findById(processed.tseTransactionId!!)!!.tseTimestamp
-            }
+            db.sql.rows("SELECT tse_timestamp FROM tse_transaction WHERE id = ?", processed.tseTransactionId!!).single()["tse_timestamp"] as Long?
 
         assertEquals(
             secondsTimestamp,
@@ -253,7 +239,6 @@ class TseSigningQueueServiceTimestampNormalizationTest {
             deviceId: String?,
             ipAddress: String?,
             reason: String?,
-            amountImpact: Double?,
             fiscalRecordId: String?,
             metadata: Map<String, Any>?,
             traceId: String?,

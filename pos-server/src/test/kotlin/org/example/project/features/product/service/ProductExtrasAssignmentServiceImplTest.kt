@@ -2,28 +2,24 @@ package org.example.project.features.product.service
 
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.product.data.repository.ProductExtrasAssignmentRepositoryImpl
+import org.example.project.features.audit.data.repository.AuditActorLookupImpl
+import org.example.project.features.audit.data.repository.AuditWriteRepositoryImpl
 import org.example.project.features.product.data.service.ProductExtrasAssignmentServiceImpl
-import org.example.project.features.product.database.tables.ProductExtrasAssignmentTable
-import org.example.project.features.product.domain.models.Product
-import org.example.project.features.product.domain.models.ProductCategory
-import org.example.project.features.product.domain.models.ProductExtras
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.extra
+import org.example.project.utils.errorHandling.OperationAuditor
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.assertThrows
-import org.koin.core.context.stopKoin
-import java.math.BigDecimal
 import kotlin.test.assertEquals
 
+/** On TestDb: the service wired as `ServicesModule` wires it, over the repositories of `reposModuleOn`. */
+@Tag("testdb")
 @DisplayName("ProductExtrasAssignmentServiceImpl")
 class ProductExtrasAssignmentServiceImplTest {
     private lateinit var service: ProductExtrasAssignmentServiceImpl
@@ -31,58 +27,59 @@ class ProductExtrasAssignmentServiceImplTest {
     /**
      * Acting employee id for the service calls below.
      *
-     * Must be a real employee UUID: the service routes through
-     * `ExceptionConverter.catchingThrows(entryLogConfig = ...)`, and
-     * `EntryLogHelper.logOperation` calls `UUID.fromString(userId)` unguarded — a
+     * Must be a real employee UUID: the service writes its entry-log row through
+     * `OperationAuditor.mutate`, which calls `UUID.fromString(userId)` unguarded — a
      * non-UUID placeholder makes every call throw `IllegalArgumentException`.
      */
     private lateinit var employeeId: String
 
+    private lateinit var db: TestDbScope
+
     @BeforeEach
     fun setup() {
-        stopKoin()
-        TestDatabase.setup()
+        db = TestDbScope.open()
         employeeId =
-            TestData
-                .createAdmin()
-                .id.value
+            db.seed
+                .admin()
+                .id
                 .toString()
-        val repository = ProductExtrasAssignmentRepositoryImpl()
-        service = ProductExtrasAssignmentServiceImpl(repository)
+        val engine = db.engine
+        service =
+            ProductExtrasAssignmentServiceImpl(
+                repository = db.seed.repository(),
+                products = db.seed.repository(),
+                tx = engine.transactor,
+                auditor = OperationAuditor(engine.transactor, AuditWriteRepositoryImpl(engine), AuditActorLookupImpl(engine)),
+            )
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
-    private fun createExtras(
-        name: String = "Extra 1",
-        price: BigDecimal = BigDecimal("1.5000"),
-    ): ProductExtras =
-        transaction {
-            ProductExtras.new {
-                this.name = name
-                this.price = price
-                this.isActive = true
-                this.updatedAt = currentTimeStamp()
-            }
-        }
+    /** A 1.5000 extra; its id. */
+    private fun createExtras(name: String = "Extra 1"): Int = db.seed.extra(name, price = "1.5000")
 
+    /** A category with one product; (category id, product id). */
     private fun createCategoryAndProduct(
         categoryName: String = "Test Category",
         productName: String = "Test Product",
         productNumber: String = "PRD001",
-    ): Pair<ProductCategory, Product> {
-        val cat = TestData.createCategory(name = categoryName)
-        val product =
-            TestData.createProduct(
-                categoryId = cat.id.value,
-                productName = productName,
-                productNumber = productNumber,
-            )
-        return cat to product
+    ): Pair<Int, Long> {
+        val cat = db.seed.category(name = categoryName)
+        return cat.id to db.seed.product(categoryId = cat.id, name = productName, productNumber = productNumber).id
     }
+
+    private fun assignmentCount(): Long = db.sql.long("SELECT count(*) FROM product_extras_assignment")
+
+    private fun createCategory(name: String): Int = db.seed.category(name = name).id
+
+    private fun createProduct(
+        categoryId: Int,
+        productName: String,
+        productNumber: String,
+    ): Long = db.seed.product(categoryId = categoryId, name = productName, productNumber = productNumber).id
 
     @Nested
     @DisplayName("assignExtrasToProduct")
@@ -93,11 +90,11 @@ class ProductExtrasAssignmentServiceImplTest {
                 val (_, product) = createCategoryAndProduct()
                 val extras = createExtras()
 
-                val data = service.assignExtrasToProduct(employeeId, product.id.value, listOf(extras.id.value))
+                val data = service.assignExtrasToProduct(employeeId, product, listOf(extras))
 
                 assertEquals(1, data.size)
-                assertEquals(product.id.value, data[0].productId)
-                assertEquals(extras.id.value, data[0].extrasId)
+                assertEquals(product, data[0].productId)
+                assertEquals(extras, data[0].extrasId)
             }
 
         @Test
@@ -106,17 +103,14 @@ class ProductExtrasAssignmentServiceImplTest {
                 val (_, product) = createCategoryAndProduct()
                 val extras = createExtras()
 
-                service.assignExtrasToProduct(employeeId, product.id.value, listOf(extras.id.value))
-                val data = service.assignExtrasToProduct(employeeId, product.id.value, listOf(extras.id.value))
+                service.assignExtrasToProduct(employeeId, product, listOf(extras))
+                val data = service.assignExtrasToProduct(employeeId, product, listOf(extras))
 
                 // Second assignment returns empty list since all already existed
                 assertEquals(0, data.size)
 
                 // Verify only one row in the table
-                val count =
-                    transaction {
-                        ProductExtrasAssignmentTable.selectAll().count()
-                    }
+                val count = assignmentCount()
                 assertEquals(1, count)
             }
     }
@@ -130,13 +124,10 @@ class ProductExtrasAssignmentServiceImplTest {
                 val (_, product) = createCategoryAndProduct()
                 val extras = createExtras()
 
-                service.assignExtrasToProduct(employeeId, product.id.value, listOf(extras.id.value))
-                service.removeExtrasFromProduct(employeeId, product.id.value, extras.id.value)
+                service.assignExtrasToProduct(employeeId, product, listOf(extras))
+                service.removeExtrasFromProduct(employeeId, product, extras)
 
-                val count =
-                    transaction {
-                        ProductExtrasAssignmentTable.selectAll().count()
-                    }
+                val count = assignmentCount()
                 assertEquals(0, count)
             }
 
@@ -149,7 +140,7 @@ class ProductExtrasAssignmentServiceImplTest {
             val error =
                 assertThrows<PosException> {
                     runBlocking {
-                        service.removeExtrasFromProduct(employeeId, product.id.value, extras.id.value)
+                        service.removeExtrasFromProduct(employeeId, product, extras)
                     }
                 }
             assertEquals(PosErrorCode.RESOURCE_NOT_FOUND, error.code)
@@ -162,12 +153,12 @@ class ProductExtrasAssignmentServiceImplTest {
         @Test
         fun `bulk assign creates rows for all products in category`() =
             runBlocking {
-                val cat = TestData.createCategory(name = "Bulk Cat")
-                TestData.createProduct(categoryId = cat.id.value, productName = "P1", productNumber = "B001")
-                TestData.createProduct(categoryId = cat.id.value, productName = "P2", productNumber = "B002")
+                val cat = createCategory("Bulk Cat")
+                createProduct(cat, "P1", "B001")
+                createProduct(cat, "P2", "B002")
                 val extras = createExtras()
 
-                val data = service.bulkAssignExtrasToCategory(employeeId, cat.id.value, listOf(extras.id.value))
+                val data = service.bulkAssignExtrasToCategory(employeeId, cat, listOf(extras))
 
                 assertEquals(2, data.totalProducts)
                 assertEquals(2, data.assigned)
@@ -177,15 +168,15 @@ class ProductExtrasAssignmentServiceImplTest {
         @Test
         fun `bulk assign skips existing individual assignments`() =
             runBlocking {
-                val cat = TestData.createCategory(name = "Bulk Cat")
-                val p1 = TestData.createProduct(categoryId = cat.id.value, productName = "P1", productNumber = "B001")
-                TestData.createProduct(categoryId = cat.id.value, productName = "P2", productNumber = "B002")
+                val cat = createCategory("Bulk Cat")
+                val p1 = createProduct(cat, "P1", "B001")
+                createProduct(cat, "P2", "B002")
                 val extras = createExtras()
 
                 // Pre-assign to p1
-                service.assignExtrasToProduct(employeeId, p1.id.value, listOf(extras.id.value))
+                service.assignExtrasToProduct(employeeId, p1, listOf(extras))
 
-                val data = service.bulkAssignExtrasToCategory(employeeId, cat.id.value, listOf(extras.id.value))
+                val data = service.bulkAssignExtrasToCategory(employeeId, cat, listOf(extras))
 
                 assertEquals(2, data.totalProducts)
                 assertEquals(1, data.assigned)
@@ -195,10 +186,10 @@ class ProductExtrasAssignmentServiceImplTest {
         @Test
         fun `bulk assign to empty category succeeds with zero counts`() =
             runBlocking {
-                val cat = TestData.createCategory(name = "Empty Cat")
+                val cat = createCategory("Empty Cat")
                 val extras = createExtras()
 
-                val data = service.bulkAssignExtrasToCategory(employeeId, cat.id.value, listOf(extras.id.value))
+                val data = service.bulkAssignExtrasToCategory(employeeId, cat, listOf(extras))
 
                 assertEquals(0, data.totalProducts)
                 assertEquals(0, data.assigned)
@@ -212,40 +203,34 @@ class ProductExtrasAssignmentServiceImplTest {
         @Test
         fun `bulk remove deletes all matching rows`() =
             runBlocking {
-                val cat = TestData.createCategory(name = "Bulk Cat")
-                val p1 = TestData.createProduct(categoryId = cat.id.value, productName = "P1", productNumber = "B001")
-                val p2 = TestData.createProduct(categoryId = cat.id.value, productName = "P2", productNumber = "B002")
+                val cat = createCategory("Bulk Cat")
+                val p1 = createProduct(cat, "P1", "B001")
+                val p2 = createProduct(cat, "P2", "B002")
                 val extras = createExtras()
 
-                service.assignExtrasToProduct(employeeId, p1.id.value, listOf(extras.id.value))
-                service.assignExtrasToProduct(employeeId, p2.id.value, listOf(extras.id.value))
+                service.assignExtrasToProduct(employeeId, p1, listOf(extras))
+                service.assignExtrasToProduct(employeeId, p2, listOf(extras))
 
-                service.bulkRemoveExtrasFromCategory(employeeId, cat.id.value, extras.id.value)
+                service.bulkRemoveExtrasFromCategory(employeeId, cat, extras)
 
-                val count =
-                    transaction {
-                        ProductExtrasAssignmentTable.selectAll().count()
-                    }
+                val count = assignmentCount()
                 assertEquals(0, count)
             }
 
         @Test
         fun `bulk remove where some products lack the extra succeeds`() =
             runBlocking {
-                val cat = TestData.createCategory(name = "Bulk Cat")
-                val p1 = TestData.createProduct(categoryId = cat.id.value, productName = "P1", productNumber = "B001")
-                TestData.createProduct(categoryId = cat.id.value, productName = "P2", productNumber = "B002")
+                val cat = createCategory("Bulk Cat")
+                val p1 = createProduct(cat, "P1", "B001")
+                createProduct(cat, "P2", "B002")
                 val extras = createExtras()
 
                 // Only assign to p1
-                service.assignExtrasToProduct(employeeId, p1.id.value, listOf(extras.id.value))
+                service.assignExtrasToProduct(employeeId, p1, listOf(extras))
 
-                service.bulkRemoveExtrasFromCategory(employeeId, cat.id.value, extras.id.value)
+                service.bulkRemoveExtrasFromCategory(employeeId, cat, extras)
 
-                val count =
-                    transaction {
-                        ProductExtrasAssignmentTable.selectAll().count()
-                    }
+                val count = assignmentCount()
                 assertEquals(0, count)
             }
     }
@@ -261,7 +246,7 @@ class ProductExtrasAssignmentServiceImplTest {
                 val extras2 = createExtras(name = "Extra 2")
 
                 // Create assignments
-                service.assignExtrasToProduct(employeeId, product.id.value, listOf(extras1.id.value, extras2.id.value))
+                service.assignExtrasToProduct(employeeId, product, listOf(extras1, extras2))
 
                 // Query with a time far in the past — should return all
                 val data = service.getAssignmentsUpdatedAfter("2020-01-01T00:00:00")

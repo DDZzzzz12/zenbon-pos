@@ -1,20 +1,13 @@
 package org.example.project.infrastructure.security
 
 import io.ktor.http.HttpMethod
-import io.ktor.server.application.plugin
 import io.ktor.server.routing.HttpMethodRouteSelector
 import io.ktor.server.routing.RoutingNode
 import io.ktor.server.routing.RoutingRoot
-import io.ktor.server.testing.testApplication
-import org.example.project.infrastructure.di.httpClientModule
-import org.example.project.infrastructure.di.reposModule
-import org.example.project.infrastructure.di.serializationModule
-import org.example.project.infrastructure.di.servicesModule
-import org.example.project.infrastructure.server.module
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import org.koin.core.context.startKoin
 import kotlin.test.assertTrue
 
 /**
@@ -27,7 +20,11 @@ import kotlin.test.assertTrue
  * therefore completely unreachable in production, and the 403 is indistinguishable
  * from a 404, which makes the failure very hard to attribute. This test converts
  * that class of bug into a build failure.
+ *
+ * On TestDb (step 5): the app graph is `testDbApp`'s (the production modules on the test engine), and the routing
+ * root is captured in `testDbApp`'s `extraRoutes`, which runs in the app's `routing { }` after every route is mounted.
  */
+@Tag("testdb")
 @DisplayName("RoutePermissions covers every registered Ktor route")
 class RoutePermissionsCoverageTest {
     @Test
@@ -35,29 +32,18 @@ class RoutePermissionsCoverageTest {
         val missing = mutableListOf<String>()
         val discovered = mutableListOf<String>()
 
-        var app: io.ktor.server.application.Application? = null
+        // The routing root itself: `extraRoutes` runs in `routing { }` once the module has mounted every route.
+        var routingRoot: RoutingNode? = null
 
-        testApplication {
-            application {
-                TestDatabase.setup()
-                startKoin {
-                    modules(serializationModule, httpClientModule, reposModule, servicesModule)
-                }
-                module(enabled = false)
-                app = this
-            }
-
-            startApplication()
-
-            val root = app!!.plugin(RoutingRoot) as RoutingNode
+        testDbApp(extraRoutes = { routingRoot = this as RoutingNode }) { _, _ ->
+            val root = checkNotNull(routingRoot) { "extraRoutes did not run" }
+            check(root is RoutingRoot) { "extraRoutes ran below the routing root" }
             for ((path, method) in root.collectApiEndpoints()) {
                 discovered += "${method.value} $path"
                 if (RoutePermissions.findRule(path, method) == null) {
                     missing += "${method.value} $path"
                 }
             }
-
-            TestDatabase.teardown()
         }
 
         assertTrue(

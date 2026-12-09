@@ -10,13 +10,16 @@ import org.example.project.core.domain.dto.printer.PrinterDto
 import org.example.project.core.domain.dto.report.ZBonDto
 import org.example.project.core.domain.dto.voucher.VoucherDto
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
+import org.example.project.core.domain.enums.setup.BeepMode
 import org.example.project.core.domain.enums.setup.Language
 import org.example.project.core.domain.enums.setup.PrinterType
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.printer.data.repository.PrintJobHistoryRepositoryImpl
-import org.example.project.features.printer.data.repository.PrinterConfigurationRepositoryImpl
 import org.example.project.features.printer.data.service.PrinterServiceImpl
-import org.example.project.features.printer.domain.models.PrinterSetup
+import org.example.project.features.printer.domain.models.PrinterLocationChange
+import org.example.project.features.printer.domain.models.PrinterSetupChange
+import org.example.project.features.printer.domain.repository.PrintJobHistoryRepository
+import org.example.project.features.printer.domain.repository.PrinterConfigurationRepository
+import org.example.project.features.printer.domain.repository.PrinterLocationRepository
 import org.example.project.features.printer.domain.service.ReceiptPdfRenderer
 import org.example.project.features.setup.domain.service.ShopInfoService
 import org.example.project.infrastructure.errors.PosException
@@ -30,11 +33,11 @@ import org.example.project.printer.core.formatter.ReferencePrintFormatter
 import org.example.project.printer.core.formatter.ZBonFormatter
 import org.example.project.printer.ipp.data.service.IppPrinterServiceImpl
 import org.example.project.testutils.Snapshots
-import org.example.project.testutils.TestDatabase
-import org.example.project.utils.dbQuery
+import org.example.project.testutils.seed.TestDbScope
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.slf4j.LoggerFactory
 import java.lang.reflect.Proxy
@@ -57,14 +60,16 @@ import kotlin.test.assertTrue
  * snapshots `zbon-print-<n>.bin.hex` are what the closing print sent then; the refactor must
  * leave them byte-identical, together with the log lines and both failure paths.
  */
+@Tag("testdb")
 @DisplayName("Z-Bon print path (characterisation)")
 class ZBonPrintCharacterisationTest {
+    private lateinit var db: TestDbScope
     private val logCapture = ListAppender<ILoggingEvent>()
     private val serviceLogger get() = LoggerFactory.getLogger(PrinterServiceImpl::class.java) as Logger
 
     @BeforeEach
     fun setUp() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
         logCapture.start()
         serviceLogger.addAppender(logCapture)
     }
@@ -73,7 +78,7 @@ class ZBonPrintCharacterisationTest {
     fun tearDown() {
         serviceLogger.detachAppender(logCapture)
         logCapture.stop()
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
@@ -86,7 +91,7 @@ class ZBonPrintCharacterisationTest {
                     logCapture.list.clear()
                     val received = CompletableFuture.supplyAsync { printer.accept().use { it.getInputStream().readBytes() } }
 
-                    val result = dbQuery { printZBon(zBon) }
+                    val result = printZBon(zBon)
 
                     assertTrue(result.success, result.message)
                     assertEquals("Print job sent successfully to network printer: $identifier", result.message)
@@ -109,11 +114,9 @@ class ZBonPrintCharacterisationTest {
             var formatted = 0
             val thrown =
                 assertFailsWith<PosException> {
-                    dbQuery {
-                        printZBon(zBonWithoutKassenbuch()) {
-                            formatted++
-                            ByteArray(0)
-                        }
+                    printZBon(zBonWithoutKassenbuch()) {
+                        formatted++
+                        ByteArray(0)
                     }
                 }
             assertEquals(PosErrorCode.PRINTER_NOT_FOUND, thrown.code)
@@ -129,7 +132,7 @@ class ZBonPrintCharacterisationTest {
             ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { printer ->
                 configureNetworkPrinter(printer.localPort)
 
-                val result = dbQuery { printZBon(zBonWithKassenbuch()) { error("formatter exploded") } }
+                val result = printZBon(zBonWithKassenbuch()) { error("formatter exploded") }
 
                 assertFalse(result.success)
                 assertEquals("formatter exploded", result.message)
@@ -148,7 +151,8 @@ class ZBonPrintCharacterisationTest {
 
     /**
      * Prints [zBon] through a real [PrinterServiceImpl], with [formatZBon] as the Z-Bon formatter
-     * (the real [ZBonFormatter] unless a test replaces it) — the way ZBonRoutes asks for it.
+     * (the real [ZBonFormatter] unless a test replaces it) — the way ZBonRoutes asks for it, with no transaction
+     * open.
      */
     private suspend fun printZBon(
         zBon: ZBonDto.ZBonResponseDto,
@@ -159,26 +163,31 @@ class ZBonPrintCharacterisationTest {
 
     private fun printerService(formatter: PrintFormatterServiceImpl) =
         PrinterServiceImpl(
-            printerConfigRepository = PrinterConfigurationRepositoryImpl(),
-            printJobHistoryRepository = PrintJobHistoryRepositoryImpl(),
+            printerConfigRepository = db.seed.repository<PrinterConfigurationRepository>(),
+            printerLocationRepository = db.seed.repository<PrinterLocationRepository>(),
+            printJobHistoryRepository = db.seed.repository<PrintJobHistoryRepository>(),
             printFormatterService = formatter,
             printerServiceFactory = PrinterServiceFactory(UsbPrintServiceImpl(), NetworkPrintServiceImpl(), IppPrinterServiceImpl()),
             shopInfoService = unused<ShopInfoService>(),
             ippPrinterService = IppPrinterServiceImpl(),
             pdfGenerationService = unused<ReceiptPdfRenderer>(),
+            tx = db.engine.transactor,
         )
 
     // ---- fixtures ----
 
-    private suspend fun configureNetworkPrinter(port: Int) =
-        dbQuery {
-            PrinterSetup.new {
-                printerType = PrinterType.NETWORK
-                printerName = "Bon"
-                printerIp = "127.0.0.1"
-                printerPort = port
-                defaultPrinter = true
-            }
+    private fun configureNetworkPrinter(port: Int) =
+        db.seed.write {
+            db.seed.repository<PrinterLocationRepository>().create(
+                PrinterLocationChange(
+                    printerLocation = "Bon",
+                    printBill = true,
+                    language = Language.GERMAN,
+                    beepMode = BeepMode.DISABLED,
+                    setup = PrinterSetupChange(PrinterType.NETWORK, "Bon", "127.0.0.1", port, defaultPrinter = true, ippDocumentFormat = null),
+                    categoryIds = emptyList(),
+                ),
+            )
         }
 
     private fun logLines() = logCapture.list.map { it.formattedMessage }

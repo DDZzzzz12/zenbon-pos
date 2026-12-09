@@ -4,69 +4,76 @@ import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.domain.enums.terminal.TerminalRole
 import org.example.project.core.domain.enums.zBon.ClosingSignerProblem
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.domain.models.CashBook
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.terminal.data.repository.TerminalRepositoryImpl
+import org.example.project.features.kassenbuch.domain.models.CashBookRecord
+import org.example.project.features.kassenbuch.domain.repository.CashBookRecordRepository
 import org.example.project.features.terminal.domain.TSE_DISABLED_CLIENT_ID
-import org.example.project.features.terminal.domain.models.Terminal
+import org.example.project.features.terminal.domain.repository.TerminalRepository
 import org.example.project.features.zBon.domain.ClosingSigner
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.fiscalRows
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 
+/**
+ * [ClosingSigner] on records: the terminals through `TerminalRepository`, the fiscal book as a [CashBookRecord]. The
+ * seeds (row-builder terminals with chosen client ids) and the designation (`CashBookRecordRepository.setSigningTerminal`)
+ * are written in their own transactions; each case reads records only.
+ */
+@Tag("testdb")
 class ClosingSignerTest {
-    private lateinit var shop: ShopInfo
-    private val repo = TerminalRepositoryImpl()
+    private lateinit var db: TestDbScope
+    private var shop = 0L
+    private val repo by lazy { db.seed.repository<TerminalRepository>() }
     private val adminWeb = "admin-web-0b5e"
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
-        shop = TestData.createShopInfo()
+        db = TestDbScope.open()
+        shop = db.seed.shop().shopId
     }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
     private fun till(
         device: String,
         client: String,
         active: Boolean = true,
         registered: Boolean = true,
-    ): Terminal =
-        transaction {
-            val now = currentTimeStamp()
-            Terminal.new {
-                deviceId = device
-                clientId = client
-                name = client
-                isActive = active
-                fiscal = true
-                tseClientRegistered = registered
-                role = TerminalRole.CASHIER.name
-                shopInfo = shop
-                registeredAt = now
-                lastSeenAt = now
-            }
+    ): Long =
+        db.fiscalRows.terminal(
+            clientId = client,
+            deviceId = device,
+            name = client,
+            isActive = active,
+            fiscal = true,
+            tseClientRegistered = registered,
+            role = TerminalRole.CASHIER.name,
+            shopId = shop,
+        )
+
+    /** The fiscal book as the closing reads it; call inside a transaction. */
+    private fun fiscalBook(): CashBookRecord = db.seed.repository<CashBookRecordRepository>().fiscalBookFor(shop)
+
+    private fun designate(terminalId: Long?) =
+        db.seed.write {
+            val books = db.seed.repository<CashBookRecordRepository>()
+            check(books.setSigningTerminal(books.fiscalBookFor(shop).id, terminalId))
         }
 
-    private fun fiscalBook(): CashBook = CashBookRepositoryImpl().fiscalBookFor(shop)
-
-    private fun designate(t: Terminal?) = transaction { fiscalBook().signingTerminal = t }
+    /** [block] in one write transaction of the engine (the fiscal book may be created on first read). */
+    private fun <T> tx(block: () -> T): T = db.seed.write(block)
 
     private fun resolve(
         device: String,
         mode: TseMode = TseMode.NORMAL,
-    ) = transaction { ClosingSigner.resolve(repo, device, mode, fiscalBook()) }
+    ) = tx { ClosingSigner.resolve(repo, device, mode, fiscalBook()) }
 
     @Test
     fun `a designated fit till signs for any caller`() {
@@ -121,7 +128,7 @@ class ClosingSignerTest {
 
     @Test
     fun `require turns NOT_DESIGNATED into ZBON_SIGNER_NOT_DESIGNATED`() {
-        val e = assertFailsWith<PosException> { transaction { ClosingSigner.require(repo, adminWeb, TseMode.NORMAL, fiscalBook()) } }
+        val e = assertFailsWith<PosException> { tx { ClosingSigner.require(repo, adminWeb, TseMode.NORMAL, fiscalBook()) } }
         assertEquals(PosErrorCode.ZBON_SIGNER_NOT_DESIGNATED, e.code)
         Unit
     }
@@ -129,7 +136,7 @@ class ClosingSignerTest {
     @Test
     fun `require turns an unfit designated till into ZBON_SIGNER_UNAVAILABLE naming it`() {
         designate(till("dev-1", "TER-001", active = false))
-        val e = assertFailsWith<PosException> { transaction { ClosingSigner.require(repo, adminWeb, TseMode.NORMAL, fiscalBook()) } }
+        val e = assertFailsWith<PosException> { tx { ClosingSigner.require(repo, adminWeb, TseMode.NORMAL, fiscalBook()) } }
         assertEquals(PosErrorCode.ZBON_SIGNER_UNAVAILABLE, e.code)
         assertEquals("The Ladenkasse's signing till 'TER-001' cannot sign: it is deactivated.", e.message)
         Unit
@@ -152,7 +159,7 @@ class ClosingSignerTest {
     @Test
     fun `require keeps the historic refusal for an unfit calling till`() {
         till("dev-2", "TER-002", registered = false)
-        val e = assertFailsWith<PosException> { transaction { ClosingSigner.require(repo, "dev-2", TseMode.NORMAL, fiscalBook()) } }
+        val e = assertFailsWith<PosException> { tx { ClosingSigner.require(repo, "dev-2", TseMode.NORMAL, fiscalBook()) } }
         assertEquals(PosErrorCode.TERMINAL_NOT_TSE_REGISTERED, e.code)
         Unit
     }
@@ -180,7 +187,7 @@ class ClosingSignerTest {
 
     @Test
     fun `with the TSE disabled a non-fiscal designated till is not a problem`() {
-        designate(till("dev-1", "TER-001").also { transaction { it.fiscal = false } })
+        designate(till("dev-1", "TER-001").also { db.seed.rows.update("terminals", mapOf("fiscal" to false), mapOf("id" to it)) })
         assertIs<ClosingSigner.Resolution.Resolved>(resolve(adminWeb, TseMode.DISABLED))
     }
 
@@ -194,7 +201,7 @@ class ClosingSignerTest {
 
     @Test
     fun `with the TSE disabled require returns the placeholder instead of a 409`() {
-        val signer = transaction { ClosingSigner.require(repo, adminWeb, TseMode.DISABLED, fiscalBook()) }
+        val signer = tx { ClosingSigner.require(repo, adminWeb, TseMode.DISABLED, fiscalBook()) }
         assertEquals(ClosingSigner.Signer(TSE_DISABLED_CLIENT_ID, ClosingSigner.Source.TSE_DISABLED_PLACEHOLDER), signer)
     }
 
@@ -202,14 +209,14 @@ class ClosingSignerTest {
     fun `require reports a designated till as DESIGNATED_TILL, whoever called`() {
         designate(till("dev-1", "TER-001"))
         till("dev-2", "TER-002")
-        val signer = transaction { ClosingSigner.require(repo, "dev-2", TseMode.NORMAL, fiscalBook()) }
+        val signer = tx { ClosingSigner.require(repo, "dev-2", TseMode.NORMAL, fiscalBook()) }
         assertEquals(ClosingSigner.Signer("TER-001", ClosingSigner.Source.DESIGNATED_TILL), signer)
     }
 
     @Test
     fun `require reports the calling till as CALLING_TILL when nothing is designated`() {
         till("dev-2", "TER-002")
-        val signer = transaction { ClosingSigner.require(repo, "dev-2", TseMode.NORMAL, fiscalBook()) }
+        val signer = tx { ClosingSigner.require(repo, "dev-2", TseMode.NORMAL, fiscalBook()) }
         assertEquals(ClosingSigner.Signer("TER-002", ClosingSigner.Source.CALLING_TILL), signer)
     }
 }

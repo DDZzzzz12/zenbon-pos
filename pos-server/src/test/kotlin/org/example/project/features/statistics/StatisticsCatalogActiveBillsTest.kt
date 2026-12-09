@@ -9,21 +9,16 @@ import org.example.project.core.domain.enums.bill.StornoReason
 import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.promotion.DiscountType
 import org.example.project.core.domain.enums.promotion.PromotionScope
-import org.example.project.features.bill.data.service.MapperBillSummaries
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.order.database.tables.ItemExtrasTable
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.database.tables.PaymentTable
-import org.example.project.features.promotion.database.tables.BillPromotionTable
-import org.example.project.features.promotion.database.tables.PromotionTable
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.statistics.data.repository.StatisticsRepositoryImpl
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.BillRef
+import org.example.project.testutils.seed.platform.billRow
+import org.example.project.testutils.seed.platform.row
+import org.example.project.testutils.seed.platform.statisticsRepository
+import org.example.project.testutils.seed.platform.tableWithSessionRef
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -42,104 +37,113 @@ import kotlin.test.assertEquals
  * Seeded as BillServiceImpl writes them: a Storno carries no order items (they are duplicated onto
  * the Neubuchung), points `deletedBill` at the original, and the original gets `deletingReason`.
  */
+@Tag("testdb")
 @DisplayName("Katalog + Aktionen count active bills only")
 class StatisticsCatalogActiveBillsTest {
-    private val repo = StatisticsRepositoryImpl(MapperBillSummaries(SalesInvoiceBillInvoiceLink()))
+    private lateinit var db: TestDbScope
+
+    private val repo by lazy { db.statisticsRepository() }
 
     private val today = currentTimeStamp().date
     private val rangeStart = today.minus(1, DateTimeUnit.DAY).atTime(0, 0, 0)
     private val rangeEnd = today.plus(1, DateTimeUnit.DAY).atTime(23, 59, 59)
 
     private fun seed() {
-        val admin = TestData.createAdmin()
-        val category = TestData.createCategory(name = "Drinks")
+        val admin = db.seed.admin()
+        val category = db.seed.category(name = "Drinks")
         val cola =
-            TestData.createProduct(
-                categoryId = category.id.value,
-                productName = "Cola",
+            db.seed.product(
+                categoryId = category.id,
+                name = "Cola",
                 productNumber = "ACT-COLA",
-                price = BigDecimal("4.5000"),
+                price = "4.5000",
             )
-        val vat = TestData.createDefaultVatRates().first { it.vatRate == BigDecimal("0.1900") }
-        val cash = TestData.createPaymentType(name = "Cash")
-        val tws = TestData.createTableWithSession("ACTIVE")
+        val vat = db.seed.defaultVatRates()[0]
+        val cash = db.seed.paymentType(name = "Cash")
+        val tws = db.seed.tableWithSessionRef("ACTIVE")
         val billTime = today.atTime(12, 0, 0)
 
-        transaction {
+        run {
             val session = tws.session
             val promoId =
-                PromotionTable.insert {
-                    it[name] = "Abendrabatt"
-                    it[discountType] = DiscountType.FIXED_AMOUNT
-                    it[discountValue] = BigDecimal("1.0000")
-                    it[scope] = PromotionScope.BILL_WIDE
-                    it[validFrom] = billTime
-                    it[createdBy] = admin.id
-                    it[createdAt] = billTime
-                } get PromotionTable.id
+                db.seed
+                    .row(
+                        "promotion",
+                        "name" to "Abendrabatt",
+                        "discount_type" to DiscountType.FIXED_AMOUNT,
+                        "discount_value" to BigDecimal("1.0000"),
+                        "scope" to PromotionScope.BILL_WIDE,
+                        "valid_from" to billTime,
+                        "created_by" to admin.id,
+                        "created_at" to billTime,
+                    ).id
 
             fun bill(
                 number: String,
                 gross: String,
                 promotion: String = "0",
-            ): Bill {
+            ): BillRef {
                 val bill =
-                    Bill.new {
-                        this.employeeId = session.employeeId
-                        this.tableSession = session
-                        this.billNumber = number
-                        this.billAmount = BigDecimal(gross)
-                        this.promotionAmount = BigDecimal(promotion)
-                        this.paidAmount = BigDecimal(gross) - BigDecimal(promotion)
-                        this.startTime = billTime
-                        this.endTime = billTime
-                        this.isTraining = false
-                    }
-                PaymentTable.insert {
-                    it[billId] = bill.id
-                    it[paymentTypeId] = cash.id
-                    it[amount] = BigDecimal(gross) - BigDecimal(promotion)
-                    it[paymentStatus] = PaymentStatus.COMPLETED
-                    it[paymentTime] = billTime
-                    it[currency] = "EUR"
-                }
+                    db.seed.billRow(
+                        "employee_id" to session.employeeId,
+                        "table_session" to session.id,
+                        "bill_number" to number,
+                        "bill_amount" to BigDecimal(gross),
+                        "promotion_amount" to BigDecimal(promotion),
+                        "paid_amount" to BigDecimal(gross) - BigDecimal(promotion),
+                        "start_time" to billTime,
+                        "end_time" to billTime,
+                        "is_training" to false,
+                    )
+                db.seed.row(
+                    "payment",
+                    "bill_id" to bill.id,
+                    "payment_type_id" to cash.id,
+                    "amount" to BigDecimal(gross) - BigDecimal(promotion),
+                    "payment_status" to PaymentStatus.COMPLETED,
+                    "payment_time" to billTime,
+                    "currency" to "EUR",
+                )
                 return bill
             }
 
             fun colas(
-                bill: Bill,
+                bill: BillRef,
                 count: Int,
             ) = repeat(count) {
                 val item =
-                    OrderItem.new {
-                        this.session = session
-                        this.bill = bill
-                        this.product = cola
-                        this.unitPrice = BigDecimal("4.5000")
-                        this.finalPrice = BigDecimal("4.5000")
-                        this.itemStatus = ItemStatus.PAID
-                        this.vat = vat
-                        this.takeAway = false
-                    }
-                ItemExtrasTable.insert {
-                    it[orderItemId] = item.id
-                    it[optionNameSnapshot] = "Eis"
-                    it[groupNameSnapshot] = "Extras"
-                    it[quantity] = 1
-                    it[priceDeltaSnapshot] = BigDecimal("0.0000")
-                }
+                    db.seed.row(
+                        "t_order_item",
+                        "table_session_id" to session.id,
+                        "bill_id" to bill.id,
+                        "product_id" to cola.id,
+                        "unit_price" to BigDecimal("4.5000"),
+                        "final_price" to BigDecimal("4.5000"),
+                        "item_status" to ItemStatus.PAID,
+                        "vat_id" to vat,
+                        "take_away" to false,
+                    )
+                db.seed.row(
+                    "item_extras",
+                    "order_item_id" to item.id,
+                    "option_name_snapshot" to "Eis",
+                    "group_name_snapshot" to "Extras",
+                    "quantity" to 1,
+                    "price_delta_snapshot" to BigDecimal("0.0000"),
+                )
             }
 
             fun promotion(
-                bill: Bill,
+                bill: BillRef,
                 amount: String,
-            ) = BillPromotionTable.insert {
-                it[billId] = bill.id
-                it[promotionId] = promoId
-                it[deductedAmount] = BigDecimal(amount)
-                it[appliedBy] = admin.id
-                it[appliedAt] = billTime
-            }
+            ) = db.seed.row(
+                "bill_promotion",
+                "bill_id" to bill.id,
+                "promotion_id" to promoId,
+                "deducted_amount" to BigDecimal(amount),
+                "applied_by" to admin.id,
+                "applied_at" to billTime,
+            )
 
             // Standing sale: 2 Cola, 1,00 € promotion — counts.
             val standing = bill("ACT-1", "9.0000", promotion = "1.0000")
@@ -176,8 +180,11 @@ class StatisticsCatalogActiveBillsTest {
 
     @Test
     fun `Katalog counts the items of active bills only, a Zahlartwechsel once`() =
-        testApp(setupData = { seed() }) { _ ->
-            transaction {
+        testDbApp(setupData = { scope ->
+            db = scope
+            seed()
+        }) { _, _ ->
+            db.seed.read {
                 val cola =
                     repo
                         .getBestSellers(rangeStart, rangeEnd, "EUR", trainingOnly = false)
@@ -210,8 +217,11 @@ class StatisticsCatalogActiveBillsTest {
 
     @Test
     fun `Aktionen counts the promotions of active bills only and matches the overview discounts`() =
-        testApp(setupData = { seed() }) { _ ->
-            transaction {
+        testDbApp(setupData = { scope ->
+            db = scope
+            seed()
+        }) { _, _ ->
+            db.seed.read {
                 val promotion = repo.getPromotionBreakdown(rangeStart, rangeEnd, "EUR", trainingOnly = false).single()
                 assertEquals(2L, promotion.timesApplied, "standing sale + Neubuchung; neither cancelled original")
                 assertMoney("2.00", promotion.totalDeducted, "1,00 + 1,00")

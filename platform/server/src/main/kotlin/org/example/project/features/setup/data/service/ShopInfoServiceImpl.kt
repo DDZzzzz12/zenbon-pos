@@ -13,13 +13,14 @@ import org.example.project.core.domain.enums.websocket.ChangeEntityType
 import org.example.project.core.domain.enums.websocket.DataChangeOperation
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.websocket.NotificationService
+import org.example.project.db.Transactor
 import org.example.project.features.setup.domain.repository.ShopInfoRepository
 import org.example.project.features.setup.domain.service.ShopIdentityChangeGuard
 import org.example.project.features.setup.domain.service.ShopInfoService
-import org.example.project.features.setup.mapper.fromEntity
+import org.example.project.features.setup.mapper.fromRecord
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
-import org.example.project.utils.errorHandling.ExceptionConverter
+import org.example.project.utils.errorHandling.AuditSpec
+import org.example.project.utils.errorHandling.OperationAuditor
 import org.example.project.utils.log.EntryLogConfig
 import org.example.project.utils.log.EntryLogData
 import org.slf4j.LoggerFactory
@@ -31,64 +32,67 @@ import org.slf4j.LoggerFactory
 class ShopInfoServiceImpl(
     private val repository: ShopInfoRepository,
     private val identityGuard: ShopIdentityChangeGuard,
+    private val tx: Transactor,
+    private val auditor: OperationAuditor,
 ) : ShopInfoService {
     private val logger = LoggerFactory.getLogger(ShopInfoServiceImpl::class.java)
 
     override suspend fun getAllShopInfo(): List<ShopInfoDto.ShopInfoResponseDto> =
-        dbQuery {
+        tx.run {
             val shops = repository.findAll()
             logger.info("getAllShopInfo: retrieved {} records", shops.size)
-            shops.map { ShopInfoDto.ShopInfoResponseDto.fromEntity(it) }
+            shops.map { ShopInfoDto.ShopInfoResponseDto.fromRecord(it) }
         }
+
+    override suspend fun firstShopName(): String? = tx.run { repository.first()?.shopName }
 
     override suspend fun getShopInfoById(shopId: Long): ShopInfoDto.ShopInfoResponseDto? {
         if (shopId <= 0) throw validationFailed("Shop ID must be positive")
-        return dbQuery {
-            repository.findById(shopId)?.let { ShopInfoDto.ShopInfoResponseDto.fromEntity(it) }
+        return tx.run {
+            repository.findById(shopId)?.let { ShopInfoDto.ShopInfoResponseDto.fromRecord(it) }
         }
     }
 
     override suspend fun searchShopInfoByName(query: String): List<ShopInfoDto.ShopInfoResponseDto> {
         if (query.isBlank()) throw validationFailed("Search query cannot be blank")
         if (query.length < 2) throw validationFailed("Search query must be at least 2 characters long")
-        return dbQuery {
+        return tx.run {
             repository.findByNameContaining(query.trim()).map {
-                ShopInfoDto.ShopInfoResponseDto.fromEntity(it)
+                ShopInfoDto.ShopInfoResponseDto.fromRecord(it)
             }
         }
     }
 
     override suspend fun getShopInfoByCity(city: String): List<ShopInfoDto.ShopInfoResponseDto> {
         if (city.isBlank()) throw validationFailed("City name cannot be blank")
-        return dbQuery {
-            repository.findByCity(city.trim()).map { ShopInfoDto.ShopInfoResponseDto.fromEntity(it) }
+        return tx.run {
+            repository.findByCity(city.trim()).map { ShopInfoDto.ShopInfoResponseDto.fromRecord(it) }
         }
     }
 
     override suspend fun getShopInfoByCountry(country: String): List<ShopInfoDto.ShopInfoResponseDto> {
         if (country.isBlank()) throw validationFailed("Country name cannot be blank")
-        return dbQuery {
-            repository.findByCountry(country.trim()).map { ShopInfoDto.ShopInfoResponseDto.fromEntity(it) }
+        return tx.run {
+            repository.findByCountry(country.trim()).map { ShopInfoDto.ShopInfoResponseDto.fromRecord(it) }
         }
     }
 
     override suspend fun createShopInfo(
         employeeId: String,
         request: ShopInfoDto.CreateShopInfoRequestDto,
-    ): ShopInfoDto.ShopInfoResponseDto =
-        ExceptionConverter.catchingThrows(
-            context = "createShopInfo(employeeId=$employeeId)",
-            employeeId = employeeId,
-            entryLogConfig =
-                EntryLogConfig(
-                    logType = ChangeEntityType.SHOP_INFO,
-                    logOperation = LogOperation.CREATE,
-                    extractLogData = { dto ->
-                        EntryLogData(dto.shopId.toString(), dto.shopName, "Created shop info '${dto.shopName}'")
-                    },
-                ),
-        ) {
-            dbQuery {
+    ): ShopInfoDto.ShopInfoResponseDto {
+        val response =
+            auditor.mutate(
+                spec = AuditSpec(context = "createShopInfo(employeeId=$employeeId)", employeeId = employeeId),
+                entryLog =
+                    EntryLogConfig(
+                        logType = ChangeEntityType.SHOP_INFO,
+                        logOperation = LogOperation.CREATE,
+                        extractLogData = { dto ->
+                            EntryLogData(dto.shopId.toString(), dto.shopName, "Created shop info '${dto.shopName}'")
+                        },
+                    ),
+            ) {
                 try {
                     request.validate()
                 } catch (e: IllegalArgumentException) {
@@ -107,44 +111,43 @@ class ShopInfoServiceImpl(
                     }
                 }
 
-                val entity = repository.create(request)
-                val response = ShopInfoDto.ShopInfoResponseDto.fromEntity(entity)
-                logger.info("createShopInfo: created shopId={}", response.shopId)
-                NotificationService.notifyDataChange(
-                    ChangeEntityType.SHOP_INFO,
-                    DataChangeOperation.CREATED,
-                    response.shopId,
-                    excludeEmployeeId = employeeId,
-                )
-                response
+                ShopInfoDto.ShopInfoResponseDto.fromRecord(repository.create(request))
             }
-        }
+        logger.info("createShopInfo: created shopId={}", response.shopId)
+        NotificationService.notifyDataChange(
+            ChangeEntityType.SHOP_INFO,
+            DataChangeOperation.CREATED,
+            response.shopId,
+            excludeEmployeeId = employeeId,
+        )
+        return response
+    }
 
     override suspend fun updateShopInfo(
         employeeId: String,
         shopId: Long,
         request: ShopInfoDto.UpdateShopInfoRequestDto,
-    ): ShopInfoDto.ShopInfoResponseDto =
-        ExceptionConverter.catchingThrows(
-            context = "updateShopInfo(shopId=$shopId, employeeId=$employeeId)",
-            employeeId = employeeId,
-            entryLogConfig =
-                EntryLogConfig(
-                    logType = ChangeEntityType.SHOP_INFO,
-                    logOperation = LogOperation.UPDATE,
-                    extractLogData = { dto ->
-                        EntryLogData(dto.shopId.toString(), dto.shopName, "Updated shop info '${dto.shopName}'")
-                    },
-                ),
-        ) {
-            dbQuery {
+    ): ShopInfoDto.ShopInfoResponseDto {
+        var changed = false
+        val response =
+            auditor.mutate(
+                spec = AuditSpec(context = "updateShopInfo(shopId=$shopId, employeeId=$employeeId)", employeeId = employeeId),
+                entryLog =
+                    EntryLogConfig(
+                        logType = ChangeEntityType.SHOP_INFO,
+                        logOperation = LogOperation.UPDATE,
+                        extractLogData = { dto ->
+                            EntryLogData(dto.shopId.toString(), dto.shopName, "Updated shop info '${dto.shopName}'")
+                        },
+                    ),
+            ) {
                 if (shopId <= 0) throw validationFailed("Shop ID must be positive")
 
-                // Validate that there are changes to apply
+                // Nothing to apply: answer with the current shop (still logged, as before), no hint.
                 if (!request.hasChanges()) {
                     logger.warn("updateShopInfo: no changes for shopId={}", shopId)
-                    val current = repository.findById(shopId) ?: throw shopInfoNotFound(shopId)
-                    return@dbQuery ShopInfoDto.ShopInfoResponseDto.fromEntity(current)
+                    val unchanged = repository.findById(shopId) ?: throw shopInfoNotFound(shopId)
+                    return@mutate ShopInfoDto.ShopInfoResponseDto.fromRecord(unchanged)
                 }
 
                 try {
@@ -160,74 +163,69 @@ class ShopInfoServiceImpl(
 
                 // Check for duplicate shop names in the same city if updating name or city
                 if (request.shopName != null || request.shopCity != null) {
-                    val existing = repository.findById(shopId) ?: throw shopInfoNotFound(shopId)
+                    val newName = request.shopName ?: current.shopName
+                    val newCity = request.shopCity ?: current.shopCity
 
-                    val newName = request.shopName ?: existing.shopName
-                    val newCity = request.shopCity ?: existing.shopCity
-
-                    val existingShops = repository.findByCity(newCity)
-                    val otherShops = existingShops.filter { it.id.value != shopId }
-                    val duplicateName = otherShops.any { it.shopName.equals(newName, ignoreCase = true) }
-                    if (duplicateName) {
+                    val otherShops = repository.findByCity(newCity).filter { it.shopId != shopId }
+                    if (otherShops.any { it.shopName.equals(newName, ignoreCase = true) }) {
                         throw shopNameAlreadyTaken(newName, newCity)
                     }
                 }
 
-                val entity = repository.update(shopId, request) ?: throw shopInfoNotFound(shopId)
-                val response = ShopInfoDto.ShopInfoResponseDto.fromEntity(entity)
-                logger.info("updateShopInfo: updated shopId={}", shopId)
-                NotificationService.notifyDataChange(
-                    ChangeEntityType.SHOP_INFO,
-                    DataChangeOperation.UPDATED,
-                    shopId,
-                    excludeEmployeeId = employeeId,
-                )
-                response
+                val updated = repository.update(shopId, request) ?: throw shopInfoNotFound(shopId)
+                changed = true
+                ShopInfoDto.ShopInfoResponseDto.fromRecord(updated)
             }
-        }
+        if (!changed) return response
+        logger.info("updateShopInfo: updated shopId={}", shopId)
+        NotificationService.notifyDataChange(
+            ChangeEntityType.SHOP_INFO,
+            DataChangeOperation.UPDATED,
+            shopId,
+            excludeEmployeeId = employeeId,
+        )
+        return response
+    }
 
     override suspend fun deleteShopInfo(
         employeeId: String,
         shopId: Long,
-    ): String =
-        ExceptionConverter.catchingThrows(
-            context = "deleteShopInfo(shopId=$shopId, employeeId=$employeeId)",
-            employeeId = employeeId,
-            entryLogConfig =
-                EntryLogConfig(
-                    logType = ChangeEntityType.SHOP_INFO,
-                    logOperation = LogOperation.DELETE,
-                    extractLogData = { shopName ->
-                        EntryLogData(shopId.toString(), shopName, "Deleted shop info '$shopName'")
-                    },
-                ),
-        ) {
-            dbQuery {
+    ): String {
+        val shopName =
+            auditor.mutate(
+                spec = AuditSpec(context = "deleteShopInfo(shopId=$shopId, employeeId=$employeeId)", employeeId = employeeId),
+                entryLog =
+                    EntryLogConfig(
+                        logType = ChangeEntityType.SHOP_INFO,
+                        logOperation = LogOperation.DELETE,
+                        extractLogData = { name ->
+                            EntryLogData(shopId.toString(), name, "Deleted shop info '$name'")
+                        },
+                    ),
+            ) {
                 if (shopId <= 0) throw validationFailed("Shop ID must be positive")
 
                 val shop = repository.findById(shopId) ?: throw shopInfoNotFound(shopId)
-                val shopName = shop.shopName
-
                 repository.delete(shopId)
-
-                logger.info("deleteShopInfo: deleted shopId={}", shopId)
-                NotificationService.notifyDataChange(
-                    ChangeEntityType.SHOP_INFO,
-                    DataChangeOperation.DELETED,
-                    shopId,
-                    excludeEmployeeId = employeeId,
-                )
-                shopName
+                shop.shopName
             }
-        }
+        logger.info("deleteShopInfo: deleted shopId={}", shopId)
+        NotificationService.notifyDataChange(
+            ChangeEntityType.SHOP_INFO,
+            DataChangeOperation.DELETED,
+            shopId,
+            excludeEmployeeId = employeeId,
+        )
+        return shopName
+    }
 
     override suspend fun shopInfoExists(shopId: Long): Boolean {
         if (shopId <= 0) throw validationFailed("Shop ID must be positive")
-        return dbQuery { repository.exists(shopId) }
+        return tx.run { repository.exists(shopId) }
     }
 
     override suspend fun hasShopInfo(): Boolean =
-        dbQuery {
+        tx.run {
             repository.count() > 0
         }
 

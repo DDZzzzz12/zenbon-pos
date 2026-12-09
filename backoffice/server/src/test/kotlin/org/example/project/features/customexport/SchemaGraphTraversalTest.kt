@@ -2,8 +2,6 @@ package org.example.project.features.customexport
 
 import org.example.project.features.customexport.domain.catalogue.Cardinality
 import org.example.project.features.customexport.domain.catalogue.SchemaGraph
-import org.example.project.features.partner.database.tables.BusinessPartnerTable
-import org.example.project.features.supplier.database.tables.SupplierTable
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
@@ -14,8 +12,8 @@ import kotlin.test.assertTrue
 class SchemaGraphTraversalTest {
     @Test
     fun `a registered incoming relation is reachable from its parent`() {
-        val paths = SchemaGraph.pathsFrom(BusinessPartnerTable)
-        val creditor = assertNotNull(paths.firstOrNull { it.target == SupplierTable })
+        val paths = SchemaGraph.pathsFrom("business_partner")
+        val creditor = assertNotNull(paths.firstOrNull { it.target == "supplier" })
         assertEquals(Cardinality.ONE, creditor.cardinality)
         assertEquals("Kreditor-Rolle", creditor.label)
         assertTrue(creditor.fields.any { it.key.endsWith(".creditor_no") })
@@ -30,7 +28,7 @@ class SchemaGraphTraversalTest {
     fun `the walk stops at an unregistered table`() {
         val reached =
             SchemaGraph
-                .pathsFrom(BusinessPartnerTable)
+                .pathsFrom("business_partner")
                 .flatMap { path -> path.hops.map { it.target } }
                 .toSet()
         val unregistered = reached.filterNot { SchemaGraph.isRegistered(it) }
@@ -39,21 +37,21 @@ class SchemaGraphTraversalTest {
 
     @Test
     fun `no path is longer than the depth limit`() {
-        val tooDeep = SchemaGraph.pathsFrom(BusinessPartnerTable).filter { it.hops.size > SchemaGraph.MAX_DEPTH }
+        val tooDeep = SchemaGraph.pathsFrom("business_partner").filter { it.hops.size > SchemaGraph.MAX_DEPTH }
         assertTrue(tooDeep.isEmpty(), "Paths past the depth limit: ${tooDeep.map { it.key }}")
     }
 
     /** The path is the identity, so two routes to one table are two distinct sets of columns. */
     @Test
     fun `path keys are unique`() {
-        val keys = SchemaGraph.pathsFrom(BusinessPartnerTable).map { it.key }
+        val keys = SchemaGraph.pathsFrom("business_partner").map { it.key }
         assertEquals(keys.size, keys.toSet().size, "Duplicate path key: $keys")
     }
 
     /** Field keys carry the path, so a column reached two ways cannot collide in one export. */
     @Test
     fun `field keys are unique across all paths of a subject`() {
-        val keys = SchemaGraph.pathsFrom(BusinessPartnerTable).flatMap { path -> path.fields.map { it.key } }
+        val keys = SchemaGraph.pathsFrom("business_partner").flatMap { path -> path.fields.map { it.key } }
         assertEquals(keys.size, keys.toSet().size, "Duplicate field key: $keys")
     }
 
@@ -61,8 +59,8 @@ class SchemaGraphTraversalTest {
     @Test
     fun `traversal order is stable`() {
         assertEquals(
-            SchemaGraph.pathsFrom(BusinessPartnerTable).map { it.key },
-            SchemaGraph.pathsFrom(BusinessPartnerTable).map { it.key },
+            SchemaGraph.pathsFrom("business_partner").map { it.key },
+            SchemaGraph.pathsFrom("business_partner").map { it.key },
         )
     }
 
@@ -73,24 +71,24 @@ class SchemaGraphTraversalTest {
      */
     @Test
     fun `a self-referencing table does not hang the walk`() {
-        assertTrue(SchemaGraph.pathsFrom(BusinessPartnerTable).isNotEmpty())
+        assertTrue(SchemaGraph.pathsFrom("business_partner").isNotEmpty())
     }
 
     /**
      * A path that visits one table twice cannot be turned into SQL: `applyTo` folds hops on with
-     * Exposed's `leftJoin`, which emits the bare table name, so the second visit puts the same table
+     * a `LEFT JOIN` on the bare table name, so the second visit puts the same table
      * in the FROM clause twice with no alias. The run would fail, not merely mislead — so the walk
      * must never produce such a path in the first place. The root counts: a path returning to it is
      * both unjoinable and empty, since it can only re-contribute the root's own columns.
      */
     @Test
     fun `a path never re-enters a table it already visited`() {
-        SchemaGraph.pathsFrom(BusinessPartnerTable).forEach { path ->
-            val visited = listOf(BusinessPartnerTable) + path.hops.map { it.target }
+        SchemaGraph.pathsFrom("business_partner").forEach { path ->
+            val visited = listOf("business_partner") + path.hops.map { it.target }
             assertEquals(
                 visited.size,
                 visited.toSet().size,
-                "Path ${path.key} visits a table twice: ${visited.map { it.tableName }}",
+                "Path ${path.key} visits a table twice: $visited",
             )
         }
     }
@@ -152,14 +150,14 @@ class SchemaGraphTraversalTest {
                 "debtor:by:partner_id.customers:via:customer_id" to Cardinality.ONE,
                 "debtor:by:partner_id.sales_invoice:by:debtor_id" to Cardinality.MANY,
             ),
-            SchemaGraph.pathsFrom(BusinessPartnerTable).map { it.key to it.cardinality },
+            SchemaGraph.pathsFrom("business_partner").map { it.key to it.cardinality },
         )
     }
 
     /** Every table on a path must be held, not only the one the field lives on. */
     @Test
     fun `a path requires the capability of every table it crosses`() {
-        val creditor = assertNotNull(SchemaGraph.pathsFrom(BusinessPartnerTable).firstOrNull { it.target == SupplierTable })
+        val creditor = assertNotNull(SchemaGraph.pathsFrom("business_partner").firstOrNull { it.target == "supplier" })
         assertTrue(creditor.requiredCapabilities.isNotEmpty())
     }
 }

@@ -2,18 +2,16 @@ package org.example.project.features.kassenbuch
 
 import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
+import org.example.project.features.employee.domain.models.EmployeeRecord
 import org.example.project.features.kassenbuch.mapper.toGroupedDetailDto
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testKassenbuchDocuments
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.features.setup.domain.models.ShopInfoRecord
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.kassenbuchEntry
+import org.example.project.testutils.seed.kassenbuchEntryViewLoader
+import org.example.project.testutils.seed.nextBelegNr
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -27,23 +25,22 @@ import kotlin.test.assertNull
  * here as hard behaviour rather than left to chance: both report *no* counter-booking instead of
  * offering an arbitrary leg.
  */
+@Tag("testdb")
 class KassenbuchTransferLinkMapperTest {
-    private lateinit var repo: KassenbuchRepositoryImpl
-    private lateinit var books: CashBookRepositoryImpl
-    private lateinit var shop: ShopInfo
-    private lateinit var employee: Employee
+    private lateinit var db: TestDbScope
+    private val loader by lazy { db.seed.kassenbuchEntryViewLoader() }
+    private lateinit var shop: ShopInfoRecord
+    private lateinit var employee: EmployeeRecord
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
-        repo = KassenbuchRepositoryImpl(testKassenbuchDocuments())
-        books = CashBookRepositoryImpl()
-        shop = TestData.createShopInfo()
-        employee = TestData.createAdmin()
+        db = TestDbScope.open()
+        shop = db.seed.shop()
+        employee = db.seed.admin()
     }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
     /** One leg of a transfer, booked into [bookId] with [counterpartyBookId] on the other side. */
     private fun leg(
@@ -51,10 +48,10 @@ class KassenbuchTransferLinkMapperTest {
         counterpartyBookId: Long,
         transferId: String,
         amount: String,
-    ): KassenbuchHeader =
-        repo.createEntry(
-            shop = shop,
-            employee = employee,
+    ): Long =
+        db.seed.kassenbuchEntry(
+            shopId = shop.shopId,
+            employeeId = employee.id,
             headerData =
                 KassenbuchDto.KassenbuchData(
                     entryType =
@@ -63,7 +60,7 @@ class KassenbuchTransferLinkMapperTest {
                         } else {
                             KassenbuchEntryType.CASH_TRANSFER_IN
                         },
-                    belegNr = repo.nextBelegNrBlocking(bookId),
+                    belegNr = db.seed.nextBelegNr(shop.shopId, bookId),
                     vorzBetrag = amount,
                     belegDatum = "01.08.2026",
                     belegtext = "Übertrag",
@@ -72,52 +69,50 @@ class KassenbuchTransferLinkMapperTest {
                     transferId = transferId,
                 ),
             lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = amount, ustSatz = null)),
-            tseTransaction = null,
         )
 
     @Test
     fun `paired legs point at each other and name the counterparty book`() {
-        transaction {
-            val kasse = books.fiscalBookFor(shop).id.value
-            val tresor = books.create(shop, "Tresor", false, "1010").id.value
+        run {
+            val kasse = db.seed.fiscalBook(shop.shopId).id
+            val tresor = db.seed.cashBook(shop.shopId, "Tresor", false, "1010").id
 
             val out = leg(kasse, tresor, "transfer-1", "-100.00")
             val into = leg(tresor, kasse, "transfer-1", "100.00")
 
-            val outDto = out.toGroupedDetailDto("EUR", linkedDocument = null)
-            val inDto = into.toGroupedDetailDto("EUR", linkedDocument = null)
+            val outDto = view(out).toGroupedDetailDto("EUR", linkedDocument = null)
+            val inDto = view(into).toGroupedDetailDto("EUR", linkedDocument = null)
 
             assertEquals("transfer-1", outDto.transferId)
-            assertEquals(into.id.value, outDto.counterpartyHeaderId)
+            assertEquals(into, outDto.counterpartyHeaderId)
             assertEquals("Tresor", outDto.counterpartyBookName)
 
-            assertEquals(out.id.value, inDto.counterpartyHeaderId)
-            assertEquals(books.fiscalBookFor(shop).name, inDto.counterpartyBookName)
+            assertEquals(out, inDto.counterpartyHeaderId)
+            assertEquals(db.seed.fiscalBook(shop.shopId).name, inDto.counterpartyBookName)
         }
     }
 
     @Test
     fun `an entry with no transfer carries no link at all`() {
-        transaction {
-            val kasse = books.fiscalBookFor(shop).id.value
+        run {
+            val kasse = db.seed.fiscalBook(shop.shopId).id
             val plain =
-                repo.createEntry(
-                    shop = shop,
-                    employee = employee,
+                db.seed.kassenbuchEntry(
+                    shopId = shop.shopId,
+                    employeeId = employee.id,
                     headerData =
                         KassenbuchDto.KassenbuchData(
                             entryType = KassenbuchEntryType.CASH_DEPOSIT,
-                            belegNr = repo.nextBelegNrBlocking(kasse),
+                            belegNr = db.seed.nextBelegNr(shop.shopId, kasse),
                             vorzBetrag = "10.00",
                             belegDatum = "01.08.2026",
                             belegtext = "Einlage",
                             cashBookId = kasse,
                         ),
                     lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = "10.00", ustSatz = null)),
-                    tseTransaction = null,
                 )
 
-            val dto = plain.toGroupedDetailDto("EUR", linkedDocument = null)
+            val dto = view(plain).toGroupedDetailDto("EUR", linkedDocument = null)
             assertNull(dto.transferId)
             assertNull(dto.counterpartyHeaderId)
             assertNull(dto.counterpartyBookName)
@@ -126,13 +121,13 @@ class KassenbuchTransferLinkMapperTest {
 
     @Test
     fun `a lone leg reports no counter-booking rather than linking to itself`() {
-        transaction {
-            val kasse = books.fiscalBookFor(shop).id.value
-            val tresor = books.create(shop, "Tresor", false, "1010").id.value
+        run {
+            val kasse = db.seed.fiscalBook(shop.shopId).id
+            val tresor = db.seed.cashBook(shop.shopId, "Tresor", false, "1010").id
 
             val orphan = leg(kasse, tresor, "transfer-orphan", "-100.00")
 
-            val dto = orphan.toGroupedDetailDto("EUR", linkedDocument = null)
+            val dto = view(orphan).toGroupedDetailDto("EUR", linkedDocument = null)
             assertEquals("transfer-orphan", dto.transferId)
             assertNull(dto.counterpartyHeaderId)
             // The book is still named — the transfer's destination is known even when its
@@ -143,17 +138,20 @@ class KassenbuchTransferLinkMapperTest {
 
     @Test
     fun `a third leg sharing the transfer id makes every leg report none`() {
-        transaction {
-            val kasse = books.fiscalBookFor(shop).id.value
-            val tresor = books.create(shop, "Tresor", false, "1010").id.value
+        run {
+            val kasse = db.seed.fiscalBook(shop.shopId).id
+            val tresor = db.seed.cashBook(shop.shopId, "Tresor", false, "1010").id
 
             val first = leg(kasse, tresor, "transfer-ambiguous", "-100.00")
             val second = leg(tresor, kasse, "transfer-ambiguous", "100.00")
             val third = leg(tresor, kasse, "transfer-ambiguous", "100.00")
 
-            assertNull(first.toGroupedDetailDto("EUR", linkedDocument = null).counterpartyHeaderId)
-            assertNull(second.toGroupedDetailDto("EUR", linkedDocument = null).counterpartyHeaderId)
-            assertNull(third.toGroupedDetailDto("EUR", linkedDocument = null).counterpartyHeaderId)
+            assertNull(view(first).toGroupedDetailDto("EUR", linkedDocument = null).counterpartyHeaderId)
+            assertNull(view(second).toGroupedDetailDto("EUR", linkedDocument = null).counterpartyHeaderId)
+            assertNull(view(third).toGroupedDetailDto("EUR", linkedDocument = null).counterpartyHeaderId)
         }
     }
+
+    /** [header]'s view, read in the open transaction. */
+    private fun view(header: Long) = db.seed.read { loader.load(header) }!!
 }

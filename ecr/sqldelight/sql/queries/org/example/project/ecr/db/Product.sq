@@ -1,0 +1,254 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- The name columns are always written quoted, and in expressions qualified: product."name",
+-- product_category."name", pfand_type."name" (NAME is an SQL:2003 keyword; Exposed creates the columns
+-- quoted, so on H2 an unquoted reference does not find them).
+--
+-- price is numeric(19,4): the adapter writes it rounded HALF_UP to four digits on every engine. No query
+-- here sums, compares or orders by it. Every product read carries the same projection (its category's
+-- name by JOIN, its Pfand type's name by LEFT JOIN), so one Kotlin mapper serves them all. Boolean
+-- filters are separate named queries. Paging binds LIMIT and OFFSET; every paged order ends in the
+-- unique id.
+
+countActiveInCategory:
+SELECT COUNT(*) FROM product WHERE category_id = ? AND is_active = TRUE;
+
+selectPage:
+SELECT product.id, product.product_number, product."name", product.en_name, product.ch_name, product.description,
+       product.price, product.category_id, product_category."name" AS category_name, product.product_type,
+       product.product_code, product.is_active, product.updated_at, product.is_deposit, product.is_deposit_return,
+       product.allow_custom_price, product.image_url, product.pfand_type_id, pfand_type."name" AS pfand_type_name
+FROM product
+JOIN product_category ON product_category.id = product.category_id
+LEFT JOIN pfand_type ON pfand_type.id = product.pfand_type_id
+ORDER BY product.category_id, product.id
+LIMIT :limit OFFSET :offset;
+
+selectActivePage:
+SELECT product.id, product.product_number, product."name", product.en_name, product.ch_name, product.description,
+       product.price, product.category_id, product_category."name" AS category_name, product.product_type,
+       product.product_code, product.is_active, product.updated_at, product.is_deposit, product.is_deposit_return,
+       product.allow_custom_price, product.image_url, product.pfand_type_id, pfand_type."name" AS pfand_type_name
+FROM product
+JOIN product_category ON product_category.id = product.category_id
+LEFT JOIN pfand_type ON pfand_type.id = product.pfand_type_id
+WHERE product.is_active = TRUE
+ORDER BY product.category_id, product.id
+LIMIT :limit OFFSET :offset;
+
+selectInactivePage:
+SELECT product.id, product.product_number, product."name", product.en_name, product.ch_name, product.description,
+       product.price, product.category_id, product_category."name" AS category_name, product.product_type,
+       product.product_code, product.is_active, product.updated_at, product.is_deposit, product.is_deposit_return,
+       product.allow_custom_price, product.image_url, product.pfand_type_id, pfand_type."name" AS pfand_type_name
+FROM product
+JOIN product_category ON product_category.id = product.category_id
+LEFT JOIN pfand_type ON pfand_type.id = product.pfand_type_id
+WHERE product.is_active = FALSE
+ORDER BY product.category_id, product.id
+LIMIT :limit OFFSET :offset;
+
+-- The category is pinned, so the unique id alone is the paging order.
+selectCategoryPage:
+SELECT product.id, product.product_number, product."name", product.en_name, product.ch_name, product.description,
+       product.price, product.category_id, product_category."name" AS category_name, product.product_type,
+       product.product_code, product.is_active, product.updated_at, product.is_deposit, product.is_deposit_return,
+       product.allow_custom_price, product.image_url, product.pfand_type_id, pfand_type."name" AS pfand_type_name
+FROM product
+JOIN product_category ON product_category.id = product.category_id
+LEFT JOIN pfand_type ON pfand_type.id = product.pfand_type_id
+WHERE product.category_id = :categoryId
+ORDER BY product.id
+LIMIT :limit OFFSET :offset;
+
+-- Search, tier 1: number matches. :pattern is the lower-cased term wrapped in %; lower() is Unicode-aware on
+-- both engines (SQLite: UnicodeLowerFunction). The repository asks for the window offset + limit and drops the offset in Kotlin.
+searchByNumber:
+SELECT product.id, product.product_number, product."name", product.en_name, product.ch_name, product.description,
+       product.price, product.category_id, product_category."name" AS category_name, product.product_type,
+       product.product_code, product.is_active, product.updated_at, product.is_deposit, product.is_deposit_return,
+       product.allow_custom_price, product.image_url, product.pfand_type_id, pfand_type."name" AS pfand_type_name
+FROM product
+JOIN product_category ON product_category.id = product.category_id
+LEFT JOIN pfand_type ON pfand_type.id = product.pfand_type_id
+WHERE lower(product.product_number) LIKE :pattern
+ORDER BY product.id
+LIMIT :limit;
+
+searchActiveByNumber:
+SELECT product.id, product.product_number, product."name", product.en_name, product.ch_name, product.description,
+       product.price, product.category_id, product_category."name" AS category_name, product.product_type,
+       product.product_code, product.is_active, product.updated_at, product.is_deposit, product.is_deposit_return,
+       product.allow_custom_price, product.image_url, product.pfand_type_id, pfand_type."name" AS pfand_type_name
+FROM product
+JOIN product_category ON product_category.id = product.category_id
+LEFT JOIN pfand_type ON pfand_type.id = product.pfand_type_id
+WHERE lower(product.product_number) LIKE :pattern AND product.is_active = TRUE
+ORDER BY product.id
+LIMIT :limit;
+
+-- Search, tier 2: name matches that are not number matches. It runs only when tier 1 came back short of
+-- its window, i.e. tier 1 holds every number match, so "number NOT LIKE" excludes exactly those.
+searchByNameOnly:
+SELECT product.id, product.product_number, product."name", product.en_name, product.ch_name, product.description,
+       product.price, product.category_id, product_category."name" AS category_name, product.product_type,
+       product.product_code, product.is_active, product.updated_at, product.is_deposit, product.is_deposit_return,
+       product.allow_custom_price, product.image_url, product.pfand_type_id, pfand_type."name" AS pfand_type_name
+FROM product
+JOIN product_category ON product_category.id = product.category_id
+LEFT JOIN pfand_type ON pfand_type.id = product.pfand_type_id
+WHERE lower(product."name") LIKE :pattern AND lower(product.product_number) NOT LIKE :pattern
+ORDER BY product.id
+LIMIT :limit;
+
+searchActiveByNameOnly:
+SELECT product.id, product.product_number, product."name", product.en_name, product.ch_name, product.description,
+       product.price, product.category_id, product_category."name" AS category_name, product.product_type,
+       product.product_code, product.is_active, product.updated_at, product.is_deposit, product.is_deposit_return,
+       product.allow_custom_price, product.image_url, product.pfand_type_id, pfand_type."name" AS pfand_type_name
+FROM product
+JOIN product_category ON product_category.id = product.category_id
+LEFT JOIN pfand_type ON pfand_type.id = product.pfand_type_id
+WHERE lower(product."name") LIKE :pattern AND lower(product.product_number) NOT LIKE :pattern AND product.is_active = TRUE
+ORDER BY product.id
+LIMIT :limit;
+
+selectById:
+SELECT product.id, product.product_number, product."name", product.en_name, product.ch_name, product.description,
+       product.price, product.category_id, product_category."name" AS category_name, product.product_type,
+       product.product_code, product.is_active, product.updated_at, product.is_deposit, product.is_deposit_return,
+       product.allow_custom_price, product.image_url, product.pfand_type_id, pfand_type."name" AS pfand_type_name
+FROM product
+JOIN product_category ON product_category.id = product.category_id
+LEFT JOIN pfand_type ON pfand_type.id = product.pfand_type_id
+WHERE product.id = ?;
+
+-- The products among the ids, by id; an empty IN list is guarded in Kotlin.
+selectByIds:
+SELECT product.id, product.product_number, product."name", product.en_name, product.ch_name, product.description,
+       product.price, product.category_id, product_category."name" AS category_name, product.product_type,
+       product.product_code, product.is_active, product.updated_at, product.is_deposit, product.is_deposit_return,
+       product.allow_custom_price, product.image_url, product.pfand_type_id, pfand_type."name" AS pfand_type_name
+FROM product
+JOIN product_category ON product_category.id = product.category_id
+LEFT JOIN pfand_type ON pfand_type.id = product.pfand_type_id
+WHERE product.id IN ?
+ORDER BY product.id;
+
+-- product_number is unique, so this also reads back the id the database just assigned (shared SQL has no
+-- RETURNING).
+selectByNumber:
+SELECT product.id, product.product_number, product."name", product.en_name, product.ch_name, product.description,
+       product.price, product.category_id, product_category."name" AS category_name, product.product_type,
+       product.product_code, product.is_active, product.updated_at, product.is_deposit, product.is_deposit_return,
+       product.allow_custom_price, product.image_url, product.pfand_type_id, pfand_type."name" AS pfand_type_name
+FROM product
+JOIN product_category ON product_category.id = product.category_id
+LEFT JOIN pfand_type ON pfand_type.id = product.pfand_type_id
+WHERE product.product_number = ?;
+
+countByNumber:
+SELECT COUNT(*) FROM product WHERE product_number = ?;
+
+countByNumberExcludingId:
+SELECT COUNT(*) FROM product WHERE product_number = :productNumber AND id <> :excludedId;
+
+-- Strict, active and inactive alike (a deactivation is a change a sync client must see), vouchers left
+-- out, in the order a client applies them.
+selectUpdatedAfter:
+SELECT product.id, product.product_number, product."name", product.en_name, product.ch_name, product.description,
+       product.price, product.category_id, product_category."name" AS category_name, product.product_type,
+       product.product_code, product.is_active, product.updated_at, product.is_deposit, product.is_deposit_return,
+       product.allow_custom_price, product.image_url, product.pfand_type_id, pfand_type."name" AS pfand_type_name
+FROM product
+JOIN product_category ON product_category.id = product.category_id
+LEFT JOIN pfand_type ON pfand_type.id = product.pfand_type_id
+WHERE product.updated_at > :since AND product.product_type <> 'VOUCHER'
+ORDER BY product.updated_at, product.id;
+
+selectIdsInCategory:
+SELECT id FROM product WHERE category_id = ? ORDER BY id;
+
+countAll:
+SELECT COUNT(*) FROM product;
+
+-- is_deposit / is_deposit_return / product_code are not part of an editable change: only the Pfand and
+-- voucher provisioning set them.
+insert:
+INSERT INTO product(product_number, "name", en_name, ch_name, description, price, category_id, product_type,
+                    product_code, is_active, updated_at, is_deposit, is_deposit_return, allow_custom_price,
+                    image_url, pfand_type_id)
+VALUES (:productNumber, :name, :enName, :chName, :description, :price, :categoryId, :productType,
+        NULL, :isActive, :updatedAt, FALSE, FALSE, :allowCustomPrice, :imageUrl, :pfandTypeId);
+
+-- Every editable field is written; updated_at is stamped; the deposit flags and code stay.
+update:
+UPDATE product
+SET product_number = :productNumber,
+    "name" = :name,
+    en_name = :enName,
+    ch_name = :chName,
+    description = :description,
+    price = :price,
+    category_id = :categoryId,
+    product_type = :productType,
+    is_active = :isActive,
+    updated_at = :updatedAt,
+    allow_custom_price = :allowCustomPrice,
+    image_url = :imageUrl,
+    pfand_type_id = :pfandTypeId
+WHERE id = :id;
+
+-- A Pfand type's system-managed backing products. The deposit charge and the deposit return share one
+-- insert; the flags are bound. en_name and ch_name equal the name, the type is OTHERS, the product is active.
+insertBacking:
+INSERT INTO product(product_number, "name", en_name, ch_name, description, price, category_id, product_type,
+                    product_code, is_active, updated_at, is_deposit, is_deposit_return, allow_custom_price,
+                    image_url, pfand_type_id)
+VALUES (:productNumber, :name, :name, :name, NULL, :price, :categoryId, 'OTHERS',
+        NULL, TRUE, :updatedAt, :isDeposit, :isDepositReturn, FALSE, NULL, :pfandTypeId);
+
+-- The lowest id wins when a type somehow owns several rows of one kind.
+selectDepositBackingId:
+SELECT MIN(id) FROM product WHERE pfand_type_id = ? AND is_deposit = TRUE;
+
+selectReturnBackingId:
+SELECT MIN(id) FROM product WHERE pfand_type_id = ? AND is_deposit_return = TRUE;
+
+updateBacking:
+UPDATE product SET price = :price, "name" = :name, is_active = :isActive, updated_at = :updatedAt WHERE id = :id;
+
+deactivateBacking:
+UPDATE product SET is_active = FALSE, updated_at = :updatedAt WHERE id = :id;
+
+-- Soft delete: the row stays for the order lines and promotions that reference it.
+deactivate:
+UPDATE product SET is_active = FALSE, updated_at = :updatedAt WHERE id = :id;
+
+-- History that must keep resolving the row. A promotion is soft-deleted, so a retired one still counts.
+selectOrderLineOf:
+SELECT id FROM t_order_item WHERE product_id = ? LIMIT 1;
+
+selectPromotionOf:
+SELECT id FROM promotion WHERE target_product_id = ? LIMIT 1;
+
+-- A hard delete removes the product's configuration first (no ON DELETE CASCADE on these foreign keys):
+-- its choice-group links, extras assignments and favourite slot, and an extra's link to it.
+deleteChoiceGroupLinksOf:
+DELETE FROM product_choice_group WHERE product_id = ?;
+
+deleteExtrasAssignmentsOf:
+DELETE FROM product_extras_assignment WHERE product_id = ?;
+
+deleteFavouritesOf:
+DELETE FROM favourite_product WHERE product_id = ?;
+
+unlinkExtrasFrom:
+UPDATE product_extras SET linked_product_id = NULL WHERE linked_product_id = ?;
+
+deleteById:
+DELETE FROM product WHERE id = ?;
+
+deleteAll:
+DELETE FROM product;

@@ -1,0 +1,2 @@
+id|beleg_nr|tse_transaction_id|tse_signing_status
+1|2026-03-0001|5|SIGNED

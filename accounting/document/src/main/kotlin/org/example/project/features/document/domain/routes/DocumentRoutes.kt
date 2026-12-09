@@ -52,7 +52,6 @@ import org.example.project.core.domain.enums.setting.DatevExportSource
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.security.UnauthorizedException
 import org.example.project.core.security.getEmployeeIdFromJwt
-import org.example.project.features.bill.domain.service.BillService
 import org.example.project.features.document.domain.service.DocumentManagementService
 import org.example.project.features.document.domain.service.PdfGenerationService
 import org.example.project.features.kassenbuch.domain.service.DatevApExportService
@@ -73,7 +72,6 @@ private val logger = LoggerFactory.getLogger("DocumentRoutes")
 fun Route.documentRoutes() {
     val documentManagementService by inject<DocumentManagementService>()
     val pdfGenerationService by inject<PdfGenerationService>()
-    val billService by inject<BillService>()
     val datevApExportService by inject<DatevApExportService>()
     val configManager by inject<IShopConfigurationManager>()
 
@@ -785,7 +783,7 @@ fun Route.documentRoutes() {
  * to be loud. The message names the accepted values so a caller can fix it without reading the source.
  *
  * A blank or empty parameter returns null, i.e. no filter. "Match nothing" is not a reachable state
- * by design — see DocumentRepositoryImpl.buildSearchQuery's predicate.
+ * by design — see `DocumentSearchFilter`'s processingStatuses (null or empty means every status).
  */
 private fun parseProcessingStatuses(raw: String): List<ProcessingStatus>? {
     val tokens = raw.split(',').map { it.trim() }.filter { it.isNotEmpty() }

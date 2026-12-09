@@ -1,16 +1,8 @@
-/**
- * Implementation of [DatevApExportService].
- *
- * Throws [PosException] on errors; the global StatusPages handler converts to
- * application/problem+json. Migrated from `Result<T, Error>` in Stage B Batch 3.
- *
- * Retrieves eligible invoices from the database, maps them to DATEV XML
- * accounts payable ledger DTOs, and delegates to the server-export module
- * builders for XML generation and ZIP packaging.
- */
 package org.example.project.features.kassenbuch.data.service
 
 import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.LocalTime
@@ -22,25 +14,19 @@ import org.example.project.core.domain.dto.datevxml.DatevApExportDto
 import org.example.project.core.domain.enums.setting.DatevExportSource
 import org.example.project.core.domain.enums.setting.RestoredPathSetting
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
 import org.example.project.export.datevxml.DatevXmlFieldValidator
 import org.example.project.export.datevxml.PdfAttachment
 import org.example.project.export.datevxml.ap.DatevApExportBuilder
 import org.example.project.features.datevexportlog.domain.models.DatevExportType
 import org.example.project.features.datevexportlog.domain.service.DatevExportLogService
-import org.example.project.features.document.database.tables.InvoiceVatBreakdownTable
-import org.example.project.features.document.domain.models.Invoice
-import org.example.project.features.document.domain.models.InvoiceVatBreakdown
-import org.example.project.features.document.domain.repository.DocumentRepository
-import org.example.project.features.document.domain.service.DocumentKassenbuchLinkResolver
+import org.example.project.features.document.domain.models.InvoiceRecord
 import org.example.project.features.kassenbuch.domain.service.DatevApExportService
 import org.example.project.features.kassenbuch.domain.service.TransientExportResult
-import org.example.project.features.setup.domain.repository.ShopInfoRepository
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.pdf.util.FileStorageHelper
 import org.example.project.utils.FileSystemUtils
-import org.example.project.utils.dbQuery
 import org.example.project.utils.formatter.formatGerman
-import org.jetbrains.exposed.v1.core.SortOrder
 import org.slf4j.LoggerFactory
 import java.io.File
 import java.io.IOException
@@ -48,12 +34,31 @@ import java.math.BigDecimal
 import java.math.RoundingMode
 import java.util.UUID
 
+/**
+ * Implementation of [DatevApExportService].
+ *
+ * Throws [PosException] on errors; the global StatusPages handler converts to
+ * application/problem+json. Migrated from `Result<T, Error>` in Stage B Batch 3.
+ *
+ * Retrieves eligible invoices from the database, maps them to DATEV XML
+ * accounts payable ledger DTOs, and delegates to the server-export module
+ * builders for XML generation and ZIP packaging.
+ *
+ * A generation runs in three phases: (1) **database work** — one read transaction in which
+ * [DatevApInvoiceSource.snapshot] loads the shop name and the in-scope invoices with their bookings, VAT
+ * breakdowns and Belege as an immutable [DatevApSnapshot]; (2) **commit** — the transaction ends there;
+ * (3) **IO** — the configuration reads, the pure mapping to ledger entries, then the PDF reads and the
+ * ZIP build on `Dispatchers.IO` (a route calls in on a Netty event loop, which must not block on the disk
+ * or on deflate). No file is read and no ZIP is built inside the transaction: on SQLite an open
+ * transaction holds the database, on Postgres a connection, and neither should wait on the disk or on a
+ * large archive.
+ * `DatevExportLogService.record` and the server copy run after generation, as before.
+ */
 class DatevApExportServiceImpl(
-    private val documentRepository: DocumentRepository,
-    private val shopInfoRepository: ShopInfoRepository,
+    private val source: DatevApInvoiceSource,
     private val configManager: IShopConfigurationManager,
     private val exportLogService: DatevExportLogService,
-    private val kassenbuchLinks: DocumentKassenbuchLinkResolver,
+    private val tx: Transactor,
 ) : DatevApExportService {
     private val logger = LoggerFactory.getLogger(DatevApExportServiceImpl::class.java)
 
@@ -67,118 +72,103 @@ class DatevApExportServiceImpl(
     )
 
     /**
-     * Runs the full AP generation pipeline (DB query → XML build → ZIP) and returns
+     * Runs the full AP generation pipeline (DB snapshot → commit → XML build → ZIP) and returns
      * the raw bytes plus counts. Does NOT write to disk or record a log entry.
      */
     private suspend fun generate(
         startDate: String,
         endDate: String,
         excludeKassenbuchLinked: Boolean,
-    ): ApExportData =
-        dbQuery {
-            logger.info(
-                "DatevApExportServiceImpl.generate: starting DATEV AP export for date range: {} to {}",
-                startDate,
-                endDate,
-            )
+    ): ApExportData {
+        logger.info(
+            "DatevApExportServiceImpl.generate: starting DATEV AP export for date range: {} to {}",
+            startDate,
+            endDate,
+        )
 
-            val shop =
-                shopInfoRepository.findById(1L)
-                    ?: throw PosException(
-                        PosErrorCode.RESOURCE_NOT_FOUND,
-                        HttpStatusCode.NotFound,
-                        "Default shop not found",
-                    )
+        // Database work: the 404s "Default shop not found" and "No invoices found" are raised inside.
+        val snapshot = tx.run { source.snapshot(startDate, endDate, excludeKassenbuchLinked) }
+        // The transaction has committed: everything below is configuration, pure mapping and file IO.
+        val invoices = snapshot.invoices
 
-            val invoices =
-                documentRepository.getInvoicesForDatevApExport(
-                    startDate,
-                    endDate,
-                    excludeKassenbuchLinked,
-                    kassenbuchLinks,
-                )
+        val apExportMode = configManager.getDatevApExportMode()
+        logger.info("DatevApExportServiceImpl.generate: export mode: {}", apExportMode)
 
-            if (invoices.isEmpty()) {
-                throw PosException(
-                    PosErrorCode.RESOURCE_NOT_FOUND,
-                    HttpStatusCode.NotFound,
-                    "No invoices found for the specified date range",
-                )
-            }
+        val skippedInvoiceIds = mutableListOf<Long>()
+        val entries = invoices.flatMap { invoice -> mapInvoiceToApEntries(invoice, apExportMode, skippedInvoiceIds) }
 
-            val apExportMode = configManager.getDatevApExportMode()
-            logger.info("DatevApExportServiceImpl.generate: export mode: {}", apExportMode)
-
-            val skippedInvoiceIds = mutableListOf<Long>()
-            val entries = invoices.flatMap { invoice -> mapInvoiceToApEntries(invoice, apExportMode, skippedInvoiceIds) }
-
-            if (skippedInvoiceIds.isNotEmpty()) {
-                logger.warn(
-                    "DatevApExportServiceImpl.generate: {} invoice(s) left out of the Buchungsstapel (amount <= 0): {}",
-                    skippedInvoiceIds.size,
-                    skippedInvoiceIds,
-                )
-            }
-
-            if (entries.isEmpty()) {
-                throw PosException(
-                    PosErrorCode.RESOURCE_NOT_FOUND,
-                    HttpStatusCode.NotFound,
-                    "No invoices with valid metadata found for the specified date range",
-                )
-            }
-
-            val documentStoragePath = configManager.getDocumentStoragePath()
-            val pdfByInvoiceId =
-                buildInvoiceIdToPdfMap(invoices.filterNot { it.id.value in skippedInvoiceIds }, documentStoragePath)
-
-            val consultantNumber = configManager.getDatevXmlConsultantNumber()
-            val clientNumber = configManager.getDatevXmlClientNumber()
-
-            val config =
-                DatevApExportDto.ApExportConfigDto(
-                    clientName = DatevXmlFieldValidator.clientName(shop.shopName, logger),
-                    consultantNumber =
-                        DatevXmlFieldValidator.truncate(
-                            consultantNumber,
-                            DatevXmlFieldValidator.MAX_CONSULTANT_NUMBER,
-                            "consultantNumber",
-                            logger,
-                        ),
-                    clientNumber =
-                        DatevXmlFieldValidator.truncate(
-                            clientNumber,
-                            DatevXmlFieldValidator.MAX_CLIENT_NUMBER,
-                            "clientNumber",
-                            logger,
-                        ),
-                )
-
-            val zipData =
-                DatevApExportBuilder.buildExportPackage(
-                    entries = entries,
-                    config = config,
-                    startDate = startDate,
-                    endDate = endDate,
-                    pdfByInvoiceId = pdfByInvoiceId,
-                )
-
-            logger.info(
-                "DatevApExportServiceImpl.generate: DATEV AP export complete: {} entries, {} PDFs, {} bytes, " +
-                    "{} invoice(s) skipped",
-                entries.size,
-                pdfByInvoiceId.size,
-                zipData.size,
+        if (skippedInvoiceIds.isNotEmpty()) {
+            logger.warn(
+                "DatevApExportServiceImpl.generate: {} invoice(s) left out of the Buchungsstapel (amount <= 0): {}",
                 skippedInvoiceIds.size,
-            )
-
-            ApExportData(
-                zipData = zipData,
-                invoiceCount = invoices.size,
-                entryCount = entries.size,
-                skippedInvoiceCount = skippedInvoiceIds.size,
+                skippedInvoiceIds,
             )
         }
+
+        if (entries.isEmpty()) {
+            throw PosException(
+                PosErrorCode.RESOURCE_NOT_FOUND,
+                HttpStatusCode.NotFound,
+                "No invoices with valid metadata found for the specified date range",
+            )
+        }
+
+        // The file reads and the ZIP build block: off the caller's dispatcher (a Netty event loop for a route).
+        val (pdfByInvoiceId, zipData) =
+            withContext(Dispatchers.IO) {
+                val documentStoragePath = configManager.getDocumentStoragePath()
+                val pdfByInvoiceId =
+                    buildInvoiceIdToPdfMap(invoices.filterNot { it.invoice.id in skippedInvoiceIds }, documentStoragePath)
+
+                val consultantNumber = configManager.getDatevXmlConsultantNumber()
+                val clientNumber = configManager.getDatevXmlClientNumber()
+
+                val config =
+                    DatevApExportDto.ApExportConfigDto(
+                        clientName = DatevXmlFieldValidator.clientName(snapshot.shopName, logger),
+                        consultantNumber =
+                            DatevXmlFieldValidator.truncate(
+                                consultantNumber,
+                                DatevXmlFieldValidator.MAX_CONSULTANT_NUMBER,
+                                "consultantNumber",
+                                logger,
+                            ),
+                        clientNumber =
+                            DatevXmlFieldValidator.truncate(
+                                clientNumber,
+                                DatevXmlFieldValidator.MAX_CLIENT_NUMBER,
+                                "clientNumber",
+                                logger,
+                            ),
+                    )
+
+                val zipData =
+                    DatevApExportBuilder.buildExportPackage(
+                        entries = entries,
+                        config = config,
+                        startDate = startDate,
+                        endDate = endDate,
+                        pdfByInvoiceId = pdfByInvoiceId,
+                    )
+                pdfByInvoiceId to zipData
+            }
+
+        logger.info(
+            "DatevApExportServiceImpl.generate: DATEV AP export complete: {} entries, {} PDFs, {} bytes, " +
+                "{} invoice(s) skipped",
+            entries.size,
+            pdfByInvoiceId.size,
+            zipData.size,
+            skippedInvoiceIds.size,
+        )
+
+        return ApExportData(
+            zipData = zipData,
+            invoiceCount = invoices.size,
+            entryCount = entries.size,
+            skippedInvoiceCount = skippedInvoiceIds.size,
+        )
+    }
 
     override suspend fun export(
         startDate: String,
@@ -265,51 +255,44 @@ class DatevApExportServiceImpl(
         startDate: String,
         endDate: String,
         excludeKassenbuchLinked: Boolean,
-    ): DatevApExportDto.ApExportStatisticsDto =
-        dbQuery {
-            logger.info(
-                "DatevApExportServiceImpl.getApExportStatistics: getting DATEV AP export statistics for: {} to {} (excludeKassenbuchLinked={})",
-                startDate,
-                endDate,
-                excludeKassenbuchLinked,
-            )
+    ): DatevApExportDto.ApExportStatisticsDto {
+        logger.info(
+            "DatevApExportServiceImpl.getApExportStatistics: getting DATEV AP export statistics for: {} to {} (excludeKassenbuchLinked={})",
+            startDate,
+            endDate,
+            excludeKassenbuchLinked,
+        )
 
-            val invoices =
-                documentRepository.getInvoicesForDatevApExport(
-                    startDate,
-                    endDate,
-                    excludeKassenbuchLinked,
-                    kassenbuchLinks,
-                )
+        val invoices = tx.run { source.invoices(startDate, endDate, excludeKassenbuchLinked) }
 
-            var totalAmount = BigDecimal.ZERO
-            var missingMetadataCount = 0
+        var totalAmount = BigDecimal.ZERO
+        var missingMetadataCount = 0
 
-            for (invoice in invoices) {
-                if (invoice.invoiceNumber == null) {
-                    missingMetadataCount++
-                }
-                invoice.taxInclusiveTotal?.let { totalAmount = totalAmount.add(it) }
+        for (invoice in invoices) {
+            if (invoice.header.invoiceNumber == null) {
+                missingMetadataCount++
             }
-
-            DatevApExportDto.ApExportStatisticsDto(
-                totalInvoices = invoices.size,
-                totalAmount = formatGerman(totalAmount.setScale(2, RoundingMode.HALF_UP)),
-                dateRange = "$startDate – $endDate",
-                missingMetadataCount = missingMetadataCount,
-            )
+            invoice.header.taxInclusiveTotal?.let { totalAmount = totalAmount.add(it) }
         }
 
+        return DatevApExportDto.ApExportStatisticsDto(
+            totalInvoices = invoices.size,
+            totalAmount = formatGerman(totalAmount.setScale(2, RoundingMode.HALF_UP)),
+            dateRange = "$startDate – $endDate",
+            missingMetadataCount = missingMetadataCount,
+        )
+    }
+
     /**
-     * Maps an [Invoice] to one or more ApLedgerEntryDto.
+     * Maps a [DatevApInvoice] to one or more ApLedgerEntryDto.
      *
-     * One entry per `invoice_vat_breakdown` row; each row's [InvoiceVatBreakdown.description]
+     * One entry per `invoice_vat_breakdown` row (in id order); each row's `description`
      * overrides the invoice-level booking text when it is non-blank, which is why that column
      * exists. Only an invoice with no breakdown rows at all falls back to a single entry carrying
      * the invoice total.
      */
     private fun mapInvoiceToApEntries(
-        invoice: Invoice,
+        invoice: DatevApInvoice,
         mode: String,
         skippedInvoiceIds: MutableList<Long>,
     ): List<DatevApExportDto.ApLedgerEntryDto> = withAmountSkip(invoice, skippedInvoiceIds, buildApEntries(invoice, mode))
@@ -332,16 +315,16 @@ class DatevApExportServiceImpl(
      * corruption, not a legitimate document, and swallowing it would hide it.
      */
     private fun withAmountSkip(
-        invoice: Invoice,
+        invoice: DatevApInvoice,
         skippedInvoiceIds: MutableList<Long>,
         entries: List<DatevApExportDto.ApLedgerEntryDto>,
     ): List<DatevApExportDto.ApLedgerEntryDto> {
         val rejected = entries.firstOrNull { isNotExportableAmount(it.amount) } ?: return entries
 
-        skippedInvoiceIds.add(invoice.id.value)
+        skippedInvoiceIds.add(invoice.invoice.id)
         logger.warn(
             "DatevApExportServiceImpl: skipping {} — amount {} is not exportable (DATEV p7 is minInclusive 0.01)",
-            invoice.logContext(),
+            invoice.invoice.logContext(),
             rejected.amount,
         )
         return emptyList()
@@ -354,10 +337,12 @@ class DatevApExportServiceImpl(
     }
 
     private fun buildApEntries(
-        invoice: Invoice,
+        apInvoice: DatevApInvoice,
         mode: String,
     ): List<DatevApExportDto.ApLedgerEntryDto> {
-        val issueDate = invoice.issueDate ?: return emptyList()
+        val invoice = apInvoice.invoice
+        val header = invoice.header
+        val issueDate = header.issueDate ?: return emptyList()
         val isoDate = issueDate.toIsoDate()
 
         val invoiceId =
@@ -369,9 +354,9 @@ class DatevApExportServiceImpl(
                 )
 
         val isMinimal = mode == "MINIMAL"
-        val booking = invoice.booking
+        val booking = apInvoice.booking
 
-        val currencyCode = invoice.currency
+        val currencyCode = header.currency
         val bookingText =
             DatevXmlFieldValidator.truncateOrNull(
                 booking?.bookingText,
@@ -381,7 +366,7 @@ class DatevApExportServiceImpl(
             )
         val information =
             DatevXmlFieldValidator.truncateOrNull(
-                invoice.paymentReference,
+                header.paymentReference,
                 DatevXmlFieldValidator.MAX_INFORMATION,
                 "information",
                 logger,
@@ -392,7 +377,7 @@ class DatevApExportServiceImpl(
                 null
             } else {
                 DatevXmlFieldValidator.truncate(
-                    invoice.sellerName,
+                    header.sellerName,
                     DatevXmlFieldValidator.MAX_SUPPLIER_NAME,
                     "supplierName",
                     logger,
@@ -403,7 +388,7 @@ class DatevApExportServiceImpl(
                 null
             } else {
                 DatevXmlFieldValidator.truncate(
-                    invoice.sellerCity,
+                    header.sellerCity,
                     DatevXmlFieldValidator.MAX_SUPPLIER_CITY,
                     "supplierCity",
                     logger,
@@ -414,7 +399,7 @@ class DatevApExportServiceImpl(
                 null
             } else {
                 DatevXmlFieldValidator.truncate(
-                    invoice.sellerVatId,
+                    header.sellerVatId,
                     DatevXmlFieldValidator.MAX_VAT_ID,
                     "vatId",
                     logger,
@@ -425,7 +410,7 @@ class DatevApExportServiceImpl(
                 null
             } else {
                 DatevXmlFieldValidator.truncate(
-                    invoice.paymentIban,
+                    header.paymentIban,
                     DatevXmlFieldValidator.MAX_IBAN,
                     "iban",
                     logger,
@@ -477,14 +462,11 @@ class DatevApExportServiceImpl(
             }
         val accountNo = if (isMinimal) null else booking?.accountNo
 
-        val dueDateStr = if (isMinimal) null else invoice.dueDate?.toIsoDate()
-        val deliveryDateStr = if (isMinimal) null else invoice.deliveryDate?.toIsoDate()
+        val dueDateStr = if (isMinimal) null else header.dueDate?.toIsoDate()
+        val deliveryDateStr = if (isMinimal) null else header.deliveryDate?.toIsoDate()
         val paidAtStr = if (isMinimal) null else booking?.paidAt?.toIsoDate()
 
-        val vatBreakdown =
-            invoice.vatBreakdown
-                .orderBy(InvoiceVatBreakdownTable.id to SortOrder.ASC)
-                .toList()
+        val vatBreakdown = apInvoice.vatBreakdown
 
         if (vatBreakdown.isNotEmpty()) {
             return vatBreakdown
@@ -526,7 +508,7 @@ class DatevApExportServiceImpl(
                 }.also { warnOnConsolidatedDivergence(invoice, it) }
         }
 
-        val grossAmount = invoice.taxInclusiveTotal ?: return emptyList()
+        val grossAmount = header.taxInclusiveTotal ?: return emptyList()
         val formattedAmount = grossAmount.setScale(2, RoundingMode.HALF_UP).toPlainString()
 
         return listOf(
@@ -571,10 +553,10 @@ class DatevApExportServiceImpl(
      * hide the cases worth seeing.
      */
     private fun warnOnConsolidatedDivergence(
-        invoice: Invoice,
+        invoice: InvoiceRecord,
         entries: List<DatevApExportDto.ApLedgerEntryDto>,
     ) {
-        val invoiceTotal = invoice.taxInclusiveTotal ?: return
+        val invoiceTotal = invoice.header.taxInclusiveTotal ?: return
         val entrySum =
             entries.fold(BigDecimal.ZERO) { acc, entry ->
                 acc.add(entry.amount.toBigDecimalOrNull() ?: BigDecimal.ZERO)
@@ -585,28 +567,29 @@ class DatevApExportServiceImpl(
             "DatevApExportServiceImpl: consolidatedAmount will diverge from the invoice total for {} " +
                 "(invoiceNumber={}): VAT breakdown sums to {} but tax_inclusive_total is {}",
             invoice.logContext(),
-            invoice.invoiceNumber,
+            invoice.header.invoiceNumber,
             entrySum.setScale(2, RoundingMode.HALF_UP).toPlainString(),
             invoiceTotal.setScale(2, RoundingMode.HALF_UP).toPlainString(),
         )
     }
 
     /** `DOC-<source document id>` keeps the pre-migration fallback shape; a PDF-less invoice uses its own id. */
-    private fun Invoice.rawInvoiceId(): String = invoiceNumber ?: "DOC-${sourceDocument?.id?.value ?: id.value}"
+    private fun InvoiceRecord.rawInvoiceId(): String = header.invoiceNumber ?: "DOC-${sourceDocumentId ?: id}"
 
-    private fun Invoice.logContext(): String = "invoice ${id.value}"
+    private fun InvoiceRecord.logContext(): String = "invoice $id"
 
     private fun LocalDateTime.toIsoDate(): String = "$year-${month.number.toString().padStart(2, '0')}-${day.toString().padStart(2, '0')}"
 
     private fun buildInvoiceIdToPdfMap(
-        invoices: List<Invoice>,
+        invoices: List<DatevApInvoice>,
         documentStoragePath: String,
     ): Map<String, PdfAttachment> {
         val result = mutableMapOf<String, PdfAttachment>()
 
-        for (invoice in invoices) {
-            val doc = invoice.sourceDocument ?: continue
-            val issueDate = invoice.issueDate ?: continue
+        for (apInvoice in invoices) {
+            val invoice = apInvoice.invoice
+            val doc = apInvoice.sourceDocument ?: continue
+            val issueDate = invoice.header.issueDate ?: continue
             val isoDate = issueDate.toIsoDate()
 
             val invoiceId =
@@ -619,7 +602,7 @@ class DatevApExportServiceImpl(
                 logger.warn(
                     "DatevApExportServiceImpl.buildInvoiceIdToPdfMap: invoice PDF not found on disk: {} (document {})",
                     doc.filePath,
-                    doc.id.value,
+                    doc.id,
                 )
                 continue
             }

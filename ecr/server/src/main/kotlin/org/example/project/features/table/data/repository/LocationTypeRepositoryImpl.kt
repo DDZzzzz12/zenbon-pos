@@ -1,67 +1,91 @@
 package org.example.project.features.table.data.repository
 
-import org.example.project.features.table.database.tables.LocationTypeTable
-import org.example.project.features.table.database.tables.RTableTable
-import org.example.project.features.table.database.tables.RoomElementTable
-import org.example.project.features.table.domain.models.LocationType
-import org.example.project.features.table.domain.models.RTable
-import org.example.project.features.table.domain.models.RoomElement
+import kotlinx.datetime.LocalDateTime
+import org.example.project.db.DatabaseEngine
+import org.example.project.ecr.db.EcrDatabases
+import org.example.project.ecr.db.Location_types
+import org.example.project.features.table.domain.models.LocationTypeChange
+import org.example.project.features.table.domain.models.LocationTypeRecord
+import org.example.project.features.table.domain.models.NewLocationType
 import org.example.project.features.table.domain.repository.LocationTypeRepository
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.core.SortOrder
 
-class LocationTypeRepositoryImpl : LocationTypeRepository {
-    override fun getAll(): List<LocationType> = LocationType.all().orderBy(LocationTypeTable.sortOrder to SortOrder.ASC).toList()
+/**
+ * [LocationTypeRepository] on any [DatabaseEngine] (SQLite or PostgreSQL):
+ * one set of queries (`LocationType.sq`). Never opens a transaction; the calling service owns it.
+ *
+ * [now] supplies `created_at`/`updated_at`; the column adapter truncates it to the microsecond the column keeps.
+ */
+class LocationTypeRepositoryImpl(
+    private val engine: DatabaseEngine,
+    private val now: () -> LocalDateTime = ::currentTimeStamp,
+) : LocationTypeRepository {
+    private val queries = EcrDatabases.create(engine.driver).locationTypeQueries
 
-    override fun getById(id: Long): LocationType? = LocationType.findById(id)
+    override fun getAll(): List<LocationTypeRecord> = queries.selectAll().executeAsList().map { it.toRecord() }
 
-    override fun create(
-        name: String,
-        englishName: String,
-        chineseName: String,
-        isVirtual: Boolean,
-        isTakeaway: Boolean,
-        sortOrder: Int,
-    ): LocationType =
-        LocationType.new {
-            this.name = name
-            this.englishName = englishName
-            this.chineseName = chineseName
-            this.isVirtual = isVirtual
-            this.isTakeaway = isTakeaway
-            this.sortOrder = sortOrder
-            this.createdAt = currentTimeStamp()
-            this.updatedAt = currentTimeStamp()
-        }
+    override fun getById(id: Long): LocationTypeRecord? = queries.selectById(id).executeAsOneOrNull()?.toRecord()
+
+    override fun create(new: NewLocationType): LocationTypeRecord {
+        val stamp = now()
+        queries.insert(
+            new.name,
+            new.englishName,
+            new.chineseName,
+            new.isVirtual,
+            new.isTakeaway,
+            new.sortOrder.toLong(),
+            new.isSystem,
+            stamp,
+            stamp,
+        )
+        return reread(engine.sql.lastInsertId())
+    }
 
     override fun update(
         id: Long,
-        name: String?,
-        englishName: String?,
-        chineseName: String?,
-        isVirtual: Boolean?,
-        isTakeaway: Boolean?,
-        sortOrder: Int?,
-    ): LocationType? {
-        val locationType = LocationType.findById(id) ?: return null
-        name?.let { locationType.name = it }
-        englishName?.let { locationType.englishName = it }
-        chineseName?.let { locationType.chineseName = it }
-        isVirtual?.let { locationType.isVirtual = it }
-        isTakeaway?.let { locationType.isTakeaway = it }
-        sortOrder?.let { locationType.sortOrder = it }
-        locationType.updatedAt = currentTimeStamp()
-        return locationType
+        change: LocationTypeChange,
+    ): LocationTypeRecord? {
+        if (getById(id) == null) return null
+        queries.update(
+            name = change.name,
+            englishName = change.englishName,
+            chineseName = change.chineseName,
+            isVirtual = change.isVirtual,
+            isTakeaway = change.isTakeaway,
+            sortOrder = change.sortOrder?.toLong(),
+            updatedAt = now(),
+            id = id,
+        )
+        return reread(id)
     }
 
-    override fun delete(id: Long): Boolean {
-        val locationType = LocationType.findById(id) ?: return false
-        locationType.delete()
-        return true
+    override fun delete(id: Long): Boolean = queries.deleteById(id).value > 0
+
+    override fun countTablesUsing(id: Long): Long = queries.countTablesUsing(id).executeAsOne()
+
+    override fun countRoomElementsUsing(id: Long): Long = queries.countRoomElementsUsing(id).executeAsOne()
+
+    override fun count(): Long = queries.countAll().executeAsOne()
+
+    override fun markSystem(ids: Collection<Long>): Int {
+        if (ids.isEmpty()) return 0
+        return queries.markSystem(ids).value.toInt()
     }
 
-    override fun countTablesUsing(id: Long): Long = RTable.find { RTableTable.locationTypeId eq id }.count()
+    private fun reread(id: Long): LocationTypeRecord = checkNotNull(getById(id)) { "Location type $id vanished after its write" }
 
-    override fun countRoomElementsUsing(id: Long): Long = RoomElement.find { RoomElementTable.locationTypeId eq id }.count()
+    private fun Location_types.toRecord() =
+        LocationTypeRecord(
+            id = id,
+            name = name,
+            englishName = english_name,
+            chineseName = chinese_name,
+            isVirtual = is_virtual,
+            isTakeaway = is_takeaway,
+            sortOrder = sort_order.toInt(),
+            isSystem = is_system,
+            createdAt = created_at,
+            updatedAt = updated_at,
+        )
 }

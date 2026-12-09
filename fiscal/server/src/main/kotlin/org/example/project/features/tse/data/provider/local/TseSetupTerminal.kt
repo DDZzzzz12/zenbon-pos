@@ -3,10 +3,11 @@ package org.example.project.features.tse.data.provider.local
 import io.ktor.http.HttpStatusCode
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.utils.isTseSafeClientId
-import org.example.project.features.terminal.domain.models.Terminal
+import org.example.project.db.Transactor
+import org.example.project.features.terminal.domain.models.TerminalRecord
 import org.example.project.features.terminal.domain.repository.TerminalRepository
+import org.example.project.features.tse.data.service.TseRowWrites
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 
 /**
  * Chooses the terminal a TSE setup registers as the device's first client, and records afterwards
@@ -18,10 +19,15 @@ import org.example.project.utils.dbQuery
  * need not be paired: a client id is only a name registered on the TSE. Without a choice the
  * caller's own terminal is used, which is what an older till sends.
  *
- * Every refusal here happens before the TSE is touched.
+ * Every refusal here happens before the TSE is touched. Each lookup and write is its own short
+ * transaction; no device call runs inside one (the caller talks to the TSE between them). The two
+ * flag writes follow a device effect (commissioning, a factory reset), so they go through
+ * [TseRowWrites]: under `NonCancellable`, and repeated after a transient SQL failure. Both are
+ * idempotent, so a repeat after a lost acknowledgement changes nothing.
  */
 class TseSetupTerminal(
     private val terminalRepository: TerminalRepository,
+    private val tx: Transactor,
 ) {
     /**
      * The client id to register: [chosenTerminalId] when given, else the terminal of [deviceId].
@@ -38,9 +44,9 @@ class TseSetupTerminal(
             if (chosenTerminalId != null) {
                 findChosen(chosenTerminalId.trim())
             } else {
-                dbQuery { terminalRepository.findByDeviceId(deviceId) } ?: throw noTerminalChosen(deviceId)
+                tx.run { terminalRepository.findByDeviceId(deviceId) } ?: throw noTerminalChosen(deviceId)
             }
-        return dbQuery { requireUsable(terminal) }
+        return requireUsable(terminal)
     }
 
     /**
@@ -48,9 +54,9 @@ class TseSetupTerminal(
      * returns the bound device id whose cached capability is now stale (null when unpaired).
      */
     suspend fun markRegistered(clientId: String): String? =
-        dbQuery {
-            val terminal = terminalRepository.getAll().firstOrNull { it.clientId == clientId } ?: return@dbQuery null
-            terminal.tseClientRegistered = true
+        TseRowWrites.write(tx) {
+            val terminal = terminalRepository.getAll().firstOrNull { it.clientId == clientId } ?: return@write null
+            terminalRepository.setTseClientRegistered(terminal.id, true)
             terminal.deviceId
         }
 
@@ -61,14 +67,14 @@ class TseSetupTerminal(
      * signing queue until someone registered the terminal again.
      */
     suspend fun markAllUnregistered() {
-        dbQuery { terminalRepository.getAll().forEach { it.tseClientRegistered = false } }
+        TseRowWrites.write(tx) { terminalRepository.clearAllTseClientRegistered() }
     }
 
-    private suspend fun findChosen(clientId: String): Terminal {
+    private suspend fun findChosen(clientId: String): TerminalRecord {
         if (clientId.isBlank()) {
             throw PosException(PosErrorCode.VALIDATION_FAILED, HttpStatusCode.BadRequest, "Terminal id must not be blank")
         }
-        return dbQuery { terminalRepository.getAll().firstOrNull { it.clientId == clientId } }
+        return tx.run { terminalRepository.getAll().firstOrNull { it.clientId == clientId } }
             ?: throw PosException(
                 code = PosErrorCode.TERMINAL_NOT_FOUND,
                 httpStatus = HttpStatusCode.NotFound,
@@ -76,7 +82,7 @@ class TseSetupTerminal(
             )
     }
 
-    private fun requireUsable(terminal: Terminal): String {
+    private fun requireUsable(terminal: TerminalRecord): String {
         val clientId = terminal.clientId
         if (!terminal.isActive) {
             throw PosException(

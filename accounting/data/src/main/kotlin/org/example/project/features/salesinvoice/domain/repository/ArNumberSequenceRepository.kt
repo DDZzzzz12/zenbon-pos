@@ -3,9 +3,11 @@ package org.example.project.features.salesinvoice.domain.repository
 /**
  * Hands out Ausgangsrechnung numbers.
  *
- * **Requires an ambient transaction, and that is load-bearing**: the counter increments inside the
- * caller's transaction, so an issuance that fails afterwards returns the number rather than leaving
- * a gap in the sequence.
+ * **Runs inside the caller's write transaction, and that is load-bearing**: the counter is incremented
+ * first, inside that transaction (the `UPDATE` takes the row lock that serialises concurrent issuances),
+ * and a year's first row is seeded in it too, so an issuance that fails afterwards returns the number —
+ * and a failed first issuance leaves no row — rather than leaving a gap in the sequence. Never opens a
+ * transaction.
  */
 interface ArNumberSequenceRepository {
     /**

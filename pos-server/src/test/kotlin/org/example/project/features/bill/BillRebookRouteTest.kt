@@ -16,21 +16,23 @@ import org.example.project.core.domain.dto.bill.BillDto
 import org.example.project.core.domain.dto.terminal.TerminalDto
 import org.example.project.core.domain.enums.bill.BillKind
 import org.example.project.core.domain.enums.bill.TipRecipient
+import org.example.project.core.domain.enums.employee.EmployeeRole
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.websocket.NotificationHub
-import org.example.project.features.bill.RebookFixture.Sale
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.domain.models.Bill
 import org.example.project.features.terminal.data.service.PairAttemptLimiter
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.sales.SeededRebookFixture
+import org.example.project.testutils.seed.sales.SeededRebookFixture.Sale
+import org.example.project.testutils.seed.setTseMode
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -42,11 +44,14 @@ import kotlin.test.assertTrue
  * The operation itself is proven by [BillRebookTest]; this pins the route: its body contract, its
  * capability (`BILL_CHANGE_PAYMENT`) and that the station account may not use it.
  */
+@Tag("testdb")
 @DisplayName("POST /api/v1/bills/{id}/rebook")
 class BillRebookRouteTest {
     private val deviceId = "zw-rebook-route-device"
     private val stationDevice = "zw-rebook-station-device"
-    private val fixture = RebookFixture(deviceId)
+    private val fixtureDeviceId = deviceId
+    private lateinit var db: TestDbScope
+    private lateinit var fixture: SeededRebookFixture
 
     @BeforeEach
     fun resetLimiter() = PairAttemptLimiter.resetAllForTests()
@@ -74,18 +79,20 @@ class BillRebookRouteTest {
      * The admin the route is called as, and the TSE pinned to SIMULATION — explicitly in every test,
      * because `ShopConfigurationManager` caches the mode process-wide.
      */
-    private fun adminAndSimulatedTse() {
-        TestData.setTseMode(TseMode.SIMULATION)
-        TestData.createAdmin()
+    private fun TestDbScope.adminAndSimulatedTse() {
+        seed.setTseMode(TseMode.SIMULATION)
+        seed.admin()
     }
 
-    private fun stornoCount(): Long = transaction { Bill.all().count { it.deletedBill != null }.toLong() }
+    private fun stornoCount(): Long = db.sql.long("SELECT count(*) FROM bill WHERE deleted_bill_id IS NOT NULL")
 
-    private fun isCancelled(billId: Long): Boolean = transaction { Bill.findById(billId)!!.deletingReason != null }
+    private fun isCancelled(billId: Long): Boolean = db.sql.string("SELECT deleting_reason FROM bill WHERE id = ?", billId) != null
 
     @Test
     fun `a valid body rebooks the bill and returns the Neubuchung`() =
-        testApp(setupData = { adminAndSimulatedTse() }) { client ->
+        testDbApp(setupData = { it.adminAndSimulatedTse() }) { client, scope ->
+            db = scope
+            fixture = SeededRebookFixture(scope.seed, fixtureDeviceId)
             val sale = fixture.closeSale(TipRecipient.EMPLOYEE)
             val token = TestAuthHelper.loginAs(client, "admin", deviceId = deviceId)
 
@@ -101,7 +108,9 @@ class BillRebookRouteTest {
 
     @Test
     fun `an unparseable body is a 400 INVALID_REQUEST and writes nothing`() =
-        testApp(setupData = { adminAndSimulatedTse() }) { client ->
+        testDbApp(setupData = { it.adminAndSimulatedTse() }) { client, scope ->
+            db = scope
+            fixture = SeededRebookFixture(scope.seed, fixtureDeviceId)
             val sale = fixture.closeSale(TipRecipient.EMPLOYEE)
             val token = TestAuthHelper.loginAs(client, "admin", deviceId = deviceId)
 
@@ -114,12 +123,14 @@ class BillRebookRouteTest {
 
     @Test
     fun `a role without BILL_CHANGE_PAYMENT is refused with 403`() =
-        testApp(
-            setupData = {
-                TestData.setTseMode(TseMode.SIMULATION)
-                TestData.createTerminal()
+        testDbApp(
+            setupData = { db ->
+                db.seed.setTseMode(TseMode.SIMULATION)
+                db.seed.employee(EmployeeRole.TERMINAL_DEVICE, "TRM001", "terminal")
             },
-        ) { client ->
+        ) { client, scope ->
+            db = scope
+            fixture = SeededRebookFixture(scope.seed, fixtureDeviceId)
             val sale = fixture.closeSale(TipRecipient.EMPLOYEE)
             val token = TestAuthHelper.loginAs(client, "terminal", deviceId = deviceId)
 
@@ -131,12 +142,14 @@ class BillRebookRouteTest {
 
     @Test
     fun `the station account may not rebook`() =
-        testApp(
-            setupData = {
-                adminAndSimulatedTse()
-                TestData.createTerminalDeviceEmployee()
+        testDbApp(
+            setupData = { db ->
+                db.adminAndSimulatedTse()
+                // The terminal-device employee is a boot default, seeded by `TestDbScope` (BootDefaults).
             },
-        ) { client ->
+        ) { client, scope ->
+            db = scope
+            fixture = SeededRebookFixture(scope.seed, fixtureDeviceId)
             val sale = fixture.closeSale(TipRecipient.EMPLOYEE)
             val jwt = stationJwt(client, pairStation(client))
 
@@ -144,17 +157,19 @@ class BillRebookRouteTest {
 
             assertEquals(HttpStatusCode.Forbidden, response.status, response.bodyAsText())
             assertEquals(0, stornoCount(), "a refused rebook stornos nothing")
-            assertNull(transaction { Bill.findById(sale.billId)!!.deletingReason })
+            assertNull(db.sql.string("SELECT deleting_reason FROM bill WHERE id = ?", sale.billId))
         }
 
     @Test
     fun `a cashier lowering the tip is refused with 403 BILL_REBOOK_TIP_DECREASE_FORBIDDEN`() =
-        testApp(
-            setupData = {
-                TestData.setTseMode(TseMode.SIMULATION)
-                TestData.createCashier()
+        testDbApp(
+            setupData = { db ->
+                db.seed.setTseMode(TseMode.SIMULATION)
+                db.seed.cashier()
             },
-        ) { client ->
+        ) { client, scope ->
+            db = scope
+            fixture = SeededRebookFixture(scope.seed, fixtureDeviceId)
             val sale = fixture.closeSale(TipRecipient.OWNER, originalTip = "2.00")
             val token = TestAuthHelper.loginAs(client, "cashier", deviceId = deviceId)
             val lowered = """{"payments":[{"amount":"23.00","paymentTypeId":${sale.cardTypeId}}],"tips":"0.00"}"""
@@ -163,6 +178,7 @@ class BillRebookRouteTest {
 
             assertEquals(HttpStatusCode.Forbidden, response.status, response.bodyAsText())
             assertTrue(response.bodyAsText().contains(PosErrorCode.BILL_REBOOK_TIP_DECREASE_FORBIDDEN.name), response.bodyAsText())
+            assertTrue("from 2.00 to 0.00 requires" in response.bodyAsText(), "amounts in the refusal text use money scale: ${response.bodyAsText()}")
             assertEquals(0, stornoCount(), "a refused rebook stornos nothing")
             assertTrue(!isCancelled(sale.billId), "the original still stands")
         }

@@ -18,15 +18,17 @@ import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.domain.enums.terminal.TerminalRole
 import org.example.project.core.websocket.NotificationHub
 import org.example.project.core.websocket.OutgoingFrame
-import org.example.project.features.setup.domain.models.ShopInfo
 import org.example.project.features.terminal.data.service.PairAttemptLimiter
 import org.example.project.features.tse.domain.session.TseAdminSession
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.firstShopId
+import org.example.project.testutils.seed.platform.setBrowserStationRoles
+import org.example.project.testutils.seed.setTseMode
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -35,6 +37,7 @@ import kotlin.test.assertFalse
  * Switching a role off in the `browser_stations` setting drops the live browser stations of that
  * role (and only those) with a `terminal_session_terminated(BROWSER_DISABLED)` push.
  */
+@Tag("testdb")
 class BrowserStationDisabledNotificationTest {
     @BeforeEach
     fun resetState() {
@@ -43,20 +46,15 @@ class BrowserStationDisabledNotificationTest {
         TseAdminSession.clear()
     }
 
-    private fun setup() {
-        TestData.createAdmin()
-        TestData.createTerminalDeviceEmployee()
-        TestData.setTseMode(TseMode.SIMULATION)
-    }
+    /** The running test's database, for the shop id [putRoles] addresses. */
+    private lateinit var scope: TestDbScope
 
-    private fun shopId(): Long =
-        transaction {
-            ShopInfo
-                .all()
-                .limit(1)
-                .first()
-                .id.value
-        }
+    /** The terminal-device employee comes with the boot defaults. */
+    private fun TestDbScope.setup() {
+        scope = this
+        seed.admin()
+        seed.setTseMode(TseMode.SIMULATION)
+    }
 
     /** Provisions a [role] terminal and pairs [deviceId] to it as [kind]; returns its database id. */
     private suspend fun HttpClient.provisionAndPair(
@@ -91,7 +89,7 @@ class BrowserStationDisabledNotificationTest {
         token: String,
         body: String,
     ): HttpResponse =
-        put("/api/v1/config/${shopId()}/browser-stations") {
+        put("/api/v1/config/${scope.seed.firstShopId()}/browser-stations") {
             bearerAuth(token)
             setBody(TextContent(body, ContentType.Application.Json))
         }
@@ -116,8 +114,8 @@ class BrowserStationDisabledNotificationTest {
 
     @Test
     fun `disabling CASHIER pushes BROWSER_DISABLED to a bound browser cashier`() =
-        testApp(setupData = { setup() }) { client ->
-            TestData.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
+        testDbApp(setupData = { it.setup() }) { client, db ->
+            db.seed.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
             val admin = TestAuthHelper.loginAsAdmin(client)
             client.provisionAndPair(admin, "CASHIER", "browser-cashier", "BROWSER")
             val (outgoing, connId) = listen("browser-cashier")
@@ -136,8 +134,8 @@ class BrowserStationDisabledNotificationTest {
 
     @Test
     fun `a NATIVE terminal is not notified`() =
-        testApp(setupData = { setup() }) { client ->
-            TestData.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
+        testDbApp(setupData = { it.setup() }) { client, db ->
+            db.seed.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
             val admin = TestAuthHelper.loginAsAdmin(client)
             client.provisionAndPair(admin, "CASHIER", "android-cashier", "NATIVE")
             val (outgoing, connId) = listen("android-cashier")
@@ -152,8 +150,8 @@ class BrowserStationDisabledNotificationTest {
 
     @Test
     fun `a browser ORDER_STATION is not notified when only CASHIER is disabled`() =
-        testApp(setupData = { setup() }) { client ->
-            TestData.setBrowserStationRoles(setOf(TerminalRole.CASHIER, TerminalRole.ORDER_STATION))
+        testDbApp(setupData = { it.setup() }) { client, db ->
+            db.seed.setBrowserStationRoles(setOf(TerminalRole.CASHIER, TerminalRole.ORDER_STATION))
             val admin = TestAuthHelper.loginAsAdmin(client)
             client.provisionAndPair(admin, "CASHIER", "browser-cashier-2", "BROWSER")
             client.provisionAndPair(admin, "ORDER_STATION", "browser-station", "BROWSER")
@@ -173,8 +171,8 @@ class BrowserStationDisabledNotificationTest {
 
     @Test
     fun `re-enabling pushes nothing and the terminal keeps its binding and TSE flags`() =
-        testApp(setupData = { setup() }) { client ->
-            TestData.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
+        testDbApp(setupData = { it.setup() }) { client, db ->
+            db.seed.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
             val admin = TestAuthHelper.loginAsAdmin(client)
             val id = client.provisionAndPair(admin, "CASHIER", "browser-cashier-3", "BROWSER")
             val before = client.terminal(admin, id)

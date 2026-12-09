@@ -7,11 +7,12 @@ import org.example.project.core.domain.dto.terminal.TerminalDto
 import org.example.project.core.domain.enums.terminal.TerminalRole
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.security.JwtConfig
+import org.example.project.db.Transactor
 import org.example.project.features.employee.data.service.GroupCapabilityResolver
+import org.example.project.features.employee.domain.repository.EmployeeRepository
 import org.example.project.features.terminal.domain.TerminalEmployee
 import org.example.project.features.terminal.domain.service.StationSessionService
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 import org.slf4j.LoggerFactory
 import java.util.UUID
 
@@ -28,6 +29,8 @@ import java.util.UUID
 class StationSessionServiceImpl(
     private val groupResolver: GroupCapabilityResolver,
     private val browserStationPolicy: BrowserStationPolicy,
+    private val employees: EmployeeRepository,
+    private val tx: Transactor,
 ) : StationSessionService {
     private val logger = LoggerFactory.getLogger(StationSessionServiceImpl::class.java)
 
@@ -75,9 +78,9 @@ class StationSessionServiceImpl(
 
     /** The shared login-less employee, read out of the transaction as plain values. */
     private suspend fun terminalEmployee(): StationEmployee =
-        dbQuery {
-            val employee = TerminalEmployee.requireRow()
-            StationEmployee(id = employee.id.value, number = employee.employeeNumber)
+        tx.run {
+            val employee = TerminalEmployee.requireRow(employees)
+            StationEmployee(id = employee.id, number = employee.employeeNumber)
         }
 
     /** What the employee holds, narrowed to what a station of [role] may ever exercise. */

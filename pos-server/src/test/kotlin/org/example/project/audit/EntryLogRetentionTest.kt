@@ -10,13 +10,12 @@ import org.example.project.core.domain.enums.setup.LogOperation
 import org.example.project.core.domain.enums.websocket.ChangeEntityType
 import org.example.project.features.audit.data.repository.EntryLogRepositoryImpl
 import org.example.project.features.audit.data.service.EntryLogRetentionJob
-import org.example.project.features.audit.database.tables.EntryLogTable
-import org.example.project.testutils.TestDatabase
-import org.example.project.utils.dbQuery
-import org.jetbrains.exposed.v1.jdbc.insert
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.services.entryLogRow
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.time.Clock
 
@@ -29,19 +28,21 @@ import kotlin.time.Clock
  * Ages are expressed as offsets from the clock the job itself reads, never as
  * absolute calendar dates: the job prunes relative to *now*, so a fixed date
  * only stays on the intended side of the cutoff until the window slides past
- * it. Offsets state the relationship the assertions actually depend on.
+ * it. Offsets state the relationship the assertions actually depend on. On TestDb.
  */
+@Tag("testdb")
 class EntryLogRetentionTest {
-    private val repository = EntryLogRepositoryImpl()
-    private val retentionJob = EntryLogRetentionJob(repository)
+    private lateinit var db: TestDbScope
+    private val repository by lazy { EntryLogRepositoryImpl(db.engine) }
+    private val retentionJob by lazy { EntryLogRetentionJob(repository, db.engine.transactor) }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
     }
 
     @AfterEach
-    fun tearDown() = TestDatabase.teardown()
+    fun tearDown() = db.close()
 
     /**
      * A timestamp [days] before now, using the same clock, time zone and
@@ -57,20 +58,12 @@ class EntryLogRetentionTest {
             .toLocalDateTime(tz)
     }
 
-    private suspend fun insertWithCreatedAt(
+    private fun insertWithCreatedAt(
         type: ChangeEntityType,
         operation: LogOperation,
         entityId: String,
         createdAt: LocalDateTime,
-    ) = dbQuery {
-        EntryLogTable.insert {
-            it[EntryLogTable.type] = type
-            it[EntryLogTable.operation] = operation
-            it[EntryLogTable.entityId] = entityId
-            it[EntryLogTable.entityName] = "$type-$entityId"
-            it[EntryLogTable.createdAt] = createdAt
-        }
-    }
+    ) = db.entryLogRow(type, operation, entityId, "$type-$entityId", createdAt)
 
     @Test
     fun `pruneOlderThanDays deletes old rows and keeps recent rows`() =
@@ -94,7 +87,7 @@ class EntryLogRetentionTest {
 
             assertEquals(1, deleted, "exactly one old row should be deleted")
 
-            val remaining = dbQuery { repository.getChangesSince(0, 100) }
+            val remaining = db.seed.read { repository.getChangesSince(0, 100) }
             assertEquals(1, remaining.size, "exactly one recent row should remain")
             assertEquals("recent-1", remaining.first().entityId, "the recent row must survive")
         }
@@ -113,7 +106,7 @@ class EntryLogRetentionTest {
             val deleted = retentionJob.pruneOlderThanDays(90)
 
             assertEquals(0, deleted, "no rows should be deleted when all rows are recent")
-            val remaining = dbQuery { repository.getChangesSince(0, 100) }
+            val remaining = db.seed.read { repository.getChangesSince(0, 100) }
             assertEquals(1, remaining.size, "the recent row must survive")
         }
 }

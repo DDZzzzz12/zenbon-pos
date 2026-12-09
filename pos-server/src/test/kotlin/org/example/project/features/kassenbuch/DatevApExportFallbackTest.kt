@@ -1,13 +1,12 @@
 package org.example.project.features.kassenbuch
 
 import kotlinx.datetime.LocalDateTime
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
-import org.example.project.features.document.data.service.InvoiceBackfill
 import org.example.project.features.kassenbuch.domain.service.DatevApExportService
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.ClosingDocuments
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
@@ -26,14 +25,17 @@ import kotlin.test.assertTrue
  * therefore have removed `<tax>` from 100 % of exported AP ledger entries while the golden file
  * stayed green. The second test below is the assertion that pins the fix.
  */
+@Tag("testdb")
 class DatevApExportFallbackTest {
+    private lateinit var db: TestDbScope
+
     private companion object {
         const val START_DATE = "2026-03-01"
         const val END_DATE = "2026-03-31"
     }
 
     private lateinit var adminId: UUID
-    private val repo = DocumentRepositoryImpl()
+    private val repo by lazy { ClosingDocuments(db.seed) }
 
     /** Creates the INVOICE document an invoice hangs off. The file itself never has to exist. */
     private fun invoiceDocument(filename: String): Long =
@@ -47,16 +49,17 @@ class DatevApExportFallbackTest {
                 uploadedBy = adminId,
                 contentHash = "hash-${System.nanoTime()}",
                 mediaType = "application/pdf",
-            ).id.value
+            ).id
 
     @Test
     fun `an invoice with no VAT breakdown still exports its total and emits no tax`() {
-        testApp(
+        testDbApp(
             setupData = {
-                TestData.createShopInfo()
-                adminId = TestData.createAdmin().id.value
+                db = it
+                db.seed.shop()
+                adminId = db.seed.admin().id
 
-                transaction {
+                run {
                     repo.createInvoice(
                         sourceDocumentId = invoiceDocument("invoice-no-breakdown.pdf"),
                         invoiceNumber = "INV-NOBREAKDOWN-0001",
@@ -67,7 +70,7 @@ class DatevApExportFallbackTest {
                     )
                 }
             },
-        ) { _ ->
+        ) { _, _ ->
             val xml = exportLedgerXml()
 
             assertTrue(
@@ -83,12 +86,13 @@ class DatevApExportFallbackTest {
 
     @Test
     fun `a backfilled legacy invoice still emits its tax rate`() {
-        testApp(
+        testDbApp(
             setupData = {
-                TestData.createShopInfo()
-                adminId = TestData.createAdmin().id.value
+                db = it
+                db.seed.shop()
+                adminId = db.seed.admin().id
 
-                transaction {
+                run {
                     repo.updateInvoiceMetadata(
                         documentId = invoiceDocument("invoice-legacy.pdf"),
                         vendorName = "Alte Welt AG",
@@ -98,10 +102,10 @@ class DatevApExportFallbackTest {
                         taxRate = BigDecimal("19.00"),
                         currency = "EUR",
                     )
-                    InvoiceBackfill(repo).run()
+                    ClosingDocuments(db.seed).runInvoiceBackfill()
                 }
             },
-        ) { _ ->
+        ) { _, _ ->
             val xml = exportLedgerXml()
 
             assertTrue(

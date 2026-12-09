@@ -20,7 +20,7 @@ import kotlin.time.ExperimentalTime
  * **Call [publishCurrent] only AFTER the DB transaction that changed the rotation has committed**, and never
  * while holding the r_table / rotation / config locks: it reads the DB itself (via
  * [RotationAssignmentService.peekNext]) and would otherwise either see uncommitted state or invert the
- * lock order (r_table -> rotationMutex -> cursor row).
+ * lock order (r_table -> rotation lock -> ORDER_ROTATION_CURSOR).
  */
 @OptIn(ExperimentalTime::class)
 object RotationNextNotifier {

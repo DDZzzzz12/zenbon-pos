@@ -1,10 +1,5 @@
-/**
- * Implementation of print job history repository.
- *
- * Handles database operations for PrintJobHistory entities using Exposed ORM.
- * Creates audit trail records for all print operations. Exceptions propagate
- * to the service layer for Result wrapping.
- */
+@file:OptIn(kotlin.time.ExperimentalTime::class)
+
 package org.example.project.features.printer.data.repository
 
 import kotlinx.datetime.LocalDateTime
@@ -12,108 +7,78 @@ import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import org.example.project.core.domain.dto.printer.PrinterDto
 import org.example.project.core.domain.enums.setup.PrinterType
-import org.example.project.features.printer.database.tables.PrintJobHistoryTable
-import org.example.project.features.printer.domain.models.PrintJobHistory
+import org.example.project.db.DatabaseEngine
+import org.example.project.ecr.db.EcrDatabases
+import org.example.project.features.printer.domain.models.NewPrintJob
+import org.example.project.features.printer.domain.models.PrintJobHistoryRecord
 import org.example.project.features.printer.domain.repository.PrintJobHistoryRepository
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.core.and
 import kotlin.time.Clock
-import kotlin.time.ExperimentalTime
 
 /**
- * Print job history repository implementation.
+ * [PrintJobHistoryRepository] on any [DatabaseEngine] (SQLite or PostgreSQL): one
+ * set of queries (the `print_job_history` queries). Never opens a transaction; the calling service owns it.
  *
- * Provides database access for print job audit trail.
+ * [now] supplies `printed_at`; the default is the host clock in the host's zone, as print jobs have always been
+ * stamped (parity; slice-2 follow-up 4).
  */
-@OptIn(ExperimentalTime::class)
-class PrintJobHistoryRepositoryImpl : PrintJobHistoryRepository {
-    override fun createPrintJob(
-        printType: PrinterDto.PrintType,
-        printerType: PrinterType,
+class PrintJobHistoryRepositoryImpl(
+    private val engine: DatabaseEngine,
+    private val now: () -> LocalDateTime = ::hostZoneNow,
+) : PrintJobHistoryRepository {
+    private val queries = EcrDatabases.create(engine.driver).printJobHistoryQueries
+
+    override fun createPrintJob(job: NewPrintJob): Long {
+        queries.insertJob(
+            print_type = job.printType.name,
+            printer_type = job.printerType.name,
+            document_id = job.documentId,
+            status = job.status.name,
+            error_message = job.errorMessage,
+            printed_at = now(),
+            printed_by = job.printedBy,
+            printer_location_id = job.printerLocationId,
+        )
+        return engine.sql.lastInsertId()
+    }
+
+    override fun listByDateRange(
+        start: LocalDateTime,
+        end: LocalDateTime,
+        limit: Int,
+    ): List<PrintJobHistoryRecord> = queries.selectJobsByDateRange(start, end, limit.toLong(), ::toRecord).executeAsList()
+
+    override fun listByLocation(
+        locationId: Long,
+        start: LocalDateTime,
+        end: LocalDateTime,
+        limit: Int,
+    ): List<PrintJobHistoryRecord> = queries.selectJobsByLocation(locationId, start, end, limit.toLong(), ::toRecord).executeAsList()
+
+    @Suppress("LongParameterList") // the column list of a selectJob* row
+    private fun toRecord(
+        id: Long,
+        printType: String,
+        printerType: String,
         documentId: String,
-        status: PrinterDto.PrintJobStatus,
+        status: String,
         errorMessage: String?,
+        printedAt: LocalDateTime,
         printedBy: String,
         printerLocationId: Long?,
-    ): Long {
-        val printJobHistory =
-            PrintJobHistory.new {
-                this.printType = printType
-                this.printerType = printerType
-                this.documentId = documentId
-                this.status = status
-                this.errorMessage = errorMessage
-                this.printedAt = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
-                this.printedBy = printedBy
-                if (printerLocationId != null) {
-                    this.printerLocation = org.example.project.features.printer.domain.models.PrinterLocation[printerLocationId]
-                }
-            }
-        return printJobHistory.id.value
-    }
-
-    override fun getPrintJobsByDocumentId(documentId: String): List<PrintJobHistory> =
-        PrintJobHistory
-            .find { PrintJobHistoryTable.documentId eq documentId }
-            .orderBy(PrintJobHistoryTable.printedAt to SortOrder.DESC)
-            .toList()
-
-    override fun getPrintJobsByDateRange(
-        startDate: LocalDateTime,
-        endDate: LocalDateTime,
-        limit: Int,
-    ): List<PrintJobHistory> =
-        PrintJobHistory
-            .find {
-                (PrintJobHistoryTable.printedAt greaterEq startDate) and
-                    (PrintJobHistoryTable.printedAt lessEq endDate)
-            }.orderBy(PrintJobHistoryTable.printedAt to SortOrder.DESC)
-            .limit(limit)
-            .toList()
-
-    override fun getPrintJobsByLocation(
-        printerLocationId: Long,
-        startDate: LocalDateTime,
-        endDate: LocalDateTime,
-        limit: Int,
-    ): List<PrintJobHistory> =
-        PrintJobHistory
-            .find {
-                (PrintJobHistoryTable.printerLocationId eq printerLocationId) and
-                    (PrintJobHistoryTable.printedAt greaterEq startDate) and
-                    (PrintJobHistoryTable.printedAt lessEq endDate)
-            }.orderBy(PrintJobHistoryTable.printedAt to SortOrder.DESC)
-            .limit(limit)
-            .toList()
-
-    override fun getRecentPrintJobs(
-        limit: Int,
-        status: PrinterDto.PrintJobStatus?,
-        printType: PrinterDto.PrintType?,
-    ): List<PrintJobHistory> {
-        // Build dynamic query based on filters
-        val printJobs =
-            when {
-                status != null && printType != null -> {
-                    PrintJobHistory.find {
-                        (PrintJobHistoryTable.status eq status) and
-                            (PrintJobHistoryTable.printType eq printType)
-                    }
-                }
-                status != null -> {
-                    PrintJobHistory.find { PrintJobHistoryTable.status eq status }
-                }
-                printType != null -> {
-                    PrintJobHistory.find { PrintJobHistoryTable.printType eq printType }
-                }
-                else -> {
-                    PrintJobHistory.all()
-                }
-            }.orderBy(PrintJobHistoryTable.printedAt to SortOrder.DESC)
-                .limit(limit)
-                .toList()
-
-        return printJobs
-    }
+        printerLocationName: String?,
+    ) = PrintJobHistoryRecord(
+        id = id,
+        printType = PrinterDto.PrintType.valueOf(printType),
+        printerType = PrinterType.valueOf(printerType),
+        documentId = documentId,
+        status = PrinterDto.PrintJobStatus.valueOf(status),
+        errorMessage = errorMessage,
+        printedAt = printedAt,
+        printedBy = printedBy,
+        printerLocationId = printerLocationId,
+        printerLocationName = printerLocationName,
+    )
 }
+
+/** The host clock in the host's zone: `printed_at`'s clock today (parity; slice-2 follow-up 4). */
+private fun hostZoneNow(): LocalDateTime = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())

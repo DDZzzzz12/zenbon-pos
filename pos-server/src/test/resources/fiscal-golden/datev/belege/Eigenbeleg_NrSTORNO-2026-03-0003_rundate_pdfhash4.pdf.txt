@@ -1,0 +1,3 @@
+name=Eigenbeleg_NrSTORNO-2026-03-0003_<rundate>_<pdfhash4>.pdf
+pages=1
+text-sha256=c8bd68c74dc55633edbcffa2f498e448c916836004190a5eae8b16b7f671f22e

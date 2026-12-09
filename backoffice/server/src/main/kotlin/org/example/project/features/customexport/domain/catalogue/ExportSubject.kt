@@ -1,11 +1,6 @@
 package org.example.project.features.customexport.domain.catalogue
 
-import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.enums.auth.Capability
-import org.jetbrains.exposed.v1.core.Column
-import org.jetbrains.exposed.v1.core.Op
-import org.jetbrains.exposed.v1.core.Table
-import org.jetbrains.exposed.v1.core.dao.id.EntityID
 
 /**
  * One thing an operator can export a table of.
@@ -20,17 +15,17 @@ import org.jetbrains.exposed.v1.core.dao.id.EntityID
  * offered as ordinary columns ([paths]); a [Cardinality.MANY] one only ever as aggregates
  * ([aggregatePaths]), because joining it would multiply the export's rows.
  *
- * @property dateColumn the single column the date-range filter applies to, or null when the subject
- *   has no natural date. One column, not a choice, so the filter cannot be pointed anywhere.
+ * @property dateColumn the single column of [root] the date-range filter applies to, or null when the
+ *   subject has no natural date. One column, not a choice, so the filter cannot be pointed anywhere.
  */
 data class ExportSubject(
     val key: String,
     val label: String,
-    /** The table the export counts rows of. Related tables are found from here, not listed here. */
-    val root: Table,
-    val dateColumn: Column<LocalDateTime>? = null,
+    /** The table (SQL name) the export counts rows of. Related tables are found from here, not listed here. */
+    val root: String,
+    val dateColumn: String? = null,
     /**
-     * The column carrying the shop, when this subject's rows belong to one.
+     * The column of [root] carrying the shop, when this subject's rows belong to one.
      *
      * The runner always constrains on it. Declared per subject rather than assumed, because the
      * column has a different name and owner on each table — and left to each subject's
@@ -39,7 +34,7 @@ data class ExportSubject(
      *
      * Null only for a subject whose rows are genuinely global. Say why in the subject's KDoc when so.
      */
-    val shopColumn: Column<EntityID<Long>>? = null,
+    val shopColumn: String? = null,
     val toggles: List<ExportToggle> = emptyList(),
     /**
      * Always applied, whatever the operator selected.
@@ -48,7 +43,7 @@ data class ExportSubject(
      * not a company any more, and listing it would show the advisor the duplicate its operator
      * already resolved. Distinct from a [toggle][ExportToggle], which the operator switches.
      */
-    val basePredicate: (() -> Op<Boolean>)? = null,
+    val basePredicate: ExportPredicate? = null,
     /**
      * Paths joined on every run, whether or not a field from them was selected.
      *
@@ -150,7 +145,7 @@ data class ExportSubject(
      *
      * The complement of [paths], and separate from it because the two are used for opposite things:
      * a path here must **never** be joined — that is precisely the row multiplication being avoided —
-     * so it must never reach `ExportRelationPath.applyAll` or [alwaysJoined]. Its hops belong inside
+     * so it must never reach the runner's join or [alwaysJoined]. Its hops belong inside
      * the correlated subquery the runner builds, where they constrain the aggregated rows instead of
      * the exported ones.
      */
@@ -255,11 +250,12 @@ data class ExportSubject(
         val entry = ExportTableRegistry.entryFor(root) ?: return emptyList()
         return entry.columns.map { registered ->
             ExportField(
-                key = "$key.${registered.column.name}",
+                key = "$key.${registered.name}",
                 label = registered.label,
                 type = registered.type,
                 capability = entry.capability,
-                column = registered.column,
+                table = root,
+                column = registered.name,
                 group = null,
                 // Verbatim, not prefixed with this subject's key — see `ExportField.legacyKey`.
                 legacyKey = registered.legacyKey,

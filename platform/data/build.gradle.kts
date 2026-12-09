@@ -1,5 +1,5 @@
-// :platform-data — the platform area's data tier (spec section 6, `<area>-<tier>`): Exposed tables,
-// entities and repositories of the platform features, extracted from :core-data (Stage B2-1b, Task 8).
+// :platform-data — the platform area's data tier (spec section 6, `<area>-<tier>`): record models and
+// repository/service interfaces of the platform features, extracted from :core-data (Stage B2-1b, Task 8).
 plugins {
     alias(libs.plugins.kotlinJvm)
     alias(libs.plugins.kotlinSerialization)
@@ -12,12 +12,10 @@ dependencies {
     // Server-common utilities (dbQuery, formatters, error handling)
     implementation(projects.platformServerCommon)
 
-    // Exposed ORM — use api() so dependents get Exposed transitively (same lines as :core-data)
-    api(libs.exposed.core)
-    api(libs.exposed.dao)
-    api(libs.exposed.jdbc)
-    api(libs.exposed.kotlinDatetime)
-    api(libs.exposed.json)
+    // Database engine framework and the platform SQLDelight queries: the audit write side
+    // (AuditWriteRepository, AuditActorLookup) runs on them; brings :platform-money (Decimal) via :platform-db.
+    implementation(projects.platformDb)
+    implementation(projects.platformSqldelight)
 
     // PostgreSQL (for ExceptionConverter PSQLException handling)
     implementation(libs.postgresql)

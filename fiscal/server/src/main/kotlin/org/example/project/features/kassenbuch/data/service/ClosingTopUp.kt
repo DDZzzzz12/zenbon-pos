@@ -1,10 +1,11 @@
 package org.example.project.features.kassenbuch.data.service
 
 import io.ktor.http.HttpStatusCode
+import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.report.ZBonDto
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.domain.models.CashBook
+import org.example.project.features.kassenbuch.domain.models.CashBookRecord
+import org.example.project.features.kassenbuch.domain.repository.CashBookRecordRepository
 import org.example.project.infrastructure.errors.PosException
 import java.math.BigDecimal
 import java.util.UUID
@@ -29,32 +30,48 @@ internal class ClosingTopUp private constructor(
      * Books the transfer [fromCashBookId] → [fiscalBook]. 404 for an unknown book; 400 when the
      * source is the fiscal book itself, inactive, or another shop's; 409
      * `KASSENBUCH_INSUFFICIENT_CASH` when the source does not hold [amount]. Requires the closing's
-     * transaction with `pg_advisory_xact_lock(1)` held.
+     * transaction with `FiscalLocks.CASH_LEDGER` held; [books] reads the source in it. Both legs' numbers are of
+     * [at]'s month, and their Eigenbelege come from [eigenbelege] (rendered before the closing's transaction).
      */
-    suspend fun book(
+    fun book(
         transferService: CashBookTransferServiceImpl,
-        fiscalBook: CashBook,
-        operator: Employee,
+        books: CashBookRecordRepository,
+        fiscalBook: CashBookRecord,
+        operatorId: UUID,
         belegDatum: String,
         zbonNummer: Long,
-    ): CashBookTransferServiceImpl.TransferLegs {
-        val source =
-            CashBook.findById(fromCashBookId)
-                ?: throw PosException(PosErrorCode.RESOURCE_NOT_FOUND, HttpStatusCode.NotFound, "Cash book with id=$fromCashBookId not found")
-        if (source.isFiscal) throw invalid("The top-up must come from another cash book than the Ladenkasse")
-        return transferService.createTransferLegsInTransaction(
-            fromBook = source,
+        at: LocalDateTime,
+        eigenbelege: InClosingEigenbelege,
+    ): CashBookTransferServiceImpl.TransferLegs =
+        transferService.createTransferLegsInTransaction(
+            fromBook = sourceIn(books),
             toBook = fiscalBook,
             amount = amount,
             belegDatum = belegDatum,
-            employee = operator,
+            employeeId = operatorId,
             transferId = UUID.randomUUID().toString(),
-            note = "Einlage für Trinkgeld-Auszahlung Z-Bon $zbonNummer",
+            note = noteOf(zbonNummer),
             takings = KassenminusGuard.Takings.BOOKED_BY_CLOSING,
+            at = at,
+            eigenbelege = eigenbelege,
         )
+
+    /**
+     * The top-up's source book: 404 for an unknown book, 400 when it is the fiscal book itself. The booking's and the
+     * closing forecast's one check; the inactive and other-shop refusals are the transfer legs' own.
+     */
+    fun sourceIn(books: CashBookRecordRepository): CashBookRecord {
+        val source =
+            books.findById(fromCashBookId)
+                ?: throw PosException(PosErrorCode.RESOURCE_NOT_FOUND, HttpStatusCode.NotFound, "Cash book with id=$fromCashBookId not found")
+        if (source.isFiscal) throw invalid("The top-up must come from another cash book than the Ladenkasse")
+        return source
     }
 
     companion object {
+        /** The top-up legs' `nachricht` and Eigenbeleg note in closing [zbonNummer]. */
+        fun noteOf(zbonNummer: Long): String = "Einlage für Trinkgeld-Auszahlung Z-Bon $zbonNummer"
+
         /**
          * Fail fast on the request's shape — nothing is read. Null when no top-up is asked for. 400
          * unless the amount is a positive decimal with at most two places, and unless the closing

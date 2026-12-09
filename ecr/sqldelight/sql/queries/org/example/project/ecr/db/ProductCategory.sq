@@ -1,0 +1,85 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- booleans as TRUE/FALSE.
+--
+-- The name column is always written quoted, and outside INSERT/SET qualified: product_category."name".
+-- NAME is an SQL:2003 keyword, so Exposed creates the column quoted as "name"; on H2 a quoted lower-case
+-- column is not the one an unquoted name (upper-cased by H2) refers to, so every unquoted reference fails
+-- there with "Column PRODUCT_CATEGORY.NAME not found". SQLite and PostgreSQL fold or match it either way.
+-- Qualified, because SQLDelight's SQLite dialect reads a bare "name" in an expression as a string literal
+-- (no column check, and the projection loses its name); qualified it resolves the column and the selects
+-- keep the generated Product_category row type. Do not write SELECT *: its expansion is unquoted.
+
+-- Ordering: SQLite stores sort_position as TEXT, and "ORDER BY sort_position" would sort it
+-- lexicographically: "10" before "2", and "-0.5" before "-5" although -5 is the smaller number.
+-- "sort_position + 0" turns SQLite's text into a number (an 8-byte double, which keeps every
+-- numeric(8,5) value distinct and in order) and stays exact numeric arithmetic on PostgreSQL and H2.
+-- That exactness holds for numeric(8,5) only: do not copy "+ 0" to a money column, as a NUMERIC(19,4)
+-- value has more significant digits than a double holds, so on SQLite neighbours would compare equal. Not CAST(... AS DECIMAL(8, 5)): the SQLite dialect only parses the
+-- four affinity type names. Not CAST(... AS REAL): REAL is a 4-byte float on PostgreSQL and H2, which
+-- cannot tell 999.99998 from 999.99999. Ties by name.
+selectAll:
+SELECT id, product_category."name", en_name, ch_name, description, is_active, sort_position, updated_at, visibility FROM product_category
+ORDER BY (sort_position + 0), product_category."name";
+
+selectActive:
+SELECT id, product_category."name", en_name, ch_name, description, is_active, sort_position, updated_at, visibility FROM product_category
+WHERE is_active = TRUE
+ORDER BY (sort_position + 0), product_category."name";
+
+selectActiveByVisibility:
+SELECT id, product_category."name", en_name, ch_name, description, is_active, sort_position, updated_at, visibility FROM product_category
+WHERE is_active = TRUE AND visibility IN ?
+ORDER BY (sort_position + 0), product_category."name";
+
+selectById:
+SELECT id, product_category."name", en_name, ch_name, description, is_active, sort_position, updated_at, visibility FROM product_category WHERE id = ?;
+
+selectByName:
+SELECT id, product_category."name", en_name, ch_name, description, is_active, sort_position, updated_at, visibility FROM product_category WHERE product_category."name" = ?;
+
+-- Names are unique, so this reads back the id the database just assigned: shared SQL has no
+-- RETURNING, and last_insert_rowid() is SQLite-only.
+selectIdByName:
+SELECT id FROM product_category WHERE product_category."name" = ?;
+
+selectUpdatedAfter:
+SELECT id, product_category."name", en_name, ch_name, description, is_active, sort_position, updated_at, visibility FROM product_category
+WHERE updated_at > :since AND product_category."name" != :excludedName
+ORDER BY updated_at, id;
+
+-- Highest position among the operator categories, for the "append" rule; the system categories sit at
+-- the end of the order and must never feed it.
+selectLastSortPositionExcluding:
+SELECT sort_position FROM product_category
+WHERE product_category."name" NOT IN ?
+ORDER BY (sort_position + 0) DESC
+LIMIT 1;
+
+-- The id comes from the database (SQLite rowid, PostgreSQL serial).
+insert:
+INSERT INTO product_category("name", en_name, ch_name, description, is_active, sort_position, updated_at, visibility)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+
+-- An explicit id (restore, sync); the caller resyncs the id sequence afterwards.
+insertWithId:
+INSERT INTO product_category(id, "name", en_name, ch_name, description, is_active, sort_position, updated_at, visibility)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+update:
+UPDATE product_category
+SET "name" = :name, en_name = :enName, ch_name = :chName, description = :description, is_active = :isActive,
+    sort_position = :sortPosition, visibility = :visibility, updated_at = :updatedAt
+WHERE id = :id;
+
+updateSortPosition:
+UPDATE product_category SET sort_position = :sortPosition, updated_at = :updatedAt WHERE id = :id;
+
+deactivate:
+UPDATE product_category SET is_active = FALSE, updated_at = :updatedAt WHERE id = :id;
+
+-- The setup status's category count and the system reset's clear (InitialSetupServiceImpl).
+countAll:
+SELECT COUNT(*) FROM product_category;
+
+deleteAll:
+DELETE FROM product_category;

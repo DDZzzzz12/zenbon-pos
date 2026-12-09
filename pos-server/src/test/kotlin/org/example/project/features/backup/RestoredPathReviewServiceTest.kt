@@ -15,12 +15,11 @@ import org.example.project.features.backup.data.service.RestoredPathReviewServic
 import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.features.setup.database.tables.ConfigKey
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.utils.dbQuery
+import org.example.project.testutils.seed.TestDbScope
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.File
 import java.nio.file.Files
@@ -32,11 +31,13 @@ import kotlin.test.assertTrue
 /**
  * The admin's half of the post-restore pause: "Beibehalten" keeps a restored path, "Standard
  * verwenden" rewrites it to this installation's default, and the pause lifts once every flagged path
- * is decided — and only then.
+ * is decided — and only then. On TestDb; the app-data folder is a temp dir.
  */
+@Tag("testdb")
 @DisplayName("RestoredPathReviewService — keep or use default, then resume")
 class RestoredPathReviewServiceTest {
-    private val repository = ConfigurationRepository()
+    private lateinit var db: TestDbScope
+    private lateinit var repository: ConfigurationRepository
     private val appData: String = Files.createTempDirectory("review-appdata").toFile().absolutePath
     private val foreignDatev = "/Users/original-shop/Zenbon POS/exports"
     private val foreignBackup = "/Volumes/original-nas/backups"
@@ -55,11 +56,12 @@ class RestoredPathReviewServiceTest {
 
     @BeforeEach
     fun setUp() {
-        TestDatabase.setup()
-        shopId = TestData.createShopInfo().id.value
-        service = RestoredPathReviewServiceImpl(repository, configManager, { appData }, shopId)
+        db = TestDbScope.open()
+        repository = db.seed.repository()
+        shopId = db.seed.shop().shopId
+        service = RestoredPathReviewServiceImpl(repository, db.engine.transactor, configManager, { appData }, shopId)
         runBlocking {
-            dbQuery {
+            inTransaction {
                 repository.setSetting(
                     shopId,
                     ConfigKey.DATEV_XML_CONFIG,
@@ -86,8 +88,12 @@ class RestoredPathReviewServiceTest {
 
     @AfterEach
     fun tearDown() {
-        TestDatabase.teardown()
+        db.close()
+        File(appData).deleteRecursively()
     }
+
+    /** [block] in one write transaction of the test's engine, where the old test used `dbQuery`. */
+    private suspend fun <T> inTransaction(block: () -> T): T = db.engine.transactor.run(write = true, block = block)
 
     @Test
     fun `the review lists each flagged path with this installation's default`() {
@@ -123,14 +129,16 @@ class RestoredPathReviewServiceTest {
         val backup = setting(ConfigKey.BACKUP_CONFIG)
         assertEquals(foreignBackup, (backup["defaultBackupPath"] as JsonPrimitive).content, "KEEP leaves the path")
         assertEquals("9", (backup["retentionCount"] as JsonPrimitive).content)
-        assertTrue(RestoredPathPolicy.decodeReview(runBlocking { dbQuery { repository.getSetting(shopId, ConfigKey.RESTORED_PATHS_REVIEW.key) } }).isEmpty())
+        assertTrue(
+            RestoredPathPolicy.decodeReview(runBlocking { inTransaction { repository.getSetting(shopId, ConfigKey.RESTORED_PATHS_REVIEW.key) } }).isEmpty(),
+        )
         assertEquals(2, refreshes, "the cache the writers read must be reloaded after every decision")
     }
 
     @Test
     fun `a decision for a setting that is not pending changes nothing`() {
         runBlocking {
-            dbQuery { repository.setSetting(shopId, ConfigKey.DOCUMENT_STORAGE_CONFIG, """{"path":"/somewhere/else"}""") }
+            inTransaction { repository.setSetting(shopId, ConfigKey.DOCUMENT_STORAGE_CONFIG, """{"path":"/somewhere/else"}""") }
             service.resolve(request(RestoredPathSetting.DOCUMENT_STORAGE_PATH to RestoredPathDecision.USE_DEFAULT))
         }
 
@@ -157,7 +165,7 @@ class RestoredPathReviewServiceTest {
     fun `the document path offers only use default - KEEP is a 400, USE_DEFAULT stores it blank`() {
         val foreignDocs = "/Users/original-shop/Zenbon POS/documents"
         runBlocking {
-            dbQuery {
+            inTransaction {
                 repository.setSetting(shopId, ConfigKey.DOCUMENT_STORAGE_CONFIG, """{"path":"$foreignDocs","maxUploadSizeMb":20}""")
                 repository.setSetting(
                     shopId,
@@ -229,5 +237,5 @@ class RestoredPathReviewServiceTest {
         RestoredPathsDto.ResolveRequestDto(decisions.map { (s, d) -> RestoredPathsDto.DecisionDto(s, d) })
 
     private fun setting(key: ConfigKey): JsonObject =
-        Json.parseToJsonElement(runBlocking { dbQuery { repository.getSetting(shopId, key.key) } }.toString()) as JsonObject
+        Json.parseToJsonElement(runBlocking { inTransaction { repository.getSetting(shopId, key.key) } }.toString()) as JsonObject
 }

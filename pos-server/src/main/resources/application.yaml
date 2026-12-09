@@ -12,6 +12,14 @@ database:
   # Connection mode: "embedded" (bundled PG, no install required) or "external" (separate PG server, e.g. Docker)
   mode: ${DATABASE_MODE:embedded}
 
+  # Database engine: "postgres" (default, the only engine for a real shop) or "sqlite" (TEST AND DEMO ONLY on this server: one file,
+  # upgraded on boot from schema version 142 on, with a <file>.pre-v<N> copy; older or newer files are refused). With sqlite, "mode" and the embedded/postgresql sections below are not used.
+  engine: ${DATABASE_ENGINE:postgres}
+
+  # SQLite file (used when engine=sqlite; test/demo only). Empty = <data dir>/.data/sqlite/zenbon.db
+  sqlite:
+    path: "${SQLITE_PATH:}"
+
   # Embedded PostgreSQL Configuration (used when mode=embedded)
   embedded:
     port: ${EMBEDDED_PG_PORT:5436}
@@ -34,7 +42,8 @@ database:
     maximumPoolSize: ${DATABASE_MAX_POOL_SIZE:10}  # Override with environment variable
 
     # Transaction Configuration
-    isAutoCommit: false
+    # The database engine requires auto-commit true (it toggles it per transaction); DatabasePool forces it regardless.
+    isAutoCommit: true
 
     # Timeout Configuration (in milliseconds)
     connectionTimeout: 300000   # 30 seconds

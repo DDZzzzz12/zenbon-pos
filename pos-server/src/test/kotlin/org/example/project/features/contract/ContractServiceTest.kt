@@ -9,19 +9,18 @@ import kotlinx.datetime.plus
 import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.dto.contract.ContractDto
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.allocation.data.repository.AllocationRepositoryImpl
-import org.example.project.features.contract.data.repository.ContractRepositoryImpl
+import org.example.project.db.Transactor
 import org.example.project.features.contract.data.service.ContractServiceImpl
-import org.example.project.features.contract.domain.models.Contract
-import org.example.project.features.contract.domain.models.ContractInstalment
 import org.example.project.features.contract.domain.models.ContractInstalmentStatus
 import org.example.project.features.contract.domain.models.ContractInterval
+import org.example.project.features.contract.domain.repository.ContractRepository
+import org.example.project.features.setup.domain.repository.ShopInfoRepository
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.accounting.AccountingScopeTest
+import org.example.project.testutils.seed.accounting.DbContract
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -35,17 +34,19 @@ import kotlin.test.assertTrue
  * deactivates rather than being deleted, and an instalment's status is **derived** — the column
  * itself never holds `OVERDUE`.
  *
- * Every assertion reads in its own transaction: within one, Exposed's identity map can serve back
+ * Every assertion reads in its own transaction: within one, the former Exposed identity map could serve back
  * the instance just written rather than what the column actually stored.
  */
+@Tag("testdb")
 @DisplayName("Contract service")
-class ContractServiceTest {
+class ContractServiceTest : AccountingScopeTest() {
     // The real manager: with no DEFAULT_CURRENCY configured it falls back to "EUR", which is what a
     // freshly set-up shop reports anyway — so the currency on the wire is the shop's, not a constant.
-    private val service = ContractServiceImpl(ContractRepositoryImpl(), AllocationRepositoryImpl(), ShopConfigurationManager)
+    private val service by lazy {
+        ContractServiceImpl(repository<ContractRepository>(), repository<ShopInfoRepository>(), ShopConfigurationManager, repository<Transactor>())
+    }
 
     private fun setup() {
-        TestData.createShopInfo()
     }
 
     private fun request(
@@ -66,170 +67,161 @@ class ContractServiceTest {
 
     @Test
     fun `creating a contract returns its money fields as decimal strings`() {
-        testApp(setupData = { setup() }) { _ ->
-            val created =
-                runBlocking { service.create(request(expectedAmount = "1250.0000", tolerancePct = "5.0000")) }
+        setup()
+        val created =
+            runBlocking { service.create(request(expectedAmount = "1250.0000", tolerancePct = "5.0000")) }
 
-            assertEquals("1250.0000", created.expectedAmount, "scale 4 survives — toDecimalString would round it")
-            assertEquals("5.0000", created.tolerancePct)
-            assertNull(created.toleranceAbs, "an absent tolerance is not a zero")
-            assertEquals("2026-01-01", created.startDate)
-            assertEquals(ContractInterval.MONTHLY.name, created.interval)
-            assertTrue(created.isActive)
-        }
+        assertEquals("1250.0000", created.expectedAmount, "scale 4 survives — toDecimalString would round it")
+        assertEquals("5.0000", created.tolerancePct)
+        assertNull(created.toleranceAbs, "an absent tolerance is not a zero")
+        assertEquals("2026-01-01", created.startDate)
+        assertEquals(ContractInterval.MONTHLY.name, created.interval)
+        assertTrue(created.isActive)
     }
 
     @Test
     fun `listing returns active contracts, and inactive ones only when asked`() {
-        testApp(setupData = { setup() }) { _ ->
-            val active = runBlocking { service.create(request(name = "Miete")) }
-            val dormant = runBlocking { service.create(request(name = "Strom")) }
-            runBlocking { service.update(dormant.id, updateOf(dormant, isActive = false)) }
+        setup()
+        val active = runBlocking { service.create(request(name = "Miete")) }
+        val dormant = runBlocking { service.create(request(name = "Strom")) }
+        runBlocking { service.update(dormant.id, updateOf(dormant, isActive = false)) }
 
-            val listed = runBlocking { service.list(includeInactive = false, search = null) }
-            assertEquals(listOf(active.id), listed.items.map { it.id })
-            assertEquals(1, listed.total)
+        val listed = runBlocking { service.list(includeInactive = false, search = null) }
+        assertEquals(listOf(active.id), listed.items.map { it.id })
+        assertEquals(1, listed.total)
 
-            val all = runBlocking { service.list(includeInactive = true, search = null) }
-            assertEquals(setOf(active.id, dormant.id), all.items.map { it.id }.toSet())
-            assertEquals(2, all.total)
-        }
+        val all = runBlocking { service.list(includeInactive = true, search = null) }
+        assertEquals(setOf(active.id, dormant.id), all.items.map { it.id }.toSet())
+        assertEquals(2, all.total)
     }
 
     @Test
     fun `deactivating keeps the row — an allocated instalment is history`() {
-        testApp(setupData = { setup() }) { _ ->
-            val created = runBlocking { service.create(request()) }
+        setup()
+        val created = runBlocking { service.create(request()) }
 
-            runBlocking { service.update(created.id, updateOf(created, isActive = false)) }
+        runBlocking { service.update(created.id, updateOf(created, isActive = false)) }
 
-            transaction {
-                val reloaded = assertNotNull(Contract.findById(created.id), "deactivation must not delete")
-                assertEquals(false, reloaded.isActive)
-            }
+        tx {
+            val reloaded = assertNotNull(fx.contracts.findById(created.id), "deactivation must not delete")
+            assertEquals(false, reloaded.isActive)
         }
     }
 
     @Test
     fun `an update replaces the editable fields and leaves createdAt alone`() {
-        testApp(setupData = { setup() }) { _ ->
-            val created = runBlocking { service.create(request()) }
-            val createdAt = transaction { Contract.findById(created.id)!!.createdAt }
+        setup()
+        val created = runBlocking { service.create(request()) }
+        val createdAt = tx { fx.contracts.findById(created.id)!!.createdAt }
 
-            val updated =
-                runBlocking {
-                    service.update(
-                        created.id,
-                        updateOf(created).copy(
-                            name = "Miete Lager",
-                            dueDay = 15,
-                            expectedAmount = "1400.0000",
-                            description = "nach Indexanpassung",
-                        ),
-                    )
-                }
-
-            assertEquals("Miete Lager", updated.name)
-            assertEquals(15, updated.dueDay)
-            assertEquals("1400.0000", updated.expectedAmount)
-            assertEquals("nach Indexanpassung", updated.description)
-            transaction {
-                val reloaded = Contract.findById(created.id)!!
-                assertEquals(createdAt, reloaded.createdAt, "an edit must not restamp the creation time")
-                assertNotNull(reloaded.updatedAt)
+        val updated =
+            runBlocking {
+                service.update(
+                    created.id,
+                    updateOf(created).copy(
+                        name = "Miete Lager",
+                        dueDay = 15,
+                        expectedAmount = "1400.0000",
+                        description = "nach Indexanpassung",
+                    ),
+                )
             }
+
+        assertEquals("Miete Lager", updated.name)
+        assertEquals(15, updated.dueDay)
+        assertEquals("1400.0000", updated.expectedAmount)
+        assertEquals("nach Indexanpassung", updated.description)
+        tx {
+            val reloaded = fx.contracts.findById(created.id)!!
+            assertEquals(createdAt, reloaded.createdAt, "an edit must not restamp the creation time")
+            assertNotNull(reloaded.updatedAt)
         }
     }
 
     @Test
     fun `fetching a missing contract is a 404`() {
-        testApp(setupData = { setup() }) { _ ->
-            val error = assertFailsWith<PosException> { runBlocking { service.get(999_999) } }
-            assertEquals(PosErrorCode.RESOURCE_NOT_FOUND, error.code)
-        }
+        setup()
+        val error = assertFailsWith<PosException> { runBlocking { service.get(999_999) } }
+        assertEquals(PosErrorCode.RESOURCE_NOT_FOUND, error.code)
     }
 
     @Test
     fun `instalments come back due date ascending with derived statuses`() {
-        testApp(setupData = { setup() }) { _ ->
-            val created = runBlocking { service.create(request()) }
-            val today = currentTimeStamp().date
-            val past = LocalDateTime(today.minus(30, DateTimeUnit.DAY), LocalTime(0, 0))
-            val future = LocalDateTime(today.plus(30, DateTimeUnit.DAY), LocalTime(0, 0))
-            transaction {
-                val contract = Contract.findById(created.id)!!
-                // Written out of order on purpose: the read model, not the insert order, decides.
-                newInstalment(contract, future)
-                newInstalment(contract, past)
-            }
+        setup()
+        val created = runBlocking { service.create(request()) }
+        val today = currentTimeStamp().date
+        val past = LocalDateTime(today.minus(30, DateTimeUnit.DAY), LocalTime(0, 0))
+        val future = LocalDateTime(today.plus(30, DateTimeUnit.DAY), LocalTime(0, 0))
+        tx {
+            val contract = fx.contracts.findById(created.id)!!
+            // Written out of order on purpose: the read model, not the insert order, decides.
+            newInstalment(contract, future)
+            newInstalment(contract, past)
+        }
 
-            val instalments = runBlocking { service.instalments(created.id) }
+        val instalments = runBlocking { service.instalments(created.id) }
 
-            assertEquals(2, instalments.total)
-            assertEquals(
-                listOf(past.date.toString(), future.date.toString()),
-                instalments.items.map { it.dueDate },
-                "due date ascending — an unstable order makes the contract strip jump between loads",
+        assertEquals(2, instalments.total)
+        assertEquals(
+            listOf(past.date.toString(), future.date.toString()),
+            instalments.items.map { it.dueDate },
+            "due date ascending — an unstable order makes the contract strip jump between loads",
+        )
+        assertEquals(
+            listOf(ContractInstalmentStatus.OVERDUE.name, ContractInstalmentStatus.OPEN.name),
+            instalments.items.map { it.status },
+            "both rows store OPEN; OVERDUE is derived from the due date",
+        )
+        assertEquals("1250.0000", instalments.items.first().expectedAmount)
+        tx {
+            assertTrue(
+                fx.instalments.all().all { it.status == ContractInstalmentStatus.OPEN.name },
+                "the column itself never holds OVERDUE",
             )
-            assertEquals(
-                listOf(ContractInstalmentStatus.OVERDUE.name, ContractInstalmentStatus.OPEN.name),
-                instalments.items.map { it.status },
-                "both rows store OPEN; OVERDUE is derived from the due date",
-            )
-            assertEquals("1250.0000", instalments.items.first().expectedAmount)
-            transaction {
-                assertTrue(
-                    ContractInstalment.all().all { it.status == ContractInstalmentStatus.OPEN.name },
-                    "the column itself never holds OVERDUE",
-                )
-            }
         }
     }
 
     @Test
     fun `the earliest unsettled instalment is the next due date`() {
-        testApp(setupData = { setup() }) { _ ->
-            val created = runBlocking { service.create(request()) }
-            transaction {
-                val contract = Contract.findById(created.id)!!
-                newInstalment(contract, LocalDateTime(2026, 9, 1, 0, 0))
-                newInstalment(contract, LocalDateTime(2026, 7, 1, 0, 0))
-            }
-
-            val contract = runBlocking { service.get(created.id) }
-
-            assertEquals("2026-07-01", contract.nextDueDate)
-            assertNull(contract.lastPaymentDate, "nothing has been paid")
+        setup()
+        val created = runBlocking { service.create(request()) }
+        tx {
+            val contract = fx.contracts.findById(created.id)!!
+            newInstalment(contract, LocalDateTime(2026, 9, 1, 0, 0))
+            newInstalment(contract, LocalDateTime(2026, 7, 1, 0, 0))
         }
+
+        val contract = runBlocking { service.get(created.id) }
+
+        assertEquals("2026-07-01", contract.nextDueDate)
+        assertNull(contract.lastPaymentDate, "nothing has been paid")
     }
 
     @Test
     fun `a settled instalment is the last payment date and the open one the next due date`() {
-        testApp(setupData = { setup() }) { _ ->
-            val created = runBlocking { service.create(request()) }
-            transaction {
-                val contract = Contract.findById(created.id)!!
-                newInstalment(contract, LocalDateTime(2026, 6, 1, 0, 0), openAmount = BigDecimal("0.0000"))
-                newInstalment(contract, LocalDateTime(2026, 7, 1, 0, 0))
-            }
-
-            val listed = runBlocking { service.list(includeInactive = false, search = null) }.items.single()
-
-            assertEquals("2026-07-01", listed.nextDueDate)
-            assertEquals("2026-06-01", listed.lastPaymentDate, "the residual is zero, so it derives as PAID")
+        setup()
+        val created = runBlocking { service.create(request()) }
+        tx {
+            val contract = fx.contracts.findById(created.id)!!
+            newInstalment(contract, LocalDateTime(2026, 6, 1, 0, 0), openAmount = BigDecimal("0.0000"))
+            newInstalment(contract, LocalDateTime(2026, 7, 1, 0, 0))
         }
+
+        val listed = runBlocking { service.list(includeInactive = false, search = null) }.items.single()
+
+        assertEquals("2026-07-01", listed.nextDueDate)
+        assertEquals("2026-06-01", listed.lastPaymentDate, "the residual is zero, so it derives as PAID")
     }
 
     @Test
     fun `a contract without instalments reports neither date`() {
-        testApp(setupData = { setup() }) { _ ->
-            val created = runBlocking { service.create(request()) }
+        setup()
+        val created = runBlocking { service.create(request()) }
 
-            val contract = runBlocking { service.get(created.id) }
+        val contract = runBlocking { service.get(created.id) }
 
-            assertNull(contract.nextDueDate, "no instalment means no date — not an empty string, and not today")
-            assertNull(contract.lastPaymentDate)
-        }
+        assertNull(contract.nextDueDate, "no instalment means no date — not an empty string, and not today")
+        assertNull(contract.lastPaymentDate)
     }
 
     /**
@@ -238,31 +230,29 @@ class ContractServiceTest {
      */
     @Test
     fun `a waived instalment is not the next due date`() {
-        testApp(setupData = { setup() }) { _ ->
-            val created = runBlocking { service.create(request()) }
-            transaction {
-                val contract = Contract.findById(created.id)!!
-                newInstalment(
-                    contract,
-                    LocalDateTime(2026, 6, 1, 0, 0),
-                    status = ContractInstalmentStatus.WAIVED.name,
-                )
-                newInstalment(contract, LocalDateTime(2026, 7, 1, 0, 0))
-            }
-
-            val contract = runBlocking { service.get(created.id) }
-
-            assertEquals("2026-07-01", contract.nextDueDate, "the waived June instalment is skipped")
-            assertNull(contract.lastPaymentDate, "a write-off is not a payment")
+        setup()
+        val created = runBlocking { service.create(request()) }
+        tx {
+            val contract = fx.contracts.findById(created.id)!!
+            newInstalment(
+                contract,
+                LocalDateTime(2026, 6, 1, 0, 0),
+                status = ContractInstalmentStatus.WAIVED.name,
+            )
+            newInstalment(contract, LocalDateTime(2026, 7, 1, 0, 0))
         }
+
+        val contract = runBlocking { service.get(created.id) }
+
+        assertEquals("2026-07-01", contract.nextDueDate, "the waived June instalment is skipped")
+        assertNull(contract.lastPaymentDate, "a write-off is not a payment")
     }
 
     @Test
     fun `instalments of a missing contract is a 404`() {
-        testApp(setupData = { setup() }) { _ ->
-            val error = assertFailsWith<PosException> { runBlocking { service.instalments(999_999) } }
-            assertEquals(PosErrorCode.RESOURCE_NOT_FOUND, error.code)
-        }
+        setup()
+        val error = assertFailsWith<PosException> { runBlocking { service.instalments(999_999) } }
+        assertEquals(PosErrorCode.RESOURCE_NOT_FOUND, error.code)
     }
 
     @Test
@@ -295,40 +285,38 @@ class ContractServiceTest {
     }
 
     private fun assertRejects(request: ContractDto.CreateRequestDto) {
-        testApp(setupData = { setup() }) { _ ->
-            val error = assertFailsWith<PosException> { runBlocking { service.create(request) } }
-            assertEquals(PosErrorCode.INVALID_REQUEST, error.code)
-        }
+        setup()
+        val error = assertFailsWith<PosException> { runBlocking { service.create(request) } }
+        assertEquals(PosErrorCode.INVALID_REQUEST, error.code)
     }
 
     @Test
     fun `the SEPA mandate id round-trips through the update, and an absent one stays null`() {
-        testApp(setupData = { setup() }) { _ ->
-            val created = runBlocking { service.create(request()) }
-            // Not sent, so not invented: an empty string would look like a recorded mandate and
-            // would make signal 3 fire on a direct debit carrying no mandate id at all.
-            assertNull(created.sepaMandateId, "an absent identifier must stay null, not become \"\"")
+        setup()
+        val created = runBlocking { service.create(request()) }
+        // Not sent, so not invented: an empty string would look like a recorded mandate and
+        // would make signal 3 fire on a direct debit carrying no mandate id at all.
+        assertNull(created.sepaMandateId, "an absent identifier must stay null, not become \"\"")
 
-            val updated =
-                runBlocking {
-                    service.update(created.id, updateOf(created).copy(sepaMandateId = "MNDT-2026-0001"))
-                }
-            assertEquals("MNDT-2026-0001", updated.sepaMandateId)
-            assertEquals("MNDT-2026-0001", runBlocking { service.get(created.id) }.sepaMandateId)
+        val updated =
+            runBlocking {
+                service.update(created.id, updateOf(created).copy(sepaMandateId = "MNDT-2026-0001"))
+            }
+        assertEquals("MNDT-2026-0001", updated.sepaMandateId)
+        assertEquals("MNDT-2026-0001", runBlocking { service.get(created.id) }.sepaMandateId)
 
-            val cleared =
-                runBlocking { service.update(created.id, updateOf(created).copy(sepaMandateId = "   ")) }
-            assertNull(cleared.sepaMandateId, "a blank is the same statement as no mandate recorded")
-        }
+        val cleared =
+            runBlocking { service.update(created.id, updateOf(created).copy(sepaMandateId = "   ")) }
+        assertNull(cleared.sepaMandateId, "a blank is the same statement as no mandate recorded")
     }
 
     private fun newInstalment(
-        contract: Contract,
+        contract: DbContract,
         dueDate: LocalDateTime,
         openAmount: BigDecimal? = null,
         status: String = ContractInstalmentStatus.OPEN.name,
-    ) = ContractInstalment.new {
-        this.contract = contract
+    ) = fx.instalments.insert {
+        this.contractId = contract.id
         this.dueDate = dueDate
         this.expectedAmount = BigDecimal("1250.0000")
         this.openAmount = openAmount

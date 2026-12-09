@@ -5,24 +5,15 @@ import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.domain.enums.tse.TseSigningStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.tse.domain.models.TseTransaction
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShopOrNull
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -39,18 +30,21 @@ import kotlin.test.assertTrue
  * a §146a AO violation: a fiscally-relevant Beleg would carry no TSE signature and no
  * documented reason why.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K transactions_tse.csv — unsigned/failed bills still get a row with TSE_TA_FEHLER")
 class DsfinvkUnsignedBillTseRowTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
@@ -58,110 +52,108 @@ class DsfinvkUnsignedBillTseRowTest {
         var bonId = ""
         var signedBonId = ""
 
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
-            val cash = TestData.createPaymentType("Cash", isCash = true)
-            val tws = TestData.createTableWithSession("TSEFAIL1")
-            val now = currentTimeStamp()
+        val admin = db.seed.admin()
+        val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
+        val cash = db.seed.paymentType("Cash", isCash = true)
+        val tws = db.seed.tableSession("TSEFAIL1")
+        val now = currentTimeStamp()
 
-            Terminal.new {
-                deviceId = "unknown"
-                clientId = "TERM-TSE-FAIL-TEST"
-                registeredAt = now
-                lastSeenAt = now
-            }
+        db.fiscal.terminal(
+            deviceId = "unknown",
+            clientId = "TERM-TSE-FAIL-TEST",
+            registeredAt = now,
+            lastSeenAt = now,
+        )
 
-            val zBon =
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = 1L
-                }
-            val session = TableSession.findById(tws.session.id)!!
+        val zBon =
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = now,
+                endTime = now,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = now,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = 1L,
+            )
+        val session = tws.sessionId
 
-            // Bill committed while the TSE was unavailable: no TseTransaction, terminal
-            // signing status FAILED (TseFailureBehavior.FAIL path).
-            val sale =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "TSE-FAIL-A"
-                    this.billAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                    this.tseTransaction = null
-                    this.tseSigningStatus = TseSigningStatus.FAILED
-                }
-            Payment.new {
-                this.bill = sale
-                this.paymentType = cash
-                this.amount = BigDecimal("10.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
+        // Bill committed while the TSE was unavailable: no TseTransaction, terminal
+        // signing status FAILED (TseFailureBehavior.FAIL path).
+        val sale =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "TSE-FAIL-A",
+                billAmount = BigDecimal("10.00"),
+                paidAmount = BigDecimal("10.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+                tseTransactionId = null,
+                tseSigningStatus = TseSigningStatus.FAILED,
+            )
+        db.fiscal.payment(
+            billId = sale,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("10.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
-            // BON_ID is namespaced per source (audit finding C5): bills use the "B-" prefix.
-            bonId = "B-${sale.id.value}"
+        // BON_ID is namespaced per source (audit finding C5): bills use the "B-" prefix.
+        bonId = "B-$sale"
 
-            // Control bill: genuinely TSE-signed. Pins the tse != null -> null branch so a
-            // future change can't start flagging valid signatures with a TSE_TA_FEHLER.
-            val signedTse =
-                TseTransaction.new {
-                    this.tseSerialNumber = "TSE-TEST-SERIAL"
-                    this.transactionNumber = 99L
-                    this.processType = "Kassenbeleg-V1"
-                    this.processDataHash = "hash"
-                    this.signature = "signature-bytes"
-                    this.signatureCounter = 3L
-                    this.signatureAlgorithm = "ecdsa-plain-SHA384"
-                    this.startTime = now
-                    this.endTime = now
-                    this.tseMode = TseMode.NORMAL // a REAL device: SIMULATION is no longer genuine Absicherung (H8)
-                }
-            val signedSale =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "TSE-OK-A"
-                    this.billAmount = BigDecimal("5.00")
-                    this.paidAmount = BigDecimal("5.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                    this.tseTransaction = signedTse
-                    this.tseSigningStatus = TseSigningStatus.SIGNED
-                }
-            Payment.new {
-                this.bill = signedSale
-                this.paymentType = cash
-                this.amount = BigDecimal("5.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
-            signedBonId = "B-${signedSale.id.value}"
-        }
+        // Control bill: genuinely TSE-signed. Pins the tse != null -> null branch so a
+        // future change can't start flagging valid signatures with a TSE_TA_FEHLER.
+        val signedTse =
+            db.fiscal.tseTransaction(
+                tseSerialNumber = "TSE-TEST-SERIAL",
+                transactionNumber = 99L,
+                processType = "Kassenbeleg-V1",
+                processDataHash = "hash",
+                signature = "signature-bytes",
+                signatureCounter = 3L,
+                signatureAlgorithm = "ecdsa-plain-SHA384",
+                startTime = now,
+                endTime = now,
+                tseMode = TseMode.NORMAL, // a REAL device: SIMULATION is no longer genuine Absicherung (H8)
+            )
+        val signedSale =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "TSE-OK-A",
+                billAmount = BigDecimal("5.00"),
+                paidAmount = BigDecimal("5.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+                tseTransactionId = signedTse,
+                tseSigningStatus = TseSigningStatus.SIGNED,
+            )
+        db.fiscal.payment(
+            billId = signedSale,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("5.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
+        signedBonId = "B-$signedSale"
 
         val zip =
             runBlocking {

@@ -4,24 +4,24 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.domain.enums.tse.TseSigningStatus
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.document.domain.models.Document
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
+import org.example.project.features.document.domain.models.DocumentRecord
+import org.example.project.features.employee.domain.models.EmployeeRecord
 import org.example.project.features.kassenbuch.data.service.KassenbuchServiceImpl
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.tse.data.service.TseVorgangSigner
-import org.example.project.features.zBon.data.repository.ZBonRepositoryImpl
+import org.example.project.features.setup.domain.models.ShopInfoRecord
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testKassenbuchDocuments
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.ClosingDocuments
+import org.example.project.testutils.seed.closing.fiscalRows
+import org.example.project.testutils.seed.closing.header
+import org.example.project.testutils.seed.closing.kassenbuchServiceOf
+import org.example.project.testutils.seed.kassenbuchDocuments
+import org.example.project.testutils.seed.kassenbuchTseSigner
+import org.example.project.testutils.seed.tseVorgangSigner
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Proxy
 import java.math.BigDecimal
@@ -30,43 +30,42 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 @DisplayName("KassenbuchServiceImpl.replaceDocument")
+@Tag("testdb")
 class KassenbuchServiceReplaceDocumentTest {
+    private lateinit var db: TestDbScope
+
     private lateinit var service: KassenbuchServiceImpl
-    private lateinit var repository: KassenbuchRepositoryImpl
-    private lateinit var shop: ShopInfo
-    private lateinit var employee: Employee
+    private lateinit var shop: ShopInfoRecord
+    private lateinit var employee: EmployeeRecord
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
-        repository = KassenbuchRepositoryImpl(testKassenbuchDocuments())
+        db = TestDbScope.open()
 
-        // Proxy out the unused collaborators — replaceDocument only touches the repository.
+        // Proxy out the unused collaborators — replaceDocument only touches the records and the document port.
         service =
-            KassenbuchServiceImpl(
-                kassenbuchRepository = repository,
-                zBonRepository = ZBonRepositoryImpl(),
-                employeeRepository = noopProxy(),
-                shopInfoRepository = noopProxy(),
-                tseServiceFactory =
-                    org.example.project.features.tse.domain.factory.TseServiceFactory(
-                        tseTransactionRepository = noopProxy(),
-                        tseSignClient = noopProxy(),
-                        signer = TseVorgangSigner(noopProxy(), noopProxy(), noopProxy()),
-                    ),
-                tseSigningQueueService = noopProxy(),
+            db.seed.kassenbuchServiceOf(
                 terminalRepository = noopProxy(),
-                documents = testKassenbuchDocuments(pdfGenerationService = noopProxy(), documentManagementService = noopProxy()),
+                documents = db.seed.kassenbuchDocuments(pdfGenerationService = noopProxy(), documentManagementService = noopProxy()),
                 configManager = noopProxy(),
+                signer =
+                    db.seed.kassenbuchTseSigner(
+                        noopProxy(),
+                        org.example.project.features.tse.domain.factory.TseServiceFactory(
+                            tseSignClient = noopProxy(),
+                            signer = db.seed.tseVorgangSigner(noopProxy(), noopProxy(), noopProxy()),
+                        ),
+                        noopProxy(),
+                    ),
             )
 
-        shop = TestData.createShopInfo()
-        employee = TestData.createAdmin()
+        shop = db.seed.shop()
+        employee = db.seed.admin()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     private inline fun <reified T : Any> noopProxy(): T {
@@ -83,48 +82,41 @@ class KassenbuchServiceReplaceDocumentTest {
 
     private fun createHeader(
         isLocked: Boolean = false,
-        linked: Document? = null,
-    ): KassenbuchHeader =
-        transaction {
-            KassenbuchHeader.new {
-                this.shop = this@KassenbuchServiceReplaceDocumentTest.shop
-                this.cashBook =
-                    CashBookRepositoryImpl().fiscalBookFor(this@KassenbuchServiceReplaceDocumentTest.shop)
-                this.employee = this@KassenbuchServiceReplaceDocumentTest.employee
-                this.entryType = KassenbuchEntryType.CASH_SALE
-                this.belegNr = "2026-04-0001"
-                this.belegDatum = "13.04.2026"
-                this.belegtext = "Test entry"
-                this.waehrung = "EUR"
-                this.bu = null
-                this.gegenkonto = null
-                this.kost1 = null
-                this.kost2 = null
-                this.nachricht = null
-                this.totalAmount = BigDecimal("10.0000")
-                this.currentBalance = BigDecimal("10.0000")
-                this.tseSigningStatus = TseSigningStatus.SIGNED
-                this.linkedDocumentId = linked?.id?.value
-                this.isLocked = isLocked
-                this.createdAt = currentTimeStamp()
-            }
+        linked: DocumentRecord? = null,
+    ): Long =
+        run {
+            db.fiscalRows.kassenbuchHeader(
+                shopId = shop.shopId,
+                cashBookId = db.seed.fiscalBook(shop.shopId).id,
+                employeeId = employee.id,
+                entryType = KassenbuchEntryType.CASH_SALE,
+                belegNr = "2026-04-0001",
+                belegDatum = "13.04.2026",
+                belegtext = "Test entry",
+                waehrung = "EUR",
+                totalAmount = BigDecimal("10.0000"),
+                currentBalance = BigDecimal("10.0000"),
+                tseSigningStatus = TseSigningStatus.SIGNED,
+                linkedDocumentId = linked?.id,
+                isLocked = isLocked,
+                createdAt = currentTimeStamp(),
+            )
         }
 
     private var docCounter = 0
 
-    private fun createDocument(filename: String = "doc-${++docCounter}.pdf"): Document =
-        transaction {
-            Document.new {
-                this.filename = filename
-                this.fileType = "INVOICE"
-                this.filePath = "/tmp/test/$filename"
-                this.fileSize = 1024L
-                this.uploadedAt = currentTimeStamp()
-                this.uploadedBy = employee
-                this.isActive = true
-                this.contentHash = "hash-$filename"
-                this.mediaType = "application/pdf"
-            }
+    private fun createDocument(filename: String = "doc-${++docCounter}.pdf"): DocumentRecord =
+        run {
+            ClosingDocuments(db.seed).create(
+                filename = filename,
+                fileType = "INVOICE",
+                filePath = "/tmp/test/$filename",
+                fileSize = 1024L,
+                uploadedAt = currentTimeStamp(),
+                uploadedBy = employee.id,
+                contentHash = "hash-$filename",
+                mediaType = "application/pdf",
+            )
         }
 
     @Test
@@ -136,22 +128,22 @@ class KassenbuchServiceReplaceDocumentTest {
 
             val detail =
                 service.replaceDocument(
-                    employee.id.value.toString(),
+                    employee.id.toString(),
                     "test-device",
-                    header.id.value,
-                    newDoc.id.value,
+                    header,
+                    newDoc.id,
                 )
 
-            assertEquals(header.id.value, detail.headerId)
+            assertEquals(header, detail.headerId)
 
-            transaction {
-                val reloaded = KassenbuchHeader.findById(header.id.value)
+            run {
+                val reloaded = db.seed.header(header)
                 assertNotNull(reloaded)
-                assertEquals(newDoc.id.value, reloaded.linkedDocumentId)
+                assertEquals(newDoc.id, reloaded.linkedDocumentId)
 
-                val oldReloaded = Document.findById(oldDoc.id.value)
+                val oldReloaded = ClosingDocuments(db.seed).find(oldDoc.id)
                 assertNotNull(oldReloaded, "Old document row must still exist after replace")
-                assertEquals(oldDoc.id.value, oldReloaded.id.value)
+                assertEquals(oldDoc.id, oldReloaded.id)
             }
         }
 
@@ -165,10 +157,10 @@ class KassenbuchServiceReplaceDocumentTest {
             val ex =
                 runCatching {
                     service.replaceDocument(
-                        employee.id.value.toString(),
+                        employee.id.toString(),
                         "test-device",
-                        header.id.value,
-                        newDoc.id.value,
+                        header,
+                        newDoc.id,
                     )
                 }.exceptionOrNull()
             assertNotNull(ex, "Expected PosException but call succeeded")
@@ -176,10 +168,10 @@ class KassenbuchServiceReplaceDocumentTest {
             assertEquals(PosErrorCode.VALIDATION_FAILED, ex.code)
 
             // Header is unchanged
-            transaction {
-                val reloaded = KassenbuchHeader.findById(header.id.value)
+            run {
+                val reloaded = db.seed.header(header)
                 assertNotNull(reloaded)
-                assertEquals(oldDoc.id.value, reloaded.linkedDocumentId)
+                assertEquals(oldDoc.id, reloaded.linkedDocumentId)
             }
         }
 
@@ -191,10 +183,10 @@ class KassenbuchServiceReplaceDocumentTest {
             val ex =
                 runCatching {
                     service.replaceDocument(
-                        employee.id.value.toString(),
+                        employee.id.toString(),
                         "test-device",
                         999999L,
-                        newDoc.id.value,
+                        newDoc.id,
                     )
                 }.exceptionOrNull()
             assertNotNull(ex, "Expected PosException but call succeeded")
@@ -209,56 +201,49 @@ class KassenbuchServiceReplaceDocumentTest {
             val docB = createDocument("b.pdf")
             val headerA = createHeader(linked = docA)
             val headerB =
-                transaction {
-                    KassenbuchHeader.new {
-                        this.shop = this@KassenbuchServiceReplaceDocumentTest.shop
-                        this.cashBook =
-                            CashBookRepositoryImpl()
-                                .fiscalBookFor(this@KassenbuchServiceReplaceDocumentTest.shop)
-                        this.employee = this@KassenbuchServiceReplaceDocumentTest.employee
-                        this.entryType = KassenbuchEntryType.CASH_SALE
-                        this.belegNr = "2026-04-0002"
-                        this.belegDatum = "13.04.2026"
-                        this.belegtext = "Second entry"
-                        this.waehrung = "EUR"
-                        this.bu = null
-                        this.gegenkonto = null
-                        this.kost1 = null
-                        this.kost2 = null
-                        this.nachricht = null
-                        this.totalAmount = BigDecimal("10.0000")
-                        this.currentBalance = BigDecimal("10.0000")
-                        this.tseSigningStatus = TseSigningStatus.SIGNED
-                        this.linkedDocumentId = docB.id.value
-                        this.isLocked = false
-                        this.createdAt = currentTimeStamp()
-                    }
+                run {
+                    db.fiscalRows.kassenbuchHeader(
+                        shopId = shop.shopId,
+                        cashBookId = db.seed.fiscalBook(shop.shopId).id,
+                        employeeId = employee.id,
+                        entryType = KassenbuchEntryType.CASH_SALE,
+                        belegNr = "2026-04-0002",
+                        belegDatum = "13.04.2026",
+                        belegtext = "Second entry",
+                        waehrung = "EUR",
+                        totalAmount = BigDecimal("10.0000"),
+                        currentBalance = BigDecimal("10.0000"),
+                        tseSigningStatus = TseSigningStatus.SIGNED,
+                        linkedDocumentId = docB.id,
+                        isLocked = false,
+                        createdAt = currentTimeStamp(),
+                    )
                 }
 
             val ex =
                 runCatching {
                     service.replaceDocument(
-                        employee.id.value.toString(),
+                        employee.id.toString(),
                         "test-device",
-                        headerA.id.value,
-                        docB.id.value,
+                        headerA,
+                        docB.id,
                     )
                 }.exceptionOrNull()
             assertNotNull(ex, "Expected PosException but call succeeded")
             assertTrue(ex is PosException, "Expected PosException, got ${ex::class.simpleName}")
             assertEquals(PosErrorCode.VALIDATION_FAILED, ex.code)
 
-            transaction {
+            run {
                 assertEquals(
-                    docA.id.value,
-                    KassenbuchHeader
-                        .findById(headerA.id.value)
+                    docA.id,
+                    db.seed
+                        .header(headerA)
                         ?.linkedDocumentId,
                 )
                 assertEquals(
-                    docB.id.value,
-                    KassenbuchHeader
-                        .findById(headerB.id.value)
+                    docB.id,
+                    db.seed
+                        .header(headerB)
                         ?.linkedDocumentId,
                 )
             }
@@ -273,9 +258,9 @@ class KassenbuchServiceReplaceDocumentTest {
             val ex =
                 runCatching {
                     service.replaceDocument(
-                        employee.id.value.toString(),
+                        employee.id.toString(),
                         "test-device",
-                        header.id.value,
+                        header,
                         999999L,
                     )
                 }.exceptionOrNull()

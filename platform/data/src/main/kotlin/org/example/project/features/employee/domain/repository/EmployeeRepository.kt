@@ -2,16 +2,16 @@ package org.example.project.features.employee.domain.repository
 
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.employee.EmployeeDto
-import org.example.project.features.employee.domain.models.Employee
+import org.example.project.core.domain.enums.employee.EmployeeRole
+import org.example.project.features.employee.domain.models.EmployeeRecord
 import java.util.UUID
 
 /**
- * Repository interface for Employee entity CRUD operations.
+ * The `employees` table (plus the employee's permission-group pointer).
  *
- * Defines the contract for employee data access operations including
- * standard CRUD operations and specialized queries for authentication
- * and employee management functionality. Returns plain entities or nullable
- * types; exceptions propagate naturally to the service layer.
+ * Returns [EmployeeRecord]s, never entities. Never opens a transaction: every method runs inside
+ * the caller's (`Transactor.run`). Exceptions propagate to the
+ * service layer.
  */
 interface EmployeeRepository {
     /**
@@ -19,37 +19,37 @@ interface EmployeeRepository {
      *
      * @param employeeRequest Employee data for creation
      * @param employeeNumber Generated employee number
-     * @return Created Employee entity
+     * @return Created employee record
      * @throws Exception on database failure
      */
     fun createEmployee(
         employeeRequest: EmployeeDto.CreateEmployeeRequestDto,
         employeeNumber: String,
-    ): Employee
+    ): EmployeeRecord
 
     /**
      * Retrieves an employee by their unique identifier.
      *
      * @param employeeId UUID of the employee to retrieve
-     * @return Employee entity or null if not found
+     * @return employee record or null if not found
      */
-    fun getEmployeeById(employeeId: UUID): Employee?
+    fun getEmployeeById(employeeId: UUID): EmployeeRecord?
 
     /**
      * Retrieves an employee by their username for authentication.
      *
      * @param username Unique username of the employee
-     * @return Employee entity or null if not found
+     * @return employee record or null if not found
      */
-    fun getEmployeeByUsername(username: String): Employee?
+    fun getEmployeeByUsername(username: String): EmployeeRecord?
 
     /**
      * Retrieves an employee by their employee number.
      *
      * @param employeeNumber Unique employee number
-     * @return Employee entity or null if not found
+     * @return employee record or null if not found
      */
-    fun getEmployeeByEmployeeNumber(employeeNumber: String): Employee?
+    fun getEmployeeByEmployeeNumber(employeeNumber: String): EmployeeRecord?
 
     /**
      * Generates the next sequential employee number for a given prefix.
@@ -65,25 +65,28 @@ interface EmployeeRepository {
      * @param limit Maximum number of records to return (default: 50)
      * @param offset Number of records to skip (default: 0)
      * @param active Filter by employment status (null for all)
-     * @return List of Employee entities
+     * @return List of employee records
      */
     fun getAllEmployees(
         limit: Int = 50,
         offset: Int = 0,
         active: Boolean? = null,
-    ): List<Employee>
+    ): List<EmployeeRecord>
 
     /**
      * Updates an existing employee's information.
      *
+     * Writes only the columns the request changes (relative to the row as read); every other column keeps
+     * the value stored at write time, so a concurrent change to a column this request leaves alone survives.
+     *
      * @param employeeId UUID of the employee to update
      * @param updateData Updated employee information
-     * @return Updated Employee entity or null if not found
+     * @return Updated employee record or null if not found
      */
     fun updateEmployee(
         employeeId: UUID,
         updateData: EmployeeDto.UpdateEmployeeRequestDto,
-    ): Employee?
+    ): EmployeeRecord?
 
     /**
      * Soft-deletes an employee by setting status to INACTIVE.
@@ -115,12 +118,12 @@ interface EmployeeRepository {
      *
      * @param id UUID of the employee
      * @param enabled Whether to include in the rotation pool
-     * @return Updated Employee entity or null if not found
+     * @return Updated employee record or null if not found
      */
     fun setRotationPool(
         id: UUID,
         enabled: Boolean,
-    ): Employee?
+    ): EmployeeRecord?
 
     /**
      * Point an employee at the permission group with this code.
@@ -152,7 +155,47 @@ interface EmployeeRepository {
     /**
      * Retrieves all active employees currently in the rotation pool.
      *
-     * @return List of active Employee entities in the rotation pool, ordered by employee number
+     * @return List of active employee records in the rotation pool, ordered by employee number
      */
-    fun getActiveRotationPool(): List<Employee>
+    fun getActiveRotationPool(): List<EmployeeRecord>
+
+    /** Replaces the stored (already hashed) password; `updated_at` is left alone. False if no such employee. */
+    fun updatePasswordHash(
+        id: UUID,
+        passwordHash: String,
+    ): Boolean
+
+    /** Employees whose stored role is exactly `ADMIN` and whose status is `ACTIVE`. */
+    fun countActiveAdmins(): Long
+
+    /** Employees whose stored role is exactly [role]'s name, any status. */
+    fun countByRole(role: EmployeeRole): Long
+
+    /** Employee number per id, for the ids that exist; empty in, empty out. */
+    fun employeeNumbersByIds(ids: Collection<UUID>): Map<UUID, String>
+
+    /**
+     * The earliest-created employee whose stored role string is exactly [storedRole]. Exact on purpose: a
+     * legacy `BASIC_EMPLOYEE` row reads as TERMINAL_DEVICE but is not matched by `"TERMINAL_DEVICE"`.
+     */
+    fun findOldestByStoredRole(storedRole: String): EmployeeRecord?
+
+    /** Sets username and employee number (and `updated_at`): the device-account adoption. */
+    fun renameAccount(
+        id: UUID,
+        username: String,
+        employeeNumber: String,
+    )
+
+    /**
+     * Inserts the login-less device account: role `TERMINAL_DEVICE`, an empty password hash, both
+     * timestamps now, every other column at its default. Assigns no permission group. Returns the new id.
+     */
+    fun insertDeviceAccount(
+        username: String,
+        employeeNumber: String,
+    ): UUID
+
+    /** Deletes every employee row (the setup reset); returns how many were deleted. */
+    fun deleteAll(): Int
 }

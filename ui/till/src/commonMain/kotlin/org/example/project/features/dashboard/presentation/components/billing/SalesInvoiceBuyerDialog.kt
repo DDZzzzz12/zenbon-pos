@@ -87,8 +87,8 @@ fun SalesInvoiceBuyerDialog(
 
         CustomerSearchField(
             value = name,
-            onValueChange = { name = it },
-            onCustomerSelected = { customer -> name = customer.fullName },
+            onValueChange = { name = it.take(SalesInvoiceDto.BuyerLimits.NAME) },
+            onCustomerSelected = { customer -> name = customer.fullName.take(SalesInvoiceDto.BuyerLimits.NAME) },
             label = str(SalesInvoiceTillKeys.buyerName),
             modifier = Modifier.fillMaxWidth(),
             // The buyer name is a §14 field: a floating suggestion list covered the street field, and
@@ -98,7 +98,7 @@ fun SalesInvoiceBuyerDialog(
 
         PosTextField(
             value = street,
-            onValueChange = { street = it },
+            onValueChange = { street = it.take(SalesInvoiceDto.BuyerLimits.STREET) },
             label = str(SalesInvoiceTillKeys.buyerStreet),
             modifier = Modifier.fillMaxWidth(),
         )
@@ -109,13 +109,13 @@ fun SalesInvoiceBuyerDialog(
         ) {
             PosTextField(
                 value = zip,
-                onValueChange = { zip = it },
+                onValueChange = { zip = it.take(SalesInvoiceDto.BuyerLimits.ZIP) },
                 label = str(SalesInvoiceTillKeys.buyerZip),
                 modifier = Modifier.weight(1f),
             )
             PosTextField(
                 value = city,
-                onValueChange = { city = it },
+                onValueChange = { city = it.take(SalesInvoiceDto.BuyerLimits.CITY) },
                 label = str(SalesInvoiceTillKeys.buyerCity),
                 modifier = Modifier.weight(2f),
             )
@@ -123,21 +123,21 @@ fun SalesInvoiceBuyerDialog(
 
         PosTextField(
             value = country,
-            onValueChange = { country = it },
+            onValueChange = { country = it.take(SalesInvoiceDto.BuyerLimits.COUNTRY) },
             label = str(SalesInvoiceTillKeys.buyerCountry),
             modifier = Modifier.fillMaxWidth(),
         )
 
         PosTextField(
             value = vatId,
-            onValueChange = { vatId = it },
+            onValueChange = { vatId = it.take(SalesInvoiceDto.BuyerLimits.VAT_ID) },
             label = str(SalesInvoiceTillKeys.buyerVatId),
             modifier = Modifier.fillMaxWidth(),
         )
 
         PosTextField(
             value = email,
-            onValueChange = { email = it },
+            onValueChange = { email = it.take(SalesInvoiceDto.BuyerLimits.EMAIL) },
             label = str(SalesInvoiceTillKeys.buyerEmail),
             modifier = Modifier.fillMaxWidth(),
             imeAction = ImeAction.Done,

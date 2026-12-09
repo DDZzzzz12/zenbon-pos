@@ -5,14 +5,14 @@ import org.junit.jupiter.api.Test
 import kotlin.test.assertTrue
 
 /**
- * Which migration scripts `SchemaManager.seedReleaseNotes` replays on a fresh install.
+ * Which migration scripts `BootSeeds.seedReleaseNotes` replays on a fresh install.
  *
- * A fresh install never runs Flyway — `initDB` builds the schema with Exposed and baselines — so the
+ * A fresh install never runs Flyway — `initDB` builds the schema from the baseline and baselines — so the
  * data-only release markers, and therefore the whole "What's new" panel, were skipped. The fix
  * executes those scripts off the classpath, which makes *selecting the right ones* the sharp edge:
  * `V77__release_core_features.sql`, `V78__release_fiscal_realignment.sql` and
  * `V79__release_tse_audit_terminal.sql` are the squashed **schema** groups, full of DDL, and they
- * also begin `release_`. Replaying one of those would re-run CREATE TABLE against a schema Exposed
+ * also begin `release_`. Replaying one of those would re-run CREATE TABLE against a schema the baseline
  * has just built.
  *
  * Needs no database: selection is a filename decision, and pinning it here keeps it in the default
@@ -21,7 +21,7 @@ import kotlin.test.assertTrue
  */
 @DisplayName("Release markers are selected by the rule-13 filename convention")
 class ReleaseMarkerSelectionTest {
-    private val selected = SchemaManager.releaseMarkerScripts()
+    private val selected = BootSeeds.releaseMarkerScripts()
 
     @Test
     fun `the release markers on disk are found`() {

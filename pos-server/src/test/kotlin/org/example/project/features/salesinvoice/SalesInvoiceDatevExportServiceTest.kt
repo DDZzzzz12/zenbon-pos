@@ -5,21 +5,18 @@ import org.example.project.core.domain.dto.salesinvoice.SalesInvoiceDto
 import org.example.project.core.domain.enums.salesinvoice.RevenueOrigin
 import org.example.project.core.domain.enums.salesinvoice.SalesInvoiceStatus
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.datevexportlog.database.tables.DatevExportLogTable
 import org.example.project.features.datevexportlog.domain.models.DatevExportType
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
+import org.example.project.features.employee.domain.models.EmployeeRecord
 import org.example.project.features.salesinvoice.domain.service.SalesInvoiceDatevExportService
 import org.example.project.features.salesinvoice.domain.service.SalesInvoiceService
-import org.example.project.features.setup.domain.models.ShopInfo
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.firstShop
+import org.example.project.testutils.seed.invoicing.invoicingTestApp
+import org.example.project.testutils.seed.invoicing.salesInvoices
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.util.zip.ZipInputStream
@@ -31,7 +28,11 @@ import kotlin.test.assertTrue
  * Task 5 of slice 4d: the DATEV Debitoren (accountsReceivableLedger) export service — it selects only
  * STANDALONE invoices, blocks the whole export on any unresolvable account (preflight gate, never a
  * partial ZIP), and records the run.
+ *
+ * On TestDb since step 5 S4j: the raw rows are row-builder writes, reads are plain SQL, issuing archives into a temp
+ * storage directory.
  */
+@Tag("testdb")
 @DisplayName("The DATEV AR export service")
 class SalesInvoiceDatevExportServiceTest {
     private val start = "2020-01-01"
@@ -43,7 +44,7 @@ class SalesInvoiceDatevExportServiceTest {
 
     /** Creates + issues a STANDALONE invoice and returns its id. */
     private fun issuedStandalone(
-        admin: Employee,
+        admin: EmployeeRecord,
         buyerName: String,
         gross: String,
         rate: String = "19.00",
@@ -69,7 +70,7 @@ class SalesInvoiceDatevExportServiceTest {
                         createdBy = null,
                     ).id
             }
-        runBlocking { invoices().issue(id, issuedBy = admin.id.value) }
+        runBlocking { invoices().issue(id, issuedBy = admin.id) }
         return id
     }
 
@@ -77,32 +78,37 @@ class SalesInvoiceDatevExportServiceTest {
      * Makes an issued STANDALONE resolvable by writing account numbers straight onto its booking row —
      * the resolver prefers the booking value, so this needs neither a debtor nor a mapping config.
      */
-    private fun makeResolvable(
+    private fun TestDbScope.makeResolvable(
         invoiceId: Long,
         personenkonto: String = "10001",
         erloeskonto: String = "8400",
-    ) = transaction {
-        val booking = SalesInvoice.findById(invoiceId)!!.booking.first()
-        booking.bpAccountNo = personenkonto
-        booking.revenueAccountNo = erloeskonto
+    ) {
+        val booking = salesInvoices.bookings(invoiceId).first()
+        seed.rows.update(
+            "sales_invoice_booking",
+            mapOf("bp_account_no" to personenkonto, "revenue_account_no" to erloeskonto),
+            mapOf("id" to booking.id),
+        )
     }
 
     /** Inserts a raw SalesInvoice row (used to prove POS/DRAFT rows are excluded). */
-    private fun insertRaw(
+    private fun TestDbScope.insertRaw(
         origin: RevenueOrigin,
         status: SalesInvoiceStatus,
         number: String?,
-    ) = transaction {
-        val shop = ShopInfo.all().first()
-        SalesInvoice.new {
-            this.shop = shop
-            this.revenueOrigin = origin
-            this.status = status
-            this.invoiceNumber = number
-            this.buyerName = "Raw $origin $status"
-            this.issueDate = currentTimeStamp()
-            this.serviceDate = currentTimeStamp()
-        }
+    ): Long {
+        val now = currentTimeStamp()
+        return seed.rows.insert(
+            "sales_invoice",
+            "shop_id" to seed.firstShop().shopId,
+            "revenue_origin" to origin,
+            "status" to status,
+            "invoice_number" to number,
+            "buyer_name" to "Raw $origin $status",
+            "issue_date" to now,
+            "service_date" to now,
+            "created_at" to now,
+        )
     }
 
     private fun zipEntryNames(bytes: ByteArray): List<String> =
@@ -112,18 +118,18 @@ class SalesInvoiceDatevExportServiceTest {
 
     @Test
     fun `export selects STANDALONE and excludes POS and DRAFT`() =
-        testApp(setupData = { TestData.createShopInfo() }) { _ ->
-            val admin = TestData.createAdmin(employeeNumber = "AR_A", username = "ar_a")
+        invoicingTestApp(setupData = { it.seed.shop() }) { _, db ->
+            val admin = db.seed.admin(employeeNumber = "AR_A", username = "ar_a")
             val standaloneId = issuedStandalone(admin, "Kanzlei Maas", "119.00")
-            makeResolvable(standaloneId)
-            insertRaw(RevenueOrigin.POS_RECEIVABLE, SalesInvoiceStatus.ISSUED, "POS-1")
-            insertRaw(RevenueOrigin.STANDALONE, SalesInvoiceStatus.DRAFT, null)
+            db.makeResolvable(standaloneId)
+            db.insertRaw(RevenueOrigin.POS_RECEIVABLE, SalesInvoiceStatus.ISSUED, "POS-1")
+            db.insertRaw(RevenueOrigin.STANDALONE, SalesInvoiceStatus.DRAFT, null)
 
             val stats = runBlocking { arExport().statistics(start, end) }
             assertEquals(1, stats.totalInvoices, "only the one issued STANDALONE is selected")
             assertTrue(stats.unresolved.isEmpty(), "the STANDALONE resolves, so preflight is clean")
 
-            val bytes = runBlocking { arExport().export(start, end, exportedBy = admin.id.value) }
+            val bytes = runBlocking { arExport().export(start, end, exportedBy = admin.id) }
             val names = zipEntryNames(bytes)
             assertTrue(names.contains("document.xml"), "the archive manifest is present, was: $names")
             assertTrue(
@@ -134,8 +140,8 @@ class SalesInvoiceDatevExportServiceTest {
 
     @Test
     fun `an unresolvable account blocks the export`() =
-        testApp(setupData = { TestData.createShopInfo() }) { _ ->
-            val admin = TestData.createAdmin(employeeNumber = "AR_B", username = "ar_b")
+        invoicingTestApp(setupData = { it.seed.shop() }) { _, db ->
+            val admin = db.seed.admin(employeeNumber = "AR_B", username = "ar_b")
             // Issued STANDALONE with no debtor, no booking accounts, and no Sammeldebitor configured.
             issuedStandalone(admin, "Ohne Konto GmbH", "119.00")
 
@@ -144,28 +150,22 @@ class SalesInvoiceDatevExportServiceTest {
 
             val error =
                 assertFailsWith<PosException> {
-                    runBlocking { arExport().export(start, end, exportedBy = admin.id.value) }
+                    runBlocking { arExport().export(start, end, exportedBy = admin.id) }
                 }
             assertEquals(PosErrorCode.SALES_INVOICE_EXPORT_BLOCKED, error.code)
         }
 
     @Test
     fun `a successful export records a DatevExportLog row of type AR_LEDGER`() =
-        testApp(setupData = { TestData.createShopInfo() }) { _ ->
-            val admin = TestData.createAdmin(employeeNumber = "AR_C", username = "ar_c")
+        invoicingTestApp(setupData = { it.seed.shop() }) { _, db ->
+            val admin = db.seed.admin(employeeNumber = "AR_C", username = "ar_c")
             val standaloneId = issuedStandalone(admin, "Kanzlei Nord", "238.00")
-            makeResolvable(standaloneId)
+            db.makeResolvable(standaloneId)
 
-            runBlocking { arExport().export(start, end, exportedBy = admin.id.value) }
+            runBlocking { arExport().export(start, end, exportedBy = admin.id) }
 
-            val count =
-                transaction {
-                    DatevExportLogTable
-                        .selectAll()
-                        .where { DatevExportLogTable.exportType eq DatevExportType.AR_LEDGER.name }
-                        .count()
-                }
-            assertEquals(1, count, "the run is recorded as an AR_LEDGER export")
+            val count = db.sql.long("SELECT count(*) FROM datev_export_log WHERE export_type = ?", DatevExportType.AR_LEDGER.name)
+            assertEquals(1L, count, "the run is recorded as an AR_LEDGER export")
         }
 
     /**
@@ -174,12 +174,12 @@ class SalesInvoiceDatevExportServiceTest {
      */
     @Test
     fun `document xml names the shop as clientName, like the other DATEV exports`() =
-        testApp(setupData = { TestData.createShopInfo(shopName = "Testkasse QA") }) { _ ->
-            val admin = TestData.createAdmin(employeeNumber = "AR_D", username = "ar_d")
+        invoicingTestApp(setupData = { it.seed.shop(shopName = "Testkasse QA") }) { _, db ->
+            val admin = db.seed.admin(employeeNumber = "AR_D", username = "ar_d")
             val standaloneId = issuedStandalone(admin, "Kanzlei Ost", "119.00")
-            makeResolvable(standaloneId)
+            db.makeResolvable(standaloneId)
 
-            val bytes = runBlocking { arExport().export(start, end, exportedBy = admin.id.value) }
+            val bytes = runBlocking { arExport().export(start, end, exportedBy = admin.id) }
             val documentXml = zipEntryText(bytes, "document.xml")
 
             assertTrue(documentXml.contains("<clientName>Testkasse QA</clientName>"), documentXml)

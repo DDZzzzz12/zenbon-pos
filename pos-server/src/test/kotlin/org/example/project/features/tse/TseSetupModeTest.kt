@@ -6,18 +6,18 @@ import org.example.project.core.domain.dto.tse.TseConfigDto
 import org.example.project.core.domain.dto.tse.TseDto
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.terminal.data.repository.TerminalRepositoryImpl
 import org.example.project.features.terminal.data.service.TerminalCapabilityResolver
-import org.example.project.features.terminal.domain.models.Terminal
+import org.example.project.features.terminal.domain.models.TerminalRecord
 import org.example.project.features.tse.data.provider.local.LocalTseAdminProvider
 import org.example.project.features.tse.data.provider.local.LocalTseLifecycleManager
 import org.example.project.features.tse.data.provider.local.TseCommissioningDevice
 import org.example.project.features.tse.data.provider.local.TseCommissioningRequest
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestDatabase
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscal.fiscal
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -31,8 +31,11 @@ import kotlin.test.assertTrue
  * failed with "mode need to be Normal: DISABLED" and the device stayed UNINITIALIZED. Earlier tests
  * only ever ran against a configuration already set to NORMAL.
  */
+@Tag("testdb")
 class TseSetupModeTest {
-    private val repository = TerminalRepositoryImpl()
+    private lateinit var db: TestDbScope
+
+    private val repository by lazy { db.fiscal.terminalRepository() }
     private val lifecycleManager =
         LocalTseLifecycleManager(
             configSource = { error("setup reads the shop configuration, not the lifecycle's") },
@@ -42,11 +45,12 @@ class TseSetupModeTest {
     private var stored = TseConfigDto.TseConfig(mode = TseMode.DISABLED, timeAdminPin = "61023")
     private val writes = mutableListOf<TseConfigDto.TseConfig>()
 
-    private val provider =
+    private val provider by lazy {
         LocalTseAdminProvider(
             lifecycleManager = lifecycleManager,
             terminalRepository = repository,
-            capabilityResolver = TerminalCapabilityResolver(repository),
+            capabilityResolver = TerminalCapabilityResolver(repository, db.engine.transactor),
+            tx = db.engine.transactor,
             commissioningDevice = device,
             readTseConfig = { stored },
             writeTseConfig = { config ->
@@ -54,14 +58,17 @@ class TseSetupModeTest {
                 stored = config
             },
         )
+    }
 
     @BeforeEach
-    fun setup() = TestDatabase.setup()
+    fun setup() {
+        db = TestDbScope.open()
+    }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
-    private fun terminal(): Terminal = transaction { repository.createUnbound(name = "Bar", role = "CASHIER", fiscal = true) }
+    private fun terminal(): TerminalRecord = db.seed.write { repository.createUnbound(name = "Bar", role = "CASHIER", fiscal = true) }
 
     private fun setUp(): TseDto.AdminResultDto = runBlocking { provider.setup(BACK_OFFICE, credentials(terminal().clientId)) }
 
@@ -153,7 +160,8 @@ class TseSetupModeTest {
             LocalTseAdminProvider(
                 lifecycleManager = lifecycleManager,
                 terminalRepository = repository,
-                capabilityResolver = TerminalCapabilityResolver(repository),
+                capabilityResolver = TerminalCapabilityResolver(repository, db.engine.transactor),
+                tx = db.engine.transactor,
                 commissioningDevice = device,
                 readTseConfig = { stored },
                 writeTseConfig = { error("database unavailable") },

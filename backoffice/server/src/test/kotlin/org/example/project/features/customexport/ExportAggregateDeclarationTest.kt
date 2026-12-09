@@ -1,13 +1,12 @@
 package org.example.project.features.customexport
 
 import org.example.project.core.domain.enums.auth.Capability
+import org.example.project.features.customexport.data.query.KotlinReduction
 import org.example.project.features.customexport.domain.catalogue.AggregateFunction
 import org.example.project.features.customexport.domain.catalogue.ExportAggregate
 import org.example.project.features.customexport.domain.catalogue.ExportFieldType
 import org.example.project.features.customexport.domain.catalogue.ExportTable
 import org.example.project.features.customexport.domain.catalogue.ExportTableRegistry
-import org.example.project.features.document.database.tables.InvoiceTable
-import org.example.project.features.supplier.database.tables.SupplierBankAccountTable
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
@@ -33,7 +32,7 @@ class ExportAggregateDeclarationTest {
                 ExportAggregate(
                     key = "count",
                     function = AggregateFunction.COUNT,
-                    column = SupplierBankAccountTable.iban,
+                    column = "iban",
                     label = "Anzahl",
                     type = ExportFieldType.NUMBER,
                 )
@@ -69,11 +68,11 @@ class ExportAggregateDeclarationTest {
             ExportAggregate(
                 key = "list",
                 function = AggregateFunction.LIST,
-                column = SupplierBankAccountTable.iban,
+                column = "iban",
                 label = "IBANs",
                 type = ExportFieldType.TEXT,
             )
-        assertEquals(SupplierBankAccountTable.iban, aggregate.orderColumn)
+        assertEquals("iban", aggregate.orderColumn)
     }
 
     /** An explicit order column wins over the default, and a non-LIST has no order at all. */
@@ -83,18 +82,18 @@ class ExportAggregateDeclarationTest {
             ExportAggregate(
                 key = "list",
                 function = AggregateFunction.LIST,
-                column = SupplierBankAccountTable.iban,
+                column = "iban",
                 label = "IBANs",
                 type = ExportFieldType.TEXT,
-                orderColumn = SupplierBankAccountTable.bic,
+                orderColumn = "bic",
             )
-        assertEquals(SupplierBankAccountTable.bic, ordered.orderColumn)
+        assertEquals("bic", ordered.orderColumn)
 
         val summed =
             ExportAggregate(
                 key = "sum",
                 function = AggregateFunction.SUM,
-                column = InvoiceTable.taxInclusiveTotal,
+                column = "tax_inclusive_total",
                 label = "Summe",
                 type = ExportFieldType.MONEY,
             )
@@ -136,7 +135,7 @@ class ExportAggregateDeclarationTest {
         val failure =
             assertFailsWith<IllegalArgumentException> {
                 ExportTable(
-                    table = SupplierBankAccountTable,
+                    table = "supplier_bank_account",
                     label = "Bankverbindung",
                     capability = Capability.CREDITOR_READ,
                     columns = emptyList(),
@@ -150,72 +149,20 @@ class ExportAggregateDeclarationTest {
         assertTrue(failure.message.orEmpty().contains("'count' twice"), failure.message.orEmpty())
     }
 
-    /** A subquery over the wrong table answers a question nobody asked, and says nothing about it. */
-    @Test
-    fun `an aggregate reading another table's column is refused`() {
-        val failure =
-            assertFailsWith<IllegalArgumentException> {
-                ExportTable(
-                    table = SupplierBankAccountTable,
-                    label = "Bankverbindung",
-                    capability = Capability.CREDITOR_READ,
-                    columns = emptyList(),
-                    aggregates =
-                        listOf(
-                            ExportAggregate(
-                                key = "sum",
-                                function = AggregateFunction.SUM,
-                                column = InvoiceTable.taxInclusiveTotal,
-                                label = "Summe",
-                                type = ExportFieldType.MONEY,
-                            ),
-                        ),
-                )
-            }
-        assertTrue(failure.message.orEmpty().contains("another table"), failure.message.orEmpty())
-    }
-
-    /** The same, reached through the order column rather than the aggregated one. */
-    @Test
-    fun `an aggregate ordered by another table's column is refused`() {
-        assertFailsWith<IllegalArgumentException> {
-            ExportTable(
-                table = SupplierBankAccountTable,
-                label = "Bankverbindung",
-                capability = Capability.CREDITOR_READ,
-                columns = emptyList(),
-                aggregates =
-                    listOf(
-                        ExportAggregate(
-                            key = "list",
-                            function = AggregateFunction.LIST,
-                            column = SupplierBankAccountTable.iban,
-                            label = "IBANs",
-                            type = ExportFieldType.TEXT,
-                            orderColumn = InvoiceTable.invoiceNumber,
-                        ),
-                    ),
-            )
-        }
-        Unit
-    }
-
     /**
      * Over the real registry, not a fixture: the guards above only protect the tables somebody
      * remembers to construct in a test, and this is what covers the ones added next month.
      */
     @Test
-    fun `every declared aggregate reads its own table and carries a dot-free key`() {
+    fun `every declared aggregate carries a dot-free key`() {
+        // That an aggregate reads its own table holds by construction now — its columns are names on
+        // the owning entry's table — and that each named column exists there is checked against the
+        // live schema by `ExportForeignKeysPostgresTest`.
         val violations =
             ExportTableRegistry.entries.flatMap { entry ->
-                entry.aggregates.flatMap { aggregate ->
-                    buildList {
-                        if (aggregate.key.contains('.')) add("${entry.table.tableName}: key '${aggregate.key}'")
-                        listOfNotNull(aggregate.column, aggregate.orderColumn)
-                            .filter { it.table != entry.table }
-                            .forEach { add("${entry.table.tableName}.${aggregate.key} reads ${it.table.tableName}.${it.name}") }
-                    }
-                }
+                entry.aggregates
+                    .filter { it.key.contains('.') }
+                    .map { "${entry.table}: key '${it.key}'" }
             }
         assertTrue(violations.isEmpty(), "$violations")
     }
@@ -223,17 +170,40 @@ class ExportAggregateDeclarationTest {
     /** The two entries this slice declares, spelled out so a silent deletion is visible. */
     @Test
     fun `the registry declares the invoice and bank-account aggregates`() {
-        val invoice = assertNotNull(ExportTableRegistry.entryFor(InvoiceTable))
-        assertEquals(InvoiceTable.issueDate.name, assertNotNull(invoice.periodColumn).name)
+        val invoice = assertNotNull(ExportTableRegistry.entryFor("invoice"))
+        assertEquals("issue_date", assertNotNull(invoice.periodColumn))
         assertEquals(
             listOf("count", "sum", "first", "last"),
             invoice.aggregates.map { it.key },
         )
         assertEquals(ExportFieldType.MONEY, assertNotNull(invoice.aggregates.first { it.key == "sum" }).type)
 
-        val bank = assertNotNull(ExportTableRegistry.entryFor(SupplierBankAccountTable))
+        val bank = assertNotNull(ExportTableRegistry.entryFor("supplier_bank_account"))
         assertNull(bank.periodColumn, "an IBAN is not an event; a Zeitraum over it answers nothing")
         assertEquals(listOf("list", "count"), bank.aggregates.map { it.key })
-        assertEquals(SupplierBankAccountTable.iban, bank.aggregates.first { it.key == "list" }.orderColumn)
+        assertEquals("iban", bank.aggregates.first { it.key == "list" }.orderColumn)
+    }
+
+    /**
+     * Every declared aggregate is one the runner can reduce: a `COUNT` or a `MIN`/`MAX` over a DATE
+     * (correlated subqueries, portable), or one [KotlinReduction] reduces (`LIST`, money and number
+     * `SUM`/`MIN`/`MAX`). Anything else — a `SUM` over TEXT, a `MAX` over a BOOLEAN — would only fail
+     * when an operator runs it; this fails the build instead.
+     */
+    @Test
+    fun `every declared aggregate is reducible by the runner`() {
+        val unreducible =
+            ExportTableRegistry.entries.flatMap { entry ->
+                entry.aggregates
+                    .filterNot { aggregate ->
+                        aggregate.function == AggregateFunction.COUNT ||
+                            KotlinReduction.isKotlinReduced(aggregate) ||
+                            (
+                                aggregate.type == ExportFieldType.DATE &&
+                                    (aggregate.function == AggregateFunction.MIN || aggregate.function == AggregateFunction.MAX)
+                            )
+                    }.map { "${entry.table}~${it.key}: ${it.function} over ${it.type}" }
+            }
+        assertEquals(emptyList(), unreducible)
     }
 }

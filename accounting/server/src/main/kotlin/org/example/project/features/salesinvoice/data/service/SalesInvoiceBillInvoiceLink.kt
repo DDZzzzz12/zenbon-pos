@@ -2,49 +2,55 @@ package org.example.project.features.salesinvoice.data.service
 
 import org.example.project.core.domain.dto.bill.BillDto
 import org.example.project.core.domain.enums.salesinvoice.SalesInvoiceStatus
-import org.example.project.features.bill.database.tables.BillTable
-import org.example.project.features.bill.domain.models.Bill
+import org.example.project.features.bill.domain.models.BillRecord
 import org.example.project.features.bill.domain.service.BillInvoiceLink
 import org.example.project.features.bill.domain.service.LiveBillInvoice
-import org.example.project.features.salesinvoice.database.tables.SalesInvoiceTable
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
-import org.example.project.features.salesinvoice.domain.service.LiveSalesInvoiceLookup
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.core.dao.id.EntityID
-import org.jetbrains.exposed.v1.jdbc.*
+import org.example.project.features.salesinvoice.domain.repository.SalesInvoiceRecordRepository
+import org.example.project.features.salesinvoice.domain.service.BillNumberLookup
 
-/** The accounting side of [BillInvoiceLink]: answers the bill's questions from the sales-invoice tables. */
-class SalesInvoiceBillInvoiceLink : BillInvoiceLink {
+/**
+ * The accounting side of [BillInvoiceLink]: answers the bill's questions from the sales-invoice records. Every
+ * method makes repository calls only and opens no transaction, so it answers in the caller's transaction (ecr's
+ * bill transactions, fiscal Z-Bon and DSFinV-K reads, a test's `transaction {}`).
+ *
+ * Koin passes the engine's record repository and ecr's `BillRepository.numbersOf` (`Bill.sq`'s `numbers`), which
+ * accounting cannot construct itself: ecr's repository implementation is `:ecr-server`, out of reach.
+ */
+class SalesInvoiceBillInvoiceLink(
+    private val invoices: SalesInvoiceRecordRepository,
+    private val billNumbers: BillNumberLookup,
+) : BillInvoiceLink {
     override fun liveInvoiceFor(billId: Long): LiveBillInvoice? =
-        LiveSalesInvoiceLookup.forBill(billId)?.let { invoice ->
+        invoices.liveForBill(billId)?.let { invoice ->
             LiveBillInvoice(
-                id = invoice.id.value,
+                id = invoice.id,
                 invoiceNumber = invoice.invoiceNumber,
-                openAmount = invoice.openAmount,
+                openAmount = invoice.totals.openAmount,
                 issued = invoice.status == SalesInvoiceStatus.ISSUED,
             )
         }
 
+    /** A draft's children go with it (ON DELETE CASCADE). Nothing reads the invoice back in the caller's transaction. */
     override fun deleteDraftInvoiceFor(billId: Long) {
-        val invoice = LiveSalesInvoiceLookup.forBill(billId) ?: return
-        if (invoice.status == SalesInvoiceStatus.DRAFT) invoice.delete()
+        val invoice = invoices.liveForBill(billId) ?: return
+        if (invoice.status == SalesInvoiceStatus.DRAFT) invoices.deleteDraft(invoice.id)
     }
 
+    /** The invoices that came from a bill, with that bill's id and number (an invoice whose bill is gone is absent). */
     override fun billLinksForInvoices(invoiceIds: Collection<Long>): Map<Long, BillDto.BillLinkDto> {
         if (invoiceIds.isEmpty()) return emptyMap()
-        return SalesInvoiceTable
-            .innerJoin(BillTable, { SalesInvoiceTable.billId }, { BillTable.id })
-            .select(SalesInvoiceTable.id, BillTable.id, BillTable.billNumber)
-            .where { SalesInvoiceTable.id.inList(invoiceIds.distinct().map { EntityID(it, SalesInvoiceTable) }) }
-            .associate { it[SalesInvoiceTable.id].value to BillDto.BillLinkDto(it[BillTable.id].value, it[BillTable.billNumber]) }
+        val billOf = invoices.billLinksFor(invoiceIds).mapNotNull { (invoiceId, billId) -> billId?.let { invoiceId to it } }
+        if (billOf.isEmpty()) return emptyMap()
+        val numbers = billNumbers.numbersOf(billOf.map { it.second })
+        return billOf
+            .mapNotNull { (invoiceId, billId) -> numbers[billId]?.let { invoiceId to BillDto.BillLinkDto(billId, it) } }
+            .toMap()
     }
 
-    override fun originalBillIdOfClearing(bill: Bill): Long? {
+    override fun originalBillIdOfClearing(bill: BillRecord): Long? {
         val invoiceId = bill.clearsSalesInvoiceId ?: return null
-        val invoice =
-            checkNotNull(SalesInvoice.findById(invoiceId)) {
-                "Bill ${bill.id.value} clears sales invoice $invoiceId, which does not exist"
-            }
-        return invoice.billId?.value
+        val links = invoices.billLinksFor(listOf(invoiceId))
+        check(invoiceId in links) { "Bill ${bill.id} clears sales invoice $invoiceId, which does not exist" }
+        return links[invoiceId]
     }
 }

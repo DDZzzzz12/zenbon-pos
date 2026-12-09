@@ -1,0 +1,308 @@
+-- sales_invoice and its four child tables (SalesInvoiceRecordRepositoryImpl). Quoted identifiers: only
+-- sales_invoice_allowance_charge."position" (not table-qualified as an INSERT column). Money is never summed in SQL and no decimal
+-- is ordered; a decimal is compared only as (col + 0.0). The open predicate is OpenResidual.SALES_INVOICE_OPEN_SQL
+-- exactly (ResidualPredicateSpellingTest). status is written only by the CAS updates of the issue/cancel paths (DRAFT
+-- by default here: markIssued WHERE status = 'DRAFT', markCancelled WHERE status = 'ISSUED'); the draft mutators carry
+-- AND sales_invoice.status = 'DRAFT', so a row that left DRAFT is never edited. Children are read in id order, the order they were written in. Optional filters: a nullable text tested
+-- with CAST(:p AS TEXT) IS NULL, an integer flag :anyX = 1 for "no filter" (Kotlin passes a placeholder value).
+
+insertInvoice:
+INSERT INTO sales_invoice (shop_id, revenue_origin, invoice_type_code, preceding_sales_invoice_id, bill_id,
+                           debtor_id, buyer_name, buyer_vat_id, buyer_street, buyer_zip, buyer_city,
+                           buyer_country, buyer_email, seller_name, seller_vat_id, seller_tax_number,
+                           seller_street, seller_zip, seller_city, seller_country, issue_date, service_date,
+                           due_date, currency, line_net_total, allowance_total, charge_total,
+                           tax_exclusive_total, tax_total, tax_inclusive_total, prepaid_amount, amount_due,
+                           open_amount, payment_terms_text, notes, tse_serial_number, tse_transaction_number,
+                           tse_signature_counter, tse_signature, tse_signature_algorithm,
+                           tse_log_time_format, tse_process_type, tse_start_time, tse_end_time,
+                           tse_timestamp, tse_start_timestamp, tse_qr_code_payload, created_at)
+VALUES (:shopId, :revenueOrigin, :invoiceTypeCode, :precedingSalesInvoiceId, :billId, :debtorId, :buyerName,
+        :buyerVatId, :buyerStreet, :buyerZip, :buyerCity, :buyerCountry, :buyerEmail, :sellerName,
+        :sellerVatId, :sellerTaxNumber, :sellerStreet, :sellerZip, :sellerCity, :sellerCountry, :issueDate,
+        :serviceDate, :dueDate, :currency, :lineNetTotal, :allowanceTotal, :chargeTotal, :taxExclusiveTotal,
+        :taxTotal, :taxInclusiveTotal, :prepaidAmount, :amountDue, :openAmount, :paymentTermsText, :notes,
+        :tseSerialNumber, :tseTransactionNumber, :tseSignatureCounter, :tseSignature, :tseSignatureAlgorithm,
+        :tseLogTimeFormat, :tseProcessType, :tseStartTime, :tseEndTime, :tseTimestamp, :tseStartTimestamp,
+        :tseQrCodePayload, :createdAt);
+
+insertLine:
+INSERT INTO sales_invoice_line (sales_invoice_id, line_no, item_name, item_description, quantity, unit_code, net_unit_price, line_net_amount, vat_rate, vat_category_code, vat_amount, line_gross_amount, gross_unit_price, source_order_item_id)
+VALUES (:salesInvoiceId, :lineNo, :itemName, :itemDescription, :quantity, :unitCode, :netUnitPrice, :lineNetAmount, :vatRate, :vatCategoryCode, :vatAmount, :lineGrossAmount, :grossUnitPrice, :sourceOrderItemId);
+
+insertVatRow:
+INSERT INTO sales_invoice_vat_breakdown (sales_invoice_id, vat_category_code, vat_rate, taxable_amount, vat_amount, exemption_reason_text)
+VALUES (:salesInvoiceId, :vatCategoryCode, :vatRate, :taxableAmount, :vatAmount, :exemptionReasonText);
+
+insertAllowance:
+INSERT INTO sales_invoice_allowance_charge (sales_invoice_id, "position", is_charge, amount, base_amount, percentage, vat_category_code, vat_rate, vat_amount, gross_amount, reason_text, reason_code, bill_promotion_id)
+VALUES (:salesInvoiceId, :position, :isCharge, :amount, :baseAmount, :percentage, :vatCategoryCode, :vatRate, :vatAmount, :grossAmount, :reasonText, :reasonCode, :billPromotionId);
+
+insertBooking:
+INSERT INTO sales_invoice_booking (sales_invoice_id, revenue_account_no, bu_code)
+VALUES (:salesInvoiceId, :revenueAccountNo, :buCode);
+
+updateBooking:
+UPDATE sales_invoice_booking SET revenue_account_no = :revenueAccountNo, bu_code = :buCode
+WHERE sales_invoice_booking.sales_invoice_id = :salesInvoiceId;
+
+selectById:
+SELECT sales_invoice.id, sales_invoice.shop_id, sales_invoice.invoice_number, sales_invoice.status,
+       sales_invoice.revenue_origin, sales_invoice.invoice_type_code,
+       sales_invoice.preceding_sales_invoice_id, sales_invoice.bill_id, sales_invoice.debtor_id,
+       sales_invoice.buyer_name, sales_invoice.buyer_vat_id, sales_invoice.buyer_street,
+       sales_invoice.buyer_zip, sales_invoice.buyer_city, sales_invoice.buyer_country,
+       sales_invoice.buyer_email, sales_invoice.seller_name, sales_invoice.seller_vat_id,
+       sales_invoice.seller_tax_number, sales_invoice.seller_street, sales_invoice.seller_zip,
+       sales_invoice.seller_city, sales_invoice.seller_country, sales_invoice.issue_date,
+       sales_invoice.service_date, sales_invoice.due_date, sales_invoice.currency,
+       sales_invoice.line_net_total, sales_invoice.allowance_total, sales_invoice.charge_total,
+       sales_invoice.tax_exclusive_total, sales_invoice.tax_total, sales_invoice.tax_inclusive_total,
+       sales_invoice.prepaid_amount, sales_invoice.amount_due, sales_invoice.open_amount,
+       sales_invoice.payment_terms_text, sales_invoice.payment_reference, sales_invoice.notes,
+       sales_invoice.tse_serial_number, sales_invoice.tse_transaction_number,
+       sales_invoice.tse_signature_counter, sales_invoice.tse_signature,
+       sales_invoice.tse_signature_algorithm, sales_invoice.tse_log_time_format,
+       sales_invoice.tse_process_type, sales_invoice.tse_start_time, sales_invoice.tse_end_time,
+       sales_invoice.tse_timestamp, sales_invoice.tse_start_timestamp, sales_invoice.tse_qr_code_payload,
+       sales_invoice.issued_at, sales_invoice.issued_by, sales_invoice.cancelled_at,
+       sales_invoice.cancelled_by, sales_invoice.cancellation_reason, sales_invoice.document_id,
+       sales_invoice.created_at, sales_invoice.updated_at
+FROM sales_invoice
+WHERE sales_invoice.id = :id;
+
+-- The partial unique index sales_invoice_one_live_per_bill allows one; the id order makes "the" one deterministic.
+selectLiveForBill:
+SELECT sales_invoice.id, sales_invoice.shop_id, sales_invoice.invoice_number, sales_invoice.status,
+       sales_invoice.revenue_origin, sales_invoice.invoice_type_code,
+       sales_invoice.preceding_sales_invoice_id, sales_invoice.bill_id, sales_invoice.debtor_id,
+       sales_invoice.buyer_name, sales_invoice.buyer_vat_id, sales_invoice.buyer_street,
+       sales_invoice.buyer_zip, sales_invoice.buyer_city, sales_invoice.buyer_country,
+       sales_invoice.buyer_email, sales_invoice.seller_name, sales_invoice.seller_vat_id,
+       sales_invoice.seller_tax_number, sales_invoice.seller_street, sales_invoice.seller_zip,
+       sales_invoice.seller_city, sales_invoice.seller_country, sales_invoice.issue_date,
+       sales_invoice.service_date, sales_invoice.due_date, sales_invoice.currency,
+       sales_invoice.line_net_total, sales_invoice.allowance_total, sales_invoice.charge_total,
+       sales_invoice.tax_exclusive_total, sales_invoice.tax_total, sales_invoice.tax_inclusive_total,
+       sales_invoice.prepaid_amount, sales_invoice.amount_due, sales_invoice.open_amount,
+       sales_invoice.payment_terms_text, sales_invoice.payment_reference, sales_invoice.notes,
+       sales_invoice.tse_serial_number, sales_invoice.tse_transaction_number,
+       sales_invoice.tse_signature_counter, sales_invoice.tse_signature,
+       sales_invoice.tse_signature_algorithm, sales_invoice.tse_log_time_format,
+       sales_invoice.tse_process_type, sales_invoice.tse_start_time, sales_invoice.tse_end_time,
+       sales_invoice.tse_timestamp, sales_invoice.tse_start_timestamp, sales_invoice.tse_qr_code_payload,
+       sales_invoice.issued_at, sales_invoice.issued_by, sales_invoice.cancelled_at,
+       sales_invoice.cancelled_by, sales_invoice.cancellation_reason, sales_invoice.document_id,
+       sales_invoice.created_at, sales_invoice.updated_at
+FROM sales_invoice
+WHERE sales_invoice.bill_id = :billId AND sales_invoice.status <> 'CANCELLED'
+ORDER BY sales_invoice.id
+LIMIT 1;
+
+countLiveForBillExcluding:
+SELECT COUNT(*) FROM sales_invoice
+WHERE sales_invoice.bill_id = :billId AND sales_invoice.status <> 'CANCELLED'
+  AND (:anyInvoice = 1 OR sales_invoice.id <> :excludingId);
+
+selectBillLinks:
+SELECT sales_invoice.id, sales_invoice.bill_id
+FROM sales_invoice
+WHERE sales_invoice.id IN ?
+ORDER BY sales_invoice.id;
+
+selectLines:
+SELECT sales_invoice_line.id, sales_invoice_line.sales_invoice_id, sales_invoice_line.line_no,
+       sales_invoice_line.item_name, sales_invoice_line.item_description, sales_invoice_line.quantity,
+       sales_invoice_line.unit_code, sales_invoice_line.net_unit_price, sales_invoice_line.line_net_amount,
+       sales_invoice_line.vat_rate, sales_invoice_line.vat_category_code, sales_invoice_line.vat_amount,
+       sales_invoice_line.line_gross_amount, sales_invoice_line.gross_unit_price,
+       sales_invoice_line.source_order_item_id
+FROM sales_invoice_line
+WHERE sales_invoice_line.sales_invoice_id = :salesInvoiceId
+ORDER BY sales_invoice_line.id;
+
+selectVatRows:
+SELECT sales_invoice_vat_breakdown.id, sales_invoice_vat_breakdown.sales_invoice_id,
+       sales_invoice_vat_breakdown.vat_category_code, sales_invoice_vat_breakdown.vat_rate,
+       sales_invoice_vat_breakdown.taxable_amount, sales_invoice_vat_breakdown.vat_amount,
+       sales_invoice_vat_breakdown.exemption_reason_text
+FROM sales_invoice_vat_breakdown
+WHERE sales_invoice_vat_breakdown.sales_invoice_id = :salesInvoiceId
+ORDER BY sales_invoice_vat_breakdown.id;
+
+selectAllowances:
+SELECT sales_invoice_allowance_charge.id, sales_invoice_allowance_charge.sales_invoice_id,
+       sales_invoice_allowance_charge."position", sales_invoice_allowance_charge.is_charge,
+       sales_invoice_allowance_charge.amount, sales_invoice_allowance_charge.base_amount,
+       sales_invoice_allowance_charge.percentage, sales_invoice_allowance_charge.vat_category_code,
+       sales_invoice_allowance_charge.vat_rate, sales_invoice_allowance_charge.vat_amount,
+       sales_invoice_allowance_charge.gross_amount, sales_invoice_allowance_charge.reason_text,
+       sales_invoice_allowance_charge.reason_code, sales_invoice_allowance_charge.bill_promotion_id
+FROM sales_invoice_allowance_charge
+WHERE sales_invoice_allowance_charge.sales_invoice_id = :salesInvoiceId
+ORDER BY sales_invoice_allowance_charge.id;
+
+selectBooking:
+SELECT sales_invoice_booking.id, sales_invoice_booking.sales_invoice_id, sales_invoice_booking.bp_account_no,
+       sales_invoice_booking.revenue_account_no, sales_invoice_booking.bu_code,
+       sales_invoice_booking.cost_center, sales_invoice_booking.booking_text,
+       sales_invoice_booking.posted_at
+FROM sales_invoice_booking
+WHERE sales_invoice_booking.sales_invoice_id = :salesInvoiceId;
+
+-- The standalone editor's full replace; the children are deleted and rewritten by the repository afterwards.
+updateDraftContent:
+UPDATE sales_invoice
+SET buyer_name = :buyerName, buyer_vat_id = :buyerVatId, buyer_street = :buyerStreet, buyer_zip = :buyerZip,
+    buyer_city = :buyerCity, buyer_country = :buyerCountry, buyer_email = :buyerEmail,
+    service_date = :serviceDate, due_date = :dueDate, payment_terms_text = :paymentTermsText, notes = :notes,
+    line_net_total = :lineNetTotal, allowance_total = NULL, charge_total = NULL,
+    tax_exclusive_total = :lineNetTotal, tax_total = :taxTotal, tax_inclusive_total = :taxInclusiveTotal,
+    updated_at = :updatedAt
+WHERE sales_invoice.id = :id AND sales_invoice.status = 'DRAFT';
+
+deleteLines:
+DELETE FROM sales_invoice_line WHERE sales_invoice_line.sales_invoice_id = :salesInvoiceId;
+
+deleteVatRows:
+DELETE FROM sales_invoice_vat_breakdown WHERE sales_invoice_vat_breakdown.sales_invoice_id = :salesInvoiceId;
+
+deleteAllowances:
+DELETE FROM sales_invoice_allowance_charge WHERE sales_invoice_allowance_charge.sales_invoice_id = :salesInvoiceId;
+
+-- The children go by ON DELETE CASCADE.
+deleteDraft:
+DELETE FROM sales_invoice WHERE sales_invoice.id = :id AND sales_invoice.status = 'DRAFT';
+
+-- :anyResidual = 0 applies the open predicate; :overdueBefore is the start of today (strictly before).
+selectPage:
+SELECT sales_invoice.id, sales_invoice.shop_id, sales_invoice.invoice_number, sales_invoice.status,
+       sales_invoice.revenue_origin, sales_invoice.invoice_type_code,
+       sales_invoice.preceding_sales_invoice_id, sales_invoice.bill_id, sales_invoice.debtor_id,
+       sales_invoice.buyer_name, sales_invoice.buyer_vat_id, sales_invoice.buyer_street,
+       sales_invoice.buyer_zip, sales_invoice.buyer_city, sales_invoice.buyer_country,
+       sales_invoice.buyer_email, sales_invoice.seller_name, sales_invoice.seller_vat_id,
+       sales_invoice.seller_tax_number, sales_invoice.seller_street, sales_invoice.seller_zip,
+       sales_invoice.seller_city, sales_invoice.seller_country, sales_invoice.issue_date,
+       sales_invoice.service_date, sales_invoice.due_date, sales_invoice.currency,
+       sales_invoice.line_net_total, sales_invoice.allowance_total, sales_invoice.charge_total,
+       sales_invoice.tax_exclusive_total, sales_invoice.tax_total, sales_invoice.tax_inclusive_total,
+       sales_invoice.prepaid_amount, sales_invoice.amount_due, sales_invoice.open_amount,
+       sales_invoice.payment_terms_text, sales_invoice.payment_reference, sales_invoice.notes,
+       sales_invoice.tse_serial_number, sales_invoice.tse_transaction_number,
+       sales_invoice.tse_signature_counter, sales_invoice.tse_signature,
+       sales_invoice.tse_signature_algorithm, sales_invoice.tse_log_time_format,
+       sales_invoice.tse_process_type, sales_invoice.tse_start_time, sales_invoice.tse_end_time,
+       sales_invoice.tse_timestamp, sales_invoice.tse_start_timestamp, sales_invoice.tse_qr_code_payload,
+       sales_invoice.issued_at, sales_invoice.issued_by, sales_invoice.cancelled_at,
+       sales_invoice.cancelled_by, sales_invoice.cancellation_reason, sales_invoice.document_id,
+       sales_invoice.created_at, sales_invoice.updated_at
+FROM sales_invoice
+WHERE (CAST(:status AS TEXT) IS NULL OR sales_invoice.status = CAST(:status AS TEXT))
+  AND (CAST(:invoiceTypeCode AS TEXT) IS NULL OR sales_invoice.invoice_type_code = CAST(:invoiceTypeCode AS TEXT))
+  AND (:anyResidual = 1 OR ((COALESCE(sales_invoice.open_amount, sales_invoice.amount_due, sales_invoice.tax_inclusive_total) + 0.0) > 0
+       AND sales_invoice.status = 'ISSUED'))
+  AND (CAST(:overdueBefore AS TEXT) IS NULL OR (sales_invoice.due_date IS NOT NULL AND sales_invoice.due_date < :overdueBefore))
+  AND (:anyDebtor = 1 OR sales_invoice.debtor_id = :debtorId)
+ORDER BY sales_invoice.issue_date DESC, sales_invoice.id DESC
+LIMIT :limit OFFSET :offset;
+
+countPage:
+SELECT COUNT(*)
+FROM sales_invoice
+WHERE (CAST(:status AS TEXT) IS NULL OR sales_invoice.status = CAST(:status AS TEXT))
+  AND (CAST(:invoiceTypeCode AS TEXT) IS NULL OR sales_invoice.invoice_type_code = CAST(:invoiceTypeCode AS TEXT))
+  AND (:anyResidual = 1 OR ((COALESCE(sales_invoice.open_amount, sales_invoice.amount_due, sales_invoice.tax_inclusive_total) + 0.0) > 0
+       AND sales_invoice.status = 'ISSUED'))
+  AND (CAST(:overdueBefore AS TEXT) IS NULL OR (sales_invoice.due_date IS NOT NULL AND sales_invoice.due_date < :overdueBefore))
+  AND (:anyDebtor = 1 OR sales_invoice.debtor_id = :debtorId);
+
+-- The DATEV AR scope (SalesInvoiceDatevExportServiceImpl): both bounds included; invoice numbers are unique among
+-- issued rows, the id breaks a tie only for a hand-edited row.
+selectStandaloneBookedBetween:
+SELECT sales_invoice.id, sales_invoice.shop_id, sales_invoice.invoice_number, sales_invoice.status,
+       sales_invoice.revenue_origin, sales_invoice.invoice_type_code,
+       sales_invoice.preceding_sales_invoice_id, sales_invoice.bill_id, sales_invoice.debtor_id,
+       sales_invoice.buyer_name, sales_invoice.buyer_vat_id, sales_invoice.buyer_street,
+       sales_invoice.buyer_zip, sales_invoice.buyer_city, sales_invoice.buyer_country,
+       sales_invoice.buyer_email, sales_invoice.seller_name, sales_invoice.seller_vat_id,
+       sales_invoice.seller_tax_number, sales_invoice.seller_street, sales_invoice.seller_zip,
+       sales_invoice.seller_city, sales_invoice.seller_country, sales_invoice.issue_date,
+       sales_invoice.service_date, sales_invoice.due_date, sales_invoice.currency,
+       sales_invoice.line_net_total, sales_invoice.allowance_total, sales_invoice.charge_total,
+       sales_invoice.tax_exclusive_total, sales_invoice.tax_total, sales_invoice.tax_inclusive_total,
+       sales_invoice.prepaid_amount, sales_invoice.amount_due, sales_invoice.open_amount,
+       sales_invoice.payment_terms_text, sales_invoice.payment_reference, sales_invoice.notes,
+       sales_invoice.tse_serial_number, sales_invoice.tse_transaction_number,
+       sales_invoice.tse_signature_counter, sales_invoice.tse_signature,
+       sales_invoice.tse_signature_algorithm, sales_invoice.tse_log_time_format,
+       sales_invoice.tse_process_type, sales_invoice.tse_start_time, sales_invoice.tse_end_time,
+       sales_invoice.tse_timestamp, sales_invoice.tse_start_timestamp, sales_invoice.tse_qr_code_payload,
+       sales_invoice.issued_at, sales_invoice.issued_by, sales_invoice.cancelled_at,
+       sales_invoice.cancelled_by, sales_invoice.cancellation_reason, sales_invoice.document_id,
+       sales_invoice.created_at, sales_invoice.updated_at
+FROM sales_invoice
+WHERE sales_invoice.revenue_origin = 'STANDALONE'
+  AND sales_invoice.status IN ('ISSUED', 'CANCELLED')
+  AND sales_invoice.issue_date >= :start
+  AND sales_invoice.issue_date <= :end
+ORDER BY sales_invoice.invoice_number ASC, sales_invoice.id ASC;
+
+countIssuedWithoutDocument:
+SELECT COUNT(*) FROM sales_invoice WHERE sales_invoice.status = 'ISSUED' AND sales_invoice.document_id IS NULL;
+
+selectByIds:
+SELECT sales_invoice.id, sales_invoice.shop_id, sales_invoice.invoice_number, sales_invoice.status,
+       sales_invoice.revenue_origin, sales_invoice.invoice_type_code,
+       sales_invoice.preceding_sales_invoice_id, sales_invoice.bill_id, sales_invoice.debtor_id,
+       sales_invoice.buyer_name, sales_invoice.buyer_vat_id, sales_invoice.buyer_street,
+       sales_invoice.buyer_zip, sales_invoice.buyer_city, sales_invoice.buyer_country,
+       sales_invoice.buyer_email, sales_invoice.seller_name, sales_invoice.seller_vat_id,
+       sales_invoice.seller_tax_number, sales_invoice.seller_street, sales_invoice.seller_zip,
+       sales_invoice.seller_city, sales_invoice.seller_country, sales_invoice.issue_date,
+       sales_invoice.service_date, sales_invoice.due_date, sales_invoice.currency,
+       sales_invoice.line_net_total, sales_invoice.allowance_total, sales_invoice.charge_total,
+       sales_invoice.tax_exclusive_total, sales_invoice.tax_total, sales_invoice.tax_inclusive_total,
+       sales_invoice.prepaid_amount, sales_invoice.amount_due, sales_invoice.open_amount,
+       sales_invoice.payment_terms_text, sales_invoice.payment_reference, sales_invoice.notes,
+       sales_invoice.tse_serial_number, sales_invoice.tse_transaction_number,
+       sales_invoice.tse_signature_counter, sales_invoice.tse_signature,
+       sales_invoice.tse_signature_algorithm, sales_invoice.tse_log_time_format,
+       sales_invoice.tse_process_type, sales_invoice.tse_start_time, sales_invoice.tse_end_time,
+       sales_invoice.tse_timestamp, sales_invoice.tse_start_timestamp, sales_invoice.tse_qr_code_payload,
+       sales_invoice.issued_at, sales_invoice.issued_by, sales_invoice.cancelled_at,
+       sales_invoice.cancelled_by, sales_invoice.cancellation_reason, sales_invoice.document_id,
+       sales_invoice.created_at, sales_invoice.updated_at
+FROM sales_invoice
+WHERE sales_invoice.id IN ?
+ORDER BY sales_invoice.id;
+
+-- The allocation residual, recomputed by AllocationWriter from the surviving payment_allocation rows. The issue
+-- and cancel paths set it directly too (the settlement, and zero on a cancellation).
+setOpenAmount:
+UPDATE sales_invoice SET open_amount = :openAmount WHERE sales_invoice.id = :id;
+
+-- Compare-and-set: 0 rows when the invoice is no longer a DRAFT (a raced second issue of one draft is refused here).
+markIssued:
+UPDATE sales_invoice
+SET invoice_number = :invoiceNumber, status = 'ISSUED', issued_at = :issuedAt, issued_by = :issuedBy,
+    updated_at = :updatedAt
+WHERE sales_invoice.id = :id AND sales_invoice.status = 'DRAFT';
+
+-- Compare-and-set: 0 rows when the invoice is no longer ISSUED.
+markCancelled:
+UPDATE sales_invoice
+SET status = 'CANCELLED', cancelled_at = :cancelledAt, cancelled_by = :cancelledBy,
+    cancellation_reason = :cancellationReason, updated_at = :updatedAt
+WHERE sales_invoice.id = :id AND sales_invoice.status = 'ISSUED';
+
+-- The issue-time settlement, written after markIssued succeeded in the same transaction.
+applyIssueSettlement:
+UPDATE sales_invoice
+SET revenue_origin = :revenueOrigin, prepaid_amount = :prepaidAmount, amount_due = :amountDue,
+    open_amount = :openAmount, notes = :notes, payment_reference = :paymentReference,
+    tse_qr_code_payload = :tseQrCodePayload, updated_at = :updatedAt
+WHERE sales_invoice.id = :id;
+
+linkDocument:
+UPDATE sales_invoice SET document_id = :documentId WHERE sales_invoice.id = :id;

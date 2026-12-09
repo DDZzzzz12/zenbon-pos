@@ -65,6 +65,12 @@ fi
 DATABASE_MODE="${DATABASE_MODE:-embedded}"
 export DATABASE_MODE
 
+# Database engine: only passed through when set; the default (postgres) comes from application.yaml.
+# DATABASE_ENGINE=sqlite is test/demo only on this server (a file from schema version 142 on is upgraded on boot, with a <file>.pre-v<N> copy), see manual chapter "Fehlerbehebung".
+if [ -n "${DATABASE_ENGINE:-}" ]; then
+    export DATABASE_ENGINE
+fi
+
 # Use bundled JRE if available, otherwise fall back to system Java
 if [ -d "$SCRIPT_DIR/jre" ]; then
     JAVA_CMD="$SCRIPT_DIR/jre/bin/java"

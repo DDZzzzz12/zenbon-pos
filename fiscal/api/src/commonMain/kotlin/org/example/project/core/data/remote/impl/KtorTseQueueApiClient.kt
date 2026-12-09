@@ -49,13 +49,13 @@ class KtorTseQueueApiClient(
             }
         }
 
-    override suspend fun retryEntry(entryId: Long): TseSigningQueueDto.EntryOperationResponseDto =
+    override suspend fun retryEntry(entryId: Long): TseSigningQueueDto.QueueEntryResponseDto =
         httpCall.httpClient.apiCall { post(url("$BASE_ENDPOINT/entries/$entryId/retry")) }
 
     override suspend fun cancelEntry(
         entryId: Long,
         reason: String,
-    ): TseSigningQueueDto.EntryOperationResponseDto =
+    ): TseSigningQueueDto.QueueEntryResponseDto =
         httpCall.httpClient.apiCall {
             post(url("$BASE_ENDPOINT/entries/$entryId/cancel")) {
                 contentType(ContentType.Application.Json)

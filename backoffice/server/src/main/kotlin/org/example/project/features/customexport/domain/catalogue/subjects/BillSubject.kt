@@ -1,10 +1,9 @@
 package org.example.project.features.customexport.domain.catalogue.subjects
 
 import org.example.project.core.domain.enums.auth.Capability
-import org.example.project.features.bill.database.tables.BillTable
+import org.example.project.features.customexport.domain.catalogue.ExportPredicate
 import org.example.project.features.customexport.domain.catalogue.ExportSubject
 import org.example.project.features.customexport.domain.catalogue.ExportToggle
-import org.jetbrains.exposed.v1.core.eq
 
 /**
  * Kassenbelege — the receipts the till printed, one row per bill. The shop's own working list of what
@@ -63,16 +62,15 @@ object BillSubject {
         ExportSubject(
             key = "bill",
             label = "Kassenbelege",
-            // No cast, unlike the AP invoice's `issueDate`: `bill.end_time` is NOT NULL.
-            dateColumn = BillTable.endTime,
-            root = BillTable,
+            dateColumn = "end_time",
+            root = "bill",
             shopColumn = null,
             toggles =
                 listOf(
                     ExportToggle(
                         key = "bill.exclude_training",
                         label = "Ohne Schulungsbelege",
-                        predicate = { BillTable.isTraining eq false },
+                        predicate = ExportPredicate.IsFalse("bill", "is_training"),
                     ),
                 ),
         )

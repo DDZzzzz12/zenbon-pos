@@ -19,10 +19,10 @@ import org.example.project.features.update.domain.models.PreflightVerdict
  *   include headroom already; making it exclusive would silently demand one byte more than was
  *   asked for.
  *
- * ### Supplying the real probes (later task -- deliberately not wired here)
+ * ### The real probes (wired in `ServicesModule`)
  *
- * - [hasOpenBusiness] -> `OpenBusinessCheck.hasOpenBusiness(CashScope.ALL_BOOKS)` inside
- *   `dbQuery { }`. That is already **the** single definition of "business is open since the last
+ * - [hasOpenBusiness] -> the injected `OpenBusinessCheck`'s `hasOpenBusiness(CashScope.FISCAL_ONLY)`
+ *   inside `tx.run { }`. That is already **the** single definition of "business is open since the last
  *   Kassenabschluss", shared with the Z-Bon and Stammdaten paths. Do not write a second query --
  *   a preflight that disagreed with the Z-Bon path about what "open" means would be worse than no
  *   preflight at all.

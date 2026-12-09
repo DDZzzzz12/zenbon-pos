@@ -94,6 +94,20 @@ class KassenbuchBookScopeViewModelTest {
             assertEquals(null, viewModel.kassenbuchState.value.availableCash, "a failed lookup leaves no stale ceiling behind")
         }
 
+    /** rt66 BIL-08: the Geldtransit form checks against the same server figure, so it loads it on open. */
+    @Test
+    fun `opening the transfer form loads the Ladenkasse's available cash`() =
+        runTest(testDispatcher) {
+            kassenbuch.availableCashByBook = mapOf(null to "120.00")
+            val viewModel = newViewModel()
+
+            viewModel.showTransferDialog()
+            advanceUntilIdle()
+
+            assertEquals("120.00", viewModel.kassenbuchState.value.availableCash)
+            assertEquals(listOf<Long?>(null), kassenbuch.availableCashCalls, "the fiscal Ladenkasse is the only book with unbooked takings")
+        }
+
     @Test
     fun `with two books the default view shows only the Ladenkasse and its cards reconcile`() =
         runTest(testDispatcher) {

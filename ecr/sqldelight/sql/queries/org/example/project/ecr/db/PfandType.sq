@@ -1,0 +1,50 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- The name column is always written quoted, and in expressions qualified: pfand_type."name" (NAME is an
+-- SQL:2003 keyword; Exposed creates the column quoted, so on H2 an unquoted reference does not find it).
+--
+-- deposit_value is numeric(12,4): the adapter writes it rounded HALF_UP to four digits on every engine.
+-- Names are not unique (an inactive namesake may remain), so the generated id is read back with
+-- EngineSql.lastInsertId() in the same transaction.
+
+selectAll:
+SELECT id, pfand_type."name", deposit_value, vat_class, is_active, created_at, updated_at
+FROM pfand_type
+ORDER BY id;
+
+selectActive:
+SELECT id, pfand_type."name", deposit_value, vat_class, is_active, created_at, updated_at
+FROM pfand_type
+WHERE is_active = TRUE
+ORDER BY id;
+
+selectById:
+SELECT id, pfand_type."name", deposit_value, vat_class, is_active, created_at, updated_at
+FROM pfand_type
+WHERE id = ?;
+
+-- Lowest id first: the first of several active namesakes wins.
+selectActiveByName:
+SELECT id, pfand_type."name", deposit_value, vat_class, is_active, created_at, updated_at
+FROM pfand_type
+WHERE pfand_type."name" = ? AND is_active = TRUE
+ORDER BY id;
+
+-- Active on creation; created_at and updated_at are the same stamp.
+insert:
+INSERT INTO pfand_type("name", deposit_value, vat_class, is_active, created_at, updated_at)
+VALUES (?, ?, ?, TRUE, ?, ?);
+
+-- Every editable field is written; created_at is kept.
+update:
+UPDATE pfand_type
+SET "name" = :name,
+    deposit_value = :depositValue,
+    vat_class = :vatClass,
+    is_active = :isActive,
+    updated_at = :updatedAt
+WHERE id = :id;
+
+deactivate:
+UPDATE pfand_type SET is_active = FALSE, updated_at = :updatedAt WHERE id = :id;

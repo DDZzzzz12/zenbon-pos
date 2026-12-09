@@ -26,8 +26,7 @@ import javax.sql.DataSource
 /**
  * Configuration object for Flyway database migrations.
  *
- * Provides methods to configure and run database migrations before Exposed ORM schema
- * initialization. This ensures that any schema changes are applied in a controlled, versioned
+ * Provides methods to configure and run database migrations. This ensures that any schema changes are applied in a controlled, versioned
  * manner.
  */
 object FlywayConfig {
@@ -112,7 +111,7 @@ object FlywayConfig {
     /**
      * Baselines Flyway at the latest available migration version.
      *
-     * Used on a **fresh database** where Exposed has already created the full current schema. All
+     * Used on a **fresh database** where the baseline has already created the full current schema. All
      * existing migration files are marked as "already applied" so they are never executed. Future
      * migrations (V16+, etc.) will run normally.
      *

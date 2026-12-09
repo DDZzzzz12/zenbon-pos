@@ -1,21 +1,8 @@
 /**
- * Implementation of BackupRestoreService using JDBC COPY protocol.
+ * Backup and restore of the whole installation on the engine-neutral archive (database framework spec §7).
  *
- * Provides database backup and restore functionality using PostgreSQL's
- * COPY protocol via [CopyManager] for reliable, self-contained backups
- * with no external binary dependencies (no pg_dump/pg_restore required).
- *
- * Backup format: ZIP archive containing metadata.json and per-table CSV files.
- *
- * Throws [PosException] on errors; the global StatusPages handler converts to
- * application/problem+json. Migrated from Result<T, Error> in Stage B Batch 11.
- *
- * I/O failures (Postgres COPY protocol, ZIP read/write, filesystem) are wrapped
- * as PosException(INTERNAL_ERROR, InternalServerError, ..., cause = e), preserving
- * the original cause for diagnostics.
- *
- * @since 1.0.0
- * @author Generated with Claude Code
+ * Throws [PosException] on errors; the global StatusPages handler converts to application/problem+json.
+ * I/O failures are wrapped as PosException(INTERNAL_ERROR, InternalServerError, ..., cause = e).
  */
 package org.example.project.features.backup.data.service
 
@@ -23,19 +10,21 @@ import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.CancellationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.put
 import org.example.project.core.config.BackupConfigJson
 import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.config.RestoredPathPolicy
+import org.example.project.core.config.TimezoneConfig
 import org.example.project.core.config.restoredPathNeedsReview
 import org.example.project.core.domain.dto.backup.BackupRestoreDto
 import org.example.project.core.domain.enums.setting.RestoredPathSetting
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.utils.BackupCopyPathRules
-import org.example.project.database.LiveDataSourceProvider
+import org.example.project.db.Transactor
+import org.example.project.db.archive.ArchiveRefusal
+import org.example.project.db.archive.BackupEngine
+import org.example.project.db.archive.RestoreSteps
 import org.example.project.features.backup.domain.service.BackupRestoreService
 import org.example.project.features.backup.domain.service.PostRestoreHook
 import org.example.project.features.backup.domain.service.RestoredPathReviewService
@@ -45,11 +34,7 @@ import org.example.project.infrastructure.errors.PosException
 import org.example.project.utils.BackupUtils
 import org.example.project.utils.FileSystemUtils
 import org.example.project.utils.OsUtils
-import org.example.project.utils.dbQuery
-import org.example.project.utils.quoteSqlIdentifier
-import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
-import org.postgresql.copy.CopyManager
-import org.postgresql.core.BaseConnection
+import org.example.project.utils.formatter.currentTimeStamp
 import org.slf4j.LoggerFactory
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -57,28 +42,21 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.IOException
-import java.nio.file.Files
+import java.time.Instant
 import java.time.LocalDateTime
 import java.time.format.DateTimeFormatter
-import java.util.zip.ZipEntry
-import java.util.zip.ZipInputStream
-import java.util.zip.ZipOutputStream
 
 /**
- * JDBC-based backup and restore service implementation.
- *
- * Uses PostgreSQL's COPY protocol via [CopyManager] to export/import table data
- * as CSV files within a ZIP archive. Schema is managed by Flyway migrations,
- * so only data is backed up and restored.
+ * Backup and restore service. The tables are the [BackupEngine]'s (Postgres `COPY`, SQLite batched inserts, one
+ * canonical CSV per table plus a manifest); the container ([ArchiveZip]), the documents folder, the pre-restore
+ * safety backup, the restored-path review and the post-restore hooks are this class's.
  *
  * Backup ZIP structure:
  * ```
  * pos_backup_YYYYMMDD_HHmmss.zip
- * ├── metadata.json       (backup date, PG version, table list, Flyway version)
- * └── data/
- *     ├── employees.csv
- *     ├── product.csv
- *     └── ...              (one CSV per table)
+ * ├── data/<table>.csv    (one canonical CSV per table)
+ * ├── files/...           (the document storage folder)
+ * └── metadata.json       (date, versions, table list, documents root, manifest)
  * ```
  *
  * @param configRepository Repository for shop configuration settings
@@ -90,22 +68,15 @@ import java.util.zip.ZipOutputStream
  */
 class BackupRestoreServiceImpl(
     private val configRepository: ConfigurationRepository,
+    private val tx: Transactor,
     private val configManager: IShopConfigurationManager,
-    private val liveDataSource: LiveDataSourceProvider,
+    private val backupEngine: BackupEngine,
     private val appDataDirectory: () -> String = { OsUtils.getAppDataDirectory() },
     private val restoredPathReview: RestoredPathReviewService =
-        RestoredPathReviewServiceImpl(configRepository, configManager, appDataDirectory),
+        RestoredPathReviewServiceImpl(configRepository, tx, configManager, appDataDirectory),
     private val postRestoreHooks: List<PostRestoreHook>,
     private val seederProvider: () -> org.example.project.features.scheduler.data.service.BuiltInJobsSeeder,
 ) : BackupRestoreService {
-    private companion object {
-        /**
-         * Physical order table, probed by name so backup does not import the order feature's tables. Used unquoted:
-         * a constant lowercase name resolves on Postgres (folds to lower) and on the H2 test database (folds to upper).
-         */
-        const val ORDER_TABLE = "t_order"
-    }
-
     private val logger = LoggerFactory.getLogger(BackupRestoreServiceImpl::class.java)
     private val dateTimeFormatter = DateTimeFormatter.ISO_LOCAL_DATE_TIME
 
@@ -128,7 +99,6 @@ class BackupRestoreServiceImpl(
 
     override suspend fun restoreBackup(backupData: ByteArray): BackupRestoreDto.RestoreResultDto {
         logger.warn("restoreBackup: starting restore from ZIP archive - THIS WILL REPLACE ALL DATA")
-        createSafetyBackupIfNeeded()
         val outcome =
             try {
                 executeRestore(ByteArrayInputStream(backupData))
@@ -144,7 +114,6 @@ class BackupRestoreServiceImpl(
 
     override suspend fun restoreBackup(backupFile: File): BackupRestoreDto.RestoreResultDto {
         logger.warn("restoreBackup: starting restore from file - THIS WILL REPLACE ALL DATA")
-        createSafetyBackupIfNeeded()
         val outcome =
             try {
                 executeRestore(FileInputStream(backupFile))
@@ -191,7 +160,7 @@ class BackupRestoreServiceImpl(
         config.defaultBackupPath?.let { FileSystemUtils.ensureAbsoluteWritableDirectory(it) }
 
         val response =
-            dbQuery {
+            tx.run(write = true) {
                 val existingJson = configRepository.getSetting(shopId, ConfigKey.BACKUP_CONFIG.key) as? JsonObject
                 val updatedJson = BackupConfigJson.updated(existingJson, config)
 
@@ -207,7 +176,7 @@ class BackupRestoreServiceImpl(
         configManager.refreshConfiguration()
         restoredPathReview.onPathConfigured(RestoredPathSetting.BACKUP_PATH, config.defaultBackupPath.orEmpty())
         restoredPathReview.onPathConfigured(RestoredPathSetting.BACKUP_COPY_PATH, config.copyTo?.path.orEmpty())
-        dbQuery { seederProvider().seedBackup() }
+        seederProvider().seedBackup()
         return response
     }
 
@@ -223,19 +192,19 @@ class BackupRestoreServiceImpl(
     }
 
     /**
-     * Creates a pre-restore safety backup when the database has real activity (any order rows).
-     * The file is named `pre-restore_<timestamp>.zip` so the scheduler's prune skips it.
+     * Creates a pre-restore safety backup when the database holds business data (a row in any [BusinessDataProbe.TABLES]
+     * table: orders, bills, Kassenbuch, vouchers, documents, ...), not only when it holds orders.
+     * The file is named `pre-restore_<timestamp>.zip` (`_2`, `_3`, ... when that name is taken) so the scheduler's
+     * prune skips it. Runs only after the archive passed [refuseBeforeSafetyBackup], so a refused restore writes none.
      * If the safety backup fails, the restore is aborted — caller never sees a half-state.
      */
     private suspend fun createSafetyBackupIfNeeded() {
-        val hasOrders =
-            dbQuery {
-                TransactionManager.current().exec("SELECT 1 FROM $ORDER_TABLE LIMIT 1") { rs -> rs.next() } ?: false
-            }
-        if (!hasOrders) {
-            logger.info("createSafetyBackupIfNeeded: skipping (no orders found)")
+        val populated = BusinessDataProbe.firstTableWithData(backupEngine)
+        if (populated == null) {
+            logger.info("createSafetyBackupIfNeeded: skipping (no business data found)")
             return
         }
+        logger.info("createSafetyBackupIfNeeded: business data found in {}", populated)
 
         val savePath =
             getDefaultBackupPath()
@@ -252,7 +221,8 @@ class BackupRestoreServiceImpl(
         }
 
         val timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss"))
-        val safetyFile = File(saveDir, "pre-restore_$timestamp.zip")
+        // Reserved, never overwritten: two restores in the same second used to write one file (QA rt65 F8).
+        val safetyFile = BackupArchiveNames.reserveSafety(saveDir, timestamp)
         logger.warn("createSafetyBackupIfNeeded: writing safety backup to {}", safetyFile.absolutePath)
         try {
             executeBackupToFile(safetyFile)
@@ -272,7 +242,7 @@ class BackupRestoreServiceImpl(
      */
     private suspend fun updateLastBackupTimestamp() {
         try {
-            dbQuery {
+            tx.run(write = true) {
                 val shopId = 1L
 
                 val existingJson = configRepository.getSetting(shopId, ConfigKey.BACKUP_CONFIG.key) as? JsonObject
@@ -281,7 +251,9 @@ class BackupRestoreServiceImpl(
                 val updatedJson =
                     buildJsonObject {
                         existingJson?.forEach { (k, v) -> if (k != "lastBackupAt") put(k, v) }
-                        put("lastBackupAt", LocalDateTime.now().format(dateTimeFormatter))
+                        // A UTC instant, as BackupJobExecutor writes it: the back office converts an instant to
+                        // the viewer's time and shows a zoneless value as it is (QA rt74 N1).
+                        put("lastBackupAt", Instant.now().toString())
                     }
 
                 configRepository.setSetting(
@@ -361,8 +333,6 @@ class BackupRestoreServiceImpl(
         if (!backupFile.exists() || !backupFile.canRead()) {
             throw backupNotFound(filePath)
         }
-
-        createSafetyBackupIfNeeded()
 
         val outcome =
             try {
@@ -541,267 +511,87 @@ class BackupRestoreServiceImpl(
     private suspend fun getDefaultBackupPath(): String? = configManager.getDefaultBackupPath()
 
     // ========================================================================
-    // JDBC COPY Protocol Implementation
+    // Archive (engine-neutral, spec §7): the container here, the tables in the BackupEngine
     // ========================================================================
 
-    /**
-     * Executes backup using JDBC COPY TO STDOUT and returns a ZIP byte array.
-     */
     private suspend fun executeBackupToBytes(): ByteArray {
-        val baos = ByteArrayOutputStream()
-        ZipOutputStream(baos).use { zipOut ->
-            writeBackupToZip(zipOut)
-        }
-        return baos.toByteArray()
+        val bytes = ByteArrayOutputStream()
+        writeArchive(bytes)
+        return bytes.toByteArray()
     }
 
-    /**
-     * Executes backup using JDBC COPY TO STDOUT and writes directly to a file.
-     */
     private suspend fun executeBackupToFile(file: File) {
-        ZipOutputStream(FileOutputStream(file)).use { zipOut ->
-            writeBackupToZip(zipOut)
-        }
+        FileOutputStream(file).use { writeArchive(it) }
     }
 
-    /**
-     * Core backup logic: discovers tables, exports each as CSV into the ZIP stream.
-     */
-    private suspend fun writeBackupToZip(zipOut: ZipOutputStream) {
-        val documentStoragePath = configManager.getDocumentStoragePath()
-        val documentStorageDir = File(documentStoragePath)
-        val filesIncluded = documentStorageDir.exists() && documentStorageDir.isDirectory
-
-        liveDataSource.liveDataSource().connection.use { conn ->
-            val pgConn = conn.unwrap(BaseConnection::class.java)
-            val copyManager = CopyManager(pgConn)
-
-            val tables = ArchiveTables.discover(conn)
-            logger.info("writeBackupToZip: backing up tableCount={}, tables={}", tables.size, tables)
-
-            val pgVersion = conn.metaData.databaseProductVersion
-            val flywayVersion = getFlywayVersion(conn)
-
-            val metadata =
-                buildJsonObject {
-                    put("backupDate", LocalDateTime.now().format(dateTimeFormatter))
-                    put("pgVersion", pgVersion)
-                    put("flywayVersion", flywayVersion)
-                    put("tableCount", tables.size)
-                    put(
-                        "tables",
-                        kotlinx.serialization.json.JsonArray(
-                            tables.map { JsonPrimitive(it) },
-                        ),
-                    )
-                    put("format", "jdbc-copy-csv")
-                    put("filesIncluded", filesIncluded)
-                    put("documentStoragePath", documentStoragePath)
-                }
-
-            zipOut.putNextEntry(ZipEntry("metadata.json"))
-            zipOut.write(Json.encodeToString(JsonObject.serializer(), metadata).toByteArray())
-            zipOut.closeEntry()
-
-            for (table in tables) {
-                zipOut.putNextEntry(ZipEntry("data/$table.csv"))
-                copyManager.copyOut("COPY \"$table\" TO STDOUT WITH (FORMAT csv, HEADER true)", zipOut)
-                zipOut.closeEntry()
-                logger.debug("writeBackupToZip: exported table={}", table)
-            }
-        }
-
-        if (filesIncluded) {
-            writeFilesToZip(zipOut, documentStorageDir)
-        }
-    }
-
-    /**
-     * Recursively adds all files from the document storage directory into the ZIP
-     * under the `files/` prefix, preserving the directory structure.
-     */
-    private fun writeFilesToZip(
-        zipOut: ZipOutputStream,
-        storageDir: File,
-    ) {
-        val basePath = storageDir.toPath()
-        var fileCount = 0
-
-        Files.walk(basePath).use { stream ->
-            stream.forEach { path ->
-                val file = path.toFile()
-                if (file.isFile) {
-                    val relativePath = basePath.relativize(path).toString()
-                    zipOut.putNextEntry(ZipEntry("files/$relativePath"))
-                    file.inputStream().use { it.copyTo(zipOut) }
-                    zipOut.closeEntry()
-                    fileCount++
-                }
-            }
-        }
-
+    private suspend fun writeArchive(out: java.io.OutputStream) {
+        val written = ArchiveZip.write(out, backupEngine, configManager.getDocumentStoragePath())
         logger.info(
-            "writeFilesToZip: backed up fileCount={} files from {}",
-            fileCount,
-            storageDir.absolutePath,
+            "writeArchive: {} tables, {} document files, schema version {}",
+            written.manifest.tables.size,
+            written.fileCount,
+            written.manifest.schemaVersion,
         )
     }
 
     /**
-     * Core restore logic: reads ZIP archive and imports CSV data via COPY FROM STDIN.
-     *
-     * Steps:
-     * 1. Read metadata.json to get table list
-     * 2. Read all CSV data entries from ZIP into memory
-     * 3. Disable FK triggers on all tables
-     * 4. Truncate all tables
-     * 5. Import CSV data for each table via COPY FROM STDIN
-     * 6. Reset sequences to match imported data
-     * 7. Re-enable FK triggers
+     * Reads the archive and refuses it where the engine would ([refuseBeforeSafetyBackup]), writes the pre-restore
+     * safety backup, then lets the [BackupEngine] replace every row in one transaction. In that transaction, after
+     * the load, the restored paths of another installation are paused ([RestoredPathReviewStep]), a blank restored
+     * backup folder keeps this installation's ([RestoredBackupFolderStep]) and legacy absolute document paths into
+     * the archive's storage root are made relative ([RestoredDocumentPaths]). After the commit: the post-restore
+     * hooks, the configuration reload and the document files.
      */
     private suspend fun executeRestore(inputStream: java.io.InputStream): RestoreOutcome {
-        var pathsNeedingReview: Map<RestoredPathSetting, String> = emptyMap()
-        val csvDataMap = mutableMapOf<String, ByteArray>()
-        val fileDataMap = mutableMapOf<String, ByteArray>()
-        var metadataJson: String? = null
-
-        ZipInputStream(inputStream).use { zipIn ->
-            var entry = zipIn.nextEntry
-            while (entry != null) {
-                when {
-                    entry.name == "metadata.json" -> {
-                        metadataJson = zipIn.readBytes().decodeToString()
-                    }
-                    entry.name.startsWith("data/") && entry.name.endsWith(".csv") -> {
-                        val tableName =
-                            entry.name
-                                .removePrefix("data/")
-                                .removeSuffix(".csv")
-                        csvDataMap[tableName] = zipIn.readBytes()
-                    }
-                    entry.name.startsWith("files/") && !entry.isDirectory -> {
-                        val relativePath = entry.name.removePrefix("files/")
-                        if (relativePath.isNotEmpty()) {
-                            fileDataMap[relativePath] = zipIn.readBytes()
-                        }
-                    }
-                }
-                zipIn.closeEntry()
-                entry = zipIn.nextEntry
-            }
-        }
-
-        if (metadataJson == null) {
-            throw backupValidationFailed("missing metadata.json")
-        }
-
-        val metadata =
+        val archive =
             try {
-                Json.decodeFromString(JsonObject.serializer(), metadataJson!!)
-            } catch (e: Exception) {
-                throw backupValidationFailed("metadata.json is malformed: ${e.message}")
+                ArchiveZip.read(inputStream)
+            } catch (e: ArchiveZip.InvalidArchive) {
+                throw backupValidationFailed(e.message ?: "unreadable archive")
             }
-        val backupDate = (metadata["backupDate"] as? JsonPrimitive)?.content ?: "unknown"
+        refuseBeforeSafetyBackup(archive)
+        createSafetyBackupIfNeeded()
         logger.info(
-            "executeRestore: restoring backup from date={}, tableCount={}",
-            backupDate,
-            csvDataMap.size,
+            "executeRestore: restoring backup from date={}, tableCount={}, schemaVersion={}, manifest={}",
+            archive.backupDate,
+            archive.tables.size,
+            archive.schemaVersion,
+            archive.manifest != null,
         )
-        val archiveTables = upgradeIfOlder((metadata["flywayVersion"] as? JsonPrimitive)?.contentOrNull, csvDataMap)
-
-        liveDataSource.liveDataSource().connection.use { conn ->
-            val pgConn = conn.unwrap(BaseConnection::class.java)
-            val copyManager = CopyManager(pgConn)
-
-            val originalAutoCommit = conn.autoCommit
-            conn.autoCommit = false
-
-            try {
-                val stmt = conn.createStatement()
-
-                val existingTables = ArchiveTables.discover(conn)
-                val tablesToRestore = archiveTables.keys.filter { it in existingTables }
-
-                logger.info(
-                    "executeRestore: restoring tablesToRestore={} (of {} in backup)",
-                    tablesToRestore.size,
-                    archiveTables.size,
-                )
-
-                for (table in existingTables) {
-                    stmt.execute("ALTER TABLE ${quoteSqlIdentifier(table)} DISABLE TRIGGER ALL")
-                }
-
-                // Every table, not only the restorable ones. [RestoreRepairs] depends on it:
-                // `repairCashBooks` treats an empty `cash_book` as proof the archive predates the
-                // dimension, which only holds if a live table the archive cannot replace has been
-                // emptied first. Narrowing this to `tablesToRestore` would leave the live rows in
-                // place, the repair would decline, and a pre-V84 archive would abort instead.
-                // Seed tables emptied here are put back by [RestoreRepairs] for the same reason.
-                if (existingTables.isNotEmpty()) {
-                    val truncateSql = existingTables.joinToString(", ") { quoteSqlIdentifier(it) }
-                    stmt.execute("TRUNCATE $truncateSql RESTART IDENTITY CASCADE")
-                    logger.debug("executeRestore: truncated all tables={}", truncateSql)
-                }
-
-                for (table in tablesToRestore) {
-                    ArchiveTables.load(conn, copyManager, table, archiveTables[table] ?: continue)
-                }
-
-                ArchiveTables.resetSequences(conn)
-
-                // Both run INSIDE this transaction, on purpose. Repairs reconstruct values the
-                // archive could not carry; the check then refuses to commit a database that
-                // violates its own foreign keys. Doing it here makes repair+verification atomic
-                // with the load — the catch below already rolls back, so a violation returns the
-                // operator to exactly the state they started in.
-                //
-                // Order matters: repair first, so a repairable orphan is fixed rather than
-                // rejected. After resetSequences, so inserts draw from a settled sequence.
-                RestoreRepairs.apply(conn)
-
-                val violations = ForeignKeyIntegrityCheck.findViolations(conn)
-                if (violations.isNotEmpty()) {
-                    val detail =
-                        violations.joinToString("; ") {
-                            "${it.constraint} (${it.childTable}.${it.childColumns.joinToString(",")}): " +
-                                "${it.orphanCount} orphaned row(s)"
-                        }
-                    // The restore loads with triggers disabled, so nothing else would catch this.
-                    // Failing loudly beats committing a fiscal database that is quietly broken:
-                    // a failed restore surfaces now, corruption surfaces during a Kassenprüfung.
-                    throw IllegalStateException(
-                        "Restore aborted: the restored data violates $detail. " +
-                            "The restored data was rolled back and the database still holds its " +
-                            "previous rows; sequences were realigned with them.",
-                    )
-                }
-
-                // In this transaction, so the restored paths and the pause on any that belong to
-                // another installation commit together — see [RestoredPathReviewStep].
-                pathsNeedingReview = RestoredPathReviewStep.apply(conn, appDataDirectory())
+        var pathsNeedingReview: Map<RestoredPathSetting, String> = emptyMap()
+        val appData = appDataDirectory()
+        // Before the restore transaction opens: the steps run on its connection with every table locked, and the
+        // shop-timezone lookup behind currentTimeStamp() reads shop_info on a second pool connection when its cache is
+        // cold, which would wait on that lock forever (a fresh install's setup restore hung there).
+        val restoredAt = currentTimeStamp()
+        val backupFolder = backupFolderToKeep(appData)
+        val steps =
+            RestoreSteps { driver, kind ->
+                pathsNeedingReview = RestoredPathReviewStep.apply(driver, kind, appData, restoredAt)
+                // After the review step: the kept folder is this installation's own and is never put under review.
+                RestoredBackupFolderStep.apply(driver, kind, backupFolder)
                 // The archive's files are extracted under THIS installation's storage root; legacy
                 // absolute rows into the original root would otherwise miss them.
-                RestoredDocumentPaths.apply(
-                    conn,
-                    (metadata["documentStoragePath"] as? JsonPrimitive)?.contentOrNull,
-                )
-
-                for (table in existingTables) {
-                    stmt.execute("ALTER TABLE ${quoteSqlIdentifier(table)} ENABLE TRIGGER ALL")
-                }
-
-                conn.commit()
-                logger.info("executeRestore: restore committed successfully")
-            } catch (e: Exception) {
-                conn.rollback()
-                logger.error("executeRestore: restore failed, rolled back transaction", e)
-                realignSequencesAfterRollback(conn, e)
-                throw e
-            } finally {
-                conn.autoCommit = originalAutoCommit
+                RestoredDocumentPaths.apply(driver, archive.documentStoragePath)
             }
+        try {
+            backupEngine.restore(archive, steps)
+        } catch (e: ArchiveRefusal.LoadMismatch) {
+            throw restoreFailed(e.message ?: "the loaded data does not match the backup", e)
+        } catch (e: ArchiveRefusal) {
+            throw backupValidationFailed(e.message ?: "refused")
+        } catch (e: PostgresBackupEngine.StagingFailed) {
+            logger.error("executeRestore: the archive could not be migrated; nothing was restored", e)
+            throw restoreFailed(
+                "the backup (database version ${e.version}) could not be upgraded to this version, " +
+                    "so nothing was restored and the database is unchanged. Cause: ${e.rootMessage()}",
+                e,
+            )
         }
+
+        // The restore replaced shop_info, so a cached shop timezone (the pre-restore install's, or the system zone
+        // a fresh install answered with above) no longer holds.
+        TimezoneConfig.clearCache()
 
         // The archive's KASSEN_MELDUNG_CONFIG names the software that WROTE it, not the one running.
         // Boot rewrites it, but a restore into a running server has no boot after it, so the next
@@ -813,11 +603,35 @@ class BackupRestoreServiceImpl(
         // live — a document path awaiting review resolves to this installation's default.
         configManager.refreshConfiguration()
 
-        val filesRestored = fileDataMap.isNotEmpty()
+        val filesRestored = archive.files.isNotEmpty()
         if (filesRestored) {
-            restoreFiles(fileDataMap)
+            restoreFiles(archive.files)
         }
         return RestoreOutcome(filesRestored, pathsNeedingReview)
+    }
+
+    /**
+     * The refusals the engine raises before it touches anything (no manifest, another schema version), checked before
+     * the safety backup, so a refused restore writes none (QA rt65 F8). Mapped like the engine's own refusal.
+     */
+    private suspend fun refuseBeforeSafetyBackup(archive: ReadArchive) {
+        try {
+            backupEngine.checkRestorable(archive)
+        } catch (e: ArchiveRefusal) {
+            throw backupValidationFailed(e.message ?: "refused")
+        }
+    }
+
+    /**
+     * What a restored blank backup folder becomes ([RestoredBackupFolderStep]): this installation's folder, unless it
+     * is itself a restored folder still awaiting review, else this installation's default `<appData>/backups`. Read
+     * before the restore transaction opens, which holds every table.
+     */
+    private suspend fun backupFolderToKeep(appData: String): String {
+        val current = getDefaultBackupPath()?.takeIf { it.isNotBlank() }
+        val pending = configManager.getRestoredPathsPendingReview()[RestoredPathSetting.BACKUP_PATH]
+        return current?.takeUnless { pending != null && RestoredPathPolicy.isWithin(it, pending) }
+            ?: RestoredPathPolicy.storedDefault(RestoredPathSetting.BACKUP_PATH, appData)
     }
 
     /**
@@ -838,30 +652,6 @@ class BackupRestoreServiceImpl(
                     e,
                 )
             }
-        }
-    }
-
-    /**
-     * An archive older than this version's migrations is first brought up to date in a staging
-     * database, exactly as an in-place upgrade would ([RestoreStaging]); a current one loads as is.
-     * Runs before the live database is touched, so a migration that refuses the archive leaves the
-     * operator where they started.
-     */
-    private fun upgradeIfOlder(
-        archiveFlywayVersion: String?,
-        csvByTable: Map<String, ByteArray>,
-    ): Map<String, ByteArray> {
-        if (!RestoreStaging.isNeeded(archiveFlywayVersion)) return csvByTable
-        logger.info("executeRestore: archive is at Flyway V{}, migrating it before the load", archiveFlywayVersion)
-        return try {
-            RestoreStaging.migrate(liveDataSource.liveDataSource(), csvByTable)
-        } catch (e: Exception) {
-            logger.error("executeRestore: the archive could not be migrated; nothing was restored", e)
-            throw restoreFailed(
-                "the backup (database version $archiveFlywayVersion) could not be upgraded to this version, " +
-                    "so nothing was restored and the database is unchanged. Cause: ${e.rootMessage()}",
-                e,
-            )
         }
     }
 
@@ -910,68 +700,6 @@ class BackupRestoreServiceImpl(
                 "Database restored successfully but file restore failed: ${e.message}",
                 e,
             )
-        }
-    }
-
-    /**
-     * Gets the current Flyway migration version from the schema history table.
-     */
-    private fun getFlywayVersion(conn: java.sql.Connection): String =
-        try {
-            val stmt = conn.createStatement()
-            val rs =
-                stmt.executeQuery(
-                    """
-                    SELECT version FROM flyway_schema_history
-                    WHERE success = true
-                    ORDER BY installed_rank DESC
-                    LIMIT 1
-                    """.trimIndent(),
-                )
-            val version = if (rs.next()) rs.getString("version") else "unknown"
-            rs.close()
-            stmt.close()
-            version
-        } catch (e: Exception) {
-            logger.warn("getFlywayVersion: could not read Flyway version", e)
-            "unknown"
-        }
-
-    /**
-     * Realigns every sequence with the rows that survived a rolled-back restore.
-     *
-     * `setval` is **not** transactional in PostgreSQL: on its own, a `ROLLBACK` restores the
-     * operator's original rows but leaves every sequence sitting at the *backup's* maximum, and if
-     * the live database was larger than the archive every subsequent insert then fails with
-     * `duplicate key value violates unique constraint` until the sequence crawls past the live
-     * maximum.
-     *
-     * Measured caveat (see `RestoreAbortSequenceRealignmentTest`): on *this* path the rollback
-     * happens to cover the sequences anyway, because [executeRestore] runs
-     * `TRUNCATE … RESTART IDENTITY` over every table first, which gives each owned sequence a
-     * transaction-local relfilenode that the rollback discards along with the `setval`. So this is
-     * a guard, not the thing that currently saves the path — it holds the invariant "sequences
-     * match the data actually in the database" even for a sequence the TRUNCATE does not cover, and
-     * keeps holding it if that TRUNCATE is ever narrowed.
-     *
-     * The connection is still usable after a rollback, but `autoCommit` is false — so this commits
-     * explicitly. Any failure here is attached to [original] as a suppressed exception rather than
-     * replacing it: the caller must still see why the restore failed.
-     */
-    private fun realignSequencesAfterRollback(
-        conn: java.sql.Connection,
-        original: Exception,
-    ) {
-        try {
-            logger.warn(
-                "executeRestore: realigning sequences with the rolled-back data — setval is not " +
-                    "transactional, so the rollback left them at the backup's maximum",
-            )
-            ArchiveTables.resetSequences(conn)
-            conn.commit()
-        } catch (e: Exception) {
-            logger.error("executeRestore: failed to realign sequences after rollback", e)
-            original.addSuppressed(e)
         }
     }
 

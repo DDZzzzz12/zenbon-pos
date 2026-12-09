@@ -1,160 +1,99 @@
-/**
- * Implementation of ProductExtras repository using Exposed ORM.
- *
- * Returns plain entities; exceptions propagate naturally to the service layer.
- *
- * @since 1.0.0
- * @author Generated with Claude Code
- */
 package org.example.project.features.product.data.repository
 
 import kotlinx.datetime.LocalDateTime
-import org.example.project.features.product.database.tables.ProductExtrasAssignmentTable
-import org.example.project.features.product.database.tables.ProductExtrasTable
-import org.example.project.features.product.database.tables.ProductTable
-import org.example.project.features.product.domain.models.ProductExtras
+import org.example.project.db.DatabaseEngine
+import org.example.project.ecr.db.EcrDatabases
+import org.example.project.ecr.db.Product_extras
+import org.example.project.features.product.domain.models.ProductExtrasChange
+import org.example.project.features.product.domain.models.ProductExtrasRecord
 import org.example.project.features.product.domain.repository.ProductExtrasRepository
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.core.inList
-import org.jetbrains.exposed.v1.jdbc.*
-import org.jetbrains.exposed.v1.jdbc.select
-import java.math.BigDecimal
+import org.example.project.utils.readInChunks
 
 /**
- * Exposed ORM implementation of ProductExtrasRepository.
+ * [ProductExtrasRepository] on any [DatabaseEngine] (SQLite or PostgreSQL): one set of queries (`ProductExtras.sq`). Never opens a transaction; the calling service owns it.
+ *
+ * [now] supplies `updated_at`; the column adapter truncates it to the microsecond the column keeps.
  */
-class ProductExtrasRepositoryImpl : ProductExtrasRepository {
-    override fun getAllExtras(includeInactive: Boolean): List<ProductExtras> =
-        if (includeInactive) {
-            ProductExtras.all().toList()
-        } else {
-            ProductExtras.find { ProductExtrasTable.isActive eq true }.toList()
-        }
+class ProductExtrasRepositoryImpl(
+    private val engine: DatabaseEngine,
+    private val now: () -> LocalDateTime = ::currentTimeStamp,
+) : ProductExtrasRepository {
+    private val queries = EcrDatabases.create(engine.driver).productExtrasQueries
 
-    override fun getExtraById(id: Int): ProductExtras? = ProductExtras.findById(id)
-
-    override fun getExtraByName(name: String): ProductExtras? =
-        ProductExtras
-            .find {
-                ProductExtrasTable.name eq name
-            }.firstOrNull()
-
-    override fun createExtra(
-        name: String,
-        enName: String?,
-        chName: String?,
-        price: BigDecimal,
-        isActive: Boolean,
-    ): ProductExtras {
-        if (name.isBlank()) {
-            throw IllegalArgumentException("name is required")
-        }
-
-        if (price < BigDecimal.ZERO) {
-            throw IllegalArgumentException("price must be non-negative")
-        }
-
-        // Check for duplicate name
-        val existingExtra =
-            ProductExtras
-                .find {
-                    ProductExtrasTable.name eq name
-                }.firstOrNull()
-
-        if (existingExtra != null) {
-            throw IllegalStateException("Duplicate extra name: $name")
-        }
-
-        val currentTimestamp = currentTimeStamp()
-        return ProductExtras.new {
-            this.name = name
-            this.enName = enName
-            this.chName = chName
-            this.price = price
-            this.isActive = isActive
-            this.updatedAt = currentTimestamp
-        }
+    override fun list(includeInactive: Boolean): List<ProductExtrasRecord> {
+        val rows = if (includeInactive) queries.selectAll() else queries.selectActive()
+        return rows.executeAsList().map { it.toRecord() }
     }
 
-    override fun updateExtra(
+    override fun findById(id: Int): ProductExtrasRecord? = queries.selectById(id.toLong()).executeAsOneOrNull()?.toRecord()
+
+    override fun findByIds(ids: Collection<Int>): Map<Int, ProductExtrasRecord> =
+        ids
+            .map { it.toLong() }
+            .readInChunks { chunk -> queries.selectByIds(chunk).executeAsList() }
+            .map { it.toRecord() }
+            .sortedBy { it.id }
+            .associateBy { it.id }
+
+    override fun nameTaken(
+        name: String,
+        excludeId: Int?,
+    ): Boolean {
+        val count =
+            if (excludeId != null) {
+                queries.countByNameExcludingId(name = name, excludedId = excludeId.toLong()).executeAsOne()
+            } else {
+                queries.countByName(name).executeAsOne()
+            }
+        return count > 0
+    }
+
+    override fun create(change: ProductExtrasChange): ProductExtrasRecord {
+        queries.insert(change.name, change.enName, change.chName, change.price, change.isActive, now())
+        return reread(engine.sql.lastInsertId().toInt())
+    }
+
+    override fun update(
         id: Int,
-        name: String,
-        price: BigDecimal,
-        isActive: Boolean,
-        enName: String?,
-        chName: String?,
-    ): ProductExtras? {
-        if (name.isBlank()) {
-            throw IllegalArgumentException("name is required")
-        }
-
-        if (price < BigDecimal.ZERO) {
-            throw IllegalArgumentException("price must be non-negative")
-        }
-
-        val extra = ProductExtras.findById(id) ?: return null
-
-        // Check for duplicate name (excluding current extra)
-        val existingExtra =
-            ProductExtras
-                .find {
-                    (ProductExtrasTable.name eq name) and
-                        (ProductExtrasTable.id neq id)
-                }.firstOrNull()
-
-        if (existingExtra != null) {
-            throw IllegalStateException("Duplicate extra name: $name")
-        }
-
-        extra.name = name
-        extra.enName = enName
-        extra.chName = chName
-        extra.price = price
-        extra.isActive = isActive
-        extra.updatedAt = currentTimeStamp()
-
-        return extra
+        change: ProductExtrasChange,
+    ): ProductExtrasRecord? {
+        if (findById(id) == null) return null
+        queries.update(
+            name = change.name,
+            enName = change.enName,
+            chName = change.chName,
+            price = change.price,
+            isActive = change.isActive,
+            updatedAt = now(),
+            id = id.toLong(),
+        )
+        return reread(id)
     }
 
-    override fun deleteExtra(id: Int): String {
-        val extra =
-            ProductExtras.findById(id)
-                ?: throw NoSuchElementException("ProductExtras not found: $id")
-
-        val entityName = extra.name
-        extra.isActive = false
-        extra.updatedAt = currentTimeStamp()
-        return entityName
+    override fun deactivate(id: Int): Boolean {
+        if (findById(id) == null) return false
+        queries.deactivate(updatedAt = now(), id = id.toLong())
+        return true
     }
 
-    override fun getActiveExtras(): List<ProductExtras> =
-        ProductExtras
-            .find {
-                ProductExtrasTable.isActive eq true
-            }.toList()
+    override fun updatedAfter(since: LocalDateTime): List<ProductExtrasRecord> = queries.selectUpdatedAfter(since = since).executeAsList().map { it.toRecord() }
 
-    override fun getExtrasByCategory(categoryId: Int): List<ProductExtras> {
-        val extraIds =
-            ProductExtrasAssignmentTable
-                .innerJoin(ProductTable)
-                .select(ProductExtrasAssignmentTable.extrasId)
-                .where { ProductTable.categoryId eq categoryId }
-                .map { it[ProductExtrasAssignmentTable.extrasId].value }
-                .distinct()
-
-        if (extraIds.isEmpty()) return emptyList()
-
-        return ProductExtras
-            .find {
-                ProductExtrasTable.id inList extraIds
-            }.toList()
+    override fun deleteAll() {
+        queries.deleteAll()
     }
 
-    override fun getExtrasUpdatedAfter(lastSyncTime: LocalDateTime): List<ProductExtras> =
-        ProductExtras
-            .find {
-                ProductExtrasTable.updatedAt greater lastSyncTime
-            }.toList()
+    private fun reread(id: Int): ProductExtrasRecord = checkNotNull(findById(id)) { "Product extra $id vanished after its write" }
+
+    private fun Product_extras.toRecord() =
+        ProductExtrasRecord(
+            id = id.toInt(),
+            name = name,
+            enName = en_name,
+            chName = ch_name,
+            price = price,
+            isActive = is_active,
+            updatedAt = updated_at,
+            linkedProductId = linked_product_id,
+        )
 }

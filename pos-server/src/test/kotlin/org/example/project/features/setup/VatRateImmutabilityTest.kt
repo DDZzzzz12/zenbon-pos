@@ -5,19 +5,16 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.order.OrderDto
 import org.example.project.core.domain.dto.order.OrderItemDto
 import org.example.project.core.domain.dto.setup.VatDto
-import org.example.project.features.order.domain.models.Orders
 import org.example.project.features.order.domain.service.OrderService
-import org.example.project.features.payment.domain.models.Vat
-import org.example.project.features.setup.data.repository.VatRepositoryImpl
 import org.example.project.features.setup.data.service.VatRateGuard
 import org.example.project.features.setup.data.service.VatServiceImpl
-import org.example.project.features.terminal.domain.models.Terminal
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.operationAuditor
+import org.example.project.testutils.seed.terminal
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
@@ -49,14 +46,17 @@ import kotlin.test.assertTrue
  *
  * **Why everything lives in `setupData`:** historical, and no longer required. Ktor's
  * `testApplication` starts the application module lazily, so with no HTTP call in the trailing block
- * `setupData` (which performs `TestDatabase.setup()` and starts Koin) used to run *after* it, leaving
+ * `setupData` (which set up the H2 database and started Koin) used to run *after* it, leaving
  * assertions in the block to execute against an unconnected database. `testApp` now calls
  * `startApplication()` before the block, so these assertions could move there normally; this test
  * simply predates that change. Same shape as `OrderFinalPriceScaleTest`.
  */
+@Tag("testdb")
 @DisplayName("VAT rates referenced by turnover are rate-immutable (KABS-3, Tz 3.2.6)")
 class VatRateImmutabilityTest {
-    private val vatService = VatServiceImpl(VatRepositoryImpl(), VatRateGuard)
+    private fun TestDbScope.vatService() = VatServiceImpl(seed.repository(), engine.transactor, operationAuditor(), VatRateGuard)
+
+    private fun TestDbScope.rateOf(vatId: String): BigDecimal = sql.rows("SELECT vat_rate FROM vat WHERE id = ?", vatId).single()["vat_rate"] as BigDecimal
 
     private data class Fixture(
         val adminId: String,
@@ -67,34 +67,14 @@ class VatRateImmutabilityTest {
      * Sells one item through the real order pipeline and returns the `Vat` id the persisted
      * `OrderItem` actually references — a genuinely reachable "this rate carries turnover" state.
      */
-    private fun seedSaleAndCaptureReferencedVat(suffix: String): Fixture {
-        val adminId =
-            TestData
-                .createAdmin(
-                    employeeNumber = "VRI_ADM$suffix",
-                    username = "vri_adm$suffix",
-                ).id.value
-                .toString()
-        val category = TestData.createCategory(name = "VRI_Cat$suffix")
-        val product =
-            TestData.createProduct(
-                categoryId = category.id.value,
-                productName = "VRI_Prod$suffix",
-                productNumber = "VRI_P$suffix",
-                price = BigDecimal("10.0000"),
-            )
-        TestData.createDefaultVatRates()
-        val tws = TestData.createTableWithSession(tableNumber = "VRI_TBL$suffix")
+    private fun TestDbScope.seedSaleAndCaptureReferencedVat(suffix: String): Fixture {
+        val adminId = seed.admin(employeeNumber = "VRI_ADM$suffix", username = "vri_adm$suffix").id.toString()
+        val category = seed.category(name = "VRI_Cat$suffix")
+        val product = seed.product(categoryId = category.id, name = "VRI_Prod$suffix", productNumber = "VRI_P$suffix", price = "10.0000")
+        seed.defaultVatRates()
+        val tws = seed.tableWithSession(tableNumber = "VRI_TBL$suffix")
         val deviceId = "vri-device-$suffix"
-        transaction {
-            Terminal.new {
-                this.deviceId = deviceId
-                this.clientId = "VRI-CLIENT-$suffix"
-                this.isActive = true
-                this.registeredAt = currentTimeStamp()
-                this.lastSeenAt = currentTimeStamp()
-            }
-        }
+        seed.terminal(deviceId, "VRI-CLIENT-$suffix")
 
         val orderService = GlobalContext.get().get<OrderService>()
         val response =
@@ -102,12 +82,12 @@ class VatRateImmutabilityTest {
                 orderService.createOrder(
                     request =
                         OrderDto.CreateOrderRequestDto(
-                            tableInfoId = tws.session.id.value,
-                            tableId = tws.table.id.value,
+                            tableInfoId = tws.sessionId,
+                            tableId = tws.tableId,
                             orderItems =
                                 listOf(
                                     OrderItemDto.CreateOrderItemRequestDto(
-                                        productId = product.id.value,
+                                        productId = product.id,
                                         unitPrice = "10.0",
                                         quantity = 1,
                                         discount = 1.0,
@@ -120,24 +100,17 @@ class VatRateImmutabilityTest {
                 )
             }
 
-        val referencedVatId =
-            transaction {
-                Orders
-                    .findById(response.orderId)!!
-                    .items
-                    .single()
-                    .vat.id.value
-                    .toString()
-            }
+        val referencedVatId = sql.strings("SELECT vat_id FROM t_order_item WHERE orders_id = ?", response.orderId).single()!!
         return Fixture(adminId, referencedVatId)
     }
 
     @Test
     fun `changing the rate of a referenced Vat row is rejected`() =
-        testApp(
-            setupData = {
-                val fixture = seedSaleAndCaptureReferencedVat("A")
-                val originalRate = transaction { Vat.findById(fixture.referencedVatId)!!.vatRate }
+        testDbApp(
+            setupData = { db ->
+                val vatService = db.vatService()
+                val fixture = db.seedSaleAndCaptureReferencedVat("A")
+                val originalRate = db.rateOf(fixture.referencedVatId)
                 // 0.16 is a DSFinV-K-mappable rate (Anlage 2 key 21, the 2020 Corona rate), so this
                 // cannot be mistaken for the STAM-4 mappability rejection.
                 assertTrue(
@@ -167,18 +140,19 @@ class VatRateImmutabilityTest {
                 // …and the row must be untouched: a rejection that still wrote would be worse than none.
                 assertEquals(
                     0,
-                    originalRate.compareTo(transaction { Vat.findById(fixture.referencedVatId)!!.vatRate }),
+                    originalRate.compareTo(db.rateOf(fixture.referencedVatId)),
                     "the rejected update must not have mutated the stored rate",
                 )
                 Unit // JUnit5: without this the expression body returns non-Unit and the test is SILENTLY SKIPPED
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     @Test
     fun `renaming the vatClass of a referenced row is still allowed`() =
-        testApp(
-            setupData = {
-                val fixture = seedSaleAndCaptureReferencedVat("B")
+        testDbApp(
+            setupData = { db ->
+                val vatService = db.vatService()
+                val fixture = db.seedSaleAndCaptureReferencedVat("B")
                 // A rename carries no fiscal meaning — Tz 3.2.6 freezes the RATE, not the label — so the
                 // guard must stay narrow enough that operators can still correct master-data wording.
                 runBlocking {
@@ -188,18 +162,19 @@ class VatRateImmutabilityTest {
                         VatDto.UpdateVatRequestDto(vatClass = "STANDARD_DE"),
                     )
                 }
-                assertEquals("STANDARD_DE", transaction { Vat.findById(fixture.referencedVatId)!!.vatClass })
+                assertEquals("STANDARD_DE", db.sql.string("SELECT vat_class FROM vat WHERE id = ?", fixture.referencedVatId))
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     @Test
     fun `re-submitting the SAME rate on a referenced row is a no-op, not a rejection`() =
-        testApp(
-            setupData = {
-                val fixture = seedSaleAndCaptureReferencedVat("C")
+        testDbApp(
+            setupData = { db ->
+                val vatService = db.vatService()
+                val fixture = db.seedSaleAndCaptureReferencedVat("C")
                 // The guard triggers on a rate CHANGE, not on the field's mere presence: a client that
                 // PUTs the whole entity back unchanged must not start failing.
-                val currentRate = transaction { Vat.findById(fixture.referencedVatId)!!.vatRate }
+                val currentRate = db.rateOf(fixture.referencedVatId)
                 val updated =
                     runBlocking {
                         vatService.updateVatRate(
@@ -211,22 +186,21 @@ class VatRateImmutabilityTest {
                 assertEquals("UNCHANGED", updated.vatClass)
                 assertEquals(
                     0,
-                    currentRate.compareTo(transaction { Vat.findById(fixture.referencedVatId)!!.vatRate }),
+                    currentRate.compareTo(db.rateOf(fixture.referencedVatId)),
                     "an unchanged rate must survive verbatim",
                 )
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     @Test
     fun `changing the rate of an unreferenced row is allowed`() =
-        testApp(
-            setupData = {
+        testDbApp(
+            setupData = { db ->
+                val vatService = db.vatService()
                 val adminId =
-                    TestData
-                        .createAdmin(
-                            employeeNumber = "VRI_ADMD",
-                            username = "vri_admd",
-                        ).id.value
+                    db.seed
+                        .admin(employeeNumber = "VRI_ADMD", username = "vri_admd")
+                        .id
                         .toString()
                 runBlocking {
                     vatService.createVatRate(
@@ -237,9 +211,9 @@ class VatRateImmutabilityTest {
                 }
                 assertEquals(
                     0,
-                    BigDecimal("0.16").compareTo(transaction { Vat.findById("VRI_FREE")!!.vatRate }),
+                    BigDecimal("0.16").compareTo(db.rateOf("VRI_FREE")),
                     "a rate no turnover points at is still freely correctable",
                 )
             },
-        ) { _ -> }
+        ) { _, _ -> }
 }

@@ -1,0 +1,193 @@
+-- employees (EmployeeTable), with the personnel record's name joined over employees.info_id: the side the
+-- Employee.employeeInfo DAO property traverses, so the record's fullName/hasEmployeeInfo keep its answers.
+-- Every column is named and table-qualified. Exposed quotes "role" (an SQL:2003 keyword), so it is always
+-- written quoted (H2 would otherwise look for ROLE). Role comparisons bind the exact stored string: a legacy
+-- 'BASIC_EMPLOYEE' row reads as TERMINAL_DEVICE but is neither matched by = 'TERMINAL_DEVICE' nor excluded
+-- by <> 'TERMINAL_DEVICE' (EmployeeTable's KDoc).
+
+selectById:
+SELECT employees.employee_id, employees.username, employees.password_hash, employees.employee_number,
+       employees.employment_status, employees.info_id, employees."role", employees.pin, employees.created_at,
+       employees.updated_at, employees.last_login, employees.notes, employees.language_preference,
+       employees.training_mode, employees.default_cost_center_id, employees.personnel_number,
+       employees.in_rotation_pool, employee_info.first_name, employee_info.last_name
+FROM employees
+LEFT JOIN employee_info ON employee_info.employee_info_id = employees.info_id
+WHERE employees.employee_id = :id;
+
+-- Case-sensitive, as the DAO lookup was.
+selectByUsername:
+SELECT employees.employee_id, employees.username, employees.password_hash, employees.employee_number,
+       employees.employment_status, employees.info_id, employees."role", employees.pin, employees.created_at,
+       employees.updated_at, employees.last_login, employees.notes, employees.language_preference,
+       employees.training_mode, employees.default_cost_center_id, employees.personnel_number,
+       employees.in_rotation_pool, employee_info.first_name, employee_info.last_name
+FROM employees
+LEFT JOIN employee_info ON employee_info.employee_info_id = employees.info_id
+WHERE employees.username = :username;
+
+selectByEmployeeNumber:
+SELECT employees.employee_id, employees.username, employees.password_hash, employees.employee_number,
+       employees.employment_status, employees.info_id, employees."role", employees.pin, employees.created_at,
+       employees.updated_at, employees.last_login, employees.notes, employees.language_preference,
+       employees.training_mode, employees.default_cost_center_id, employees.personnel_number,
+       employees.in_rotation_pool, employee_info.first_name, employee_info.last_name
+FROM employees
+LEFT JOIN employee_info ON employee_info.employee_info_id = employees.info_id
+WHERE employees.employee_number = :employeeNumber;
+
+-- The roster page. The device account is excluded in the query, not afterwards, so a page is never short.
+-- A NULL status means every status.
+selectPage:
+SELECT employees.employee_id, employees.username, employees.password_hash, employees.employee_number,
+       employees.employment_status, employees.info_id, employees."role", employees.pin, employees.created_at,
+       employees.updated_at, employees.last_login, employees.notes, employees.language_preference,
+       employees.training_mode, employees.default_cost_center_id, employees.personnel_number,
+       employees.in_rotation_pool, employee_info.first_name, employee_info.last_name
+FROM employees
+LEFT JOIN employee_info ON employee_info.employee_info_id = employees.info_id
+WHERE employees.username <> :deviceUsername
+  AND (CAST(:employmentStatus AS TEXT) IS NULL OR employees.employment_status = CAST(:employmentStatus AS TEXT))
+ORDER BY employees.employee_number ASC
+LIMIT :limit OFFSET :offset;
+
+selectActiveRotationPool:
+SELECT employees.employee_id, employees.username, employees.password_hash, employees.employee_number,
+       employees.employment_status, employees.info_id, employees."role", employees.pin, employees.created_at,
+       employees.updated_at, employees.last_login, employees.notes, employees.language_preference,
+       employees.training_mode, employees.default_cost_center_id, employees.personnel_number,
+       employees.in_rotation_pool, employee_info.first_name, employee_info.last_name
+FROM employees
+LEFT JOIN employee_info ON employee_info.employee_info_id = employees.info_id
+WHERE employees.in_rotation_pool = TRUE
+  AND employees.employment_status = 'ACTIVE'
+  AND employees."role" <> 'TERMINAL_DEVICE'
+ORDER BY employees.employee_number ASC;
+
+selectOldestByStoredRole:
+SELECT employees.employee_id, employees.username, employees.password_hash, employees.employee_number,
+       employees.employment_status, employees.info_id, employees."role", employees.pin, employees.created_at,
+       employees.updated_at, employees.last_login, employees.notes, employees.language_preference,
+       employees.training_mode, employees.default_cost_center_id, employees.personnel_number,
+       employees.in_rotation_pool, employee_info.first_name, employee_info.last_name
+FROM employees
+LEFT JOIN employee_info ON employee_info.employee_info_id = employees.info_id
+WHERE employees."role" = :storedRole
+ORDER BY employees.created_at ASC
+LIMIT 1;
+
+-- Every number with the prefix; the caller keeps only `<prefix><digits>` and takes the numeric maximum
+-- (a text maximum would let `TERMINAL-DEVICE` beat `T001` and `K9` beat `K100`). The prefix is not
+-- LIKE-escaped.
+selectNumbersWithPrefix:
+SELECT employees.employee_number
+FROM employees
+WHERE employees.employee_number LIKE CAST(:prefix AS TEXT) || '%';
+
+selectNumbersByIds:
+SELECT employees.employee_id, employees.employee_number
+FROM employees
+WHERE employees.employee_id IN :ids;
+
+countActiveAdmins:
+SELECT COUNT(*)
+FROM employees
+WHERE employees."role" = 'ADMIN' AND employees.employment_status = 'ACTIVE';
+
+countByStoredRole:
+SELECT COUNT(*)
+FROM employees
+WHERE employees."role" = :storedRole;
+
+insert:
+INSERT INTO employees (employee_id, username, password_hash, employee_number, employment_status, "role", pin,
+                       created_at, updated_at, notes, language_preference, training_mode, personnel_number)
+VALUES (:id, :username, :passwordHash, :employeeNumber, :employmentStatus, :role, :pin,
+        :createdAt, :updatedAt, :notes, :languagePreference, :trainingMode, :personnelNumber);
+
+-- Every other column keeps its default.
+insertDeviceAccount:
+INSERT INTO employees (employee_id, username, password_hash, employee_number, "role", created_at, updated_at)
+VALUES (:id, :username, '', :employeeNumber, 'TERMINAL_DEVICE', :createdAt, :updatedAt);
+
+-- The editable columns. Only the columns the request CHANGES are written, as the DAO did; every other one
+-- keeps what is stored now, not what the repository read a moment ago, so a concurrent writer's change to
+-- an untouched column survives (READ_COMMITTED). Two shapes:
+-- * a column a request cannot clear: NULL keeps it (COALESCE);
+-- * a clearable column: the set flag says whether to write it, the value may be NULL (clears it).
+updateEditable:
+UPDATE employees
+SET "role" = COALESCE(CAST(:role AS TEXT), employees."role"),
+    pin = COALESCE(CAST(:pin AS TEXT), employees.pin),
+    language_preference = COALESCE(CAST(:languagePreference AS TEXT), employees.language_preference),
+    employment_status = COALESCE(CAST(:employmentStatus AS TEXT), employees.employment_status),
+    training_mode = COALESCE(:trainingMode, employees.training_mode),
+    notes = CASE WHEN :setNotes THEN :notes ELSE employees.notes END,
+    personnel_number = CASE WHEN :setPersonnelNumber THEN :personnelNumber ELSE employees.personnel_number END,
+    default_cost_center_id = CASE WHEN :setDefaultCostCenterId THEN :defaultCostCenterId ELSE employees.default_cost_center_id END,
+    updated_at = :updatedAt
+WHERE employees.employee_id = :id;
+
+setEmploymentStatus:
+UPDATE employees
+SET employment_status = :employmentStatus,
+    updated_at = :updatedAt
+WHERE employees.employee_id = :id;
+
+setLastLogin:
+UPDATE employees
+SET last_login = :lastLogin,
+    updated_at = :updatedAt
+WHERE employees.employee_id = :id;
+
+-- updated_at is deliberately not touched.
+setRotationPool:
+UPDATE employees
+SET in_rotation_pool = :enabled
+WHERE employees.employee_id = :id;
+
+setPasswordHash:
+UPDATE employees
+SET password_hash = :passwordHash
+WHERE employees.employee_id = :id;
+
+renameAccount:
+UPDATE employees
+SET username = :username,
+    employee_number = :employeeNumber,
+    updated_at = :updatedAt
+WHERE employees.employee_id = :id;
+
+deleteAll:
+DELETE FROM employees;
+
+-- The employee's permission-group pointer (employee_permission_group, one row per employee).
+
+selectGroupIdByCode:
+SELECT permission_group.id
+FROM permission_group
+WHERE permission_group.code = :code;
+
+selectGroupByCode:
+SELECT permission_group.code, permission_group."name"
+FROM permission_group
+WHERE permission_group.code = :code;
+
+selectGroupCodeOf:
+SELECT permission_group.code
+FROM employee_permission_group
+JOIN permission_group ON permission_group.id = employee_permission_group.group_id
+WHERE employee_permission_group.employee_id = :employeeId;
+
+countGroupAssignments:
+SELECT COUNT(*)
+FROM employee_permission_group
+WHERE employee_permission_group.employee_id = :employeeId;
+
+deleteGroupAssignment:
+DELETE FROM employee_permission_group
+WHERE employee_permission_group.employee_id = :employeeId;
+
+insertGroupAssignment:
+INSERT INTO employee_permission_group (employee_id, group_id)
+VALUES (:employeeId, :groupId);

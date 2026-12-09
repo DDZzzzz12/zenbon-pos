@@ -6,6 +6,7 @@ import org.example.project.features.openinghours.data.remote.OpeningHoursApiClie
 /** Records the bulk-update and override-create requests; every other call returns empty. */
 internal class RecordingOpeningHoursApi : OpeningHoursApiClient {
     var bulk: OpeningHoursDto.BulkUpdateRequestDto? = null
+    var existingOverrides: List<OpeningHoursDto.OverrideResponseDto> = emptyList()
     var createdOverride: OpeningHoursDto.CreateOverrideRequestDto? = null
 
     override suspend fun getAll(): List<OpeningHoursDto.WeeklyResponseDto> = emptyList()
@@ -18,7 +19,7 @@ internal class RecordingOpeningHoursApi : OpeningHoursApiClient {
     override suspend fun getOverridesByDateRange(
         startDate: String,
         endDate: String,
-    ): List<OpeningHoursDto.OverrideResponseDto> = emptyList()
+    ): List<OpeningHoursDto.OverrideResponseDto> = existingOverrides
 
     override suspend fun createOverride(request: OpeningHoursDto.CreateOverrideRequestDto): OpeningHoursDto.OverrideResponseDto {
         createdOverride = request

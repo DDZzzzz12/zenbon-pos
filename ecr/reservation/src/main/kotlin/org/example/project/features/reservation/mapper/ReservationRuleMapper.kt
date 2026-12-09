@@ -2,9 +2,9 @@ package org.example.project.features.reservation.mapper
 
 import kotlinx.serialization.json.Json
 import org.example.project.core.domain.dto.reservation.ReservationRuleDto
-import org.example.project.features.reservation.domain.models.ReservationRule
+import org.example.project.features.reservation.domain.models.ReservationRuleRecord
 
-fun ReservationRule.toResponse(): ReservationRuleDto.ResponseDto {
+fun ReservationRuleRecord.toResponse(): ReservationRuleDto.ResponseDto {
     val slots =
         this.timeSlots?.let {
             try {
@@ -14,7 +14,7 @@ fun ReservationRule.toResponse(): ReservationRuleDto.ResponseDto {
             }
         }
     return ReservationRuleDto.ResponseDto(
-        id = this.id.value,
+        id = this.id,
         ruleDate = this.ruleDate.toString(),
         ruleType = this.ruleType,
         durationMinutes = this.durationMinutes,

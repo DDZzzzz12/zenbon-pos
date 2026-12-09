@@ -23,7 +23,11 @@ interface TseQueueApiClient {
         offset: Int = 0,
     ): List<TseSigningQueueDto.QueueEntryResponseDto>
 
-    suspend fun retryEntry(entryId: Long): TseSigningQueueDto.EntryOperationResponseDto
+    /**
+     * Signs [entryId] now. Answers the entry after the attempt: [TseSigningStatus.SIGNED] when it
+     * worked, otherwise still queued with its [TseSigningQueueDto.QueueEntryResponseDto.lastError].
+     */
+    suspend fun retryEntry(entryId: Long): TseSigningQueueDto.QueueEntryResponseDto
 
     /**
      * Abandons signing for [entryId]. [reason] is mandatory and rejected by the server when blank:
@@ -32,7 +36,7 @@ interface TseQueueApiClient {
     suspend fun cancelEntry(
         entryId: Long,
         reason: String,
-    ): TseSigningQueueDto.EntryOperationResponseDto
+    ): TseSigningQueueDto.QueueEntryResponseDto
 
     suspend fun pauseService(): TseSigningQueueDto.ServiceControlResponseDto
 

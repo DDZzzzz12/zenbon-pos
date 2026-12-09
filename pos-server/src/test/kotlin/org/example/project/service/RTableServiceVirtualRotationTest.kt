@@ -9,33 +9,21 @@ import org.example.project.core.domain.constants.WellKnownLocationTypes
 import org.example.project.core.domain.dto.order.ItemTransferHistoryDto
 import org.example.project.core.domain.dto.order.OrderItemDto
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.employee.data.repository.EmployeeInfoRepositoryImpl
-import org.example.project.features.employee.data.repository.EmployeeRepositoryImpl
-import org.example.project.features.employee.data.repository.PermissionGroupRepositoryImpl
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.order.data.repository.ItemTransferRepositoryImpl
-import org.example.project.features.order.data.service.RotationAssignmentServiceImpl
 import org.example.project.features.order.domain.service.OrderItemService
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.database.tables.ConfigKey
-import org.example.project.features.table.data.repository.CombinableTablesRepositoryImpl
-import org.example.project.features.table.data.repository.RTableRepositoryImpl
-import org.example.project.features.table.data.repository.TableSessionRepositoryImpl
-import org.example.project.features.table.data.service.RTableServiceImpl
-import org.example.project.features.table.data.service.TableSessionOwnerPolicyImpl
-import org.example.project.features.table.database.tables.TableSessionTable
-import org.example.project.features.table.domain.models.TableSession
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.experimental.newSuspendedTransaction
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.services.poolEmployee
+import org.example.project.testutils.seed.services.rTableService
+import org.example.project.testutils.seed.services.rotationAssignmentService
+import org.example.project.testutils.seed.setRoundRobinAssignment
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.Assertions.assertEquals
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertFailsWith
 
+/** The table service's round-robin open on virtual and normal tables, on TestDb. */
+@Tag("testdb")
 class RTableServiceVirtualRotationTest {
     /** Minimal stub — the round-robin path never calls OrderItemService methods. */
     private val stubOrderItemService =
@@ -86,50 +74,9 @@ class RTableServiceVirtualRotationTest {
             ) = emptyList<ItemTransferHistoryDto.ItemTransferHistoryResponseDto>()
         }
 
-    private val rotationService =
-        RotationAssignmentServiceImpl(
-            employeeRepository = EmployeeRepositoryImpl(),
-            configManager = ShopConfigurationManager,
-            permissionGroups = PermissionGroupRepositoryImpl(),
-            employeeInfoRepository = EmployeeInfoRepositoryImpl(),
-        )
-
-    private val service =
-        RTableServiceImpl(
-            tableRepository = RTableRepositoryImpl(),
-            tableSessionRepository = TableSessionRepositoryImpl(),
-            transferRepository = ItemTransferRepositoryImpl(),
-            orderItemService = stubOrderItemService,
-            combinableTablesRepository = CombinableTablesRepositoryImpl(),
-            ownerPolicy =
-                TableSessionOwnerPolicyImpl(
-                    configManager = ShopConfigurationManager,
-                    rotationAssignmentService = rotationService,
-                ),
-        )
-
-    private fun seedPoolEmployee(number: String): Employee {
-        val emp = TestData.createCashier(employeeNumber = number, username = "u_$number")
-        return transaction {
-            val refreshed = Employee.findById(emp.id)!!
-            refreshed.inRotationPool = true
-            refreshed
-        }
-    }
-
-    private suspend fun enableRoundRobin(configRepo: ConfigurationRepository) {
-        val shop = TestData.createShopInfo()
-        @Suppress("DEPRECATION")
-        newSuspendedTransaction {
-            configRepo.setSetting(
-                shopId = shop.id.value,
-                configKey = ConfigKey.ORDER_RULES,
-                value = """{"employeeSelectionOnFreeTable":false,"roundRobinAssignment":true}""",
-            )
-        }
-        ShopConfigurationManager.setOrderRotationCursor(null)
-        ShopConfigurationManager.refreshConfiguration()
-    }
+    private lateinit var db: TestDbScope
+    private val rotationService by lazy { db.rotationAssignmentService() }
+    private val service by lazy { db.rTableService(stubOrderItemService, rotationService) }
 
     /**
      * A virtual table (QUICK_SALE / VOUCHER) refuses to open a session at all since E2E-2026-09-18
@@ -139,27 +86,27 @@ class RTableServiceVirtualRotationTest {
      */
     @Test
     fun `virtual table refuses to open a session and does not advance the rotation cursor`() {
-        testApp(
+        testDbApp(
             setupData = {
-                val configRepo = ConfigurationRepository()
-                seedPoolEmployee("001")
-                seedPoolEmployee("002")
-                val caller = TestData.createCashier(employeeNumber = "999", username = "caller")
+                db = it
+                db.poolEmployee("001")
+                db.poolEmployee("002")
+                val caller = db.seed.cashier(employeeNumber = "999", username = "caller")
                 // QUICK_SALE is a virtual location type (isVirtual = true)
                 val virtualTable =
-                    TestData.createTable(
+                    db.seed.table(
                         tableNumber = "QS1",
                         seats = 0,
                         locationTypeId = WellKnownLocationTypes.QUICK_SALE,
                     )
 
                 runBlocking {
-                    enableRoundRobin(configRepo)
+                    db.seed.setRoundRobinAssignment(true)
 
                     val refusal =
                         assertFailsWith<PosException> {
                             service.getOrCreateSessionByTableId(
-                                virtualTable.id.value,
+                                virtualTable.id,
                                 caller.id.toString(),
                                 forEmployeeNumber = null,
                             )
@@ -170,57 +117,56 @@ class RTableServiceVirtualRotationTest {
                     assertEquals(null, ShopConfigurationManager.getOrderRotationCursor())
                 }
             },
-        ) { _ -> }
+        ) { _, _ -> }
     }
 
     @Test
     fun `non-virtual table with round-robin still picks rotation employee`() {
-        testApp(
+        testDbApp(
             setupData = {
-                val configRepo = ConfigurationRepository()
-                val emp1 = seedPoolEmployee("001")
-                seedPoolEmployee("002")
-                val caller = TestData.createCashier(employeeNumber = "999", username = "caller")
-                val table = TestData.createTable(tableNumber = "T_INDOOR") // INDOOR = non-virtual
+                db = it
+                val emp1 = db.poolEmployee("001")
+                db.poolEmployee("002")
+                val caller = db.seed.cashier(employeeNumber = "999", username = "caller")
+                val table = db.seed.table(tableNumber = "T_INDOOR") // INDOOR = non-virtual
 
                 runBlocking {
-                    enableRoundRobin(configRepo)
+                    db.seed.setRoundRobinAssignment(true)
                     val resp =
                         service.getOrCreateSessionByTableId(
-                            table.id.value,
+                            table.id,
                             caller.id.toString(),
                             forEmployeeNumber = null,
                         )
                     assertEquals(emp1.id.toString(), resp.employeeId)
-                    assertEquals(emp1.id.value, ShopConfigurationManager.getOrderRotationCursor())
+                    assertEquals(emp1.id, ShopConfigurationManager.getOrderRotationCursor())
                 }
             },
-        ) { _ -> }
+        ) { _, _ -> }
     }
 
     @Test
     fun `concurrent opens of the same free table create exactly one session`() {
-        testApp(
+        testDbApp(
             setupData = {
-                val configRepo = ConfigurationRepository()
-                val emp1 = seedPoolEmployee("001")
-                seedPoolEmployee("002")
-                val caller = TestData.createCashier(employeeNumber = "999", username = "caller")
-                val table = TestData.createTable(tableNumber = "RACE_T")
+                db = it
+                val emp1 = db.poolEmployee("001")
+                db.poolEmployee("002")
+                val caller = db.seed.cashier(employeeNumber = "999", username = "caller")
+                val table = db.seed.table(tableNumber = "RACE_T")
 
                 runBlocking {
-                    enableRoundRobin(configRepo)
+                    db.seed.setRoundRobinAssignment(true)
 
                     // Fire several concurrent opens of the SAME free table.
-                    // On Postgres the r_table FOR UPDATE lock serializes these; on H2 (test
-                    // engine) row locking holds the same invariant for this access pattern.
+                    // The r_table row lock serializes these (TestDb is real Postgres).
                     val results =
                         coroutineScope {
                             (1..5)
                                 .map {
                                     async {
                                         service.getOrCreateSessionByTableId(
-                                            table.id.value,
+                                            table.id,
                                             caller.id.toString(),
                                             forEmployeeNumber = null,
                                         )
@@ -228,21 +174,14 @@ class RTableServiceVirtualRotationTest {
                                 }.awaitAll()
                         }
 
-                    val activeCount =
-                        transaction {
-                            TableSession
-                                .find {
-                                    (TableSessionTable.table eq table.id.value) and
-                                        (TableSessionTable.completed eq false)
-                                }.count()
-                        }
+                    val activeCount = db.sql.long("SELECT COUNT(*) FROM table_session WHERE table_id = ? AND completed = false", table.id)
                     assertEquals(1L, activeCount)
                     // All callers get the same session id
                     assertEquals(1, results.map { it.id }.toSet().size)
                     // Cursor advanced exactly once (to the first pool employee)
-                    assertEquals(emp1.id.value, ShopConfigurationManager.getOrderRotationCursor())
+                    assertEquals(emp1.id, ShopConfigurationManager.getOrderRotationCursor())
                 }
             },
-        ) { _ -> }
+        ) { _, _ -> }
     }
 }

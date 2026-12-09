@@ -4,26 +4,29 @@ import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.delete
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
-import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.models.setup.VoucherSourceType
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.database.tables.BillTable
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.payment.domain.models.PaymentType
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.voucher.domain.models.Voucher
-import org.example.project.features.voucher.domain.models.VoucherRedeem
+import org.example.project.features.voucher.domain.models.NewVoucher
+import org.example.project.features.voucher.domain.models.NewVoucherRedeem
+import org.example.project.features.voucher.domain.repository.VoucherRedeemRepository
+import org.example.project.features.voucher.domain.repository.VoucherRepository
+import org.example.project.money.Decimal
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.decimal
+import org.example.project.testutils.seed.fiscalTerminal
+import org.example.project.testutils.seed.long
+import org.example.project.testutils.seed.longOrNull
+import org.example.project.testutils.seed.sales.BillRow
+import org.example.project.testutils.seed.sales.historicBill
+import org.example.project.testutils.seed.sales.historicPayment
+import org.example.project.testutils.seed.sales.orderLine
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -34,6 +37,7 @@ import kotlin.test.assertNull
  * the voucher balance is restored exactly once and the redemption is stamped `reversedByBill` with
  * the reverse bill — the stamp the Z-Bon and the DSFinV-K export read.
  */
+@Tag("testdb")
 @DisplayName("Storno of a voucher-paid bill restores the voucher once")
 class BillStornoVoucherRestoreTest {
     // Matches the fiscal+registered Terminal seeded below, so DELETE /api/v1/bills/{id} clears the
@@ -55,77 +59,47 @@ class BillStornoVoucherRestoreTest {
 
     private var voucherFixture: VoucherFixture? = null
 
-    private fun setupBillPaidByVoucher() {
-        val admin = TestData.createAdmin()
-        TestData.createShopInfo()
-        val vats = TestData.createDefaultVatRates()
-        val cash = TestData.createPaymentType("Cash", isCash = true)
-        val voucherType = TestData.createPaymentType("Voucher", isCash = false, isVoucher = true)
-        val tws = TestData.createTableWithSession("SVR1")
-        val category = TestData.createCategory("Voucher Cat")
-        val product = TestData.createProduct(category.id.value, "Voucher Product", "VCH001")
+    private lateinit var db: TestDbScope
 
-        TestData.createFiscalRegisteredTerminal(deviceId = deviceId, clientId = "TERM-TEST-SVR1")
+    /**
+     * On TestDb (step 5 S4e): the paid bill and its payment are rows of the row builder (a historic bill no service
+     * wrote), the voucher and its redemption go through `VoucherRepository` and `VoucherRedeemRepository`.
+     */
+    private fun TestDbScope.setupBillPaidByVoucher() {
+        this@BillStornoVoucherRestoreTest.db = this
+        val admin = seed.admin()
+        seed.shop()
+        val vats = seed.defaultVatRates()
+        val cash = seed.paymentType("Cash", isCash = true)
+        val voucherType = seed.paymentType("Voucher", isCash = false, isVoucher = true)
+        val tws = seed.tableWithSession("SVR1")
+        val category = seed.category("Voucher Cat")
+        val product = seed.product(category.id, "Voucher Product", "VCH001")
 
-        transaction {
-            val now = currentTimeStamp()
-            val session = TableSession.findById(tws.session.id)!!
-            val bill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "SVR-1"
-                    this.billAmount = BigDecimal("30.00")
-                    this.paidAmount = BigDecimal("30.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                }
-            val payment =
-                Payment.new {
-                    this.bill = bill
-                    this.paymentType = PaymentType.findById(voucherType.id.value)!!
-                    this.amount = BigDecimal("30.00")
-                    this.currency = "EUR"
-                    this.paymentStatus = PaymentStatus.COMPLETED
-                    this.paymentTime = now
-                }
-            val voucherItem =
-                OrderItem.new {
-                    this.session = session
-                    this.product = product
-                    this.unitPrice = BigDecimal("30.00")
-                    this.finalPrice = BigDecimal("30.00")
-                    this.itemStatus = ItemStatus.PAID
-                    this.vat = vats[0]
-                    this.takeAway = false
-                }
-            val voucher =
-                Voucher.new {
-                    this.orderItem = voucherItem
-                    this.voucherNumber = "G2026-0001"
-                    this.originalValue = BigDecimal("30.00")
-                    this.remainingValue = BigDecimal.ZERO
-                    this.fullyRedeemedAt = now
-                    this.createdAt = now
-                }
-            VoucherRedeem.new {
-                this.voucher = voucher
-                this.payment = payment
-                this.redeemAmount = BigDecimal("30.00")
-                this.redeemedAt = now
-                this.voucherType = VoucherSourceType.INTERNAL
-                this.voucherNumber = "G2026-0001"
+        seed.fiscalTerminal(deviceId, "TERM-TEST-SVR1")
+
+        val now = currentTimeStamp()
+        val bill = seed.historicBill(BillRow(admin.id, tws.sessionId, "SVR-1", "30.00", "30.00", now, now))
+        val payment = seed.historicPayment(bill, voucherType.id, "30.00", now)
+        val voucherItem = seed.orderLine(tws.sessionId, product.id, vats[0], "30.00", status = ItemStatus.PAID)
+        val voucher =
+            seed.write {
+                val vouchers = seed.repository<VoucherRepository>()
+                val created = vouchers.create(NewVoucher("G2026-0001", voucherItem, Decimal.parse("30.00")))
+                check(vouchers.compareAndSetBalance(created.id, Decimal.parse("30.00"), Decimal.ZERO, now))
+                seed.repository<VoucherRedeemRepository>().create(
+                    NewVoucherRedeem(created.id, payment, Decimal.parse("30.00"), VoucherSourceType.INTERNAL, "G2026-0001"),
+                )
+                created.id
             }
-            voucherFixture = VoucherFixture(bill.id.value, voucherType.id.value, cash.id.value, voucher.id.value)
-        }
+        voucherFixture = VoucherFixture(bill, voucherType.id, cash.id, voucher)
     }
 
     @Test
     fun `real deleteBill on a voucher bill stamps reversedByBill and restores once`() =
-        testApp(
-            setupData = { setupBillPaidByVoucher() },
-        ) { client ->
+        testDbApp(
+            setupData = { it.setupBillPaidByVoucher() },
+        ) { client, _ ->
             val token = TestAuthHelper.loginAs(client, "admin", deviceId = deviceId)
             val f = voucherFixture!!
 
@@ -135,24 +109,19 @@ class BillStornoVoucherRestoreTest {
             val delete = client.delete("/api/v1/bills/${f.billId}?reason=test") { bearerAuth(token) }
             assertEquals(HttpStatusCode.OK, delete.status, "body: ${delete.bodyAsText()}")
 
-            transaction {
-                val voucher = Voucher.findById(f.voucherId)!!
-                assertEquals(
-                    0,
-                    voucher.remainingValue.compareTo(BigDecimal("30.00")),
-                    "voucher restored exactly once (expected 30.00): actual=${voucher.remainingValue}",
-                )
-                assertNull(voucher.fullyRedeemedAt)
+            val voucher = db.sql.rows("SELECT remaining_value, fully_redeemed_at FROM voucher WHERE id = ?", f.voucherId).single()
+            val remaining = voucher.decimal("remaining_value")
+            assertEquals(0, remaining.compareTo(BigDecimal("30.00")), "voucher restored exactly once (expected 30.00): actual=$remaining")
+            assertNull(voucher["fully_redeemed_at"])
 
-                val reverseBill = Bill.find { BillTable.deletedBillId eq f.billId }.single()
-                val originalPayment = Bill.findById(f.billId)!!.payments.single()
-                assertEquals(
-                    reverseBill.id.value,
-                    originalPayment.voucherRedeem
-                        ?.reversedByBill
-                        ?.id
-                        ?.value,
-                )
-            }
+            val reverseBill = db.sql.long("SELECT id FROM bill WHERE deleted_bill_id = ?", f.billId)
+            val reversedBy =
+                db.sql
+                    .rows(
+                        "SELECT r.reversed_by_bill_id FROM voucher_redeem r JOIN payment p ON p.id = r.payment_id WHERE p.bill_id = ?",
+                        f.billId,
+                    ).single()
+                    .longOrNull("reversed_by_bill_id")
+            assertEquals(reverseBill, reversedBy)
         }
 }

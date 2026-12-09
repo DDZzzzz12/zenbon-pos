@@ -4,19 +4,17 @@ import kotlinx.coroutines.runBlocking
 import org.apache.pdfbox.Loader
 import org.apache.pdfbox.text.PDFTextStripper
 import org.example.project.core.domain.enums.setup.TseMode
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.salesinvoice.data.repository.ArNumberSequenceRepositoryImpl
-import org.example.project.features.salesinvoice.data.repository.SalesInvoiceRepositoryImpl
-import org.example.project.features.salesinvoice.data.service.BillInvoiceFactsGatherer
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceServiceImpl
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
 import org.example.project.features.salesinvoice.domain.service.InvoiceBuyer
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.features.tse.data.repository.TseTransactionRepositoryImpl
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.invoicing.appSalesInvoiceService
+import org.example.project.testutils.seed.invoicing.invoicingTestApp
+import org.example.project.testutils.seed.invoicing.salesInvoices
+import org.example.project.testutils.seed.invoicing.settledBillForInvoicing
+import org.example.project.testutils.seed.invoicing.updateSalesInvoice
 import org.example.project.utils.builder.tse.toTseQrCodeContent
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import org.koin.core.context.GlobalContext
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
@@ -31,7 +29,11 @@ import kotlin.test.assertTrue
  *
  * The till serial (ClientID) has no column on `sales_invoice`; it is frozen in
  * `tse_qr_code_payload`, which until now no code path ever wrote.
+ *
+ * On TestDb since step 5 S4j: the bill's TSE transaction is completed with a row update (as the entity setters did),
+ * the receipt QR is read through the production `TseTransactionRepositoryImpl`, the archive goes to a temp directory.
  */
+@Tag("testdb")
 class SalesInvoiceTseTextTest {
     private val buyer = InvoiceBuyer(name = "Musterfirma GmbH", street = "Industriestr. 5", zip = "10117", city = "Berlin")
 
@@ -44,50 +46,50 @@ class SalesInvoiceTseTextTest {
 
     private var cachedIssuer: java.util.UUID? = null
 
-    private fun service() =
-        SalesInvoiceServiceImpl(
-            repository = SalesInvoiceRepositoryImpl(),
-            numbers = ArNumberSequenceRepositoryImpl(),
-            facts = BillInvoiceFactsGatherer(),
-            pdf = GlobalContext.get().get(),
-            billRepository = GlobalContext.get().get(),
-            terminalRepository = GlobalContext.get().get(),
-            saleSigning = GlobalContext.get().get(),
-            configManager = GlobalContext.get().get(),
-            allocationWriter = GlobalContext.get().get(),
-        )
+    private lateinit var db: TestDbScope
+
+    private fun service() = appSalesInvoiceService()
 
     private fun issuer(): java.util.UUID =
-        cachedIssuer ?: transaction {
-            TestData.createAdmin(employeeNumber = "ISS_TSE", username = "issuer_tse").id.value
-        }.also { cachedIssuer = it }
+        cachedIssuer ?: db.seed
+            .admin(employeeNumber = "ISS_TSE", username = "issuer_tse")
+            .id
+            .also { cachedIssuer = it }
 
     /** The fixture bill, its TSE transaction completed to everything a receipt prints. */
-    private fun settledSignedBill(mode: TseMode) {
-        val bill = TestData.createSettledBillForInvoicing()
-        transaction {
-            val tx = Bill.findById(bill.id)!!.tseTransaction!!
-            tx.tseSerialNumber =
-                java.util.Base64
-                    .getEncoder()
-                    .encodeToString(serialBytes)
-            tx.processDataHash = "Beleg^28.30_0.00_0.00_0.00_0.00^28.30:Bar"
-            tx.publicKey = "cHVi"
-            tx.clientId = "TERM-INV"
-            tx.signature = signature
-            tx.tseMode = mode
-        }
+    private fun TestDbScope.settledSignedBill(mode: TseMode) {
+        val bill = seed.settledBillForInvoicing()
+        seed.rows.update(
+            "tse_transaction",
+            mapOf(
+                "tse_serial_number" to
+                    java.util.Base64
+                        .getEncoder()
+                        .encodeToString(serialBytes),
+                "process_data_hash" to "Beleg^28.30_0.00_0.00_0.00_0.00^28.30:Bar",
+                "public_key" to "cHVi",
+                "client_id" to "TERM-INV",
+                "signature" to signature,
+                "tse_mode" to mode,
+            ),
+            mapOf("id" to bill.tseTransactionId),
+        )
     }
 
-    private fun billId(): Long =
-        transaction {
-            Bill
-                .all()
-                .first()
-                .id.value
-        }
+    private fun scenario(
+        mode: TseMode,
+        block: () -> Unit,
+    ) = invoicingTestApp(setupData = { it.settledSignedBill(mode) }) { _, scope ->
+        db = scope
+        block()
+    }
 
-    private fun billQr(): String? = transaction { Bill.findById(billId())!!.tseTransaction!!.toTseQrCodeContent() }
+    private fun billId(): Long = db.sql.long("SELECT min(id) FROM bill")
+
+    private fun billQr(): String? {
+        val txId = db.sql.long("SELECT tse_transaction_id FROM bill WHERE id = ?", billId())
+        return db.seed.read { TseTransactionRepositoryImpl(db.engine).findById(txId)!! }.toTseQrCodeContent()
+    }
 
     private fun textOf(bytes: ByteArray): List<String> =
         Loader
@@ -98,7 +100,7 @@ class SalesInvoiceTseTextTest {
 
     private fun issueAndRead(beforeIssue: (Long) -> Unit = {}): Pair<Long, List<String>> {
         val svc = service()
-        val draftId = runBlocking { svc.createFromBill(billId(), buyer, null) }.id.value
+        val draftId = runBlocking { svc.createFromBill(billId(), buyer, null) }.id
         beforeIssue(draftId)
         runBlocking { svc.issue(draftId, issuer()) }
         return draftId to textOf(runBlocking { svc.reprint(draftId) })
@@ -106,14 +108,12 @@ class SalesInvoiceTseTextTest {
 
     @Test
     fun `a from-bill invoice prints the full TSE data, equal to the receipt's QR`() {
-        testApp(setupData = { settledSignedBill(TseMode.NORMAL) }) {
+        scenario(TseMode.NORMAL) {
             val (draftId, lines) = issueAndRead()
             val text = lines.joinToString("\n")
             val qr = assertNotNull(billQr()).split(";")
 
-            transaction {
-                assertEquals(billQr(), SalesInvoice.findById(draftId)!!.tseQrCodePayload, "the payload is frozen at creation")
-            }
+            assertEquals(billQr(), db.salesInvoices.findById(draftId)!!.tseQrCodePayload, "the payload is frozen at creation")
             listOf(
                 "TSE-Transaktion: ${qr[4]}",
                 "Start (UTC): ${qr[6]}",
@@ -132,11 +132,11 @@ class SalesInvoiceTseTextTest {
 
     @Test
     fun `a SIMULATION-signed bill's invoice prints the Ausfall line, never the fabricated values`() {
-        testApp(setupData = { settledSignedBill(TseMode.SIMULATION) }) {
+        scenario(TseMode.SIMULATION) {
             val (draftId, lines) = issueAndRead()
             val text = lines.joinToString("\n")
 
-            transaction { assertNull(SalesInvoice.findById(draftId)!!.tseQrCodePayload) }
+            assertNull(db.salesInvoices.findById(draftId)!!.tseQrCodePayload)
             assertTrue("Ausfall" in text, text)
             assertFalse("Signatur:" in lines, text)
             assertFalse(signature.take(30) in text.replace("\n", ""), "the SIM signature must not be printed:\n$text")
@@ -146,28 +146,25 @@ class SalesInvoiceTseTextTest {
 
     @Test
     fun `a draft created without the payload gets it at issue from the same transaction`() {
-        testApp(setupData = { settledSignedBill(TseMode.NORMAL) }) {
+        scenario(TseMode.NORMAL) {
             val (draftId, lines) =
-                issueAndRead { id -> transaction { SalesInvoice.findById(id)!!.tseQrCodePayload = null } }
+                issueAndRead { id -> db.seed.updateSalesInvoice(id, "tse_qr_code_payload" to null) }
 
-            transaction { assertEquals(billQr(), SalesInvoice.findById(draftId)!!.tseQrCodePayload) }
+            assertEquals(billQr(), db.salesInvoices.findById(draftId)!!.tseQrCodePayload)
             assertTrue("Kassen-Seriennr.: TERM-INV" in lines, lines.joinToString("\n"))
         }
     }
 
     @Test
     fun `negative control - the backfill refuses a transaction whose TANR differs from the snapshot`() {
-        testApp(setupData = { settledSignedBill(TseMode.NORMAL) }) {
+        scenario(TseMode.NORMAL) {
             val (draftId, lines) =
                 issueAndRead { id ->
-                    transaction {
-                        val draft = SalesInvoice.findById(id)!!
-                        draft.tseQrCodePayload = null
-                        draft.tseTransactionNumber = 1L // no longer the bill's TANR 4711
-                    }
+                    // tse_transaction_number 1: no longer the bill's TANR 4711
+                    db.seed.updateSalesInvoice(id, "tse_qr_code_payload" to null, "tse_transaction_number" to 1L)
                 }
 
-            transaction { assertNull(SalesInvoice.findById(draftId)!!.tseQrCodePayload) }
+            assertNull(db.salesInvoices.findById(draftId)!!.tseQrCodePayload)
             assertFalse("Kassen-Seriennr.: TERM-INV" in lines, "two transactions must never be mixed in one block")
         }
     }

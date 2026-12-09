@@ -10,9 +10,9 @@ import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.domain.dto.setup.ShopConfigurationDto
+import org.example.project.db.Transactor
 import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.features.setup.database.tables.ConfigKey
-import org.example.project.utils.dbQuery
 import org.koin.ktor.ext.inject
 import org.slf4j.LoggerFactory
 
@@ -25,6 +25,7 @@ private val logger = LoggerFactory.getLogger("BackofficeConfigurationRoutes")
 fun Route.backofficeConfigurationRoutes() {
     val configRepository by inject<ConfigurationRepository>()
     val configManager by inject<IShopConfigurationManager>()
+    val tx by inject<Transactor>()
 
     authenticate("auth-jwt") {
         route("/api/v1/config") {
@@ -48,7 +49,7 @@ fun Route.backofficeConfigurationRoutes() {
 
                 try {
                     val configJson =
-                        dbQuery {
+                        tx.run {
                             configRepository.getSetting(shopId, ConfigKey.BREAK_RULES_CONFIG.key)
                         } ?: Json.parseToJsonElement(ConfigKey.BREAK_RULES_CONFIG.defaultValue)
 
@@ -100,7 +101,7 @@ fun Route.backofficeConfigurationRoutes() {
 
                     val configJson = Json.encodeToString(request)
 
-                    dbQuery {
+                    tx.run(write = true) {
                         configRepository.setSetting(
                             shopId = shopId,
                             configKey = ConfigKey.BREAK_RULES_CONFIG,

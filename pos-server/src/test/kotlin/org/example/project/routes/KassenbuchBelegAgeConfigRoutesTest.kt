@@ -10,10 +10,10 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
 import org.example.project.core.domain.dto.setup.ShopConfigurationDto
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 
@@ -26,18 +26,19 @@ import kotlin.test.assertEquals
  * `ShopConfigurationManager` caches process-wide, so each test that changes the limit puts the
  * default back — a leaked 14 would silently refuse other tests' backdated fixtures.
  */
+@Tag("testdb")
 @DisplayName("Config — Kassenbuch Beleg-age limit")
 class KassenbuchBelegAgeConfigRoutesTest {
     private val path = "/api/v1/config/1/kassenbuch-beleg-age"
 
     @Test
     fun `an unset limit reads as the 31-day default`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createShopInfo()
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.shop()
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response = client.get(path) { bearerAuth(token) }
 
@@ -47,12 +48,12 @@ class KassenbuchBelegAgeConfigRoutesTest {
 
     @Test
     fun `a saved limit is read back`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createShopInfo()
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.shop()
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             try {
                 val put =
@@ -74,12 +75,12 @@ class KassenbuchBelegAgeConfigRoutesTest {
 
     @Test
     fun `a limit outside 1 to 366 is refused`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createShopInfo()
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.shop()
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             for (bad in listOf(0, 367, -1)) {
                 val response =

@@ -1,13 +1,12 @@
 package org.example.project.features.customexport.domain.catalogue
 
-import org.jetbrains.exposed.v1.core.Column
-
 /**
  * One aggregate cell an operator may tick on a to-many relation.
  *
  * A to-many relation cannot be joined — three partners holding four IBANs between them would come out
  * as a seven-row "partner list" with every other column duplicated and nothing in the file to say so.
- * An aggregate is the answer: one correlated scalar subquery per cell, so the row count is whatever
+ * An aggregate is the answer: one value per cell (a correlated scalar subquery, or a Kotlin reduction
+ * of the related rows), so the row count is whatever
  * the subject says it is and the operator still gets the related data.
  *
  * The rules below are checked in `init` rather than at request time, for the same reason
@@ -18,7 +17,7 @@ import org.jetbrains.exposed.v1.core.Column
  * @property key this aggregate's own identifier, unique within its table. A stored definition
  *   references it as `<pathKey>~<aggKey>`; see [key]'s guard for why the separator matters.
  * @property function how the related rows are reduced. See [AggregateFunction].
- * @property column the value being aggregated, or null for [AggregateFunction.COUNT], which counts
+ * @property column the value being aggregated (a column of the owning table, by SQL name), or null for [AggregateFunction.COUNT], which counts
  *   rows and has no value to read.
  * @property label the German heading offered in the picker, written by hand like [ExportColumn.label].
  * @property type how the cell is rendered. As on [ExportColumn], [ExportFieldType.MONEY] is a
@@ -29,10 +28,10 @@ import org.jetbrains.exposed.v1.core.Column
 class ExportAggregate(
     val key: String,
     val function: AggregateFunction,
-    val column: Column<*>?,
+    val column: String?,
     val label: String,
     val type: ExportFieldType,
-    orderColumn: Column<*>? = null,
+    orderColumn: String? = null,
 ) {
     init {
         require(key.isNotBlank()) { "An export aggregate needs a key; a blank one names nothing a definition could store." }
@@ -75,7 +74,7 @@ class ExportAggregate(
      *
      * Null on every other function, which reduces to a single value and has nothing to order.
      */
-    val orderColumn: Column<*>? = orderColumn ?: column.takeIf { function == AggregateFunction.LIST }
+    val orderColumn: String? = orderColumn ?: column.takeIf { function == AggregateFunction.LIST }
 
     init {
         // Stated as a requirement and not left implicit in the line above: a future edit that changes

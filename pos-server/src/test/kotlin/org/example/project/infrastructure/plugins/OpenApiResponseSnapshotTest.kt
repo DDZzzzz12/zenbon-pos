@@ -9,8 +9,9 @@ import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.example.project.testutils.Snapshots
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.services.setApiDocsEnabled
+import org.example.project.testutils.seed.testDbApp
+import org.junit.jupiter.api.Tag
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
@@ -26,6 +27,7 @@ import kotlin.test.assertEquals
  * operations kept their paths but silently lost their 202/403 bodies (and `ErrorResponse` left
  * `components.schemas`). The snapshot is `openapi-responses.snapshot.txt`; see [Snapshots] for re-recording.
  */
+@Tag("testdb")
 class OpenApiResponseSnapshotTest {
     private companion object {
         /** Operation keys in a path item; everything else there is metadata, not an endpoint. */
@@ -35,15 +37,15 @@ class OpenApiResponseSnapshotTest {
 
     @Test
     fun `generated spec documents the same response bodies`() =
-        testApp { client ->
-            TestData.setApiDocsEnabled(true)
+        testDbApp { client, db ->
+            db.seed.setApiDocsEnabled(true)
             val body =
                 try {
                     val response = client.get("/openapi-generated.json")
                     assertEquals(HttpStatusCode.OK, response.status)
                     response.bodyAsText()
                 } finally {
-                    TestData.setApiDocsEnabled(false)
+                    db.seed.setApiDocsEnabled(false)
                 }
             val document = Json.parseToJsonElement(body).jsonObject
             Snapshots.assertMatches("openapi-responses.snapshot.txt", (responseLines(document) + schemaLines(document)).sorted())

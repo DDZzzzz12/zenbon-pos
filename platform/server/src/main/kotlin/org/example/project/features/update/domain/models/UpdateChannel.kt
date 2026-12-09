@@ -4,7 +4,7 @@ package org.example.project.features.update.domain.models
  * Which GitHub repository releases are fetched from — and, since 2026-09-04, the repository itself.
  *
  * [PUBLIC] is the open-source repository and needs no credentials; [PRIVATE] is the internal one and
- * only works once a token has been stored (see `UpdateSettingsRepository.setToken`).
+ * only works once a token has been stored (see `UpdateSettingsService.setToken`).
  *
  * **The coordinates live here on purpose.** They used to be free-standing `repo_owner`/`repo_name`
  * settings that the channel did not touch, and the admin panel had no control for them — so

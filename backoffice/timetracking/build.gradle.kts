@@ -8,11 +8,18 @@ dependencies {
     implementation(projects.platformApi)
     implementation(projects.backofficeApi)
 
+    // Transactor (the service owns the transaction boundary)
+    implementation(projects.platformDb)
+
     // Server-common utilities (dbQuery, formatters, error handling)
     implementation(projects.platformServerCommon)
 
-    // Backoffice data tier (database tables, entity models, repositories — provides Exposed transitively)
+    // Backoffice data tier (record models, repository and service interfaces)
     implementation(projects.backofficeData)
+
+    // Backoffice SQLDelight stores and the :platform-db framework (Transactor, engine) they run on
+    implementation(projects.backofficeSqldelight)
+    implementation(projects.platformDb)
 
     // Ktor (for route definitions)
     implementation(libs.ktor.serverCore)

@@ -1,17 +1,14 @@
 package org.example.project.features.allocation
 
-import org.example.project.features.allocation.data.repository.AllocationRepositoryImpl
 import org.example.project.features.allocation.data.service.AllocationWriter
 import org.example.project.features.allocation.domain.models.AllocationMatchedBy
 import org.example.project.features.allocation.domain.models.AllocationSourceKind
 import org.example.project.features.allocation.domain.models.AllocationTargetKind
 import org.example.project.features.allocation.domain.models.NewAllocation
-import org.example.project.features.document.domain.models.BankStatementTransaction
-import org.example.project.features.document.domain.models.Invoice
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.accounting.AccountingScopeTest
+import org.example.project.testutils.seed.accounting.allocation
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -21,46 +18,43 @@ import kotlin.test.assertNull
 /**
  * The writer's contract: an allocation and the residuals it changes are written together.
  *
- * Every assertion reads in its **own** transaction — within one, Exposed's identity map can serve
+ * Every assertion reads in its **own** transaction — within one, the former Exposed identity map could serve
  * back the instance just written rather than what the column actually stored.
  */
+@Tag("testdb")
 @DisplayName("AllocationWriter writes an allocation and both residuals")
-class AllocationWriterTest {
-    private val writer = AllocationWriter(AllocationRepositoryImpl())
+class AllocationWriterTest : AccountingScopeTest() {
+    private val writer by lazy { repository<AllocationWriter>() }
 
     @Test
     fun `allocating part of a transaction to an invoice reduces both residuals`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            val invoiceId = transaction { AllocationFixtures.newInvoice(BigDecimal("100.0000")).id.value }
-            val transactionId = transaction { AllocationFixtures.newBankTransaction(BigDecimal("100.0000")).id.value }
+        val invoiceId = tx { alloc.newInvoice(BigDecimal("100.0000")).id }
+        val transactionId = tx { alloc.newBankTransaction(BigDecimal("100.0000")).id }
 
-            transaction {
-                writer.allocate(bankToInvoice(transactionId, invoiceId, BigDecimal("40.00")))
-            }
+        tx {
+            writer.allocate(bankToInvoice(transactionId, invoiceId, BigDecimal("40.00")))
+        }
 
-            transaction {
-                assertResidual("60.0000", Invoice.findById(invoiceId)!!.openAmount)
-                assertResidual("60.0000", BankStatementTransaction.findById(transactionId)!!.openAmount)
-            }
+        tx {
+            assertResidual("60.0000", fx.invoices.findById(invoiceId)!!.openAmount)
+            assertResidual("60.0000", fx.transactions.findById(transactionId)!!.openAmount)
         }
     }
 
     /** The split case: one invoice settled out of two different transactions. */
     @Test
     fun `two allocations from two transactions both reduce the same invoice`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            val invoiceId = transaction { AllocationFixtures.newInvoice(BigDecimal("100.0000")).id.value }
-            val firstId = transaction { AllocationFixtures.newBankTransaction(BigDecimal("70.0000")).id.value }
-            val secondId = transaction { AllocationFixtures.newBankTransaction(BigDecimal("30.0000")).id.value }
+        val invoiceId = tx { alloc.newInvoice(BigDecimal("100.0000")).id }
+        val firstId = tx { alloc.newBankTransaction(BigDecimal("70.0000")).id }
+        val secondId = tx { alloc.newBankTransaction(BigDecimal("30.0000")).id }
 
-            transaction { writer.allocate(bankToInvoice(firstId, invoiceId, BigDecimal("70.00"))) }
-            transaction { writer.allocate(bankToInvoice(secondId, invoiceId, BigDecimal("30.00"))) }
+        tx { writer.allocate(bankToInvoice(firstId, invoiceId, BigDecimal("70.00"))) }
+        tx { writer.allocate(bankToInvoice(secondId, invoiceId, BigDecimal("30.00"))) }
 
-            transaction {
-                assertResidual("0.0000", Invoice.findById(invoiceId)!!.openAmount)
-                assertResidual("0.0000", BankStatementTransaction.findById(firstId)!!.openAmount)
-                assertResidual("0.0000", BankStatementTransaction.findById(secondId)!!.openAmount)
-            }
+        tx {
+            assertResidual("0.0000", fx.invoices.findById(invoiceId)!!.openAmount)
+            assertResidual("0.0000", fx.transactions.findById(firstId)!!.openAmount)
+            assertResidual("0.0000", fx.transactions.findById(secondId)!!.openAmount)
         }
     }
 
@@ -70,75 +64,67 @@ class AllocationWriterTest {
      */
     @Test
     fun `a cash-book source reduces an invoice residual exactly as a bank transaction does`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) {
-            val invoiceId = transaction { AllocationFixtures.newInvoice(BigDecimal("42.5000")).id.value }
-            val headerId = transaction { AllocationFixtures.newKassenbuchHeader(BigDecimal("42.5000")).id.value }
+        seed.admin()
+        val invoiceId = tx { alloc.newInvoice(BigDecimal("42.5000")).id }
+        val headerId = tx { alloc.newKassenbuchHeader(BigDecimal("42.5000")) }
 
-            transaction {
-                writer.allocate(
-                    NewAllocation(
-                        sourceKind = AllocationSourceKind.CASH_BOOK_ENTRY,
-                        targetKind = AllocationTargetKind.INVOICE,
-                        amount = BigDecimal("42.50"),
-                        matchedBy = AllocationMatchedBy.MANUAL,
-                        kassenbuchHeaderId = headerId,
-                        invoiceId = invoiceId,
-                    ),
-                )
-            }
+        tx {
+            writer.allocate(
+                NewAllocation(
+                    sourceKind = AllocationSourceKind.CASH_BOOK_ENTRY,
+                    targetKind = AllocationTargetKind.INVOICE,
+                    amount = BigDecimal("42.50"),
+                    matchedBy = AllocationMatchedBy.MANUAL,
+                    kassenbuchHeaderId = headerId,
+                    invoiceId = invoiceId,
+                ),
+            )
+        }
 
-            transaction {
-                assertResidual("0.0000", Invoice.findById(invoiceId)!!.openAmount)
-            }
+        tx {
+            assertResidual("0.0000", fx.invoices.findById(invoiceId)!!.openAmount)
         }
     }
 
     @Test
     fun `removing an allocation restores both residuals`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            val invoiceId = transaction { AllocationFixtures.newInvoice(BigDecimal("100.0000")).id.value }
-            val transactionId = transaction { AllocationFixtures.newBankTransaction(BigDecimal("100.0000")).id.value }
+        val invoiceId = tx { alloc.newInvoice(BigDecimal("100.0000")).id }
+        val transactionId = tx { alloc.newBankTransaction(BigDecimal("100.0000")).id }
 
-            val allocationId =
-                transaction {
-                    writer.allocate(bankToInvoice(transactionId, invoiceId, BigDecimal("40.00"))).id.value
-                }
-
-            transaction { writer.remove(allocationId) }
-
-            transaction {
-                assertResidual("100.0000", Invoice.findById(invoiceId)!!.openAmount)
-                assertResidual("100.0000", BankStatementTransaction.findById(transactionId)!!.openAmount)
+        val allocationId =
+            tx {
+                writer.allocate(bankToInvoice(transactionId, invoiceId, BigDecimal("40.00"))).id
             }
+
+        tx { writer.remove(allocationId) }
+
+        tx {
+            assertResidual("100.0000", fx.invoices.findById(invoiceId)!!.openAmount)
+            assertResidual("100.0000", fx.transactions.findById(transactionId)!!.openAmount)
         }
     }
 
     /** A bank fee has no document behind it, but the money still left the account. */
     @Test
     fun `a target with no residual still reduces the source transaction`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            val transactionId = transaction { AllocationFixtures.newBankTransaction(BigDecimal("9.9900")).id.value }
+        val transactionId = tx { alloc.newBankTransaction(BigDecimal("9.9900")).id }
 
-            transaction {
-                writer.allocate(
-                    NewAllocation(
-                        sourceKind = AllocationSourceKind.BANK_TRANSACTION,
-                        targetKind = AllocationTargetKind.FEE,
-                        amount = BigDecimal("9.99"),
-                        matchedBy = AllocationMatchedBy.MANUAL,
-                        bankTransactionId = transactionId,
-                        accountNo = "6855",
-                        bookingText = "Kontoführungsgebühr",
-                    ),
-                )
-            }
+        tx {
+            writer.allocate(
+                NewAllocation(
+                    sourceKind = AllocationSourceKind.BANK_TRANSACTION,
+                    targetKind = AllocationTargetKind.FEE,
+                    amount = BigDecimal("9.99"),
+                    matchedBy = AllocationMatchedBy.MANUAL,
+                    bankTransactionId = transactionId,
+                    accountNo = "6855",
+                    bookingText = "Kontoführungsgebühr",
+                ),
+            )
+        }
 
-            transaction {
-                assertResidual("0.0000", BankStatementTransaction.findById(transactionId)!!.openAmount)
-            }
+        tx {
+            assertResidual("0.0000", fx.transactions.findById(transactionId)!!.openAmount)
         }
     }
 
@@ -148,26 +134,24 @@ class AllocationWriterTest {
      */
     @Test
     fun `a source kind without its id is rejected before anything is written`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            val invoiceId = transaction { AllocationFixtures.newInvoice(BigDecimal("100.0000")).id.value }
+        val invoiceId = tx { alloc.newInvoice(BigDecimal("100.0000")).id }
 
-            transaction {
-                assertFailsWith<IllegalArgumentException> {
-                    writer.allocate(
-                        NewAllocation(
-                            sourceKind = AllocationSourceKind.BANK_TRANSACTION,
-                            targetKind = AllocationTargetKind.INVOICE,
-                            amount = BigDecimal("40.00"),
-                            matchedBy = AllocationMatchedBy.MANUAL,
-                            invoiceId = invoiceId,
-                        ),
-                    )
-                }
+        tx {
+            assertFailsWith<IllegalArgumentException> {
+                writer.allocate(
+                    NewAllocation(
+                        sourceKind = AllocationSourceKind.BANK_TRANSACTION,
+                        targetKind = AllocationTargetKind.INVOICE,
+                        amount = BigDecimal("40.00"),
+                        matchedBy = AllocationMatchedBy.MANUAL,
+                        invoiceId = invoiceId,
+                    ),
+                )
             }
+        }
 
-            transaction {
-                assertNull(Invoice.findById(invoiceId)!!.openAmount, "nothing may be written for a rejected allocation")
-            }
+        tx {
+            assertNull(fx.invoices.findById(invoiceId)!!.openAmount, "nothing may be written for a rejected allocation")
         }
     }
 

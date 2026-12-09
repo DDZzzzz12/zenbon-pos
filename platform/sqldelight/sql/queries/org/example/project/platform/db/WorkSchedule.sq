@@ -1,0 +1,29 @@
+-- work_schedules (WorkSchedules). Explicit column lists in schema order; none of these columns is quoted by
+-- Exposed. start_time is a zero-padded "HH:MM" string, so its text order is its time order.
+
+selectByEmployee:
+SELECT work_schedules.id, work_schedules.employee_id, work_schedules.day_of_week, work_schedules.start_time,
+       work_schedules.end_time, work_schedules.break_duration, work_schedules.created_at, work_schedules.updated_at
+FROM work_schedules
+WHERE work_schedules.employee_id = :employeeId
+ORDER BY work_schedules.day_of_week ASC, work_schedules.start_time ASC;
+
+selectByEmployeeAndDay:
+SELECT work_schedules.id, work_schedules.employee_id, work_schedules.day_of_week, work_schedules.start_time,
+       work_schedules.end_time, work_schedules.break_duration, work_schedules.created_at, work_schedules.updated_at
+FROM work_schedules
+WHERE work_schedules.employee_id = :employeeId AND work_schedules.day_of_week = :dayOfWeek
+ORDER BY work_schedules.start_time ASC;
+
+employeeExists:
+SELECT COUNT(*) FROM employees WHERE employees.employee_id = :employeeId;
+
+insert:
+INSERT INTO work_schedules (id, employee_id, day_of_week, start_time, end_time, break_duration, created_at, updated_at)
+VALUES (:id, :employeeId, :dayOfWeek, :startTime, :endTime, :breakDuration, :createdAt, :updatedAt);
+
+deleteByEmployeeAndDay:
+DELETE FROM work_schedules WHERE work_schedules.employee_id = :employeeId AND work_schedules.day_of_week = :dayOfWeek;
+
+deleteAllByEmployee:
+DELETE FROM work_schedules WHERE work_schedules.employee_id = :employeeId;

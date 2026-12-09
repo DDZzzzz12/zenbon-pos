@@ -2,18 +2,13 @@ package org.example.project.features.dsfinvk
 
 import kotlinx.coroutines.runBlocking
 import kotlinx.datetime.LocalDateTime
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShopOrNull
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertTrue
@@ -24,46 +19,47 @@ import kotlin.test.assertTrue
  * atTime(23,59,59) bound silently dropped it, so validate said "no Z-reports" for an export
  * that would in fact ship one).
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K validate window parity (round-3 CONT-2)")
 class DsfinvkValidateWindowTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
     fun `closing at 23-59-59-5 of the end date is counted by validate`() {
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
-            ZBon.new {
-                this.shopInfo = shop
-                this.employee = admin
-                this.startTime = LocalDateTime(2026, 7, 13, 8, 0)
-                this.endTime = LocalDateTime(2026, 7, 13, 23, 59, 59, 500_000_000)
-                this.cancelledAmount = BigDecimal.ZERO
-                this.totalDiscounts = BigDecimal.ZERO
-                this.totalPosRevenue = BigDecimal.ZERO
-                this.adminTip = BigDecimal.ZERO
-                this.openingBalance = BigDecimal.ZERO
-                this.expenses = BigDecimal.ZERO
-                this.cashRevenue = BigDecimal.ZERO
-                this.closingBalance = BigDecimal.ZERO
-                this.createdAt = LocalDateTime(2026, 7, 13, 23, 59, 59, 500_000_000)
-                this.trainingRevenue = BigDecimal.ZERO
-                this.trainingBillCount = 0
-                this.refundAmount = BigDecimal.ZERO
-                this.stornoBillCount = 0
-                this.zbonNummer = 1L
-            }
-        }
+        val admin = db.seed.admin()
+        val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
+        db.fiscal.zBon(
+            shopId = shop.shopId,
+            employeeId = admin.id,
+            startTime = LocalDateTime(2026, 7, 13, 8, 0),
+            endTime = LocalDateTime(2026, 7, 13, 23, 59, 59, 500_000_000),
+            cancelledAmount = BigDecimal.ZERO,
+            totalDiscounts = BigDecimal.ZERO,
+            totalPosRevenue = BigDecimal.ZERO,
+            adminTip = BigDecimal.ZERO,
+            openingBalance = BigDecimal.ZERO,
+            expenses = BigDecimal.ZERO,
+            cashRevenue = BigDecimal.ZERO,
+            closingBalance = BigDecimal.ZERO,
+            createdAt = LocalDateTime(2026, 7, 13, 23, 59, 59, 500_000_000),
+            trainingRevenue = BigDecimal.ZERO,
+            trainingBillCount = 0,
+            refundAmount = BigDecimal.ZERO,
+            stornoBillCount = 0,
+            zbonNummer = 1L,
+        )
 
         val result = runBlocking { service.validateExportData("2026-07-13", "2026-07-13") }
         assertTrue(

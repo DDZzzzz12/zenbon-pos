@@ -8,41 +8,47 @@ package org.example.project.features.table.data.service
 import io.ktor.http.HttpStatusCode
 import org.example.project.core.domain.dto.table.LocationTypeDto
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
+import org.example.project.features.table.domain.models.LocationTypeChange
+import org.example.project.features.table.domain.models.LocationTypeRecord
+import org.example.project.features.table.domain.models.NewLocationType
 import org.example.project.features.table.domain.repository.LocationTypeRepository
 import org.example.project.features.table.domain.service.LocationTypeService
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.utils.SystemRecordGuard
-import org.example.project.utils.dbQuery
 import org.slf4j.LoggerFactory
 
 class LocationTypeServiceImpl(
     private val locationTypeRepository: LocationTypeRepository,
+    private val tx: Transactor,
 ) : LocationTypeService {
     private val logger = LoggerFactory.getLogger(LocationTypeServiceImpl::class.java)
 
     override suspend fun getAll(): LocationTypeDto.ListResponseDto =
-        dbQuery {
+        tx.run {
             val locationTypes = locationTypeRepository.getAll().map { it.toDto() }
             logger.debug("getAll: returned {} location types", locationTypes.size)
             LocationTypeDto.ListResponseDto(locationTypes = locationTypes)
         }
 
     override suspend fun getById(id: Long): LocationTypeDto.ResponseDto =
-        dbQuery {
+        tx.run {
             val entity = locationTypeRepository.getById(id) ?: throw locationTypeNotFound(id)
             entity.toDto()
         }
 
     override suspend fun create(request: LocationTypeDto.CreateRequestDto): LocationTypeDto.ResponseDto =
-        dbQuery {
+        tx.run(write = true) {
             val entity =
                 locationTypeRepository.create(
-                    name = request.name,
-                    englishName = request.englishName,
-                    chineseName = request.chineseName,
-                    isVirtual = request.isVirtual,
-                    isTakeaway = request.isTakeaway,
-                    sortOrder = request.sortOrder,
+                    NewLocationType(
+                        name = request.name,
+                        englishName = request.englishName,
+                        chineseName = request.chineseName,
+                        isVirtual = request.isVirtual,
+                        isTakeaway = request.isTakeaway,
+                        sortOrder = request.sortOrder,
+                    ),
                 )
             logger.info("create: created location type name={}", request.name)
             entity.toDto()
@@ -52,24 +58,26 @@ class LocationTypeServiceImpl(
         id: Long,
         request: LocationTypeDto.UpdateRequestDto,
     ): LocationTypeDto.ResponseDto =
-        dbQuery {
+        tx.run(write = true) {
             requireNotSystem(id, "changed")
             val entity =
                 locationTypeRepository.update(
-                    id = id,
-                    name = request.name,
-                    englishName = request.englishName,
-                    chineseName = request.chineseName,
-                    isVirtual = request.isVirtual,
-                    isTakeaway = request.isTakeaway,
-                    sortOrder = request.sortOrder,
+                    id,
+                    LocationTypeChange(
+                        name = request.name,
+                        englishName = request.englishName,
+                        chineseName = request.chineseName,
+                        isVirtual = request.isVirtual,
+                        isTakeaway = request.isTakeaway,
+                        sortOrder = request.sortOrder,
+                    ),
                 ) ?: throw locationTypeNotFound(id)
             logger.info("update: updated location type id={}", id)
             entity.toDto()
         }
 
     override suspend fun delete(id: Long) {
-        dbQuery {
+        tx.run(write = true) {
             requireNotSystem(id, "deleted")
             val tableCount = locationTypeRepository.countTablesUsing(id)
             val elementCount = locationTypeRepository.countRoomElementsUsing(id)
@@ -85,9 +93,9 @@ class LocationTypeServiceImpl(
         logger.info("delete: deleted location type id={}", id)
     }
 
-    private fun org.example.project.features.table.domain.models.LocationType.toDto() =
+    private fun LocationTypeRecord.toDto() =
         LocationTypeDto.ResponseDto(
-            id = id.value,
+            id = id,
             name = name,
             englishName = englishName,
             chineseName = chineseName,

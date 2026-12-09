@@ -1,0 +1,91 @@
+-- invoice_line, invoice_vat_breakdown, invoice_allowance_charge and invoice_booking
+-- (InvoiceRecordRepositoryImpl). No identifier of the four tables is quoted. Money is never summed or ordered in
+-- SQL; child rows are read in id order, which is the order they were written in. The three child sets are
+-- replaced whole (delete, then insert in order). invoice_booking has at most one row per invoice
+-- (idx_invoice_booking_invoice_id); updateBooking writes all ten value columns, computed in Kotlin from the
+-- stored row.
+
+deleteLines:
+DELETE FROM invoice_line WHERE invoice_line.invoice_id = :invoiceId;
+
+insertLine:
+INSERT INTO invoice_line (invoice_id, line_id, item_name, item_description, quantity, unit_code, net_unit_price,
+                          line_net_amount, vat_category_code, vat_rate, seller_item_id, buyer_item_id,
+                          item_standard_id)
+VALUES (:invoiceId, :lineId, :itemName, :itemDescription, :quantity, :unitCode, :netUnitPrice,
+        :lineNetAmount, :vatCategoryCode, :vatRate, :sellerItemId, :buyerItemId, :itemStandardId);
+
+selectLinesByInvoiceIds:
+SELECT invoice_line.id, invoice_line.invoice_id, invoice_line.line_id, invoice_line.item_name,
+       invoice_line.item_description, invoice_line.quantity, invoice_line.unit_code, invoice_line.net_unit_price,
+       invoice_line.line_net_amount, invoice_line.vat_category_code, invoice_line.vat_rate,
+       invoice_line.seller_item_id, invoice_line.buyer_item_id, invoice_line.item_standard_id
+FROM invoice_line
+WHERE invoice_line.invoice_id IN ?
+ORDER BY invoice_line.id;
+
+deleteVatBreakdown:
+DELETE FROM invoice_vat_breakdown WHERE invoice_vat_breakdown.invoice_id = :invoiceId;
+
+insertVatBreakdown:
+INSERT INTO invoice_vat_breakdown (invoice_id, vat_category_code, vat_rate, taxable_amount, vat_amount,
+                                   exemption_reason_code, exemption_reason_text, description)
+VALUES (:invoiceId, :vatCategoryCode, :vatRate, :taxableAmount, :vatAmount, :exemptionReasonCode,
+        :exemptionReasonText, :description);
+
+selectVatBreakdownByInvoiceIds:
+SELECT invoice_vat_breakdown.id, invoice_vat_breakdown.invoice_id, invoice_vat_breakdown.vat_category_code,
+       invoice_vat_breakdown.vat_rate, invoice_vat_breakdown.taxable_amount, invoice_vat_breakdown.vat_amount,
+       invoice_vat_breakdown.exemption_reason_code, invoice_vat_breakdown.exemption_reason_text,
+       invoice_vat_breakdown.description
+FROM invoice_vat_breakdown
+WHERE invoice_vat_breakdown.invoice_id IN ?
+ORDER BY invoice_vat_breakdown.id;
+
+deleteAllowancesCharges:
+DELETE FROM invoice_allowance_charge WHERE invoice_allowance_charge.invoice_id = :invoiceId;
+
+insertAllowanceCharge:
+INSERT INTO invoice_allowance_charge (invoice_id, is_charge, amount, base_amount, percentage, reason_code,
+                                      reason_text, vat_category_code, vat_rate)
+VALUES (:invoiceId, :isCharge, :amount, :baseAmount, :percentage, :reasonCode, :reasonText, :vatCategoryCode,
+        :vatRate);
+
+selectAllowancesChargesByInvoiceIds:
+SELECT invoice_allowance_charge.id, invoice_allowance_charge.invoice_id, invoice_allowance_charge.is_charge,
+       invoice_allowance_charge.amount, invoice_allowance_charge.base_amount, invoice_allowance_charge.percentage,
+       invoice_allowance_charge.reason_code, invoice_allowance_charge.reason_text,
+       invoice_allowance_charge.vat_category_code, invoice_allowance_charge.vat_rate
+FROM invoice_allowance_charge
+WHERE invoice_allowance_charge.invoice_id IN ?
+ORDER BY invoice_allowance_charge.id;
+
+selectBookingByInvoice:
+SELECT invoice_booking.id, invoice_booking.invoice_id, invoice_booking.account_no, invoice_booking.bp_account_no,
+       invoice_booking.bu_code, invoice_booking.booking_text, invoice_booking.cost_category_id,
+       invoice_booking.cost_category_id2, invoice_booking.cost_amount, invoice_booking.type_of_receivable,
+       invoice_booking.payment_dunning_block, invoice_booking.paid_at
+FROM invoice_booking
+WHERE invoice_booking.invoice_id = :invoiceId;
+
+selectBookingsByInvoiceIds:
+SELECT invoice_booking.id, invoice_booking.invoice_id, invoice_booking.account_no, invoice_booking.bp_account_no,
+       invoice_booking.bu_code, invoice_booking.booking_text, invoice_booking.cost_category_id,
+       invoice_booking.cost_category_id2, invoice_booking.cost_amount, invoice_booking.type_of_receivable,
+       invoice_booking.payment_dunning_block, invoice_booking.paid_at
+FROM invoice_booking
+WHERE invoice_booking.invoice_id IN ?
+ORDER BY invoice_booking.id;
+
+insertBooking:
+INSERT INTO invoice_booking (invoice_id, account_no, bp_account_no, bu_code, booking_text, cost_category_id,
+                             cost_category_id2, cost_amount, type_of_receivable, payment_dunning_block, paid_at)
+VALUES (:invoiceId, :accountNo, :bpAccountNo, :buCode, :bookingText, :costCategoryId, :costCategoryId2,
+        :costAmount, :typeOfReceivable, :paymentDunningBlock, :paidAt);
+
+updateBooking:
+UPDATE invoice_booking
+SET account_no = :accountNo, bp_account_no = :bpAccountNo, bu_code = :buCode, booking_text = :bookingText,
+    cost_category_id = :costCategoryId, cost_category_id2 = :costCategoryId2, cost_amount = :costAmount,
+    type_of_receivable = :typeOfReceivable, payment_dunning_block = :paymentDunningBlock, paid_at = :paidAt
+WHERE invoice_booking.invoice_id = :invoiceId;

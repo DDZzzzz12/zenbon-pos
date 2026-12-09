@@ -5,6 +5,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -16,6 +19,9 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import org.example.project.admin.core.presentation.strings.AdminStringKeys
 import org.example.project.admin.features.staff.presentation.EmployeeEditor
@@ -31,6 +37,7 @@ import org.example.project.ui.components.PosDialogAction
 import org.example.project.ui.components.PosDialogKind
 import org.example.project.ui.components.PosDropdown
 import org.example.project.ui.components.PosDropdownItem
+import org.example.project.ui.components.PosIconButton
 import org.example.project.ui.components.PosPickerField
 import org.example.project.ui.components.PosTextField
 import org.example.project.ui.components.form.rememberPosFormFocus
@@ -96,11 +103,24 @@ fun EmployeeEditorDialog(
                     isError = EmployeeField.USERNAME in formErrors,
                     supportingText = formErrors[EmployeeField.USERNAME]?.let { msg -> { Text(msg) } },
                 )
+                // The manager types the initial password and hands it over, so it can be revealed to check what was
+                // typed, but is masked by default: a dialog open on a shared screen must not show it (rt77 N6).
+                var passwordVisible by remember { mutableStateOf(false) }
                 PosTextField(
                     editor.password,
                     { v -> onField { it.copy(password = v) } },
                     requiredLabel(str(AdminStringKeys.StaffFieldPassword)),
                     modifier = anchor(EmployeeField.PASSWORD),
+                    keyboardType = KeyboardType.Password,
+                    visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                    trailingIcon = {
+                        PosIconButton(
+                            icon = if (passwordVisible) Icons.Default.Visibility else Icons.Default.VisibilityOff,
+                            contentDescription =
+                                str(if (passwordVisible) AdminStringKeys.LoginHidePassword else AdminStringKeys.LoginShowPassword),
+                            onClick = { passwordVisible = !passwordVisible },
+                        )
+                    },
                     isError = EmployeeField.PASSWORD in formErrors,
                     supportingText = formErrors[EmployeeField.PASSWORD]?.let { msg -> { Text(msg) } },
                 )

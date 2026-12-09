@@ -1,37 +1,46 @@
 package org.example.project.features.timetracking.mapper
 
 import org.example.project.core.domain.dto.timetracking.TimeApprovalDto
-import org.example.project.features.timetracking.domain.models.TimeApproval
+import org.example.project.features.timetracking.domain.models.TimeApprovalRecord
 
-fun TimeApproval.toResponse(
+/**
+ * [employeeName]/[employeeNumber] are the submitting employee's, [approverName] the approver's (null
+ * unless approved); the services read them, the mapper loads nothing.
+ */
+fun TimeApprovalRecord.toResponse(
+    employeeName: String,
+    employeeNumber: String,
+    approverName: String?,
     totalWorkMinutes: Int = 0,
     totalOvertimeMinutes: Int = 0,
 ): TimeApprovalDto.ApprovalResponseDto =
     TimeApprovalDto.ApprovalResponseDto(
-        id = id.value.toString(),
-        employeeId = employee.id.value.toString(),
-        employeeName = employee.fullName,
-        employeeNumber = employee.employeeNumber.toIntOrNull() ?: 0,
+        id = id.toString(),
+        employeeId = employeeId.toString(),
+        employeeName = employeeName,
+        employeeNumber = employeeNumber.toIntOrNull() ?: 0,
         periodYear = periodYear,
         periodMonth = periodMonth,
         submittedAt = submittedAt.toString(),
         approvedAt = approvedAt?.toString(),
-        approvedByName = approver?.fullName,
+        approvedByName = approverName,
         status = status.name,
         rejectionReason = rejectionReason,
         totalWorkMinutes = totalWorkMinutes,
         totalOvertimeMinutes = totalOvertimeMinutes,
     )
 
-fun TimeApproval.toPendingApproval(
+fun TimeApprovalRecord.toPendingApproval(
+    employeeName: String,
+    employeeNumber: String,
     totalWorkMinutes: Int,
     entryCount: Int,
 ): TimeApprovalDto.PendingApprovalDto =
     TimeApprovalDto.PendingApprovalDto(
-        id = id.value.toString(),
-        employeeId = employee.id.value.toString(),
-        employeeName = employee.fullName,
-        employeeNumber = employee.employeeNumber.toIntOrNull() ?: 0,
+        id = id.toString(),
+        employeeId = employeeId.toString(),
+        employeeName = employeeName,
+        employeeNumber = employeeNumber.toIntOrNull() ?: 0,
         periodYear = periodYear,
         periodMonth = periodMonth,
         submittedAt = submittedAt.toString(),

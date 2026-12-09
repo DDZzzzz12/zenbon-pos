@@ -2,40 +2,62 @@ package org.example.project.features.employee.data.repository
 
 import org.example.project.core.domain.enums.auth.Capability
 import org.example.project.core.domain.enums.employee.EmploymentStatus
-import org.example.project.features.employee.database.tables.EmployeePermissionGroupTable
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.database.tables.PermissionGroupCapabilityTable
-import org.example.project.features.employee.database.tables.PermissionGroupTable
+import org.example.project.db.DatabaseEngine
 import org.example.project.features.employee.domain.repository.PermissionGroupRepository
+import org.example.project.platform.db.PlatformDatabases
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.dao.id.EntityID
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.deleteWhere
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.insertAndGetId
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.update
 import org.slf4j.LoggerFactory
 import java.util.UUID
+import kotlin.uuid.ExperimentalUuidApi
+import kotlin.uuid.toJavaUuid
+import kotlin.uuid.toKotlinUuid
 
 /**
- * Exposed-backed [PermissionGroupRepository].
- *
- * Every method assumes an ambient transaction, per the repository contract — the service owns the
- * transaction boundary so a guardrail rejection rolls the whole edit back rather than leaving a
+ * [PermissionGroupRepository] on any [DatabaseEngine] (SQLite or PostgreSQL). Never opens a transaction:
+ * the service owns the boundary, so a guardrail rejection rolls the whole edit back rather than leaving a
  * group half-changed.
  */
-class PermissionGroupRepositoryImpl : PermissionGroupRepository {
+@OptIn(ExperimentalUuidApi::class)
+class PermissionGroupRepositoryImpl(
+    private val engine: DatabaseEngine,
+) : PermissionGroupRepository {
     private val logger = LoggerFactory.getLogger(PermissionGroupRepositoryImpl::class.java)
+    private val queries = PlatformDatabases.create(engine.driver).permissionGroupQueries
 
-    override fun listGroups(): List<PermissionGroupRepository.GroupRecord> = PermissionGroupTable.selectAll().map { row -> row.toRecord() }
+    override fun listGroups(): List<PermissionGroupRepository.GroupRecord> {
+        // Two reads, not one per group: every capability row is fetched once and attached in memory.
+        val capabilitiesByGroup =
+            queries
+                .selectAllCapabilities()
+                .executeAsList()
+                .groupBy({ it.group_id }, { it.capability })
+        return queries
+            .selectAllGroups { id, code, name, description, isSystem, isDeletable, memberCount ->
+                PermissionGroupRepository.GroupRecord(
+                    code = code,
+                    name = name,
+                    description = description,
+                    isSystem = isSystem,
+                    isDeletable = isDeletable,
+                    capabilities = parseCapabilities(capabilitiesByGroup[id].orEmpty()),
+                    memberCount = memberCount.toInt(),
+                )
+            }.executeAsList()
+    }
 
     override fun findGroup(code: String): PermissionGroupRepository.GroupRecord? =
-        PermissionGroupTable
-            .selectAll()
-            .where { PermissionGroupTable.code eq code }
-            .firstOrNull()
-            ?.toRecord()
+        queries
+            .selectGroupByCode(code) { id, groupCode, name, description, isSystem, isDeletable, memberCount ->
+                PermissionGroupRepository.GroupRecord(
+                    code = groupCode,
+                    name = name,
+                    description = description,
+                    isSystem = isSystem,
+                    isDeletable = isDeletable,
+                    capabilities = capabilitiesOf(id),
+                    memberCount = memberCount.toInt(),
+                )
+            }.executeAsOneOrNull()
 
     override fun createGroup(
         code: String,
@@ -43,26 +65,12 @@ class PermissionGroupRepositoryImpl : PermissionGroupRepository {
         description: String?,
         capabilities: Set<Capability>,
     ): Boolean {
-        if (findGroup(code) != null) return false
-        val now = currentTimeStamp()
-        val id =
-            PermissionGroupTable.insertAndGetId {
-                it[PermissionGroupTable.code] = code
-                it[PermissionGroupTable.name] = name
-                it[PermissionGroupTable.description] = description
-                // Operator-created, so never a system group: its capability set stays editable and
-                // it can be deleted once nobody points at it.
-                it[isSystem] = false
-                it[isDeletable] = true
-                it[createdAt] = now
-                it[updatedAt] = now
-            }
-        capabilities.forEach { cap ->
-            PermissionGroupCapabilityTable.insert {
-                it[group] = id
-                it[capability] = cap.name
-            }
-        }
+        // Checked first; the unique index on code backstops a concurrent create.
+        if (idOf(code) != null) return false
+        // Operator-created, so never a system group: its capability set stays editable and it can be
+        // deleted once nobody points at it.
+        val id = insertGroup(code, name, description, isSystem = false)
+        capabilities.forEach { queries.insertCapability(groupId = id, capability = it.name) }
         return true
     }
 
@@ -72,11 +80,7 @@ class PermissionGroupRepositoryImpl : PermissionGroupRepository {
         description: String?,
     ): Boolean {
         val id = idOf(code) ?: return false
-        PermissionGroupTable.update({ PermissionGroupTable.id eq id }) {
-            name?.let { value -> it[PermissionGroupTable.name] = value }
-            description?.let { value -> it[PermissionGroupTable.description] = value }
-            it[updatedAt] = currentTimeStamp()
-        }
+        queries.updateMetadata(name = name, description = description, updatedAt = currentTimeStamp(), id = id)
         return true
     }
 
@@ -85,115 +89,116 @@ class PermissionGroupRepositoryImpl : PermissionGroupRepository {
         capabilities: Set<Capability>,
     ): Boolean {
         val id = idOf(code) ?: return false
-        // Remove first, then insert — the same ordering SchemaManager's reconciling seed uses, so a
-        // capability moved between groups is never momentarily held by both.
-        PermissionGroupCapabilityTable.deleteWhere { PermissionGroupCapabilityTable.group eq id }
-        capabilities.forEach { cap ->
-            PermissionGroupCapabilityTable.insert {
-                it[group] = id
-                it[capability] = cap.name
-            }
-        }
-        PermissionGroupTable.update({ PermissionGroupTable.id eq id }) { it[updatedAt] = currentTimeStamp() }
+        // Remove first, then insert, so a capability moved between groups is never momentarily held by both.
+        queries.deleteCapabilitiesOfGroup(id)
+        capabilities.forEach { queries.insertCapability(groupId = id, capability = it.name) }
+        queries.touchUpdatedAt(updatedAt = currentTimeStamp(), id = id)
         return true
     }
 
     override fun deleteGroup(code: String): Boolean {
         val id = idOf(code) ?: return false
-        PermissionGroupCapabilityTable.deleteWhere { PermissionGroupCapabilityTable.group eq id }
-        PermissionGroupTable.deleteWhere { PermissionGroupTable.id eq id }
+        queries.deleteCapabilitiesOfGroup(id)
+        // A group with members is refused by the employee_permission_group foreign key (ON DELETE RESTRICT).
+        queries.deleteGroup(id)
         return true
     }
 
     override fun memberCount(code: String): Int {
         val id = idOf(code) ?: return 0
-        return EmployeePermissionGroupTable
-            .selectAll()
-            .where { EmployeePermissionGroupTable.group eq id }
-            .count()
-            .toInt()
+        return queries.countMembers(id).executeAsOne().toInt()
     }
 
     override fun groupCodesOf(employeeIds: Collection<UUID>): Map<UUID, String> {
         if (employeeIds.isEmpty()) return emptyMap()
-        val wanted = employeeIds.toSet()
-
-        // Two reads, not one per employee: the group table is tiny (seven seeded rows plus whatever
-        // an operator added), so resolving id -> code from a map beats a join per row.
-        val codeById =
-            PermissionGroupTable
-                .selectAll()
-                .associate { it[PermissionGroupTable.id] to it[PermissionGroupTable.code] }
-
-        return EmployeePermissionGroupTable
-            .selectAll()
-            .mapNotNull { row ->
-                val employeeId = row[EmployeePermissionGroupTable.employee].value
-                if (employeeId !in wanted) return@mapNotNull null
-                codeById[row[EmployeePermissionGroupTable.group]]?.let { employeeId to it }
+        // Chunked so a large staff list stays below every engine's bind-parameter limit.
+        return employeeIds
+            .distinct()
+            .chunked(IN_LIST_CHUNK)
+            .flatMap { chunk ->
+                queries
+                    .selectGroupCodesOfEmployees(chunk.map { it.toKotlinUuid() }) { employeeId, code -> employeeId.toJavaUuid() to code }
+                    .executeAsList()
             }.toMap()
     }
 
-    override fun activeHolderCount(capability: Capability): Int {
-        // Groups conferring it, then ACTIVE employees pointing at one of those groups. Employment
-        // status matters: a deactivated admin cannot log in to undo a lockout, so counting them
-        // would make the guardrail pass on a shop that has in fact locked itself out.
-        val groupIds =
-            PermissionGroupCapabilityTable
-                .selectAll()
-                .where { PermissionGroupCapabilityTable.capability eq capability.name }
-                .map { it[PermissionGroupCapabilityTable.group] }
-                .toSet()
-        if (groupIds.isEmpty()) return 0
+    override fun activeHolderCount(capability: Capability): Int =
+        // Employment status matters: a deactivated admin cannot log in to undo a lockout, so counting
+        // them would make the guardrail pass on a shop that has in fact locked itself out.
+        queries
+            .countHoldersWithStatus(employmentStatus = EmploymentStatus.ACTIVE.name, capability = capability.name)
+            .executeAsOne()
+            .toInt()
 
-        return EmployeePermissionGroupTable
-            .selectAll()
-            .filter { it[EmployeePermissionGroupTable.group] in groupIds }
-            .count { row ->
-                EmployeeTable
-                    .selectAll()
-                    .where { EmployeeTable.id eq row[EmployeePermissionGroupTable.employee] }
-                    .firstOrNull()
-                    ?.get(EmployeeTable.employmentStatus) == EmploymentStatus.ACTIVE
-            }
+    override fun assignmentOf(employeeId: UUID): PermissionGroupRepository.GroupAssignment? =
+        queries
+            .selectAssignmentOf(employeeId.toKotlinUuid()) { id, code ->
+                PermissionGroupRepository.GroupAssignment(groupCode = code, capabilities = capabilitiesOf(id))
+            }.executeAsOneOrNull()
+
+    override fun capabilitiesOfCode(code: String): Set<Capability>? = idOf(code)?.let(::capabilitiesOf)
+
+    override fun reconcileSystemGroup(
+        code: String,
+        name: String,
+        description: String?,
+        capabilities: Set<Capability>,
+    ) {
+        val existing = findGroupRow(code)
+        val id = existing?.id ?: insertGroup(code, name, description, isSystem = true)
+
+        // Display metadata follows the definition, so a renamed group does not keep its old label forever
+        // on an upgraded database. Untouched (updated_at included) when nothing drifted.
+        if (existing != null && (existing.name != name || existing.description != description)) {
+            queries.setNameAndDescription(name = name, description = description, updatedAt = currentTimeStamp(), id = id)
+        }
+
+        // Raw strings on purpose: a value this build does not know is not wanted, so it is removed too.
+        val want = capabilities.map { it.name }.toSet()
+        val have = queries.selectCapabilitiesOfGroup(id).executeAsList().toSet()
+        // Remove first, so a capability that moved between groups cannot be briefly held by both. The set
+        // difference is computed up front, so no insert can collide with an existing row.
+        (have - want).forEach { stale -> queries.deleteCapability(groupId = id, capability = stale) }
+        (want - have).forEach { missing -> queries.insertCapability(groupId = id, capability = missing) }
     }
 
-    private fun idOf(code: String): EntityID<Int>? =
-        PermissionGroupTable
-            .selectAll()
-            .where { PermissionGroupTable.code eq code }
-            .firstOrNull()
-            ?.get(PermissionGroupTable.id)
-
-    private fun org.jetbrains.exposed.v1.core.ResultRow.toRecord(): PermissionGroupRepository.GroupRecord {
-        val id = this[PermissionGroupTable.id]
-        val capabilities =
-            PermissionGroupCapabilityTable
-                .selectAll()
-                .where { PermissionGroupCapabilityTable.group eq id }
-                .mapNotNull { row ->
-                    val name = row[PermissionGroupCapabilityTable.capability]
-                    Capability.entries.firstOrNull { it.name == name }
-                        ?: null.also {
-                            // No FK to the enum by design, so an unknown value means the database is
-                            // ahead of this build. Report the group without it rather than failing.
-                            logger.error("Unknown capability '{}' in permission_group_capability", name)
-                        }
-                }.toSet()
-
-        return PermissionGroupRepository.GroupRecord(
-            code = this[PermissionGroupTable.code],
-            name = this[PermissionGroupTable.name],
-            description = this[PermissionGroupTable.description],
-            isSystem = this[PermissionGroupTable.isSystem],
-            isDeletable = this[PermissionGroupTable.isDeletable],
-            capabilities = capabilities,
-            memberCount =
-                EmployeePermissionGroupTable
-                    .selectAll()
-                    .where { EmployeePermissionGroupTable.group eq id }
-                    .count()
-                    .toInt(),
+    private fun insertGroup(
+        code: String,
+        name: String,
+        description: String?,
+        isSystem: Boolean,
+    ): Long {
+        val now = currentTimeStamp()
+        queries.insertGroup(
+            code = code,
+            name = name,
+            description = description,
+            isSystem = isSystem,
+            isDeletable = !isSystem,
+            createdAt = now,
+            updatedAt = now,
         )
+        return engine.sql.lastInsertId()
+    }
+
+    private fun idOf(code: String): Long? = queries.selectGroupIdByCode(code).executeAsOneOrNull()
+
+    private fun findGroupRow(code: String) = queries.selectGroupByCode(code).executeAsOneOrNull()
+
+    private fun capabilitiesOf(groupId: Long): Set<Capability> = parseCapabilities(queries.selectCapabilitiesOfGroup(groupId).executeAsList())
+
+    private fun parseCapabilities(names: Collection<String>): Set<Capability> =
+        names
+            .mapNotNull { name ->
+                Capability.entries.firstOrNull { it.name == name }
+                    ?: null.also {
+                        // No FK to the enum by design, so an unknown value means the database is ahead of
+                        // this build. Report the group without it rather than failing.
+                        logger.error("Unknown capability '{}' in permission_group_capability", name)
+                    }
+            }.toSet()
+
+    private companion object {
+        const val IN_LIST_CHUNK = 500
     }
 }

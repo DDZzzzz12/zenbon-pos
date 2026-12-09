@@ -5,25 +5,26 @@ import org.example.project.core.domain.enums.datev.Kontenrahmen
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchLineKind
 import org.example.project.core.utils.datev.DatevAccountMappingDefaults
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
+import org.example.project.features.employee.domain.models.EmployeeRecord
 import org.example.project.features.kassenbuch.data.service.DatevXmlExportServiceImpl
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testKassenbuchDocuments
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.features.setup.domain.models.ShopInfoRecord
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.exportEntry
+import org.example.project.testutils.seed.closing.kassenbuchExportSource
+import org.example.project.testutils.seed.kassenbuchEntry
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Proxy
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 
+@Tag("testdb")
 class DatevXmlLedgerAccountMappingTest {
-    private lateinit var repository: KassenbuchRepositoryImpl
-    private lateinit var shop: ShopInfo
-    private lateinit var employee: Employee
+    private lateinit var db: TestDbScope
+    private lateinit var shop: ShopInfoRecord
+    private lateinit var employee: EmployeeRecord
 
     private inline fun <reified T : Any> noopProxy(): T {
         @Suppress("UNCHECKED_CAST")
@@ -34,30 +35,28 @@ class DatevXmlLedgerAccountMappingTest {
 
     private val service by lazy {
         DatevXmlExportServiceImpl(
-            kassenbuchRepository = repository,
-            shopInfoRepository = noopProxy(),
+            source = db.seed.kassenbuchExportSource(),
             zBonService = noopProxy(),
             configManager = noopProxy(),
             exportLogService = noopProxy(),
-            documentRepository = noopProxy(),
+            tx = noopProxy(),
         )
     }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
-        repository = KassenbuchRepositoryImpl(testKassenbuchDocuments())
-        shop = TestData.createShopInfo()
-        employee = TestData.createAdmin()
+        db = TestDbScope.open()
+        shop = db.seed.shop()
+        employee = db.seed.admin()
     }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
     private fun saleWithGutschein() =
-        repository.createEntry(
-            shop = shop,
-            employee = employee,
+        db.seed.kassenbuchEntry(
+            shopId = shop.shopId,
+            employeeId = employee.id,
             headerData =
                 KassenbuchDto.KassenbuchData(
                     entryType = KassenbuchEntryType.CASH_SALE,
@@ -76,15 +75,15 @@ class DatevXmlLedgerAccountMappingTest {
     @Test
     fun `mapped accounts appear per line, legacy path keeps raw header fields`() {
         val mapping = DatevAccountMappingDefaults.seed(Kontenrahmen.SKR03, emptyList())
-        transaction {
+        run {
             val header = saleWithGutschein()
 
-            val mapped = service.mapHeaderToEntries(header, mapping)
+            val mapped = service.mapHeaderToEntries(db.seed.exportEntry(header), mapping)
             assertEquals("8400", mapped[0].accountNo) // Erlöse 19 %
             assertEquals("8720", mapped[1].accountNo) // Erlösschmälerungen 19 %
             assertNull(mapped[0].buCode)
 
-            val legacy = service.mapHeaderToEntries(header, null)
+            val legacy = service.mapHeaderToEntries(db.seed.exportEntry(header), null)
             assertNull(legacy[0].accountNo) // raw header.gegenkonto (unset) — byte-identical to today
             assertNull(legacy[1].accountNo)
         }

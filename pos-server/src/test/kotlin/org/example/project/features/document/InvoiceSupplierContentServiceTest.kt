@@ -4,14 +4,17 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.document.DocumentDto
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
 import org.example.project.features.document.domain.service.DocumentManagementService
-import org.example.project.features.employee.domain.models.Employee
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.documents.createDocument
+import org.example.project.testutils.seed.documents.findInvoice
+import org.example.project.testutils.seed.documents.invoice
+import org.example.project.testutils.seed.documents.invoiceBySourceDocument
+import org.example.project.testutils.seed.documents.vatBreakdownCount
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
@@ -31,22 +34,22 @@ import kotlin.test.assertNotNull
  * `LegacyInvoiceSync`: `OCR_LLM` is documented on `InvoiceTable` but has never been written by
  * anything, so guarding it would guard a row that cannot exist.
  */
+@Tag("testdb")
 @DisplayName("DocumentManagementService — supplier content on a parsed invoice is read-only")
 class InvoiceSupplierContentServiceTest {
-    private val repo = DocumentRepositoryImpl()
+    private lateinit var repo: TestSeed
 
     private fun service(): DocumentManagementService = GlobalContext.get().get()
 
     /** uploadedBy is a real FK: a random UUID fails the write with "Employee not found". */
     private fun uploaderId(): UUID =
-        Employee
-            .all()
-            .first()
-            .id.value
+        repo
+            .employeeByUsername("admin")
+            .id
 
     private fun createDocument(): Long =
         repo
-            .create(
+            .createDocument(
                 filename = "scan.pdf",
                 fileType = "INVOICE",
                 filePath = "documents/scan.pdf",
@@ -57,18 +60,19 @@ class InvoiceSupplierContentServiceTest {
                 metadataJson = null,
                 ocrText = null,
                 mediaType = "application/pdf",
-            ).id.value
+            ).id
 
     @Test
     fun `a supplier-field write on a parsed invoice is rejected and changes nothing`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { _ ->
+        testDbApp(setupData = { db ->
+            repo = db.seed
+            db.seed.shop()
+            db.seed.admin()
+        }) { _, db ->
             val invoiceId =
-                transaction {
+                run {
                     repo
-                        .createInvoice(
+                        .invoice(
                             sourceDocumentId = createDocument(),
                             eInvoiceFormat = "ubl",
                             extractionSource = "EINVOICE_XML",
@@ -77,7 +81,7 @@ class InvoiceSupplierContentServiceTest {
                             currency = "EUR",
                             sellerName = "Lieferant aus XML GmbH",
                             taxInclusiveTotal = BigDecimal("238.00"),
-                        ).id.value
+                        ).id
                 }
 
             val thrown =
@@ -95,30 +99,29 @@ class InvoiceSupplierContentServiceTest {
                 }
             assertEquals(PosErrorCode.INVOICE_SUPPLIER_CONTENT_READ_ONLY, thrown.code)
 
-            transaction {
-                val invoice = assertNotNull(repo.getInvoice(invoiceId))
-                assertEquals("EINVOICE_XML", invoice.extractionSource, "provenance must not be relabelled")
-                assertEquals("RE-XML-1", invoice.invoiceNumber, "a rejected write must change nothing")
-                assertEquals("Lieferant aus XML GmbH", invoice.sellerName)
-                assertEquals(0, BigDecimal("238.00").compareTo(invoice.taxInclusiveTotal))
-            }
+            val invoice = assertNotNull(repo.findInvoice(invoiceId))
+            assertEquals("EINVOICE_XML", invoice.header.extractionSource, "provenance must not be relabelled")
+            assertEquals("RE-XML-1", invoice.header.invoiceNumber, "a rejected write must change nothing")
+            assertEquals("Lieferant aus XML GmbH", invoice.header.sellerName)
+            assertEquals(0, BigDecimal("238.00").compareTo(invoice.header.taxInclusiveTotal!!))
         }
     }
 
     @Test
     fun `a manual invoice accepts a supplier-field write and keeps its provenance`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { _ ->
+        testDbApp(setupData = { db ->
+            repo = db.seed
+            db.seed.shop()
+            db.seed.admin()
+        }) { _, db ->
             val invoiceId =
-                transaction {
+                run {
                     repo
-                        .createInvoice(
+                        .invoice(
                             sourceDocumentId = createDocument(),
                             invoiceNumber = "RE-MANUAL-1",
                             sellerName = "Handerfasst GmbH",
-                        ).id.value
+                        ).id
                 }
 
             val updated =
@@ -151,13 +154,14 @@ class InvoiceSupplierContentServiceTest {
      */
     @Test
     fun `a four-decimal amount is not rounded on the way in`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { _ ->
+        testDbApp(setupData = { db ->
+            repo = db.seed
+            db.seed.shop()
+            db.seed.admin()
+        }) { _, db ->
             val invoiceId =
-                transaction {
-                    repo.createInvoice(sourceDocumentId = createDocument(), invoiceNumber = "RE-SCALE").id.value
+                run {
+                    repo.invoice(sourceDocumentId = createDocument(), invoiceNumber = "RE-SCALE").id
                 }
 
             runBlocking {
@@ -170,20 +174,19 @@ class InvoiceSupplierContentServiceTest {
                 )
             }
 
-            transaction {
-                val stored = assertNotNull(repo.getInvoice(invoiceId)?.lineNetTotal)
-                assertEquals(0, BigDecimal("123.4567").compareTo(stored), "the stored value must keep 4 decimals")
-            }
+            val stored = assertNotNull(repo.findInvoice(invoiceId)?.header?.lineNetTotal)
+            assertEquals(0, BigDecimal("123.4567").compareTo(stored), "the stored value must keep 4 decimals")
         }
     }
 
     @Test
     fun `creating an invoice by hand stamps MANUAL and stores the VAT breakdown`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { _ ->
-            val documentId = transaction { createDocument() }
+        testDbApp(setupData = { db ->
+            repo = db.seed
+            db.seed.shop()
+            db.seed.admin()
+        }) { _, db ->
+            val documentId = createDocument()
 
             val created =
                 runBlocking {
@@ -211,11 +214,9 @@ class InvoiceSupplierContentServiceTest {
             assertEquals(documentId, created.sourceDocumentId)
             assertEquals(1, created.vatBreakdown.size)
 
-            transaction {
-                val invoice = assertNotNull(repo.getInvoiceBySourceDocument(documentId))
-                assertEquals("RE-NEU-1", invoice.invoiceNumber)
-                assertEquals(1, invoice.vatBreakdown.count().toInt())
-            }
+            val invoice = assertNotNull(repo.invoiceBySourceDocument(documentId))
+            assertEquals("RE-NEU-1", invoice.header.invoiceNumber)
+            assertEquals(1, db.vatBreakdownCount(invoice.id))
         }
     }
 }

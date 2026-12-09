@@ -104,6 +104,7 @@ object SettingsKeys {
     val openTime = StringKey("settings.open_time")
     val closeTime = StringKey("settings.close_time")
     val noOverrides = StringKey("settings.no_overrides")
+    val overrideExistsForDate = StringKey("settings.override_exists_for_date")
     val saveSchedule = StringKey("settings.save_schedule")
     val openingMustPrecedeClosing = StringKey("settings.opening_must_precede_closing")
 

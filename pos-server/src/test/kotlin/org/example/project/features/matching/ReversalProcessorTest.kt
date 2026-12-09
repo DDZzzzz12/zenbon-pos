@@ -1,27 +1,22 @@
 package org.example.project.features.matching
 
 import kotlinx.datetime.LocalDateTime
-import org.example.project.features.allocation.AllocationFixtures
-import org.example.project.features.allocation.data.repository.AllocationRepositoryImpl
 import org.example.project.features.allocation.data.service.AllocationWriter
 import org.example.project.features.allocation.domain.models.AllocationMatchedBy
 import org.example.project.features.allocation.domain.models.AllocationSourceKind
 import org.example.project.features.allocation.domain.models.AllocationTargetKind
 import org.example.project.features.allocation.domain.models.NewAllocation
-import org.example.project.features.allocation.domain.models.PaymentAllocation
-import org.example.project.features.bank.database.tables.BankAccountTable
-import org.example.project.features.bank.domain.models.BankAccount
-import org.example.project.features.document.domain.models.BankStatement
-import org.example.project.features.document.domain.models.BankStatementTransaction
-import org.example.project.features.document.domain.models.Invoice
+import org.example.project.features.allocation.domain.models.PaymentAllocationRecord
+import org.example.project.features.allocation.domain.repository.AllocationRepository
+import org.example.project.features.document.domain.repository.BankStatementRecordRepository
 import org.example.project.features.matching.data.service.ReversalProcessor
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.accounting.AccountingScopeTest
+import org.example.project.testutils.seed.accounting.DbBankAccount
+import org.example.project.testutils.seed.accounting.DbBankTransaction
+import org.example.project.testutils.seed.accounting.OWN_ACCOUNT_IBAN
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -35,60 +30,57 @@ import kotlin.test.assertNull
  * and an allocation row that vanished without the residual going back up would still show the
  * invoice as settled.
  *
- * Every assertion reads in its own transaction — within one, Exposed's identity map can serve back
+ * Every assertion reads in its own transaction — within one, the former Exposed identity map could serve back
  * the instance just written rather than what the column actually stored.
  */
+@Tag("testdb")
 @DisplayName("Reversal processor")
-class ReversalProcessorTest {
-    private val repository = AllocationRepositoryImpl()
-    private val processor = ReversalProcessor(AllocationWriter(repository), repository)
+class ReversalProcessorTest : AccountingScopeTest() {
+    private val repository by lazy { repository<AllocationRepository>() }
+    private val processor by lazy { ReversalProcessor(repository<AllocationWriter>(), repository<BankStatementRecordRepository>()) }
 
     @Test
     fun `a paired reversal voids every allocation of the entry it reverses and both residuals go back up`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            val invoiceA = transaction { AllocationFixtures.newInvoice(BigDecimal("100.0000"), "RE-A").id.value }
-            val invoiceB = transaction { AllocationFixtures.newInvoice(BigDecimal("50.0000"), "RE-B").id.value }
-            val originalId = transaction { debit(BigDecimal("150.0000"), day = 10, endToEndId = "E2E-1").id.value }
+        val invoiceA = tx { alloc.newInvoice(BigDecimal("100.0000"), "RE-A").id }
+        val invoiceB = tx { alloc.newInvoice(BigDecimal("50.0000"), "RE-B").id }
+        val originalId = tx { debit(BigDecimal("150.0000"), day = 10, endToEndId = "E2E-1").id }
 
-            transaction {
-                allocate(originalId, invoiceA, BigDecimal("100.0000"))
-                allocate(originalId, invoiceB, BigDecimal("50.0000"))
-            }
-            transaction {
-                assertResidual("0.0000", Invoice.findById(invoiceA)!!.openAmount)
-                assertResidual("0.0000", Invoice.findById(invoiceB)!!.openAmount)
-            }
+        tx {
+            allocate(originalId, invoiceA, BigDecimal("100.0000"))
+            allocate(originalId, invoiceB, BigDecimal("50.0000"))
+        }
+        tx {
+            assertResidual("0.0000", fx.invoices.findById(invoiceA)!!.openAmount)
+            assertResidual("0.0000", fx.invoices.findById(invoiceB)!!.openAmount)
+        }
 
-            transaction { credit(BigDecimal("150.0000"), day = 12, endToEndId = "E2E-1", reversal = true) }
+        tx { credit(BigDecimal("150.0000"), day = 12, endToEndId = "E2E-1", reversal = true) }
 
-            assertEquals(2, transaction { processor.sweep() }, "both allocations of the reversed entry are voided")
+        assertEquals(2, tx { processor.sweep() }, "both allocations of the reversed entry are voided")
 
-            transaction {
-                assertResidual("100.0000", Invoice.findById(invoiceA)!!.openAmount, "the invoice is open again")
-                assertResidual("50.0000", Invoice.findById(invoiceB)!!.openAmount, "the invoice is open again")
-                assertResidual(
-                    "150.0000",
-                    BankStatementTransaction.findById(originalId)!!.openAmount,
-                    "the money is unassigned again, so the entry returns to the queue",
-                )
-            }
+        tx {
+            assertResidual("100.0000", fx.invoices.findById(invoiceA)!!.openAmount, "the invoice is open again")
+            assertResidual("50.0000", fx.invoices.findById(invoiceB)!!.openAmount, "the invoice is open again")
+            assertResidual(
+                "150.0000",
+                fx.transactions.findById(originalId)!!.openAmount,
+                "the money is unassigned again, so the entry returns to the queue",
+            )
         }
     }
 
     @Test
     fun `a swept reversal is stamped`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            val invoiceId = transaction { AllocationFixtures.newInvoice(BigDecimal("100.0000")).id.value }
-            val originalId = transaction { debit(BigDecimal("100.0000"), day = 10, endToEndId = "E2E-1").id.value }
-            transaction { allocate(originalId, invoiceId, BigDecimal("100.0000")) }
-            val reversalId =
-                transaction { credit(BigDecimal("100.0000"), day = 12, endToEndId = "E2E-1", reversal = true).id.value }
+        val invoiceId = tx { alloc.newInvoice(BigDecimal("100.0000")).id }
+        val originalId = tx { debit(BigDecimal("100.0000"), day = 10, endToEndId = "E2E-1").id }
+        tx { allocate(originalId, invoiceId, BigDecimal("100.0000")) }
+        val reversalId =
+            tx { credit(BigDecimal("100.0000"), day = 12, endToEndId = "E2E-1", reversal = true).id }
 
-            transaction { processor.sweep() }
+        tx { processor.sweep() }
 
-            transaction {
-                assertNotNull(BankStatementTransaction.findById(reversalId)!!.reversalProcessedAt)
-            }
+        tx {
+            assertNotNull(fx.transactions.findById(reversalId)!!.reversalProcessedAt)
         }
     }
 
@@ -98,27 +90,25 @@ class ReversalProcessorTest {
      */
     @Test
     fun `a second sweep voids nothing and an allocation made by hand afterwards survives`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            val invoiceId = transaction { AllocationFixtures.newInvoice(BigDecimal("100.0000")).id.value }
-            val originalId = transaction { debit(BigDecimal("100.0000"), day = 10, endToEndId = "E2E-1").id.value }
-            transaction { allocate(originalId, invoiceId, BigDecimal("100.0000")) }
-            transaction { credit(BigDecimal("100.0000"), day = 12, endToEndId = "E2E-1", reversal = true) }
+        val invoiceId = tx { alloc.newInvoice(BigDecimal("100.0000")).id }
+        val originalId = tx { debit(BigDecimal("100.0000"), day = 10, endToEndId = "E2E-1").id }
+        tx { allocate(originalId, invoiceId, BigDecimal("100.0000")) }
+        tx { credit(BigDecimal("100.0000"), day = 12, endToEndId = "E2E-1", reversal = true) }
 
-            assertEquals(1, transaction { processor.sweep() })
+        assertEquals(1, tx { processor.sweep() })
 
-            // The operator disagrees with the return and re-allocates by hand.
-            val handMadeId =
-                transaction { allocate(originalId, invoiceId, BigDecimal("100.0000")).id.value }
+        // The operator disagrees with the return and re-allocates by hand.
+        val handMadeId =
+            tx { allocate(originalId, invoiceId, BigDecimal("100.0000")).id }
 
-            assertEquals(0, transaction { processor.sweep() }, "the reversal has already been concluded on")
+        assertEquals(0, tx { processor.sweep() }, "the reversal has already been concluded on")
 
-            transaction {
-                assertNotNull(
-                    PaymentAllocation.findById(handMadeId),
-                    "the operator's later decision survives; without the marker it would be undone every night",
-                )
-                assertResidual("0.0000", Invoice.findById(invoiceId)!!.openAmount, "the invoice is paid again")
-            }
+        tx {
+            assertNotNull(
+                alloc.find(handMadeId),
+                "the operator's later decision survives; without the marker it would be undone every night",
+            )
+            assertResidual("0.0000", fx.invoices.findById(invoiceId)!!.openAmount, "the invoice is paid again")
         }
     }
 
@@ -128,25 +118,23 @@ class ReversalProcessorTest {
      */
     @Test
     fun `a reversal that pairs with nothing voids nothing and is still stamped`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            val invoiceId = transaction { AllocationFixtures.newInvoice(BigDecimal("100.0000")).id.value }
-            val originalId = transaction { debit(BigDecimal("100.0000"), day = 10, endToEndId = "E2E-1").id.value }
-            transaction { allocate(originalId, invoiceId, BigDecimal("100.0000")) }
+        val invoiceId = tx { alloc.newInvoice(BigDecimal("100.0000")).id }
+        val originalId = tx { debit(BigDecimal("100.0000"), day = 10, endToEndId = "E2E-1").id }
+        tx { allocate(originalId, invoiceId, BigDecimal("100.0000")) }
 
-            val reversalId =
-                transaction {
-                    credit(BigDecimal("77.0000"), day = 12, endToEndId = "E2E-UNKNOWN", reversal = true).id.value
-                }
-
-            assertEquals(0, transaction { processor.sweep() })
-
-            transaction {
-                assertNotNull(
-                    BankStatementTransaction.findById(reversalId)!!.reversalProcessedAt,
-                    "the sweep has looked and found nothing, which is a conclusion rather than a failure",
-                )
-                assertResidual("0.0000", Invoice.findById(invoiceId)!!.openAmount, "nothing was un-paid")
+        val reversalId =
+            tx {
+                credit(BigDecimal("77.0000"), day = 12, endToEndId = "E2E-UNKNOWN", reversal = true).id
             }
+
+        assertEquals(0, tx { processor.sweep() })
+
+        tx {
+            assertNotNull(
+                fx.transactions.findById(reversalId)!!.reversalProcessedAt,
+                "the sweep has looked and found nothing, which is a conclusion rather than a failure",
+            )
+            assertResidual("0.0000", fx.invoices.findById(invoiceId)!!.openAmount, "nothing was un-paid")
         }
     }
 
@@ -157,31 +145,29 @@ class ReversalProcessorTest {
      */
     @Test
     fun `a reversal on a statement with no bank account is skipped entirely`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            val invoiceId = transaction { AllocationFixtures.newInvoice(BigDecimal("100.0000")).id.value }
-            val originalId = transaction { debit(BigDecimal("100.0000"), day = 10, endToEndId = "E2E-1").id.value }
-            transaction { allocate(originalId, invoiceId, BigDecimal("100.0000")) }
+        val invoiceId = tx { alloc.newInvoice(BigDecimal("100.0000")).id }
+        val originalId = tx { debit(BigDecimal("100.0000"), day = 10, endToEndId = "E2E-1").id }
+        tx { allocate(originalId, invoiceId, BigDecimal("100.0000")) }
 
-            val reversalId =
-                transaction {
-                    credit(
-                        BigDecimal("100.0000"),
-                        day = 12,
-                        endToEndId = "E2E-1",
-                        reversal = true,
-                        resolved = false,
-                    ).id.value
-                }
-
-            assertEquals(0, transaction { processor.sweep() })
-
-            transaction {
-                assertNull(
-                    BankStatementTransaction.findById(reversalId)!!.reversalProcessedAt,
-                    "unstamped, so the sweep picks it up once the statement is resolved to an account",
-                )
-                assertResidual("0.0000", Invoice.findById(invoiceId)!!.openAmount)
+        val reversalId =
+            tx {
+                credit(
+                    BigDecimal("100.0000"),
+                    day = 12,
+                    endToEndId = "E2E-1",
+                    reversal = true,
+                    resolved = false,
+                ).id
             }
+
+        assertEquals(0, tx { processor.sweep() })
+
+        tx {
+            assertNull(
+                fx.transactions.findById(reversalId)!!.reversalProcessedAt,
+                "unstamped, so the sweep picks it up once the statement is resolved to an account",
+            )
+            assertResidual("0.0000", fx.invoices.findById(invoiceId)!!.openAmount)
         }
     }
 
@@ -189,8 +175,8 @@ class ReversalProcessorTest {
         transactionId: Long,
         invoiceId: Long,
         amount: BigDecimal,
-    ): PaymentAllocation =
-        AllocationWriter(repository).allocate(
+    ): PaymentAllocationRecord =
+        repository<AllocationWriter>().allocate(
             NewAllocation(
                 sourceKind = AllocationSourceKind.BANK_TRANSACTION,
                 targetKind = AllocationTargetKind.INVOICE,
@@ -205,7 +191,7 @@ class ReversalProcessorTest {
         amount: BigDecimal,
         day: Int,
         endToEndId: String? = null,
-    ): BankStatementTransaction = entry(amount, day, "DEBIT", endToEndId, reversal = false, resolved = true)
+    ): DbBankTransaction = entry(amount, day, "DEBIT", endToEndId, reversal = false, resolved = true)
 
     private fun credit(
         amount: BigDecimal,
@@ -213,7 +199,7 @@ class ReversalProcessorTest {
         endToEndId: String? = null,
         reversal: Boolean = false,
         resolved: Boolean = true,
-    ): BankStatementTransaction = entry(amount, day, "CREDIT", endToEndId, reversal, resolved)
+    ): DbBankTransaction = entry(amount, day, "CREDIT", endToEndId, reversal, resolved)
 
     private fun entry(
         amount: BigDecimal,
@@ -222,16 +208,16 @@ class ReversalProcessorTest {
         endToEndId: String?,
         reversal: Boolean,
         resolved: Boolean,
-    ): BankStatementTransaction {
+    ): DbBankTransaction {
         val statement =
-            BankStatement.new {
+            fx.statements.insert {
                 accountIban = OWN_ACCOUNT_IBAN
-                if (resolved) bankAccount = ownAccount()
+                if (resolved) this.bankAccountId = ownAccount().id
                 createdAt = currentTimeStamp()
             }
         val on = LocalDateTime(2026, 3, day, 0, 0)
-        return BankStatementTransaction.new {
-            this.statement = statement
+        return fx.transactions.insert {
+            this.statementId = statement.id
             bookingDate = on
             valueDate = on
             this.amount = amount
@@ -242,10 +228,10 @@ class ReversalProcessorTest {
         }
     }
 
-    private fun ownAccount(): BankAccount =
-        BankAccount.find { BankAccountTable.iban eq OWN_ACCOUNT_IBAN }.firstOrNull()
-            ?: BankAccount.new {
-                shop = ShopInfo.all().first()
+    private fun ownAccount(): DbBankAccount =
+        fx.bankAccounts.find("iban" to OWN_ACCOUNT_IBAN).firstOrNull()
+            ?: fx.bankAccounts.insert {
+                this.shopId = seededShopId
                 iban = OWN_ACCOUNT_IBAN
                 bankName = "Sparkasse"
                 createdAt = currentTimeStamp()

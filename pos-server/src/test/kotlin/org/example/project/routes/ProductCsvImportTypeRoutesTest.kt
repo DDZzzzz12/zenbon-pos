@@ -9,16 +9,11 @@ import io.ktor.http.Headers
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import org.example.project.core.domain.enums.product.ProductType
-import org.example.project.features.product.database.tables.ProductCategoryTable
-import org.example.project.features.product.database.tables.ProductTable
-import org.example.project.features.product.domain.models.Product
-import org.example.project.features.product.domain.models.ProductCategory
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -30,6 +25,7 @@ import kotlin.test.assertTrue
  * product editor requires an explicit type).
  */
 @DisplayName("Product CSV import: product_type is required")
+@Tag("testdb")
 class ProductCsvImportTypeRoutesTest {
     private suspend fun importCsv(
         client: HttpClient,
@@ -57,16 +53,16 @@ class ProductCsvImportTypeRoutesTest {
 
     @Test
     fun `rows without a product_type or with an unknown one are refused, typed rows import`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createShopInfo()
-                TestData.createDefaultVatRates()
-                TestData.createCategory("Getränke")
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.shop()
+                db.seed.defaultVatRates()
+                db.seed.category("Getränke")
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
-            val catId = categoryId("Getränke")
+            val catId = categoryId(db, "Getränke")
             val body =
                 importCsv(
                     client,
@@ -81,23 +77,23 @@ class ProductCsvImportTypeRoutesTest {
             assertTrue(body.contains("\"errorCount\":2"), body)
             assertTrue(body.contains("Row 3: Missing 'product_type'"), body)
             assertTrue(body.contains("Row 4: Invalid 'product_type' value 'JUICE'"), body)
-            assertEquals(ProductType.DRINKS, productType("COLA"))
-            assertNull(productTypeOrNull("WATER"), "an untyped row must not be created as FOOD")
-            assertNull(productTypeOrNull("JUICE"))
+            assertEquals(ProductType.DRINKS, productType(db, "COLA"))
+            assertNull(productTypeOrNull(db, "WATER"), "an untyped row must not be created as FOOD")
+            assertNull(productTypeOrNull(db, "JUICE"))
         }
 
     @Test
     fun `a file without the product_type column refuses every row`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createShopInfo()
-                TestData.createDefaultVatRates()
-                TestData.createCategory("Speisen")
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.shop()
+                db.seed.defaultVatRates()
+                db.seed.category("Speisen")
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
-            val catId = categoryId("Speisen")
+            val catId = categoryId(db, "Speisen")
             val body =
                 importCsv(
                     client,
@@ -108,24 +104,25 @@ class ProductCsvImportTypeRoutesTest {
             assertTrue(body.contains("\"successCount\":0"), body)
             assertTrue(body.contains("\"errorCount\":1"), body)
             assertTrue(body.contains("Missing 'product_type'"), body)
-            assertNull(productTypeOrNull("SOUP"))
+            assertNull(productTypeOrNull(db, "SOUP"))
         }
 
-    private fun categoryId(name: String): Int =
-        transaction {
-            ProductCategory
-                .find { ProductCategoryTable.name eq name }
-                .first()
-                .id.value
-        }
+    private fun categoryId(
+        db: TestDbScope,
+        name: String,
+    ): Int = db.sql.long("SELECT min(id) FROM product_category WHERE name = ?", name).toInt()
 
-    private fun productType(number: String): ProductType = productTypeOrNull(number)!!
+    private fun productType(
+        db: TestDbScope,
+        number: String,
+    ): ProductType = productTypeOrNull(db, number)!!
 
-    private fun productTypeOrNull(number: String): ProductType? =
-        transaction {
-            Product
-                .find { ProductTable.productNumber eq number }
-                .firstOrNull()
-                ?.productType
-        }
+    private fun productTypeOrNull(
+        db: TestDbScope,
+        number: String,
+    ): ProductType? =
+        db.sql
+            .strings("SELECT product_type FROM product WHERE product_number = ? ORDER BY id LIMIT 1", number)
+            .firstOrNull()
+            ?.let(ProductType::valueOf)
 }

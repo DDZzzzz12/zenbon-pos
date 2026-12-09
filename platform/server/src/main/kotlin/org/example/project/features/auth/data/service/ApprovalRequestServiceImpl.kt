@@ -19,17 +19,14 @@ import org.example.project.core.domain.dto.auth.AuthDto
 import org.example.project.core.domain.enums.auth.Capability
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.websocket.AuthNotificationManager
+import org.example.project.db.Transactor
 import org.example.project.features.auth.data.DeferredActionExecutor
 import org.example.project.features.auth.data.TemporarySessionStore
 import org.example.project.features.auth.domain.service.ApprovalDetailsResolver
 import org.example.project.features.auth.domain.service.ApprovalRequestService
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.terminal.database.tables.TerminalTable
-import org.example.project.features.terminal.domain.models.Terminal
+import org.example.project.features.employee.domain.repository.EmployeeRepository
+import org.example.project.features.terminal.domain.repository.TerminalRepository
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
-import org.jetbrains.exposed.v1.core.inList
 import org.slf4j.LoggerFactory
 import java.util.UUID
 import kotlin.time.Clock
@@ -44,6 +41,9 @@ import kotlin.time.ExperimentalTime
 @OptIn(ExperimentalTime::class)
 class ApprovalRequestServiceImpl(
     private val resolvers: List<ApprovalDetailsResolver>,
+    private val employeeRepository: EmployeeRepository,
+    private val terminalRepository: TerminalRepository,
+    private val tx: Transactor,
 ) : ApprovalRequestService {
     private val logger = LoggerFactory.getLogger(ApprovalRequestServiceImpl::class.java)
 
@@ -370,11 +370,9 @@ class ApprovalRequestServiceImpl(
     private suspend fun employeeNumbersFor(employeeIds: List<String>): Map<String, String> {
         val uuids = employeeIds.distinct().mapNotNull { id -> runCatching { UUID.fromString(id) }.getOrNull() }
         if (uuids.isEmpty()) return emptyMap()
-        return dbQuery {
-            Employee
-                .find { EmployeeTable.id inList uuids }
-                .associate { it.id.value.toString() to it.employeeNumber }
-        }
+        return tx
+            .run { employeeRepository.employeeNumbersByIds(uuids) }
+            .mapKeys { (id, _) -> id.toString() }
     }
 
     /**
@@ -388,12 +386,7 @@ class ApprovalRequestServiceImpl(
     private suspend fun terminalNamesFor(deviceIds: List<String>): Map<String, String> {
         val distinct = deviceIds.distinct().filter { it.isNotBlank() }
         if (distinct.isEmpty()) return emptyMap()
-        return dbQuery {
-            Terminal
-                .find { TerminalTable.deviceId inList distinct }
-                .mapNotNull { terminal -> terminal.deviceId?.let { device -> device to terminal.clientId } }
-                .toMap()
-        }
+        return tx.run { terminalRepository.findClientIdsByDeviceIds(distinct) }
     }
 
     /**

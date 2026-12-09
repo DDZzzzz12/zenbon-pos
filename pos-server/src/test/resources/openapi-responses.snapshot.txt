@@ -876,7 +876,7 @@ GET /api/v1/backup/directories 404 -> none
 GET /api/v1/backup/list 200 -> application/json $ref BackupListDto
 GET /api/v1/backup/list 401 -> none
 GET /api/v1/backup/list 403 -> none
-GET /api/v1/backup/list 404 -> none
+GET /api/v1/backup/list 500 -> none
 GET /api/v1/backup/restored-paths 200 -> application/json $ref ReviewDto
 GET /api/v1/backup/restored-paths 401 -> none
 GET /api/v1/backup/restored-paths 403 -> none
@@ -934,17 +934,17 @@ GET /api/v1/config/{shopId}/document-storage 400 -> application/json "object"
 GET /api/v1/config/{shopId}/document-storage 401 -> none
 GET /api/v1/config/{shopId}/document-storage 500 -> application/json "object"
 GET /api/v1/config/{shopId}/kassen-meldung 200 -> application/json $ref KassenMeldungResponseDto
-GET /api/v1/config/{shopId}/kassen-meldung 400 -> application/json "object"
+GET /api/v1/config/{shopId}/kassen-meldung 400 -> none
 GET /api/v1/config/{shopId}/kassen-meldung 401 -> none
 GET /api/v1/config/{shopId}/kassen-meldung 403 -> none
-GET /api/v1/config/{shopId}/kassen-meldung 404 -> application/json "object"
-GET /api/v1/config/{shopId}/kassen-meldung 500 -> application/json "object"
+GET /api/v1/config/{shopId}/kassen-meldung 404 -> none
+GET /api/v1/config/{shopId}/kassen-meldung 500 -> none
 GET /api/v1/config/{shopId}/kassen-meldung/pdf 200 -> application/pdf none
-GET /api/v1/config/{shopId}/kassen-meldung/pdf 400 -> application/json "object"
+GET /api/v1/config/{shopId}/kassen-meldung/pdf 400 -> none
 GET /api/v1/config/{shopId}/kassen-meldung/pdf 401 -> none
 GET /api/v1/config/{shopId}/kassen-meldung/pdf 403 -> none
-GET /api/v1/config/{shopId}/kassen-meldung/pdf 404 -> application/json "object"
-GET /api/v1/config/{shopId}/kassen-meldung/pdf 500 -> application/json "object"
+GET /api/v1/config/{shopId}/kassen-meldung/pdf 404 -> none
+GET /api/v1/config/{shopId}/kassen-meldung/pdf 500 -> none
 GET /api/v1/config/{shopId}/kassenbuch-beleg-age 200 -> application/json $ref KassenbuchBelegAgeResponseDto
 GET /api/v1/config/{shopId}/kassenbuch-beleg-age 400 -> none
 GET /api/v1/config/{shopId}/kassenbuch-beleg-age 401 -> none
@@ -1663,8 +1663,8 @@ POST /api/tse/queue/entries/{id}/retry 400 -> none
 POST /api/tse/queue/entries/{id}/retry 401 -> none
 POST /api/tse/queue/entries/{id}/retry 403 -> none
 POST /api/tse/queue/entries/{id}/retry 404 -> none
-POST /api/tse/queue/entries/{id}/retry 424 -> none
-POST /api/tse/queue/entries/{id}/retry 500 -> none
+POST /api/tse/queue/entries/{id}/retry 409 -> none
+POST /api/tse/queue/entries/{id}/retry 503 -> none
 POST /api/tse/queue/pause 200 -> application/json $ref ServiceControlResponseDto
 POST /api/tse/queue/pause 401 -> none
 POST /api/tse/queue/pause 403 -> none
@@ -2202,10 +2202,10 @@ PUT /api/v1/backup/config 400 -> none
 PUT /api/v1/backup/config 401 -> none
 PUT /api/v1/backup/config 403 -> none
 PUT /api/v1/config/{shopId}/billing-rules 200 -> application/json $ref BillingRulesResponseDto
-PUT /api/v1/config/{shopId}/billing-rules 400 -> application/json "object"
+PUT /api/v1/config/{shopId}/billing-rules 400 -> none
 PUT /api/v1/config/{shopId}/billing-rules 401 -> none
 PUT /api/v1/config/{shopId}/billing-rules 403 -> none
-PUT /api/v1/config/{shopId}/billing-rules 500 -> application/json "object"
+PUT /api/v1/config/{shopId}/billing-rules 500 -> none
 PUT /api/v1/config/{shopId}/break-rules 200 -> application/json $ref BreakRulesConfigResponseDto
 PUT /api/v1/config/{shopId}/break-rules 400 -> application/json "object"
 PUT /api/v1/config/{shopId}/break-rules 401 -> none

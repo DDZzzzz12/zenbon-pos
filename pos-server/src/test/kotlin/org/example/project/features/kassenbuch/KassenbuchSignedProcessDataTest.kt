@@ -2,7 +2,6 @@ package org.example.project.features.kassenbuch
 
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.config.ShopConfigurationManager
-import org.example.project.core.domain.dto.document.DocumentDto
 import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.dto.tse.TseConfigDto
 import org.example.project.core.domain.dto.tse.TseDto
@@ -10,41 +9,43 @@ import org.example.project.core.domain.enums.kassenbuch.CorrectionRole
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchLineKind
 import org.example.project.core.domain.enums.setup.TseMode
-import org.example.project.features.document.domain.models.Document
+import org.example.project.features.document.domain.models.GeneratedPdfFile
 import org.example.project.features.document.domain.service.DocumentManagementService
 import org.example.project.features.document.domain.service.PdfGenerationService
-import org.example.project.features.employee.data.repository.EmployeeRepositoryImpl
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
+import org.example.project.features.employee.domain.models.EmployeeRecord
+import org.example.project.features.kassenbuch.data.repository.KassenbuchRecordRepositoryImpl
 import org.example.project.features.kassenbuch.data.service.KassenbuchServiceImpl
-import org.example.project.features.kassenbuch.database.tables.KassenbuchHeaderTable
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.setup.data.repository.ShopInfoRepositoryImpl
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.terminal.data.repository.TerminalRepositoryImpl
-import org.example.project.features.terminal.domain.models.Terminal
 import org.example.project.features.tse.data.repository.TseTransactionRepositoryImpl
-import org.example.project.features.tse.data.service.TseVorgangSigner
 import org.example.project.features.tse.domain.factory.TseServiceFactory
 import org.example.project.features.tse.domain.provider.TseSignProvider
-import org.example.project.features.zBon.data.repository.ZBonRepositoryImpl
 import org.example.project.infrastructure.di.httpClientModule
-import org.example.project.infrastructure.di.reposModule
+import org.example.project.infrastructure.di.reposModuleOn
 import org.example.project.infrastructure.di.serializationModule
 import org.example.project.infrastructure.di.servicesModule
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testKassenbuchDocuments
+import org.example.project.testutils.seed.EngineEigenbelegPdf
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.ClosingDocuments
+import org.example.project.testutils.seed.closing.fiscalRows
+import org.example.project.testutils.seed.closing.fundFirstShop
+import org.example.project.testutils.seed.closing.headerIds
+import org.example.project.testutils.seed.closing.kassenbuchServiceOf
+import org.example.project.testutils.seed.closing.linesOf
+import org.example.project.testutils.seed.firstShop
+import org.example.project.testutils.seed.kassenbuchDocuments
+import org.example.project.testutils.seed.kassenbuchEntry
+import org.example.project.testutils.seed.kassenbuchTseSigner
+import org.example.project.testutils.seed.terminal
+import org.example.project.testutils.seed.tseVorgangSigner
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import org.koin.core.context.startKoin
 import java.lang.reflect.Proxy
+import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
@@ -71,12 +72,14 @@ import kotlin.test.assertTrue
  * (CORRECTION_OUT), covered below.
  */
 @DisplayName("Kassenbuch Kassenbeleg-V1 signs the SIGNED cash flow (TSER-1)")
+@Tag("testdb")
 class KassenbuchSignedProcessDataTest {
+    private lateinit var db: TestDbScope
+
     private val DEV = "test-device"
 
     private lateinit var service: KassenbuchServiceImpl
-    private lateinit var repository: KassenbuchRepositoryImpl
-    private lateinit var employee: Employee
+    private lateinit var employee: EmployeeRecord
     private lateinit var emp: String
 
     /** Every ProcessData string handed to the TSE, in signing order. */
@@ -84,21 +87,20 @@ class KassenbuchSignedProcessDataTest {
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
         GlobalContext.getOrNull()?.let { GlobalContext.stopKoin() }
         startKoin {
-            modules(serializationModule, httpClientModule, reposModule, servicesModule)
+            modules(serializationModule, httpClientModule, reposModuleOn { db.engine }, servicesModule)
         }
         signed.clear()
-        repository = KassenbuchRepositoryImpl(testKassenbuchDocuments())
 
-        TestData.createShopInfo()
-        employee = TestData.createAdmin()
-        emp = employee.id.value.toString()
+        db.seed.shop()
+        employee = db.seed.admin()
+        emp = employee.id.toString()
         // F59: the outflows below need cash in the Ladenkasse (Kassenminus guard). Funded through the
         // repository, so nothing is signed: every captured ProcessData — `signed.last()`, `signed[i]` —
         // is still exactly the entry under test.
-        TestData.fundCashBook("1000.00")
+        db.seed.fundFirstShop("1000.00")
 
         // TseServiceFactory reads the GLOBAL ShopConfigurationManager singleton (not its injected
         // config manager), so the real signing path is only reachable by mutating the singleton.
@@ -113,37 +115,39 @@ class KassenbuchSignedProcessDataTest {
         }
 
         service =
-            KassenbuchServiceImpl(
-                kassenbuchRepository = repository,
-                zBonRepository = ZBonRepositoryImpl(),
-                employeeRepository = EmployeeRepositoryImpl(),
-                shopInfoRepository = ShopInfoRepositoryImpl(),
-                tseServiceFactory =
-                    TseServiceFactory(
-                        tseTransactionRepository = TseTransactionRepositoryImpl(),
-                        tseSignClient = capturingSignProvider,
-                        signer = TseVorgangSigner(capturingSignProvider, TseTransactionRepositoryImpl(), noopProxy()),
+            db.seed.kassenbuchServiceOf(
+                terminalRepository = db.seed.repository(),
+                documents =
+                    db.seed.kassenbuchDocuments(
+                        pdfGenerationService = fakePdfGenerationService,
+                        documentManagementService = fakeDocumentManagementService,
                     ),
-                tseSigningQueueService = noopProxy(),
-                terminalRepository = TerminalRepositoryImpl(),
-                documents = testKassenbuchDocuments(pdfGenerationService = fakePdfGenerationService, documentManagementService = fakeDocumentManagementService),
                 configManager = ShopConfigurationManager,
+                signer =
+                    db.seed.kassenbuchTseSigner(
+                        ShopConfigurationManager,
+                        TseServiceFactory(
+                            tseSignClient = capturingSignProvider,
+                            signer = db.seed.tseVorgangSigner(capturingSignProvider, TseTransactionRepositoryImpl(db.engine), noopProxy()),
+                        ),
+                        noopProxy(),
+                    ),
             )
 
-        transaction {
-            Terminal.new {
-                this.deviceId = DEV
-                this.clientId = "client-1"
-                this.terminalBrand = "TestBrand"
-                this.terminalModel = "TestModel"
-                this.terminalSerialNr = "SN-1"
-                this.terminalSwBrand = "SwBrand"
-                this.terminalSwVersion = "1.0"
-                this.isActive = true
-                this.tseClientRegistered = true
-                this.registeredAt = currentTimeStamp()
-                this.lastSeenAt = currentTimeStamp()
-            }
+        run {
+            db.fiscalRows.terminal(
+                deviceId = DEV,
+                clientId = "client-1",
+                terminalBrand = "TestBrand",
+                terminalModel = "TestModel",
+                terminalSerialNr = "SN-1",
+                terminalSwBrand = "SwBrand",
+                terminalSwVersion = "1.0",
+                isActive = true,
+                tseClientRegistered = true,
+                registeredAt = currentTimeStamp(),
+                lastSeenAt = currentTimeStamp(),
+            )
         }
     }
 
@@ -159,7 +163,7 @@ class KassenbuchSignedProcessDataTest {
             )
         }
         GlobalContext.getOrNull()?.let { GlobalContext.stopKoin() }
-        TestDatabase.teardown()
+        db.close()
     }
 
     // -------------------------------------------------------------------------
@@ -244,19 +248,18 @@ class KassenbuchSignedProcessDataTest {
     private var docCounter = 0
 
     private fun newDocumentId(filename: String): Long =
-        transaction {
-            Document
-                .new {
-                    this.filename = filename
-                    this.fileType = "INVOICE"
-                    this.filePath = "/tmp/test/${++docCounter}-$filename"
-                    this.fileSize = 1024L
-                    this.uploadedAt = currentTimeStamp()
-                    this.uploadedBy = employee
-                    this.isActive = true
-                    this.contentHash = "hash-$docCounter-$filename"
-                    this.mediaType = "application/pdf"
-                }.id.value
+        run {
+            ClosingDocuments(db.seed)
+                .create(
+                    filename = filename,
+                    fileType = "INVOICE",
+                    filePath = "/tmp/test/${++docCounter}-$filename",
+                    fileSize = 1024L,
+                    uploadedAt = currentTimeStamp(),
+                    uploadedBy = employee.id,
+                    contentHash = "hash-$docCounter-$filename",
+                    mediaType = "application/pdf",
+                ).id
         }
 
     private val fakePdfGenerationService: PdfGenerationService by lazy {
@@ -264,22 +267,12 @@ class KassenbuchSignedProcessDataTest {
         Proxy.newProxyInstance(
             PdfGenerationService::class.java.classLoader,
             arrayOf(PdfGenerationService::class.java),
-        ) { _, method, _ ->
-            if (method.name == "generateEigenbelegPdf") {
-                val id = newDocumentId("storno-eigenbeleg.pdf")
-                DocumentDto.DocumentResponseDto(
-                    id = id,
-                    filename = "storno-eigenbeleg.pdf",
-                    fileType = "INVOICE",
-                    fileSize = 1024L,
-                    uploadedAt = "2026-07-18T00:00:00",
-                    uploadedBy = emp,
-                    downloadUrl = "/download/$id",
-                    formattedFileSize = "1.0 KB",
-                    monthFolder = "2026-07",
-                )
-            } else {
-                throw NotImplementedError("PdfGenerationService.${method.name} should not be called")
+        ) { _, method, args ->
+            when (method.name) {
+                // The correction renders its Storno-Eigenbeleg outside any transaction, then records its row in one.
+                "renderEigenbelegPdf" -> EngineEigenbelegPdf(db.engine).render("storno-eigenbeleg.pdf")
+                "recordGeneratedPdf" -> EngineEigenbelegPdf(db.engine).record(args!![0] as GeneratedPdfFile, args[2] as UUID, ::newDocumentId)
+                else -> throw NotImplementedError("PdfGenerationService.${method.name} should not be called")
             }
         } as PdfGenerationService
     }
@@ -386,12 +379,8 @@ class KassenbuchSignedProcessDataTest {
         assertEquals("Beleg^100.00_0.00_0.00_0.00_0.00^100.00:Bar", signed.last(), "original income entry")
 
         val originalId =
-            transaction {
-                KassenbuchHeader
-                    .all()
-                    .orderBy(KassenbuchHeaderTable.id to SortOrder.DESC)
-                    .first()
-                    .id.value
+            run {
+                db.headerIds().last()
             }
         runBlocking {
             service.createCorrection(
@@ -413,8 +402,8 @@ class KassenbuchSignedProcessDataTest {
         }
 
         val reversal =
-            transaction {
-                repository.findCorrectionsFor(originalId).first { it.correctionRole == CorrectionRole.REVERSAL }
+            run {
+                KassenbuchRecordRepositoryImpl(db.engine).correctionsOf(originalId).first { it.correctionRole == CorrectionRole.REVERSAL }
             }
         assertEquals(KassenbuchEntryType.CORRECTION_OUT, reversal.entryType)
 
@@ -509,13 +498,8 @@ class KassenbuchSignedProcessDataTest {
 
     /** The persisted `ust_satz` of every line of the newest entry — what the detail view and DATEV XML read. */
     private fun storedLineRatesOfNewestEntry(): List<String?> =
-        transaction {
-            KassenbuchHeader
-                .all()
-                .orderBy(KassenbuchHeaderTable.id to SortOrder.DESC)
-                .first()
-                .lineItems
-                .map { it.ustSatz }
+        run {
+            db.seed.linesOf(db.headerIds().last()).map { it.ustSatz }
         }
 
     @Test
@@ -548,23 +532,22 @@ class KassenbuchSignedProcessDataTest {
         // Legacy row: written before the server pinned the rate. Seeded straight through the repository,
         // exactly as the old service stored it, and left untouched — only the correction is new data.
         val legacyId =
-            transaction {
-                repository
-                    .createEntry(
-                        shop = ShopInfo.all().first(),
-                        employee = employee,
-                        headerData =
-                            KassenbuchDto.KassenbuchData(
-                                entryType = KassenbuchEntryType.CASH_TRANSFER_OUT,
-                                waehrung = "EUR",
-                                belegNr = "LEGACY-1",
-                                vorzBetrag = "-915.00",
-                                belegDatum = "01.10.2026",
-                                belegtext = "Bankeinzahlung",
-                                uStSatz = "19",
-                            ),
-                        lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = "-915.00", ustSatz = "19")),
-                    ).id.value
+            run {
+                db.seed.kassenbuchEntry(
+                    shopId = db.seed.firstShop().shopId,
+                    employeeId = employee.id,
+                    headerData =
+                        KassenbuchDto.KassenbuchData(
+                            entryType = KassenbuchEntryType.CASH_TRANSFER_OUT,
+                            waehrung = "EUR",
+                            belegNr = "LEGACY-1",
+                            vorzBetrag = "-915.00",
+                            belegDatum = "01.10.2026",
+                            belegtext = "Bankeinzahlung",
+                            uStSatz = "19",
+                        ),
+                    lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = "-915.00", ustSatz = "19")),
+                )
             }
         runBlocking {
             service.createCorrection(
@@ -586,19 +569,16 @@ class KassenbuchSignedProcessDataTest {
             )
         }
         val reversalRates =
-            transaction {
-                repository
-                    .findCorrectionsFor(legacyId)
-                    .first { it.correctionRole == CorrectionRole.REVERSAL }
-                    .lineItems
-                    .map { it.ustSatz }
+            run {
+                val records = KassenbuchRecordRepositoryImpl(db.engine)
+                val reversal = records.correctionsOf(legacyId).first { it.correctionRole == CorrectionRole.REVERSAL }
+                records.linesOf(listOf(reversal.id)).getValue(reversal.id).map { it.ustSatz }
             }
         assertEquals(listOf<String?>("0"), reversalRates, "reversal of a Geldtransit")
         val legacyRate =
-            transaction {
-                KassenbuchHeader
-                    .findById(legacyId)!!
-                    .lineItems
+            run {
+                db.seed
+                    .linesOf(legacyId)
                     .first()
                     .ustSatz
             }
@@ -717,12 +697,8 @@ class KassenbuchSignedProcessDataTest {
         assertEquals("Beleg^0.00_0.00_0.00_0.00_200.00^200.00:Bar", signed.last(), "original")
 
         val originalId =
-            transaction {
-                KassenbuchHeader
-                    .all()
-                    .orderBy(KassenbuchHeaderTable.id to SortOrder.DESC)
-                    .first()
-                    .id.value
+            run {
+                db.headerIds().last()
             }
         runBlocking {
             service.createCorrection(
@@ -743,8 +719,8 @@ class KassenbuchSignedProcessDataTest {
             )
         }
         val reversal =
-            transaction {
-                repository.findCorrectionsFor(originalId).first { it.correctionRole == CorrectionRole.REVERSAL }
+            run {
+                KassenbuchRecordRepositoryImpl(db.engine).correctionsOf(originalId).first { it.correctionRole == CorrectionRole.REVERSAL }
             }
         assertEquals(KassenbuchEntryType.CORRECTION_OUT, reversal.entryType)
         assertEquals("Beleg^0.00_0.00_0.00_0.00_-200.00^-200.00:Bar", signed[1], "REVERSAL")

@@ -9,15 +9,16 @@ import org.example.project.features.issuereport.domain.models.ReportContext
 import org.example.project.features.issuereport.domain.models.ReportSnapshot
 import org.example.project.features.issuereport.domain.models.ReportTarget
 import org.example.project.features.issuereport.domain.models.UpdateTokenSource
-import org.example.project.features.issuereport.domain.repository.IssueReportSettingsRepository
 import org.example.project.features.issuereport.domain.service.IssueReportService
+import org.example.project.features.issuereport.domain.service.IssueReportSettingsService
 import org.example.project.features.issuereport.domain.tracker.IssueTracker
 import org.example.project.features.update.data.crypto.TokenCipher
 import org.example.project.features.update.data.remote.GithubReleaseClient
 import org.example.project.features.update.data.service.UpdateSourceValidator
 import org.example.project.features.update.domain.models.UpdateChannel
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.errorHandling.ExceptionConverter
+import org.example.project.utils.errorHandling.AuditSpec
+import org.example.project.utils.errorHandling.OperationAuditor
 import org.example.project.utils.log.AuditEntityRef
 import org.slf4j.LoggerFactory
 import java.net.URI
@@ -43,9 +44,10 @@ import java.time.Instant
  * checked when the choice is saved and again on every send, because the update source can move later.
  */
 class IssueReportServiceImpl(
-    private val settings: IssueReportSettingsRepository,
+    private val settings: IssueReportSettingsService,
     private val tracker: IssueTracker,
     private val cipher: TokenCipher,
+    private val auditor: OperationAuditor,
     private val updateChannel: suspend () -> UpdateChannel,
     /** Read-only view of the update feature's token and API address; never written from here. */
     private val updateTokenSource: suspend () -> UpdateTokenSource,
@@ -153,13 +155,15 @@ class IssueReportServiceImpl(
         reporterRole: String,
         request: IssueReportDto.ReportRequestDto,
     ): IssueReportDto.CreatedDto =
-        ExceptionConverter.catchingThrows(
-            context = "submitIssueReport(employeeId=$employeeId)",
-            employeeId = employeeId,
-            operation = "CREATE_ISSUE_REPORT",
-            entityType = "ISSUE_REPORT",
-            deviceId = deviceId,
-            auditEntity = ::namesTheIssue,
+        auditor.audited(
+            AuditSpec(
+                context = "submitIssueReport(employeeId=$employeeId)",
+                employeeId = employeeId,
+                operation = "CREATE_ISSUE_REPORT",
+                entityType = "ISSUE_REPORT",
+                deviceId = deviceId,
+                auditEntity = ::namesTheIssue,
+            ),
         ) { sendReport(employeeId, reporterRole, request) }
 
     /** Names the issue by its number — never by title or body, which are operator free text. */
@@ -302,7 +306,8 @@ class IssueReportServiceImpl(
         val context =
             ReportContext(
                 appVersion = appVersion,
-                platform = platform,
+                // Kernel and Java version fingerprint the host; a public issue is world-readable, so only a private target gets them.
+                platform = if (target.isPublic) null else platform,
                 source = request.source,
                 screen = sanitiseScreen(request.screen),
                 timestamp = clock(),

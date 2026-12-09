@@ -1,167 +1,128 @@
 package org.example.project.features.reservation.data.repository
 
 import kotlinx.datetime.LocalDate
-import kotlinx.datetime.LocalTime
+import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.enums.reservation.ReservationStatus
-import org.example.project.features.customer.domain.models.Customer
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.reservation.database.tables.ReservationTable
-import org.example.project.features.reservation.domain.models.Reservation
+import org.example.project.db.DatabaseEngine
+import org.example.project.ecr.db.EcrDatabases
+import org.example.project.ecr.db.Reservations
+import org.example.project.features.reservation.domain.models.NewReservation
+import org.example.project.features.reservation.domain.models.ReservationChange
+import org.example.project.features.reservation.domain.models.ReservationRecord
 import org.example.project.features.reservation.domain.repository.ReservationRepository
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.core.greaterEq
-import org.jetbrains.exposed.v1.core.lessEq
-import org.jetbrains.exposed.v1.core.like
-import org.jetbrains.exposed.v1.core.lowerCase
-import org.jetbrains.exposed.v1.core.notInList
-import org.jetbrains.exposed.v1.core.or
-import java.util.UUID
+import kotlin.uuid.toJavaUuid
+import kotlin.uuid.toKotlinUuid
 
-class ReservationRepositoryImpl : ReservationRepository {
-    override fun getById(id: Long): Reservation? = Reservation.findById(id)
+/**
+ * [ReservationRepository] on any [DatabaseEngine] (SQLite or PostgreSQL): one
+ * set of queries (`Reservation.sq`). Never opens a transaction; the calling service owns it.
+ *
+ * [now] supplies `created_at`/`updated_at`; the column adapter truncates it to the microsecond the column keeps.
+ */
+class ReservationRepositoryImpl(
+    private val engine: DatabaseEngine,
+    private val now: () -> LocalDateTime = ::currentTimeStamp,
+) : ReservationRepository {
+    private val queries = EcrDatabases.create(engine.driver).reservationQueries
 
-    override fun getByDate(
+    override fun findById(id: Long): ReservationRecord? = queries.selectById(id).executeAsOneOrNull()?.toRecord()
+
+    override fun listByDate(
         date: LocalDate,
         status: ReservationStatus?,
         limit: Int?,
         offset: Int,
-    ): List<Reservation> {
-        var query =
-            if (status != null) {
-                Reservation.find {
-                    (ReservationTable.reservationDate eq date) and (ReservationTable.status eq status)
-                }
-            } else {
-                Reservation.find { ReservationTable.reservationDate eq date }
-            }
-
-        query = query.orderBy(ReservationTable.reservationTime to SortOrder.ASC)
-
-        if (offset > 0) {
-            query = query.limit(count = limit ?: Int.MAX_VALUE).offset(offset.toLong())
-        } else if (limit != null) {
-            query = query.limit(count = limit)
-        }
-
-        return query.toList()
-    }
-
-    override fun getByDateRange(
-        startDate: LocalDate,
-        endDate: LocalDate,
-        status: ReservationStatus?,
-    ): List<Reservation> {
-        val baseCondition =
-            (ReservationTable.reservationDate greaterEq startDate) and
-                (ReservationTable.reservationDate lessEq endDate)
-
-        val condition =
-            if (status != null) {
-                baseCondition and (ReservationTable.status eq status)
-            } else {
-                baseCondition
-            }
-
-        return Reservation
-            .find { condition }
-            .orderBy(
-                ReservationTable.reservationDate to SortOrder.ASC,
-                ReservationTable.reservationTime to SortOrder.ASC,
-            ).toList()
-    }
-
-    override fun create(
-        customerId: UUID?,
-        guestName: String,
-        guestPhone: String?,
-        partySize: Int,
-        reservationDate: LocalDate,
-        reservationTime: LocalTime,
-        durationMinutes: Int?,
-        notes: String?,
-        createdBy: UUID,
-    ): Reservation {
-        val now = currentTimeStamp()
-        return Reservation.new {
-            this.customer = customerId?.let { Customer.findById(it) }
-            this.guestName = guestName
-            this.guestPhone = guestPhone
-            this.partySize = partySize
-            this.reservationDate = reservationDate
-            this.reservationTime = reservationTime
-            this.durationMinutes = durationMinutes
-            this.notes = notes
-            this.createdByEmployee = Employee.findById(createdBy)!!
-            this.status = ReservationStatus.CONFIRMED
-            this.createdAt = now
-            this.updatedAt = now
-        }
-    }
-
-    override fun update(reservation: Reservation): Reservation {
-        reservation.updatedAt = currentTimeStamp()
-        return reservation
-    }
-
-    override fun delete(id: Long) {
-        Reservation[id].delete()
-    }
-
-    override fun countByDateAndTimeRange(
-        date: LocalDate,
-        startTime: LocalTime,
-        endTime: LocalTime,
-        excludeStatuses: List<ReservationStatus>,
-    ): Int =
-        Reservation
-            .find {
-                (ReservationTable.reservationDate eq date) and
-                    (ReservationTable.reservationTime greaterEq startTime) and
-                    (ReservationTable.reservationTime lessEq endTime) and
-                    (ReservationTable.status notInList excludeStatuses)
-            }.count()
-            .toInt()
-
-    override fun sumPartySizeByDateAndTimeRange(
-        date: LocalDate,
-        startTime: LocalTime,
-        endTime: LocalTime,
-        excludeStatuses: List<ReservationStatus>,
-    ): Int =
-        Reservation
-            .find {
-                (ReservationTable.reservationDate eq date) and
-                    (ReservationTable.reservationTime greaterEq startTime) and
-                    (ReservationTable.reservationTime lessEq endTime) and
-                    (ReservationTable.status notInList excludeStatuses)
-            }.sumOf { it.partySize }
+    ): List<ReservationRecord> =
+        queries
+            .selectByDate(date, status?.name, pageSize(limit), offset.toLong())
+            .executeAsList()
+            .map { it.toRecord() }
 
     override fun search(
         query: String,
         limit: Int?,
         offset: Int,
-    ): List<Reservation> {
-        val searchTerm = "%${query.lowercase()}%"
-        var resultQuery =
-            Reservation
-                .find {
-                    (ReservationTable.guestName.lowerCase() like searchTerm) or
-                        (ReservationTable.guestPhone.lowerCase() like searchTerm)
-                }.orderBy(
-                    ReservationTable.reservationDate to SortOrder.DESC,
-                    ReservationTable.reservationTime to SortOrder.ASC,
-                )
+    ): List<ReservationRecord> =
+        queries
+            .search("%${query.lowercase()}%", pageSize(limit), offset.toLong())
+            .executeAsList()
+            .map { it.toRecord() }
 
-        if (offset > 0) {
-            resultQuery = resultQuery.limit(count = limit ?: Int.MAX_VALUE).offset(offset.toLong())
-        } else if (limit != null) {
-            resultQuery = resultQuery.limit(count = limit)
-        }
-
-        return resultQuery.toList()
+    override fun create(new: NewReservation): ReservationRecord {
+        val stamp = now()
+        queries.insert(
+            customer_id = new.customerId?.toKotlinUuid(),
+            guest_name = new.guestName,
+            guest_phone = new.guestPhone,
+            party_size = new.partySize.toLong(),
+            reservation_date = new.reservationDate,
+            reservation_time = new.reservationTime,
+            duration_minutes = new.durationMinutes?.toLong(),
+            status = ReservationStatus.CONFIRMED.name,
+            notes = new.notes,
+            created_by = new.createdBy.toKotlinUuid(),
+            updated_by = null,
+            created_at = stamp,
+            updated_at = stamp,
+            table_groups = new.tableGroups.toLong(),
+            max_tables_per_group = new.maxTablesPerGroup?.toLong(),
+            location_preference = new.locationPreference,
+        )
+        val id = engine.sql.lastInsertId()
+        return checkNotNull(findById(id)) { "Reservation $id vanished after its insert" }
     }
+
+    override fun update(
+        id: Long,
+        change: ReservationChange,
+    ): ReservationRecord? {
+        val updated =
+            queries
+                .update(
+                    customerId = change.customerId?.toKotlinUuid(),
+                    guestName = change.guestName,
+                    guestPhone = change.guestPhone,
+                    partySize = change.partySize.toLong(),
+                    reservationDate = change.reservationDate,
+                    reservationTime = change.reservationTime,
+                    durationMinutes = change.durationMinutes?.toLong(),
+                    status = change.status.name,
+                    notes = change.notes,
+                    updatedBy = change.updatedBy?.toKotlinUuid(),
+                    updatedAt = now(),
+                    tableGroups = change.tableGroups.toLong(),
+                    maxTablesPerGroup = change.maxTablesPerGroup?.toLong(),
+                    locationPreference = change.locationPreference,
+                    id = id,
+                ).value
+        if (updated == 0L) return null
+        return findById(id)
+    }
+
+    override fun delete(id: Long): Boolean = queries.deleteById(id).value > 0
+
+    /** A null limit is unbounded: `LIMIT Int.MAX_VALUE`, which returns the same rows as no limit. */
+    private fun pageSize(limit: Int?): Long = (limit ?: Int.MAX_VALUE).toLong()
+
+    private fun Reservations.toRecord() =
+        ReservationRecord(
+            id = id,
+            customerId = customer_id?.toJavaUuid(),
+            guestName = guest_name,
+            guestPhone = guest_phone,
+            partySize = party_size.toInt(),
+            reservationDate = reservation_date,
+            reservationTime = reservation_time,
+            durationMinutes = duration_minutes?.toInt(),
+            status = ReservationStatus.valueOf(status),
+            notes = notes,
+            createdBy = created_by.toJavaUuid(),
+            updatedBy = updated_by?.toJavaUuid(),
+            createdAt = created_at,
+            updatedAt = updated_at,
+            tableGroups = table_groups.toInt(),
+            maxTablesPerGroup = max_tables_per_group?.toInt(),
+            locationPreference = location_preference,
+        )
 }

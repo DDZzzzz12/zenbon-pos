@@ -300,6 +300,7 @@ object ChineseFeaturesStrings {
             KassenbuchKeys.showLinkedPdf to "显示PDF",
             KassenbuchKeys.unlinkDocument to "取消关联",
             KassenbuchKeys.linkedDocumentCount to "{0}个文档",
+            KassenbuchKeys.linkedDocumentCountOne to "1个文档",
             KassenbuchKeys.linkedDocument to "凭证",
             KassenbuchKeys.loadingDetails to "正在加载详情...",
             KassenbuchKeys.subBalance to "子余额",
@@ -1556,6 +1557,7 @@ object ChineseFeaturesStrings {
             TseDetailKeys.lateSigningPending to "TSE 签名待处理——将补签",
             TseDetailKeys.lateSigningDone to "已于 {0} 补签",
             TseDetailKeys.lateSigningAbandoned to "补签已取消",
+            TseDetailKeys.lateSigningFailed to "补签失败",
             TseDetailKeys.lateSigningReason to "原因",
             TseDetailKeys.lateSigningQueuedAt to "排队时间",
             // CapabilityKeys — permission-group screens (admin19 NOTE-c)

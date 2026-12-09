@@ -10,8 +10,6 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonArray
-import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
 import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.domain.dto.setup.ShopConfigurationDto
@@ -19,15 +17,12 @@ import org.example.project.core.domain.enums.setup.StartPageTarget
 import org.example.project.core.domain.enums.terminal.TerminalRole
 import org.example.project.core.error.FieldError
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.features.setup.database.tables.ConfigKey
+import org.example.project.features.setup.domain.service.ConfigurationService
 import org.example.project.features.terminal.domain.service.TerminalService
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.infrastructure.plugins.ApiDocsPolicy
 import org.example.project.infrastructure.plugins.getEmployeeIdFromJwt
-import org.example.project.utils.dbQuery
-import org.example.project.utils.errorHandling.ExceptionConverter
-import org.example.project.utils.log.AuditEntityRef
 import org.koin.ktor.ext.inject
 
 /**
@@ -39,7 +34,7 @@ import org.koin.ktor.ext.inject
  * - GET/PUT /api/v1/config/{shopId}/web-access
  */
 fun Route.configurationRoutes() {
-    val configRepository by inject<ConfigurationRepository>()
+    val configurationService by inject<ConfigurationService>()
     val configManager by inject<IShopConfigurationManager>()
     val terminalService by inject<TerminalService>()
 
@@ -58,7 +53,7 @@ fun Route.configurationRoutes() {
             get("/{shopId}/browser-stations") {
                 val shopId = call.shopIdOrThrow()
                 val stored =
-                    dbQuery { configRepository.getSetting(shopId, ConfigKey.BROWSER_STATIONS.key) }
+                    configurationService.getBrowserStations(shopId)
                         ?: Json.parseToJsonElement(ConfigKey.BROWSER_STATIONS.defaultValue)
                 val roles =
                     (stored as? JsonObject)
@@ -86,37 +81,8 @@ fun Route.configurationRoutes() {
                 val request = call.receive<ShopConfigurationDto.UpdateBrowserStationsRequestDto>()
                 val roles = browserStationRolesOrThrow(request.roles)
 
-                val rolesJson =
-                    buildJsonObject {
-                        put("roles", buildJsonArray { roles.forEach { add(JsonPrimitive(it.name)) } })
-                    }
                 val previousRoles = configManager.getBrowserStationRoles()
-                ExceptionConverter.catchingThrows(
-                    context = "updateBrowserStations(shopId=$shopId)",
-                    employeeId = employeeId,
-                    operation = "UPDATE_BROWSER_STATIONS",
-                    entityType = "SHOP_CONFIGURATION",
-                    auditEntity = { AuditEntityRef(id = shopId.toString(), name = "browser_stations") },
-                    auditState = { rolesJson.toString() },
-                ) {
-                    dbQuery {
-                        configRepository.setSetting(
-                            shopId = shopId,
-                            configKey = ConfigKey.BROWSER_STATIONS,
-                            value = rolesJson,
-                            description = ConfigKey.BROWSER_STATIONS.description,
-                        )
-                    }
-                    // A failed refresh leaves the enforcement cache on the OLD roles while the
-                    // stored setting is already new: do not report success for that.
-                    if (!configManager.refreshConfiguration()) {
-                        throw PosException(
-                            PosErrorCode.SERVICE_UNAVAILABLE,
-                            HttpStatusCode.ServiceUnavailable,
-                            "Browser-station setting saved, but the configuration cache could not be refreshed; retry",
-                        )
-                    }
-                }
+                configurationService.updateBrowserStations(shopId, employeeId, roles)
                 // After the commit: a stale push must not race the old setting.
                 terminalService.onBrowserStationRolesChanged(previousRoles, roles)
                 call.respond(
@@ -159,42 +125,7 @@ fun Route.configurationRoutes() {
                 val request = call.receive<ShopConfigurationDto.UpdateWebAccessRequestDto>()
                 val target = startPageTargetOrThrow(request.startPageDefault, configManager.getBrowserStationRoles())
 
-                val stateJson =
-                    buildJsonObject {
-                        put("apiDocsEnabled", JsonPrimitive(request.apiDocsEnabled))
-                        put("startPageDefault", JsonPrimitive(target.wire))
-                    }
-                ExceptionConverter.catchingThrows(
-                    context = "updateWebAccess(shopId=$shopId)",
-                    employeeId = employeeId,
-                    operation = "UPDATE_WEB_ACCESS",
-                    entityType = "SHOP_CONFIGURATION",
-                    auditEntity = { AuditEntityRef(id = shopId.toString(), name = "web_access") },
-                    auditState = { stateJson.toString() },
-                ) {
-                    dbQuery {
-                        configRepository.setSetting(
-                            shopId = shopId,
-                            configKey = ConfigKey.API_DOCS_ENABLED,
-                            value = JsonPrimitive(request.apiDocsEnabled),
-                            description = ConfigKey.API_DOCS_ENABLED.description,
-                        )
-                        configRepository.setSetting(
-                            shopId = shopId,
-                            configKey = ConfigKey.START_PAGE_DEFAULT,
-                            value = JsonPrimitive(target.wire),
-                            description = ConfigKey.START_PAGE_DEFAULT.description,
-                        )
-                    }
-                    // Same rule as browser stations: a stale cache would keep serving the old state.
-                    if (!configManager.refreshConfiguration()) {
-                        throw PosException(
-                            PosErrorCode.SERVICE_UNAVAILABLE,
-                            HttpStatusCode.ServiceUnavailable,
-                            "Web-access settings saved, but the configuration cache could not be refreshed; retry",
-                        )
-                    }
-                }
+                configurationService.updateWebAccess(shopId, employeeId, request.apiDocsEnabled, target)
                 call.respond(HttpStatusCode.OK, webAccessDto(shopId, configManager))
             }
         }

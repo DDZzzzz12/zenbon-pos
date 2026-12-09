@@ -7,19 +7,17 @@ import org.example.project.core.domain.dto.order.OrderDto
 import org.example.project.core.domain.dto.order.OrderItemDto
 import org.example.project.core.domain.dto.tse.TseConfigDto
 import org.example.project.core.domain.enums.setup.TseMode
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
 import org.example.project.features.order.domain.service.OrderService
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.tableSession
 import org.example.project.testutils.testApp
-import org.example.project.testutils.testJson
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.io.ByteArrayInputStream
@@ -50,44 +48,46 @@ import kotlin.test.assertTrue
  * The invariant that matters in both directions: every declared key is used, and every used key is
  * declared. The second half is what keeps the joins intact.
  */
+@Tag("testdb")
 @DisplayName("Stamm_USt declares the keys actually used (m12)")
 class DsfinvkStammUstUsedKeysTest {
-    private val deviceId = "stammust-device"
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
 
-    /**
-     * `testApp` sets up a fresh in-memory DB but does not tear one down. Without this, the shop and
-     * closing seeded here survive into the next class — `DsfinvkStammdatenSnapshotTest` reads
-     * `location.csv` with `.single()` and sees two rows. Tests must not depend on who runs next.
-     */
+    @BeforeEach
+    fun openDb() {
+        db = FiscalTestDb.open()
+    }
+
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun closeDb() = db.close()
+
+    private val deviceId = "stammust-device"
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @Test
     fun `vat-csv declares exactly the keys the closing uses`() =
         testApp(
+            engine = { db.engine },
             setupData = {
-                val manager = TestData.createManager(employeeNumber = "SU_MGR", username = "su_mgr")
-                val shop = TestData.createShopInfo()
-                TestData.createDefaultVatRates() // A = 19 %, B = 7 %
-                val tws = TestData.createTableWithSession("SUST")
-                val category = TestData.createCategory("StammUst Cat")
+                val manager = db.seed.manager(employeeNumber = "SU_MGR", username = "su_mgr")
+                val shop = db.seed.shop()
+                db.seed.defaultVatRates() // A = 19 %, B = 7 %
+                val tws = db.seed.tableSession("SUST")
+                val category = db.seed.category("StammUst Cat")
                 val product =
-                    TestData.createProduct(
-                        categoryId = category.id.value,
+                    db.seed.createProduct(
+                        categoryId = category.id,
                         productName = "StammUst Product",
                         productNumber = "SUST",
                         price = BigDecimal("10.0000"),
                     )
-                transaction {
-                    val now = currentTimeStamp()
-                    Terminal.new {
-                        this.deviceId = this@DsfinvkStammUstUsedKeysTest.deviceId
-                        this.clientId = "TERM-SUST"
-                        this.registeredAt = now
-                        this.lastSeenAt = now
-                    }
-                }
+                val now = currentTimeStamp()
+                db.fiscal.terminal(
+                    deviceId = this@DsfinvkStammUstUsedKeysTest.deviceId,
+                    clientId = "TERM-SUST",
+                    registeredAt = now,
+                    lastSeenAt = now,
+                )
                 runBlocking {
                     ShopConfigurationManager.setTseConfig(
                         TseConfigDto.TseConfig(
@@ -102,22 +102,22 @@ class DsfinvkStammUstUsedKeysTest {
                     GlobalContext.get().get<OrderService>().createOrder(
                         request =
                             OrderDto.CreateOrderRequestDto(
-                                tableInfoId = tws.session.id.value,
+                                tableInfoId = tws.sessionId,
                                 orderItems =
                                     listOf(
                                         OrderItemDto.CreateOrderItemRequestDto(
-                                            productId = product.id.value,
+                                            productId = product.id,
                                             unitPrice = "10.0",
                                         ),
                                     ),
                             ),
-                        employeeId = manager.id.value.toString(),
+                        employeeId = manager.id.toString(),
                         deviceId = deviceId,
                         actorCapabilities = emptySet(),
                     )
                 }
 
-                TestData.createZBonFullDay(shop, manager)
+                db.fiscal.zBonFullDay(shop.shopId, manager.id)
 
                 val zip =
                     runBlocking {

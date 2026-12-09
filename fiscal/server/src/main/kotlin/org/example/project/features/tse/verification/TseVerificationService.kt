@@ -6,12 +6,11 @@ import org.example.project.core.domain.dto.tse.TseVerificationDto
 import org.example.project.core.domain.dto.tse.TseVerificationDto.FindingCode
 import org.example.project.core.domain.dto.tse.TseVerificationDto.FindingDto
 import org.example.project.core.domain.dto.tse.TseVerificationDto.Severity
-import org.example.project.features.tse.data.repository.TseExportArchiveRepositoryImpl
+import org.example.project.db.Transactor
 import org.example.project.features.tse.domain.repository.TseExportArchiveRepository
 import org.example.project.features.tse.findings.TseTanrRepository
 import org.example.project.features.tse.findings.TseTanrRepository.Companion.bySerial
 import org.example.project.tse.utils.TarLogMessageReader
-import org.example.project.utils.dbQuery
 import org.example.project.utils.formatter.getTimeZone
 import org.slf4j.LoggerFactory
 import kotlin.time.Instant
@@ -33,10 +32,11 @@ import kotlin.time.Instant
  */
 class TseVerificationService(
     private val exportDir: TseExportDirectory,
-    private val tanrs: TseTanrRepository = TseTanrRepository(),
+    private val tx: Transactor,
+    private val tanrs: TseTanrRepository,
     private val zone: () -> TimeZone = { getTimeZone() },
     private val sidecars: TseExportSidecars = TseExportSidecars(),
-    private val archives: TseExportArchiveRepository = TseExportArchiveRepositoryImpl(),
+    private val archives: TseExportArchiveRepository,
 ) {
     private val logger = LoggerFactory.getLogger(TseVerificationService::class.java)
 
@@ -48,7 +48,7 @@ class TseVerificationService(
         val sidecar = sidecars.read(target)
         val filter = sidecar?.takeIf { it.sha256.equals(sha256Hex(bytes), ignoreCase = true) }
         val base = LogSequenceVerifier.verify(records, singleClient = filter?.isSingleClient == true)
-        val posRows = dbQuery { tanrs.rows() }
+        val posRows = tx.run { tanrs.rows() }
         val archived = if (filter?.isSingleClient == true) archivedRanges(records) else emptyList()
         val findings =
             base.findings +
@@ -61,7 +61,7 @@ class TseVerificationService(
     /** What the registered archives hold for the devices in [records] (real-TSE QA finding e). */
     private suspend fun archivedRanges(records: List<TseDto.ParsedLogMessageDto>): List<ArchivedTanrRange> {
         val serials = records.mapNotNull { it.serialNumberHex?.uppercase()?.takeIf(String::isNotBlank) }.toSet()
-        return dbQuery {
+        return tx.run {
             serials.flatMap { serial ->
                 archives.findBySerial(serial).mapNotNull { archive ->
                     val from = archive.tanrFrom ?: return@mapNotNull null

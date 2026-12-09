@@ -5,8 +5,9 @@ package org.example.project.features.supplier.domain.repository
  *
  * [OPEN_TOTAL] and [YTD_SPEND] are **aggregates**, not stored columns: the open total is a sum over
  * the supplier's unpaid invoices, the year-to-date spend a sum over the allocations against them.
- * Both are ordered by a correlated subquery so the sort happens *before* paging — sorting the
- * fetched page instead would order one page while claiming to have ordered the list.
+ * Both are computed and sorted **in Kotlin over the whole filtered set before paging** (no correlated
+ * subquery): sorting only the fetched page would order one page while claiming to have ordered the
+ * list. A supplier without a total sorts as zero; ties keep name order, then id.
  *
  * [YTD_SPEND] additionally needs the year boundary to sum from, which is why
  * [SupplierRepository.list] takes a `ytdSince`.

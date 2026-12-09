@@ -5,27 +5,24 @@ import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
 import org.example.project.core.domain.dto.salesinvoice.SalesInvoiceDto
-import org.example.project.features.bill.domain.models.Bill
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.invoicing.invoicingTestApp
+import org.example.project.testutils.seed.invoicing.settledBillForInvoicing
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
+/** On TestDb since step 5 S4j; issuing archives into a temp storage directory ([invoicingTestApp]). */
+@Tag("testdb")
 @DisplayName("Sales Invoice Routes")
 class SalesInvoiceRoutesTest {
-    private fun billId(): Long =
-        transaction {
-            Bill
-                .all()
-                .first()
-                .id.value
-        }
+    private fun TestDbScope.billId(): Long = sql.long("SELECT min(id) FROM bill")
 
     private fun createRequest(id: Long) =
         SalesInvoiceDto.CreateFromBillRequestDto(
@@ -38,17 +35,17 @@ class SalesInvoiceRoutesTest {
 
     @Test
     fun `POST from-bill returns 201 with a numberless draft`() =
-        testApp(setupData = {
-            TestData.createSettledBillForInvoicing()
-            TestData.createAdmin()
-        }) { client ->
+        invoicingTestApp(setupData = {
+            it.seed.settledBillForInvoicing()
+            it.seed.admin()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
 
             val response =
                 client.post("/api/v1/sales-invoices/from-bill") {
                     bearerAuth(token)
                     contentType(ContentType.Application.Json)
-                    setBody(createRequest(billId()))
+                    setBody(createRequest(db.billId()))
                 }
 
             assertEquals(HttpStatusCode.Created, response.status)
@@ -61,17 +58,17 @@ class SalesInvoiceRoutesTest {
 
     @Test
     fun `POST issue stamps a number, and issuing twice is a 409`() =
-        testApp(setupData = {
-            TestData.createSettledBillForInvoicing()
-            TestData.createAdmin()
-        }) { client ->
+        invoicingTestApp(setupData = {
+            it.seed.settledBillForInvoicing()
+            it.seed.admin()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val draft: SalesInvoiceDto.ResponseDto =
                 client
                     .post("/api/v1/sales-invoices/from-bill") {
                         bearerAuth(token)
                         contentType(ContentType.Application.Json)
-                        setBody(createRequest(billId()))
+                        setBody(createRequest(db.billId()))
                     }.body()
 
             val issued = client.post("/api/v1/sales-invoices/${draft.id}/issue") { bearerAuth(token) }
@@ -87,17 +84,17 @@ class SalesInvoiceRoutesTest {
 
     @Test
     fun `GET pdf serves the archived document`() =
-        testApp(setupData = {
-            TestData.createSettledBillForInvoicing()
-            TestData.createAdmin()
-        }) { client ->
+        invoicingTestApp(setupData = {
+            it.seed.settledBillForInvoicing()
+            it.seed.admin()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val draft: SalesInvoiceDto.ResponseDto =
                 client
                     .post("/api/v1/sales-invoices/from-bill") {
                         bearerAuth(token)
                         contentType(ContentType.Application.Json)
-                        setBody(createRequest(billId()))
+                        setBody(createRequest(db.billId()))
                     }.body()
             client.post("/api/v1/sales-invoices/${draft.id}/issue") { bearerAuth(token) }
 
@@ -110,17 +107,17 @@ class SalesInvoiceRoutesTest {
 
     @Test
     fun `POST cancel returns the 381 Gutschrift`() =
-        testApp(setupData = {
-            TestData.createSettledBillForInvoicing()
-            TestData.createAdmin()
-        }) { client ->
+        invoicingTestApp(setupData = {
+            it.seed.settledBillForInvoicing()
+            it.seed.admin()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val draft: SalesInvoiceDto.ResponseDto =
                 client
                     .post("/api/v1/sales-invoices/from-bill") {
                         bearerAuth(token)
                         contentType(ContentType.Application.Json)
-                        setBody(createRequest(billId()))
+                        setBody(createRequest(db.billId()))
                     }.body()
             client.post("/api/v1/sales-invoices/${draft.id}/issue") { bearerAuth(token) }
 
@@ -140,17 +137,17 @@ class SalesInvoiceRoutesTest {
 
     @Test
     fun `POST cancel without a reason or with one over 60 characters is a 400`() =
-        testApp(setupData = {
-            TestData.createSettledBillForInvoicing()
-            TestData.createAdmin()
-        }) { client ->
+        invoicingTestApp(setupData = {
+            it.seed.settledBillForInvoicing()
+            it.seed.admin()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val draft: SalesInvoiceDto.ResponseDto =
                 client
                     .post("/api/v1/sales-invoices/from-bill") {
                         bearerAuth(token)
                         contentType(ContentType.Application.Json)
-                        setBody(createRequest(billId()))
+                        setBody(createRequest(db.billId()))
                     }.body()
             client.post("/api/v1/sales-invoices/${draft.id}/issue") { bearerAuth(token) }
 
@@ -167,17 +164,17 @@ class SalesInvoiceRoutesTest {
 
     @Test
     fun `a blank buyer name is refused before anything is created`() =
-        testApp(setupData = {
-            TestData.createSettledBillForInvoicing()
-            TestData.createAdmin()
-        }) { client ->
+        invoicingTestApp(setupData = {
+            it.seed.settledBillForInvoicing()
+            it.seed.admin()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
 
             val response =
                 client.post("/api/v1/sales-invoices/from-bill") {
                     bearerAuth(token)
                     contentType(ContentType.Application.Json)
-                    setBody(createRequest(billId()).copy(buyerName = "   "))
+                    setBody(createRequest(db.billId()).copy(buyerName = "   "))
                 }
 
             assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -185,7 +182,7 @@ class SalesInvoiceRoutesTest {
 
     @Test
     fun `every route requires a token`() =
-        testApp { client ->
+        testDbApp { client, _ ->
             assertEquals(HttpStatusCode.Unauthorized, client.get("/api/v1/sales-invoices/1").status)
             assertEquals(HttpStatusCode.Unauthorized, client.get("/api/v1/sales-invoices/1/pdf").status)
             assertEquals(HttpStatusCode.Unauthorized, client.post("/api/v1/sales-invoices/1/issue").status)
@@ -194,11 +191,11 @@ class SalesInvoiceRoutesTest {
     // FO-03: the adminApp hides new/issue/cancel below INVOICE_WRITE; the routes must refuse too.
     @Test
     fun `a cashier cannot create, issue or cancel a sales invoice`() =
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-            TestData.createCashier()
-        }) { client ->
+        testDbApp(setupData = {
+            it.seed.shop()
+            it.seed.admin()
+            it.seed.cashier()
+        }) { client, _ ->
             val token = TestAuthHelper.loginAsCashier(client)
 
             for (path in listOf("/api/v1/sales-invoices/standalone", "/api/v1/sales-invoices/1/issue", "/api/v1/sales-invoices/1/cancel")) {

@@ -6,7 +6,6 @@ import org.example.project.core.domain.dto.tse.TseDto
 import org.example.project.core.error.PosErrorCode
 import org.example.project.export.dsfinvk.model.TseTarFile
 import org.example.project.features.tse.domain.models.TseExportArchiveRecord
-import org.example.project.features.tse.domain.repository.TseExportArchiveRepository
 import org.example.project.features.tse.verification.sha256Hex
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.tse.utils.TarLogMessageReader
@@ -26,10 +25,11 @@ import java.io.File
  * What stays uncovered is refused with 409 `TSE_EXPORT_INCOMPLETE`, worded by what the device export
  * shows: entries missing BELOW the lowest transaction the attached device still holds were deleted from
  * it, so the operator is told to register or restore the archive; a device the attached TSE's export
- * does not contain at all keeps the swapped-device explanation. Requires an ambient transaction.
+ * does not contain at all keeps the swapped-device explanation. It reads no database: the caller hands it the
+ * registered archive rows, read in its transaction, and it reads the archive files with [readFile] after that
+ * transaction has ended.
  */
 class TseTarAssembly(
-    private val archives: TseExportArchiveRepository,
     private val readFile: (String) -> ByteArray? = { path -> File(path).takeIf(File::isFile)?.readBytes() },
 ) {
     private val logger = LoggerFactory.getLogger(TseTarAssembly::class.java)
@@ -37,12 +37,14 @@ class TseTarAssembly(
     /**
      * @param device the attached device's full export
      * @param required the period's signed TANRs by upper-case hex serial
+     * @param archivesBySerial the registered archives of (at least) the serials in [required], lowest TANR first
      * @param recordedAt when the POS recorded a signed `(serial, TANR)`, to name the uncovered time range
      * @return [device] followed by the archives needed to cover [required]
      */
     fun assemble(
         device: TseTarFile,
         required: Map<String, Set<Long>>,
+        archivesBySerial: Map<String, List<TseExportArchiveRecord>>,
         recordedAt: (serial: String, tanr: Long) -> LocalDateTime?,
     ): List<TseTarFile> {
         if (required.isEmpty()) return listOf(device)
@@ -54,7 +56,7 @@ class TseTarAssembly(
         val shipped = mutableListOf<TseTarFile>()
         var records = deviceRecords
         deviceGaps.forEach { gap ->
-            candidatesFor(gap).forEach { archive ->
+            candidatesFor(gap, archivesBySerial).forEach { archive ->
                 val stillMissing = TseTarCoverage.gaps(mapOf(gap.serialHex to gap.missingTanrs.toSet()), records)
                 if (stillMissing.isEmpty()) return@forEach
                 val tar = intactFile(archive, problems) ?: return@forEach
@@ -77,10 +79,13 @@ class TseTarAssembly(
     }
 
     /** The registered archives of [gap]'s device whose TANR range reaches the missing transactions. */
-    private fun candidatesFor(gap: TseTarCoverageGap): List<TseExportArchiveRecord> {
+    private fun candidatesFor(
+        gap: TseTarCoverageGap,
+        archivesBySerial: Map<String, List<TseExportArchiveRecord>>,
+    ): List<TseExportArchiveRecord> {
         val lowest = gap.missingTanrs.first()
         val highest = gap.missingTanrs.last()
-        return archives.findBySerial(gap.serialHex).filter { archive ->
+        return archivesBySerial[gap.serialHex].orEmpty().filter { archive ->
             val from = archive.tanrFrom ?: return@filter false
             val to = archive.tanrTo ?: return@filter false
             from <= highest && to >= lowest

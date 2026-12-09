@@ -3,44 +3,11 @@ package org.example.project.utils.builder
 import org.example.project.core.domain.dto.order.OrderItemDto
 import org.example.project.core.domain.enums.tse.BonType
 import org.example.project.core.domain.enums.tse.ProcessType
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.bill.domain.models.BillVatDetail
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.utils.NonTaxableTipCarrier
 import java.math.BigDecimal
 import java.math.RoundingMode
 
 object ProcessDataBuilder {
     private val logger = org.slf4j.LoggerFactory.getLogger(ProcessDataBuilder::class.java)
-
-    /**
-     * The Kassenbeleg-V1 processData for a FORWARD sale [Bill], derived from the bill's own
-     * training flag, accumulated VAT buckets and payments. Both the live signing path
-     * (BillServiceImpl.createBill) and the PENDING-sweeper (round-3 TSER-9) call this single
-     * helper so a swept re-enqueue signs BYTE-IDENTICAL data — a divergent rebuild would sign
-     * wrong fiscal data. NOT valid for storno reverse bills (they sign the reversed bill's
-     * details + refund payments); those must keep their own build. Requires an ambient transaction because
-     * [Bill.vatDetails] and [Bill.payments] are lazy referrers.
-     *
-     * A TrinkgeldAN employee tip is passed as [build]'s `nonTaxableExtra` rather than read out of
-     * the VAT breakdown — it is non-taxable and is not turnover, so it is NOT a `BillVatDetail`
-     * row. The signed bytes are unchanged: it lands in the same 5th ("nicht steuerbar") brutto
-     * slot the old 0 % row occupied (DSFinV-K Anhang I p. 120). See
-     * docs/superpowers/plans/2026-09-16-e2e-findings-fixes.md P1.
-     *
-     * [NonTaxableTipCarrier] — not an inline `tipRecipient` check — owns that decision, because a
-     * bill closed BEFORE the change still stores its tip as a 0 % row. Re-deriving such a bill here
-     * (the `TsePendingSweeper` replays stranded PENDING bills through this very method) would
-     * otherwise fold the stored row AND add the tip again, signing 26.00 against 23.00 of tender.
-     */
-    fun buildForBill(bill: Bill): String =
-        build(
-            processType = ProcessType.KASSENBELEG_V1,
-            bonType = if (bill.isTraining) BonType.AV_TRAINING else BonType.BELEG,
-            vatDetail = bill.vatDetails.toList(),
-            payments = bill.payments.toList(),
-            nonTaxableExtra = NonTaxableTipCarrier.outsideVatDetails(bill),
-        )
 
     /**
      * The canonical `AVBelegabbruch` Kassenbeleg-V1 processData: `AVBelegabbruch^0.00_0.00_0.00_0.00_0.00^`.
@@ -53,8 +20,9 @@ object ProcessDataBuilder {
      * five Brutto-Steuerumsatz buckets are 0.00 and the `<Zahlungen>` section is EMPTY (a trailing
      * `^`), because no payment may be associated with the aborted Vorgang.
      *
-     * Do not hand-roll this string and do not call this directly to abort a transaction — go through
-     * `TseTransactionService.abortTransaction`, which owns the full abort semantics. The empty
+     * Do not hand-roll this string. No production path aborts a started transaction today
+     * (`TseTransactionService.abortTransaction`, which had no caller, was removed); a future caller
+     * finishes the started transaction with this payload through `TseSignProvider`. The empty
      * payment section and the exact bucket count are what the TSE-side validator and a
      * Kassennachschau check, and a transaction left open on the WORM device is unrecoverable.
      *
@@ -65,35 +33,49 @@ object ProcessDataBuilder {
      * `BON_TYP = AVBelegabbruch`, otherwise the TSE log shows a signature the export cannot explain.
      */
     fun buildBelegabbruch(): String =
-        build(
-            processType = ProcessType.KASSENBELEG_V1,
-            bonType = BonType.AV_BELEGABBRUCH,
-            vatDetail = emptyList(),
-            payments = emptyList(),
+        buildKassenbeleg(
+            KassenbelegInput(
+                bonType = BonType.AV_BELEGABBRUCH,
+                vatRows = emptyList(),
+                payments = emptyList(),
+                nonTaxableExtra = BigDecimal.ZERO,
+            ),
         )
 
     /**
-     * @param nonTaxableExtra an amount that belongs in the 5th ("nicht steuerbar") brutto slot
-     *   without being part of the VAT breakdown — today only a TrinkgeldAN employee tip
-     *   (DSFinV-K Anhang I p. 120). It is NOT a [BillVatDetail] row: see
-     *   docs/superpowers/plans/2026-09-16-e2e-findings-fixes.md P1.
+     * The processData of an order ([ProcessType.BESTELLUNG_V1], from [items]) or of another Vorgang
+     * ([ProcessType.SONSTIGER_VORGANG], [freiText]). A Kassenbeleg is never built here: it goes through
+     * [buildKassenbeleg] with a [KassenbelegInput] (`KassenbelegInput.forSale`/`forStorno`), and this function refuses
+     * [ProcessType.KASSENBELEG_V1].
      */
     fun build(
         processType: ProcessType,
-        bonType: BonType? = null,
-        vatDetail: List<BillVatDetail>? = null,
-        payments: List<Payment>? = null,
-        nonTaxableExtra: BigDecimal = BigDecimal.ZERO,
         items: List<OrderItemDto.OrderItemResponseDto>? = null,
         freiText: String? = null,
     ): String {
+        require(processType != ProcessType.KASSENBELEG_V1) {
+            "a Kassenbeleg-V1 is built by buildKassenbeleg(KassenbelegInput), not by build"
+        }
         val processData =
             when (processType) {
-                ProcessType.KASSENBELEG_V1 -> buildBillProcessData(bonType!!, vatDetail!!, payments!!, nonTaxableExtra)
+                ProcessType.KASSENBELEG_V1 -> error("unreachable: refused above")
                 ProcessType.BESTELLUNG_V1 -> buildOrderProcessData(items!!)
                 ProcessType.SONSTIGER_VORGANG -> freiText ?: ""
             }
+        return verified(processType, processData)
+    }
 
+    /**
+     * The Kassenbeleg-V1 processData of [input], checked against the Anhang I grammar exactly as [build] checks its
+     * types. Every Kassenbeleg is built here, from records (`KassenbelegInput.forSale`/`forStorno`) or, for
+     * [buildBelegabbruch], from an empty input.
+     */
+    fun buildKassenbeleg(input: KassenbelegInput): String = verified(ProcessType.KASSENBELEG_V1, buildBillProcessData(input))
+
+    private fun verified(
+        processType: ProcessType,
+        processData: String,
+    ): String {
         // Verify what we just built against the Anhang I grammar FOR THIS processType, before it
         // can reach the TSE. The driver's own validator cannot serve this purpose: it applies the
         // Kassenbeleg grammar to every payload (so it rejects a valid Bestellung-V1), it runs only
@@ -120,12 +102,12 @@ object ProcessDataBuilder {
     }
 
     /**
-     * The signed amount a payment contributes to a signed receipt. A payment stamped with a
-     * [Payment.refundedBillId] is a storno reversal of an original (positive) tender and must
+     * The signed amount a payment contributes to a signed receipt. A [KassenbelegPayment.refunded] payment
+     * (stamped with a `payment.refunded_bill_id`) is a storno reversal of an original (positive) tender and must
      * be signed negative — the refund direction a Kassennachschau verifies. Every other row
      * passes through unchanged.
      */
-    private fun signedAmount(payment: Payment): BigDecimal = if (payment.refundedBillId != null) payment.amount.negate() else payment.amount
+    private fun signedAmount(payment: KassenbelegPayment): BigDecimal = if (payment.refunded) payment.amount.negate() else payment.amount
 
     /**
      * Anhang I: „Die Umsätze sind mit exakt zwei Dezimalstellen anzugeben, alle anderen
@@ -168,37 +150,33 @@ object ProcessDataBuilder {
         }
     }
 
-    private fun buildBillProcessData(
-        bonType: BonType,
-        vatDetail: List<BillVatDetail>,
-        payments: List<Payment>,
-        nonTaxableExtra: BigDecimal,
-    ): String {
+    private fun buildBillProcessData(input: KassenbelegInput): String {
+        val (bonType, vatDetail, payments, nonTaxableExtra) = input
         // --- Brutto-Steuerumsätze: 5 buckets, ACCUMULATED per bucket (several detail rows
         // can share a bucket, e.g. two 0%-item groups). ---
         val buckets = Array(5) { BigDecimal.ZERO }
-        vatDetail.forEach { buckets[bucketIndexFor(it.vat.vatRate)] += it.totalAmount }
+        vatDetail.forEach { buckets[bucketIndexFor(it.rate)] += it.total }
         // A TrinkgeldAN employee tip is non-taxable and is not turnover, so it is carried OUTSIDE
-        // the VAT breakdown and added straight to the 5th slot — where the old 0% BillVatDetail
+        // the VAT breakdown and added straight to the 5th slot — where the old 0% bill_vat_detail
         // row used to put it, so the signed bytes are unchanged.
         buckets[NON_TAXABLE_BUCKET] += nonTaxableExtra
 
         // Mehrzweckgutschein-Einlösung: a NEGATIVE 0%-bucket line, never a payment entry —
         // Anhang I example „Gutscheineinlösung": Beleg^60.00_60.00_0.00_0.00_-100.00^20.00:Bar
         // (audit C1; mirrors the CSV model: GV MehrzweckgutscheinEinloesung / Zahlart Keine).
-        val voucherTotal = payments.filter { it.paymentType.isVoucher }.sumOf(::signedAmount)
+        val voucherTotal = payments.filter { it.isVoucher }.sumOf(::signedAmount)
         if (voucherTotal.compareTo(BigDecimal.ZERO) != 0) {
             buckets[NON_TAXABLE_BUCKET] -= voucherTotal
         }
-        val tenderPayments = payments.filterNot { it.paymentType.isVoucher }
+        val tenderPayments = payments.filterNot { it.isVoucher }
 
         val vatString = buckets.joinToString("_") { fmtAmount(it) }
 
         // --- Zahlungen: Anhang I „Bei mehreren Zahlungsarten sind diese entsprechend zu
         // akkumulieren" and „Zahlungen von 0.00 müssen entfallen" (audit H14). Order:
         // Bar EUR first, Bar foreign alphabetically, then Unbar EUR, Unbar foreign. ---
-        val cash = tenderPayments.filter { it.paymentType.isCash }
-        val nonCash = tenderPayments.filterNot { it.paymentType.isCash }
+        val cash = tenderPayments.filter { it.isCash }
+        val nonCash = tenderPayments.filterNot { it.isCash }
 
         val parts = mutableListOf<String>()
 
@@ -236,7 +214,7 @@ object ProcessDataBuilder {
      * Anhang I „Bestellung" (p. 117): one line per Bestellzeile, Zeilentrenner `\r` (U+000D),
      * Spaltentrenner `;`; `<Preis>` is „der Brutto-Einzelpreis der Bestellzeile" — the CHARGED
      * per-unit gross incl. priced options AND the line discount, rendered with exactly 2 decimals
-     * and any further places TRUNCATED (audit TSER-6). This is [chargedUnitPrice] (= the entity
+     * and any further places TRUNCATED (audit TSER-6). This is [chargedUnitPrice] (= the line's
      * finalPrice per single unit), NOT the bare base `unitPrice` (options/discount missing) nor
      * the grouped `finalPrice` (that is the LINE TOTAL, ×quantity — audit C3). fmtAmount truncates
      * (never HALF_UP), matching the AVBestellung CSV rows that carry the same charged price.

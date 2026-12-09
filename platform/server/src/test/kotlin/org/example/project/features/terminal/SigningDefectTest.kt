@@ -35,4 +35,12 @@ class SigningDefectTest {
             assertNull(of(registered = false, mode = it), "mode=$it")
         }
     }
+
+    @Test
+    fun `a record is judged by the same rule as its three flags`() {
+        assertNull(SigningDefect.of(terminalRecord(), TseMode.NORMAL))
+        assertEquals(SigningDefect.INACTIVE, SigningDefect.of(terminalRecord(isActive = false), TseMode.DISABLED))
+        assertEquals(SigningDefect.NOT_FISCAL, SigningDefect.of(terminalRecord(fiscal = false), TseMode.SIMULATION))
+        assertEquals(SigningDefect.NOT_REGISTERED, SigningDefect.of(terminalRecord(tseClientRegistered = false), TseMode.NORMAL))
+    }
 }

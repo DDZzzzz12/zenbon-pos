@@ -4,18 +4,20 @@ import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.tse.TseDto
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.terminal.data.repository.TerminalRepositoryImpl
 import org.example.project.features.terminal.data.service.TerminalCapabilityResolver
-import org.example.project.features.terminal.domain.models.Terminal
+import org.example.project.features.terminal.domain.models.TerminalRecord
+import org.example.project.features.terminal.domain.repository.TerminalRepository
 import org.example.project.features.tse.data.provider.local.LocalTseAdminProvider
 import org.example.project.features.tse.data.provider.local.LocalTseLifecycleManager
 import org.example.project.features.tse.data.provider.local.TseSetupTerminal
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestDatabase
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscal.fiscal
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
+import java.sql.SQLException
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -30,25 +32,32 @@ import kotlin.test.assertTrue
  * could never commission the TSE. The operator now chooses the terminal; without a choice the
  * caller's own terminal is used, as an older till sends it.
  */
+@Tag("testdb")
 class TseSetupTerminalTest {
-    private val repository = TerminalRepositoryImpl()
-    private val setupTerminal = TseSetupTerminal(repository)
+    private lateinit var db: TestDbScope
+
+    private val repository by lazy { db.fiscal.terminalRepository() }
+    private val setupTerminal by lazy { TseSetupTerminal(repository, db.engine.transactor) }
 
     @BeforeEach
-    fun setup() = TestDatabase.setup()
+    fun setup() {
+        db = TestDbScope.open()
+    }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
     private fun unbound(
         fiscal: Boolean = true,
         active: Boolean = true,
-    ): Terminal =
-        transaction {
-            repository.createUnbound(name = "Bar", role = "CASHIER", fiscal = fiscal).also { it.isActive = active }
+    ): TerminalRecord =
+        db.seed.write {
+            val created = repository.createUnbound(name = "Bar", role = "CASHIER", fiscal = fiscal)
+            if (!active) repository.deactivate(created.id)
+            repository.findById(created.id)!!
         }
 
-    private fun paired(deviceId: String): Terminal = transaction { repository.create(deviceId, null, null, null, null) }
+    private fun paired(deviceId: String): TerminalRecord = db.seed.write { repository.create(deviceId, null, null, null, null) }
 
     private fun refusal(
         deviceId: String,
@@ -115,7 +124,7 @@ class TseSetupTerminalTest {
     @Test
     fun `the caller's own terminal must be usable too`() {
         val till = paired("till-1")
-        transaction { Terminal.findById(till.id)!!.isActive = false }
+        db.seed.write { repository.deactivate(till.id) }
 
         assertEquals(PosErrorCode.TERMINAL_DEACTIVATED, refusal("till-1", null).code)
     }
@@ -131,11 +140,11 @@ class TseSetupTerminalTest {
     @Test
     fun `a successful setup flags the terminal as TSE-registered, as tse-register does`() {
         val terminal = unbound()
-        assertFalse(transaction { Terminal.findById(terminal.id)!!.tseClientRegistered })
+        assertFalse(db.seed.read { repository.findById(terminal.id)!!.tseClientRegistered })
 
         val staleDevice = runBlocking { setupTerminal.markRegistered(terminal.clientId) }
 
-        assertTrue(transaction { Terminal.findById(terminal.id)!!.tseClientRegistered })
+        assertTrue(db.seed.read { repository.findById(terminal.id)!!.tseClientRegistered })
         assertNull(staleDevice, "an unpaired terminal has no cached capability to invalidate")
     }
 
@@ -157,8 +166,54 @@ class TseSetupTerminalTest {
 
         runBlocking { setupTerminal.markAllUnregistered() }
 
-        assertFalse(transaction { Terminal.findById(first.id)!!.tseClientRegistered })
-        assertFalse(transaction { Terminal.findById(second.id)!!.tseClientRegistered })
+        assertFalse(db.seed.read { repository.findById(first.id)!!.tseClientRegistered })
+        assertFalse(db.seed.read { repository.findById(second.id)!!.tseClientRegistered })
+    }
+
+    /**
+     * The flag writes follow a device effect (commissioning, a factory reset), so one transient database fault must
+     * not leave the flags wrong: the write is repeated, the device is not called again.
+     */
+    @Test
+    fun `one transient SQL failure on the registered flag write is retried`() {
+        val terminal = unbound()
+        var calls = 0
+        val flaky =
+            object : TerminalRepository by repository {
+                override fun setTseClientRegistered(
+                    id: Long,
+                    registered: Boolean,
+                ) {
+                    calls++
+                    if (calls == 1) throw SQLException("connection reset (synthetic)")
+                    repository.setTseClientRegistered(id, registered)
+                }
+            }
+
+        runBlocking { TseSetupTerminal(flaky, db.engine.transactor).markRegistered(terminal.clientId) }
+
+        assertEquals(2, calls)
+        assertTrue(db.seed.read { repository.findById(terminal.id)!!.tseClientRegistered })
+    }
+
+    @Test
+    fun `one transient SQL failure on the factory-reset un-flag write is retried`() {
+        val terminal = unbound()
+        runBlocking { setupTerminal.markRegistered(terminal.clientId) }
+        var calls = 0
+        val flaky =
+            object : TerminalRepository by repository {
+                override fun clearAllTseClientRegistered(): Int {
+                    calls++
+                    if (calls == 1) throw SQLException("connection reset (synthetic)")
+                    return repository.clearAllTseClientRegistered()
+                }
+            }
+
+        runBlocking { TseSetupTerminal(flaky, db.engine.transactor).markAllUnregistered() }
+
+        assertEquals(2, calls)
+        assertFalse(db.seed.read { repository.findById(terminal.id)!!.tseClientRegistered })
     }
 
     /** The provider refuses an unusable terminal before it reads the config or touches the TSE. */
@@ -172,7 +227,8 @@ class TseSetupTerminalTest {
                         locate = { error("the TSE must not be located") },
                     ),
                 terminalRepository = repository,
-                capabilityResolver = TerminalCapabilityResolver(repository),
+                capabilityResolver = TerminalCapabilityResolver(repository, db.engine.transactor),
+                tx = db.engine.transactor,
             )
         val nonFiscal = unbound(fiscal = false)
 

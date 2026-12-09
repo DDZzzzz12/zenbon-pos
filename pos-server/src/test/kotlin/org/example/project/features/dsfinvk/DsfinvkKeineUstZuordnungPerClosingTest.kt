@@ -3,23 +3,16 @@ package org.example.project.features.dsfinvk
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.order.ItemStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.domain.models.Vat
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShopOrNull
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -32,93 +25,91 @@ import kotlin.test.assertEquals
  * empty for the others. It was previously blanket-stamped across every register row whenever
  * any closing in the range used key 7.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K KEINE_UST_ZUORDNUNG per closing (round-3 STAM-3)")
 class DsfinvkKeineUstZuordnungPerClosingTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
     fun `only the closing that used VAT key 7 is flagged`() {
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
-            val now = currentTimeStamp()
-            val cat = TestData.createCategory("K7 Cat")
-            val vat19 = TestData.createDefaultVatRates()[0]
-            // 13 % is not a configured Anlage-2 rate → getVatKey(0.13) == 7 (NICHT_ERMITTELBAR).
-            val vat13 =
-                Vat.findById("K7") ?: Vat.new("K7") {
-                    this.vatClass = "Odd"
-                    this.vatRate = BigDecimal("0.1300")
-                }
+        val admin = db.seed.admin()
+        val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
+        val now = currentTimeStamp()
+        val cat = db.seed.category("K7 Cat")
+        val vat19 = db.seed.defaultVatRates()[0]
+        // 13 % is not a configured Anlage-2 rate → getVatKey(0.13) == 7 (NICHT_ERMITTELBAR).
+        val vat13 =
+            db.seed.vat("K7", "Odd", "0.1300")
 
-            fun closing(nummer: Long) =
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = nummer
-                }
+        fun closing(nummer: Long) =
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = now,
+                endTime = now,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = now,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = nummer,
+            )
 
-            fun bill(
-                zBon: ZBon,
-                tag: String,
-                vat: Vat,
-            ) {
-                val tws = TestData.createTableWithSession("K7-$tag")
-                val session = TableSession.findById(tws.session.id)!!
-                val b =
-                    Bill.new {
-                        this.employeeId = admin
-                        this.tableSession = session
-                        this.billNumber = "K7-$tag"
-                        this.billAmount = BigDecimal("10.00")
-                        this.paidAmount = BigDecimal("10.00")
-                        this.tips = BigDecimal.ZERO
-                        this.startTime = now
-                        this.endTime = now
-                        this.zBon = zBon
-                    }
-                OrderItem.new {
-                    this.session = session
-                    this.product = TestData.createProduct(cat.id.value, "P-$tag", "P-$tag")
-                    this.unitPrice = BigDecimal("10.00")
-                    this.finalPrice = BigDecimal("10.00")
-                    this.vat = vat
-                    this.itemStatus = ItemStatus.PAID
-                    this.takeAway = false
-                    this.bill = b
-                }
-            }
-
-            val z1 = closing(1L)
-            val z2 = closing(2L)
-            bill(z1, "A", vat19) // normal 19 % → no key 7
-            bill(z2, "B", vat13) // 13 % → key 7 in closing 2 only
+        fun bill(
+            zBon: Long,
+            tag: String,
+            vat: String,
+        ) {
+            val tws = db.seed.tableSession("K7-$tag")
+            val session = tws.sessionId
+            val b =
+                db.fiscal.bill(
+                    employeeId = admin.id,
+                    tableSessionId = session,
+                    billNumber = "K7-$tag",
+                    billAmount = BigDecimal("10.00"),
+                    paidAmount = BigDecimal("10.00"),
+                    tips = BigDecimal.ZERO,
+                    startTime = now,
+                    endTime = now,
+                    zBonId = zBon,
+                )
+            db.fiscal.orderItem(
+                sessionId = session,
+                productId = db.seed.createProduct(cat.id, "P-$tag", "P-$tag").id,
+                unitPrice = BigDecimal("10.00"),
+                finalPrice = BigDecimal("10.00"),
+                vatId = vat,
+                itemStatus = ItemStatus.PAID,
+                takeAway = false,
+                billId = b,
+            )
         }
+
+        val z1 = closing(1L)
+        val z2 = closing(2L)
+        bill(z1, "A", vat19) // normal 19 % → no key 7
+        bill(z2, "B", vat13) // 13 % → key 7 in closing 2 only
 
         val zip =
             runBlocking {

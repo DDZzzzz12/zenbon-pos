@@ -1,9 +1,6 @@
 package org.example.project.features.customexport.domain.catalogue
 
 import org.example.project.core.domain.enums.auth.Capability
-import org.jetbrains.exposed.v1.core.ColumnSet
-import org.jetbrains.exposed.v1.core.Table
-import org.jetbrains.exposed.v1.core.leftJoin
 
 /**
  * A named chain of hops from a subject's root to a related table, with the columns it contributes.
@@ -35,7 +32,7 @@ data class ExportRelationPath(
      * The aggregate cells this path offers, empty on every [Cardinality.ONE] path.
      *
      * Kept as a **second list** rather than folded into [fields]: the two are consumed differently —
-     * a column field becomes a selected column, an aggregate becomes a correlated scalar subquery —
+     * a column field becomes a selected column, an aggregate a correlated subquery or a detail query —
      * and one list would make every caller filter by type before it could do either. Two names for
      * two kinds keeps the runner's dispatch total.
      *
@@ -135,13 +132,6 @@ data class ExportRelationPath(
         )
 
     /**
-     * Folds this path's hops onto [source] as LEFT joins, in order.
-     *
-     * The only place a join is constructed, so there is no second spelling of it to disagree.
-     */
-    fun applyTo(source: ColumnSet): ColumnSet = hops.fold(source) { acc, hop -> acc.leftJoin(hop.target, { hop.from }, { hop.to }) }
-
-    /**
      * Whether a caller holding [held] may be offered — and may run — this path's fields.
      *
      * The rule in one sentence: **if the query touches a table, the caller must hold that table's
@@ -160,58 +150,24 @@ data class ExportRelationPath(
     /** The capability of [requiredCapabilities] this caller lacks, or null when they hold them all. */
     fun missingCapabilityFor(held: Set<Capability>): Capability? = requiredCapabilities.firstOrNull { it !in held }
 
-    /** The table this path ends at — where its fields live. */
-    val target: Table get() = hops.last().target
+    /** The table (SQL name) this path ends at — where its fields live. */
+    val target: String get() = hops.last().target
 
     companion object {
         /**
-         * Folds several paths onto [source], joining each table **at most once**.
-         *
-         * A subject's path list holds a path and its own prefixes as separate entries — `supplier` and
-         * `supplier → business_partner` are two paths over three hops, two of which are the same hop.
-         * Folding them independently would emit `supplier` twice in one FROM clause with no alias,
-         * which is invalid SQL rather than a wrong answer. Hops keep their order, so a two-hop path's
-         * second join always finds the table its condition reads already in the query.
-         *
-         * The dedupe is only sound because the repeated hop is the **same** hop. Two paths reaching
-         * one table by *different* hops are a different thing entirely, and silently keeping the
-         * first route would make the second path's fields read the first route's row — a wrong value
-         * in a cell, with nothing to say so. [tableJoinedTwoWays] finds that case; callers check it
-         * first so the operator gets a sentence rather than a stack trace, and the [check] here is
-         * the backstop that keeps a future caller from reintroducing the silent pick.
-         *
-         * Lifting the restriction means giving each visit its own table alias, threaded through the
-         * join, the column references and the stored key scheme — the same real piece of work
-         * `SchemaGraph.reentersATableAlreadyOnThePath` names, and deliberately out of scope here.
-         */
-        fun applyAll(
-            source: ColumnSet,
-            paths: List<ExportRelationPath>,
-        ): ColumnSet {
-            val conflict = tableJoinedTwoWays(paths)
-            check(conflict == null) {
-                "Two relation paths reach '${conflict?.tableName}' by different foreign keys; joining " +
-                    "it once would make one path's columns read the other path's row"
-            }
-            val joined = mutableMapOf<Table, RelationHop>()
-            return paths.flatMap { it.hops }.fold(source) { acc, hop ->
-                if (joined.put(hop.target, hop) == null) acc.leftJoin(hop.target, { hop.from }, { hop.to }) else acc
-            }
-        }
-
-        /**
          * The first table [paths] would reach by two **different** hops, or null when none does.
          *
-         * The same table by an identical hop is the prefix case [applyAll] exists to dedupe and is
-         * not a conflict. Different hops are: one FROM clause can hold the table once, so one of the
-         * two routes would be dropped, and the fields of the dropped one would then read the
-         * surviving route's row.
+         * The same table by an identical hop is the prefix case the runner's join dedupes and is not
+         * a conflict: a subject's path list holds a path and its own prefixes as separate entries, so
+         * `supplier` and `supplier → business_partner` share their first hop. Different hops are:
+         * one FROM clause can hold the table once, so one of the two routes would be dropped, and the
+         * fields of the dropped one would then read the surviving route's row.
          *
-         * Separate from [applyAll] so the refusal can be worded for an operator at the point that
+         * Separate from the join so the refusal can be worded for an operator at the point that
          * knows which definition provoked it.
          */
-        fun tableJoinedTwoWays(paths: List<ExportRelationPath>): Table? {
-            val seen = mutableMapOf<Table, RelationHop>()
+        fun tableJoinedTwoWays(paths: List<ExportRelationPath>): String? {
+            val seen = mutableMapOf<String, RelationHop>()
             paths.flatMap { it.hops }.forEach { hop ->
                 val existing = seen.putIfAbsent(hop.target, hop)
                 if (existing != null && existing != hop) return hop.target

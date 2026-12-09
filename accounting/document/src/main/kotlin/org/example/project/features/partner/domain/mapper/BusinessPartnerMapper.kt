@@ -1,23 +1,19 @@
 package org.example.project.features.partner.domain.mapper
 
 import org.example.project.core.domain.dto.partner.BusinessPartnerDto
-import org.example.project.features.debtor.database.tables.DebtorTable
-import org.example.project.features.debtor.domain.models.Debtor
-import org.example.project.features.partner.domain.models.BusinessPartner
-import org.example.project.features.supplier.database.tables.SupplierTable
-import org.example.project.features.supplier.domain.models.Supplier
-import org.jetbrains.exposed.v1.core.eq
+import org.example.project.features.partner.domain.models.BusinessPartnerRecord
+import org.example.project.features.partner.domain.models.PartnerRoleFlags
 
 /**
- * Entity → DTO. **Must be called inside a transaction**: the role flags and the IBAN list are lazy
- * Exposed reads.
+ * Record → DTO. Pure: the role flags come from `BusinessPartnerRepository.roleFlagsFor` and the IBANs from
+ * `SupplierRepository.bankAccountsFor`, both batched by the caller.
  */
-fun BusinessPartner.toDto(): BusinessPartnerDto.ResponseDto {
-    // Bound outside the `find` lambdas: inside them `id` resolves against the expression builder,
-    // not against this entity, and the comparison does not compile.
-    val partyId = id
-    return BusinessPartnerDto.ResponseDto(
-        id = partyId.value,
+fun BusinessPartnerRecord.toDto(
+    flags: PartnerRoleFlags,
+    knownIbans: List<String>,
+): BusinessPartnerDto.ResponseDto =
+    BusinessPartnerDto.ResponseDto(
+        id = id,
         name = name,
         legalName = legalName,
         vatId = vatId,
@@ -26,8 +22,7 @@ fun BusinessPartner.toDto(): BusinessPartnerDto.ResponseDto {
         zip = zip,
         city = city,
         country = country,
-        hasCreditorRole = Supplier.find { SupplierTable.partnerId eq partyId.value }.empty().not(),
-        hasDebtorRole = Debtor.find { DebtorTable.partnerId eq partyId.value }.empty().not(),
-        knownIbans = bankAccounts.map { it.iban },
+        hasCreditorRole = flags.hasCreditorRole,
+        hasDebtorRole = flags.hasDebtorRole,
+        knownIbans = knownIbans,
     )
-}

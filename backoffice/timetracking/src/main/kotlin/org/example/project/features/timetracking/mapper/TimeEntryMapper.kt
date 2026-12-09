@@ -2,92 +2,92 @@ package org.example.project.features.timetracking.mapper
 
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.timetracking.TimeEntryDto
-import org.example.project.features.timetracking.domain.models.TimeBreak
-import org.example.project.features.timetracking.domain.models.TimeEntry
+import org.example.project.features.timetracking.domain.models.TimeBreakRecord
 import org.example.project.features.timetracking.domain.service.TimeValidationService
 import org.example.project.utils.formatter.currentTimeStamp
 
-fun TimeEntry.toResponse(timeValidationService: TimeValidationService? = null): TimeEntryDto.TimeEntryResponseDto {
+fun TimeEntryView.toResponse(timeValidationService: TimeValidationService? = null): TimeEntryDto.TimeEntryResponseDto {
     val breakList = breaks.map { it.toBreakResponse() }
     val stempledBreak = calculateTotalBreakMinutes(breaks)
-    val grossMinutes = calculateGrossMinutes(clockIn, clockOut)
+    val grossMinutes = calculateGrossMinutes(entry.clockIn, entry.clockOut)
     val effectiveBreak = timeValidationService?.calculateEffectiveBreak(grossMinutes, stempledBreak) ?: stempledBreak
     val netWork = maxOf(0, grossMinutes - effectiveBreak)
 
     return TimeEntryDto.TimeEntryResponseDto(
-        id = id.value.toString(),
-        employeeId = employee.id.value.toString(),
-        employeeName = employee.fullName,
-        employeeNumber = employee.employeeNumber,
-        date = date.toString(),
-        clockIn = clockIn.toString(),
-        clockOut = clockOut?.toString(),
+        id = entry.id.toString(),
+        employeeId = entry.employeeId.toString(),
+        employeeName = employeeName,
+        employeeNumber = employeeNumber,
+        date = entry.date.toString(),
+        clockIn = entry.clockIn.toString(),
+        clockOut = entry.clockOut?.toString(),
         breaks = breakList,
         totalBreakMinutes = effectiveBreak,
         netWorkMinutes = netWork,
-        manualEntry = manualEntry,
-        costCenterId = costCenter?.id?.value?.toString(),
-        costCenterCode = costCenter?.code,
-        costCenterName = costCenter?.name,
-        comment = comment,
-        status = status.name,
-        createdAt = createdAt.toString(),
-        updatedAt = updatedAt.toString(),
+        manualEntry = entry.manualEntry,
+        costCenterId = entry.costCenterId?.toString(),
+        costCenterCode = costCenterCode,
+        costCenterName = costCenterName,
+        comment = entry.comment,
+        status = entry.status.name,
+        createdAt = entry.createdAt.toString(),
+        updatedAt = entry.updatedAt.toString(),
     )
 }
 
-fun TimeEntry.toSummary(timeValidationService: TimeValidationService? = null): TimeEntryDto.TimeEntrySummaryDto {
+fun TimeEntryView.toSummary(timeValidationService: TimeValidationService? = null): TimeEntryDto.TimeEntrySummaryDto {
     val stempledBreak = calculateTotalBreakMinutes(breaks)
-    val grossMinutes = calculateGrossMinutes(clockIn, clockOut)
+    val grossMinutes = calculateGrossMinutes(entry.clockIn, entry.clockOut)
     val effectiveBreak = timeValidationService?.calculateEffectiveBreak(grossMinutes, stempledBreak) ?: stempledBreak
     val netWork = maxOf(0, grossMinutes - effectiveBreak)
 
     return TimeEntryDto.TimeEntrySummaryDto(
-        id = id.value.toString(),
-        employeeId = employee.id.value.toString(),
-        employeeName = employee.fullName,
-        date = date.toString(),
-        clockIn = clockIn.toString(),
-        clockOut = clockOut?.toString(),
+        id = entry.id.toString(),
+        employeeId = entry.employeeId.toString(),
+        employeeName = employeeName,
+        date = entry.date.toString(),
+        clockIn = entry.clockIn.toString(),
+        clockOut = entry.clockOut?.toString(),
         totalBreakMinutes = effectiveBreak,
         netWorkMinutes = netWork,
-        costCenterName = costCenter?.name,
-        status = status.name,
-        manualEntry = manualEntry,
+        costCenterName = costCenterName,
+        status = entry.status.name,
+        manualEntry = entry.manualEntry,
     )
 }
 
-fun TimeEntry.toActiveShift(): TimeEntryDto.ActiveShiftDto {
+fun TimeEntryView.toActiveShift(): TimeEntryDto.ActiveShiftDto {
     val now = currentTimeStamp()
     val totalBreak = calculateTotalBreakMinutes(breaks)
-    val elapsed = minutesBetween(clockIn, now)
-    val activeBreak = breaks.firstOrNull { it.breakEnd == null }
+    val elapsed = minutesBetween(entry.clockIn, now)
+    // The open break; with several (not reachable through the service), the latest started.
+    val activeBreak = breaks.filter { it.breakEnd == null }.maxByOrNull { it.breakStart }
 
     return TimeEntryDto.ActiveShiftDto(
-        id = id.value.toString(),
-        employeeId = employee.id.value.toString(),
-        employeeName = employee.fullName,
-        employeeNumber = employee.employeeNumber,
-        clockIn = clockIn.toString(),
+        id = entry.id.toString(),
+        employeeId = entry.employeeId.toString(),
+        employeeName = employeeName,
+        employeeNumber = employeeNumber,
+        clockIn = entry.clockIn.toString(),
         elapsedMinutes = elapsed,
         isOnBreak = activeBreak != null,
         currentBreakStartedAt = activeBreak?.breakStart?.toString(),
         totalBreakMinutes = totalBreak,
-        costCenterName = costCenter?.name,
+        costCenterName = costCenterName,
     )
 }
 
-fun TimeBreak.toBreakResponse(): TimeEntryDto.BreakResponseDto {
-    val duration = if (breakEnd != null) minutesBetween(breakStart, breakEnd!!) else null
+fun TimeBreakRecord.toBreakResponse(): TimeEntryDto.BreakResponseDto {
+    val duration = breakEnd?.let { minutesBetween(breakStart, it) }
     return TimeEntryDto.BreakResponseDto(
-        id = id.value.toString(),
+        id = id.toString(),
         breakStart = breakStart.toString(),
         breakEnd = breakEnd?.toString(),
         durationMinutes = duration,
     )
 }
 
-private fun calculateTotalBreakMinutes(breaks: Iterable<TimeBreak>): Int {
+private fun calculateTotalBreakMinutes(breaks: Iterable<TimeBreakRecord>): Int {
     val now = currentTimeStamp()
     return breaks.sumOf { b ->
         val end = b.breakEnd ?: now

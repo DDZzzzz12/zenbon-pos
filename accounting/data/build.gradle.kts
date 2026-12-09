@@ -1,5 +1,5 @@
-// :accounting-data — the accounting area's data tier (spec section 6, `<area>-<tier>`): Exposed tables, entities and
-// repositories of the accounting features (documents, invoices, bank statements, ...), extracted from :core-data (Stage B2-4).
+// :accounting-data — the accounting area's data tier (spec section 6, `<area>-<tier>`): record models and repository/service
+// interfaces of the accounting features (documents, invoices, bank statements, ...), extracted from :core-data (Stage B2-4).
 plugins {
     alias(libs.plugins.kotlinJvm)
     alias(libs.plugins.kotlinSerialization)
@@ -12,16 +12,11 @@ dependencies {
     api(projects.ecrData)
     api(projects.fiscalData)
     api(projects.platformData)
+    // LockKey (AccountingLocks) comes from the database engine framework.
+    api(projects.platformDb)
 
     // Server-common utilities (dbQuery, formatters, error handling)
     implementation(projects.platformServerCommon)
-
-    // Exposed ORM — use api() so dependents get Exposed transitively (same lines as :core-data)
-    api(libs.exposed.core)
-    api(libs.exposed.dao)
-    api(libs.exposed.jdbc)
-    api(libs.exposed.kotlinDatetime)
-    api(libs.exposed.json)
 
     // Serialization
     implementation(libs.kotlinx.serialization.json)
@@ -35,7 +30,6 @@ dependencies {
     // Tests
     testImplementation(libs.kotlin.test.junit5)
     testImplementation(libs.junit.jupiter)
-    testImplementation(libs.h2)
 }
 
 kotlin {

@@ -4,22 +4,19 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.bill.BillDto
 import org.example.project.core.domain.dto.payment.PaymentDto
 import org.example.project.core.domain.dto.promotion.PromotionDto
-import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.promotion.DiscountType
 import org.example.project.core.domain.enums.promotion.PromotionScope
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.domain.models.Bill
 import org.example.project.features.bill.domain.service.BillService
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.promotion.domain.models.Promotion
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.decimal
+import org.example.project.testutils.seed.sales.orderLine
+import org.example.project.testutils.seed.sales.promotion
+import org.example.project.testutils.seed.sales.setProductPrice
+import org.example.project.testutils.seed.terminal
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
@@ -35,8 +32,9 @@ import kotlin.test.assertTrue
  * DSFinV-K export.
  *
  * This test lowers the price after the promotion is created, which is exactly the case the
- * creation-time check cannot see.
+ * creation-time check cannot see. On TestDb (step 5 S4e): seeded through the repositories, read with plain SQL.
  */
+@Tag("testdb")
 @DisplayName("Promotion deduction clamp survives a later price drop")
 class PromotionClampRegressionTest {
     private val deviceId = "promo-clamp-device"
@@ -47,122 +45,74 @@ class PromotionClampRegressionTest {
     @Test
     fun `a FIXED_AMOUNT promotion is clamped to the item price after the product price is lowered`() {
         var billId = 0L
-        testApp(
-            setupData = {
-                val admin = TestData.createAdmin(employeeNumber = "CLMP_ADM", username = "clmp_adm")
-                val vats = TestData.createDefaultVatRates()
-                val vat19 = vats.first { it.vatRate.compareTo(BigDecimal("0.1900")) == 0 }
-                val cash = TestData.createPaymentType("Cash_CLMP", isCash = true)
-                val tws = TestData.createTableWithSession("CLMPTBL")
-                val category = TestData.createCategory("Clamp Cat")
-                val product =
-                    TestData.createProduct(
-                        categoryId = category.id.value,
-                        productName = "Clamp Prod",
-                        productNumber = "CLMP_P1",
-                        price = BigDecimal("19.0000"),
+        testDbApp(
+            setupData = { db ->
+                val seed = db.seed
+                val admin = seed.admin(employeeNumber = "CLMP_ADM", username = "clmp_adm")
+                val vat19 = seed.defaultVatRates().first()
+                val cash = seed.paymentType("Cash_CLMP", isCash = true)
+                val tws = seed.tableWithSession("CLMPTBL", owner = admin.id)
+                val category = seed.category("Clamp Cat")
+                val product = seed.product(category.id, "Clamp Prod", "CLMP_P1", "19.0000")
+                seed.terminal(deviceId, "TERM-PROMO-CLAMP")
+
+                // Valid at creation: 19.00 discount on a 19.00 product (the boundary case).
+                val promoId =
+                    seed.promotion(
+                        name = "19 EUR auf Clamp Prod",
+                        discountType = DiscountType.FIXED_AMOUNT,
+                        discountValue = "19.00",
+                        scope = PromotionScope.ITEM_SPECIFIC,
+                        createdBy = admin.id,
+                        targetProductId = product.id,
                     )
-
-                transaction {
-                    Terminal.new {
-                        this.deviceId = this@PromotionClampRegressionTest.deviceId
-                        this.clientId = "TERM-PROMO-CLAMP"
-                        this.registeredAt = currentTimeStamp()
-                        this.lastSeenAt = currentTimeStamp()
-                    }
-                }
-
-                val ids =
-                    transaction {
-                        val now = currentTimeStamp()
-                        // Valid at creation: 19.00 discount on a 19.00 product (the boundary case).
-                        val promoId =
-                            Promotion
-                                .new {
-                                    this.name = "19 EUR auf Clamp Prod"
-                                    this.description = null
-                                    this.discountType = DiscountType.FIXED_AMOUNT
-                                    this.discountValue = BigDecimal("19.00")
-                                    this.scope = PromotionScope.ITEM_SPECIFIC
-                                    this.targetProduct = product
-                                    this.isMultiUse = false
-                                    this.validFrom = now
-                                    this.validUntil = null
-                                    this.isActive = true
-                                    this.createdBy = admin
-                                    this.createdAt = now
-                                }.id.value
-
-                        // The manager later lowers the price — the creation-time check cannot see this.
-                        product.price = BigDecimal("10.0000")
-
-                        val session = TableSession.findById(tws.session.id)!!
-                        session.employeeId = admin
-                        val itemId =
-                            OrderItem
-                                .new {
-                                    this.session = session
-                                    this.product = product
-                                    this.unitPrice = BigDecimal("10.00")
-                                    this.finalPrice = BigDecimal("10.00")
-                                    this.itemStatus = ItemStatus.OPEN
-                                    this.vat = vat19
-                                    this.discount = BigDecimal.ONE
-                                    this.customPrice = false
-                                    this.takeAway = false
-                                    this.transferred = false
-                                    this.sideNotes = null
-                                }.id.value
-                        listOf(itemId, promoId)
-                    }
+                // The manager later lowers the price — the creation-time check cannot see this.
+                seed.setProductPrice(product.id, "10.0000")
+                val itemId = seed.orderLine(tws.sessionId, product.id, vat19, "10.00")
 
                 val billService = GlobalContext.get().get<BillService>()
                 val response =
                     runBlocking {
                         billService.createBill(
-                            employeeId = admin.id.value.toString(),
+                            employeeId = admin.id.toString(),
                             deviceId = deviceId,
                             request =
                                 BillDto.CreateBillRequestDto(
-                                    tableSessionId = tws.session.id.value,
-                                    orderItems = listOf(ids[0]),
+                                    tableSessionId = tws.sessionId,
+                                    orderItems = listOf(itemId),
                                     billAmount = "10.00",
                                     tips = "0.00",
                                     // The item is fully discounted, so nothing is tendered.
-                                    payments = listOf(PaymentDto.PaymentRequest(amount = "0.00", paymentTypeId = cash.id.value)),
+                                    payments = listOf(PaymentDto.PaymentRequest(amount = "0.00", paymentTypeId = cash.id)),
                                     promotions =
                                         listOf(
-                                            PromotionDto.PromotionApplyRequestDto(promotionId = ids[1], orderItemId = ids[0]),
+                                            PromotionDto.PromotionApplyRequestDto(promotionId = promoId, orderItemId = itemId),
                                         ),
                                 ),
                         )
                     }
                 billId = response.billId
             },
-        ) { _ ->
-            transaction {
-                val bill = Bill.findById(billId)!!
+        ) { _, db ->
+            val promotionAmount =
+                db.sql
+                    .rows("SELECT promotion_amount FROM bill WHERE id = ?", billId)
+                    .single()
+                    .decimal("promotion_amount")
+            val vatTotals = db.sql.rows("SELECT total_amount FROM bill_vat_detail WHERE bill_id = ?", billId).map { it.decimal("total_amount") }
 
-                // Clamped to the item's 10.00, NOT the promotion's 19.00.
-                assertEquals(
-                    0,
-                    bill.promotionAmount.compareTo(BigDecimal("10.00")),
-                    "deduction must clamp to the item price after the drop, was ${bill.promotionAmount}",
-                )
+            // Clamped to the item's 10.00, NOT the promotion's 19.00.
+            assertEquals(
+                0,
+                promotionAmount.compareTo(BigDecimal("10.00")),
+                "deduction must clamp to the item price after the drop, was $promotionAmount",
+            )
 
-                // The whole point of the clamp: no negative gross reaches a VAT bucket.
-                bill.vatDetails.forEach { detail ->
-                    assertTrue(
-                        detail.totalAmount.signum() >= 0,
-                        "a clamped promotion must never drive a VAT bucket negative, was ${detail.totalAmount}",
-                    )
-                }
-                assertEquals(
-                    0,
-                    bill.vatDetails.sumOf { it.totalAmount }.compareTo(BigDecimal.ZERO),
-                    "a fully discounted bill nets to zero",
-                )
+            // The whole point of the clamp: no negative gross reaches a VAT bucket.
+            vatTotals.forEach { total ->
+                assertTrue(total.signum() >= 0, "a clamped promotion must never drive a VAT bucket negative, was $total")
             }
+            assertEquals(0, vatTotals.fold(BigDecimal.ZERO, BigDecimal::add).compareTo(BigDecimal.ZERO), "a fully discounted bill nets to zero")
         }
     }
 }

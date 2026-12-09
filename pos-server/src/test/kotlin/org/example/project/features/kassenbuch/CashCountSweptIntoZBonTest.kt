@@ -11,17 +11,16 @@ import io.ktor.http.content.TextContent
 import kotlinx.serialization.json.Json
 import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.terminal.domain.models.Terminal
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.testutils.testKassenbuchDocuments
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.fiscalRows
+import org.example.project.testutils.seed.closing.header
+import org.example.project.testutils.seed.kassenbuchEntry
+import org.example.project.testutils.seed.nextBelegNr
+import org.example.project.testutils.seed.terminal
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -37,53 +36,42 @@ import kotlin.test.assertNotNull
  * The mutation this catches: call the cash-count AFTER createReport and this test goes RED.
  */
 @DisplayName("A drawer difference booked before the Z-Bon is swept into that Z-Bon")
+@Tag("testdb")
 class CashCountSweptIntoZBonTest {
-    private companion object {
-        /** H2 stand-in for the Postgres advisory lock `createReport` takes before anything else. */
-        const val ADVISORY_LOCK_ALIAS =
-            "CREATE ALIAS IF NOT EXISTS PG_ADVISORY_XACT_LOCK AS " +
-                "'long pgAdvisoryXactLock(long key) { return key; }'"
-    }
+    private lateinit var db: TestDbScope
 
     /** Seeds a signing terminal on the default device id plus a fiscal till holding 100.00. */
     private fun seedTillWith100() {
-        val employee = TestData.createAdmin()
-        val shop = TestData.createShopInfo()
+        val employee = db.seed.admin()
+        val shop = db.seed.shop()
 
-        val repo = KassenbuchRepositoryImpl(testKassenbuchDocuments())
-        val books = CashBookRepositoryImpl()
-        transaction {
-            exec(ADVISORY_LOCK_ALIAS)
-            val now = currentTimeStamp()
-            Terminal.new {
-                deviceId = "unknown"
-                clientId = "TERM-TEST-SWEEP"
-                registeredAt = now
-                lastSeenAt = now
-            }
+        run {
+            db.fiscalRows.terminal(clientId = "TERM-TEST-SWEEP", deviceId = "unknown")
 
-            val bookId = books.fiscalBookFor(shop).id.value
-            repo.createEntry(
-                shop = shop,
-                employee = employee,
+            val bookId = db.seed.fiscalBook(shop.shopId).id
+            db.seed.kassenbuchEntry(
+                shopId = shop.shopId,
+                employeeId = employee.id,
                 headerData =
                     KassenbuchDto.KassenbuchData(
                         entryType = KassenbuchEntryType.CASH_DEPOSIT,
-                        belegNr = repo.nextBelegNrBlocking(bookId),
+                        belegNr = db.seed.nextBelegNr(shop.shopId, bookId),
                         vorzBetrag = "100.00",
                         belegDatum = "01.08.2026",
                         belegtext = "Anfangsbestand",
                         cashBookId = bookId,
                     ),
                 lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = "100.00", ustSatz = null)),
-                tseTransaction = null,
             )
         }
     }
 
     @Test
     fun `the difference belongs to the closing that followed it`() =
-        testApp(setupData = { seedTillWith100() }) { client ->
+        testDbApp(setupData = {
+            db = it
+            seedTillWith100()
+        }) { client, _ ->
             val token = TestAuthHelper.loginAsAdmin(client)
 
             val countResponse =
@@ -105,10 +93,10 @@ class CashCountSweptIntoZBonTest {
             val zBonResponse = client.post("/api/z-bon") { bearerAuth(token) }
             assertEquals(HttpStatusCode.Created, zBonResponse.status, zBonResponse.bodyAsText())
 
-            transaction {
-                val difference = KassenbuchHeader.findById(entryId)!!
+            run {
+                val difference = db.seed.header(entryId)
                 assertNotNull(
-                    difference.zBon,
+                    difference.zBonId,
                     "the drawer difference must be swept into the closing that followed it, " +
                         "not stranded for the next one",
                 )

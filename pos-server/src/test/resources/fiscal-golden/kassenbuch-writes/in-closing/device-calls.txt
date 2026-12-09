@@ -1,0 +1,8 @@
+#5 startTransaction client=TERM-INC type=Kassenbeleg-V1 tanr=1005 data=
+#6 finishTransaction client=TERM-INC type=Kassenbeleg-V1 tanr=1005 data=Beleg^0.00_0.00_0.00_0.00_3.00^3.00:Bar
+#7 startTransaction client=TERM-INC type=Kassenbeleg-V1 tanr=1007 data=
+#8 finishTransaction client=TERM-INC type=Kassenbeleg-V1 tanr=1007 data=Beleg^0.00_0.00_0.00_0.00_-5.00^-5.00:Bar
+#9 startTransaction client=TERM-INC type=Kassenbeleg-V1 tanr=1009 data=
+#10 finishTransaction client=TERM-INC type=Kassenbeleg-V1 tanr=1009 data=Beleg^0.00_0.00_0.00_0.00_1.90^1.90:Bar
+#11 startTransaction client=TERM-INC type=Kassenbeleg-V1 tanr=1011 data=
+#12 finishTransaction client=TERM-INC type=Kassenbeleg-V1 tanr=1011 data=Beleg^0.00_0.00_0.00_0.00_-23.90^-23.90:Bar

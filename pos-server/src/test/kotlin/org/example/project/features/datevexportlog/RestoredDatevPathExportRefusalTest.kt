@@ -11,18 +11,23 @@ import org.example.project.core.error.PosErrorCode
 import org.example.project.features.datevexportlog.data.service.DatevExportCatchupServiceImpl
 import org.example.project.features.datevexportlog.domain.models.DatevExportType
 import org.example.project.features.datevexportlog.domain.repository.DatevExportLogRepository
+import org.example.project.features.document.data.service.InvoiceStornoResolver
 import org.example.project.features.kassenbuch.data.service.DatevApExportServiceImpl
+import org.example.project.features.kassenbuch.data.service.DatevApInvoiceSource
 import org.example.project.features.kassenbuch.data.service.DatevBuchungsstapelBelegeExportServiceImpl
 import org.example.project.features.kassenbuch.data.service.DatevBuchungsstapelExportServiceImpl
 import org.example.project.features.kassenbuch.data.service.DatevXmlExportServiceImpl
 import org.example.project.features.kassenbuch.data.service.KassenbuchBelegResolver
+import org.example.project.features.kassenbuch.data.service.KassenbuchExportSource
 import org.example.project.features.kassenbuch.domain.service.DatevXmlExportService
+import org.example.project.features.kassenbuch.domain.service.KassenbuchEntryViewLoader
 import org.example.project.features.tse.verification.TseExportDirectory
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.TestDbScope
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.File
 import java.lang.reflect.Proxy
@@ -41,18 +46,21 @@ import kotlin.test.assertTrue
  * the guard fires **first**: before any data is read and before anything touches the folder.
  */
 @DisplayName("DATEV / TSE exports refuse a restored export folder awaiting review")
+@Tag("testdb")
 class RestoredDatevPathExportRefusalTest {
+    private lateinit var db: TestDbScope
+
     private val foreignFolder: File = Files.createTempDirectory("original-shop-exports").toFile()
     private val userId = UUID.randomUUID()
 
     @BeforeEach
     fun setUp() {
-        TestDatabase.setup() // the catch-up reads its cursor inside dbQuery
+        db = TestDbScope.open() // the catch-up reads its cursor inside dbQuery
     }
 
     @AfterEach
     fun cleanUp() {
-        TestDatabase.teardown()
+        db.close()
         foreignFolder.deleteRecursively()
     }
 
@@ -69,6 +77,10 @@ class RestoredDatevPathExportRefusalTest {
             }
         } as IShopConfigurationManager
 
+    /** The Kassenbuch export source over repositories that all fail on use. */
+    private fun unusedExportSource() =
+        KassenbuchExportSource(unused(), KassenbuchEntryViewLoader(unused(), unused(), unused(), unused(), unused(), unused()), unused(), unused(), unused())
+
     private inline fun <reified T : Any> unused(): T =
         Proxy.newProxyInstance(T::class.java.classLoader, arrayOf(T::class.java)) { _, method, _ ->
             error("${T::class.simpleName}.${method.name} must not be reached")
@@ -79,24 +91,28 @@ class RestoredDatevPathExportRefusalTest {
         val exports: List<Pair<String, suspend () -> DatevExportLogDto>> =
             listOf(
                 "Kassenbuch XML" to {
-                    DatevXmlExportServiceImpl(unused(), unused(), unused(), pausedConfig, unused(), unused())
+                    DatevXmlExportServiceImpl(unusedExportSource(), unused(), pausedConfig, unused(), unused())
                         .export("2026-08-01", "2026-08-31", userId, "2026-08", DatevExportSource.AUTO, null)
                 },
                 "AP ledger" to {
-                    DatevApExportServiceImpl(unused(), unused(), pausedConfig, unused(), unused())
-                        .export("2026-08-01", "2026-08-31", userId, "2026-08", DatevExportSource.MANUAL, true)
+                    DatevApExportServiceImpl(
+                        DatevApInvoiceSource(unused(), unused(), InvoiceStornoResolver(unused()), unused(), unused()),
+                        pausedConfig,
+                        unused(),
+                        unused(),
+                    ).export("2026-08-01", "2026-08-31", userId, "2026-08", DatevExportSource.MANUAL, true)
                 },
                 "Buchungsstapel" to {
-                    DatevBuchungsstapelExportServiceImpl(unused(), unused(), pausedConfig, unused())
+                    DatevBuchungsstapelExportServiceImpl(unusedExportSource(), pausedConfig, unused(), unused())
                         .export("2026-08-01", "2026-08-31", userId, "2026-08", DatevExportSource.MANUAL, null)
                 },
                 "Buchungsstapel mit Belegen" to {
                     DatevBuchungsstapelBelegeExportServiceImpl(
-                        unused(),
-                        unused(),
+                        unusedExportSource(),
                         pausedConfig,
                         unused(),
                         KassenbuchBelegResolver(unused()),
+                        unused(),
                     ).export("2026-08-01", "2026-08-31", userId, "2026-08", DatevExportSource.MANUAL, null)
                 },
             )
@@ -131,12 +147,12 @@ class RestoredDatevPathExportRefusalTest {
             }
         val noCursor =
             object : DatevExportLogRepository by unused() {
-                override suspend fun findLatestEnd(
+                override fun findLatestEnd(
                     type: DatevExportType,
                     sourceFilter: DatevExportSource?,
                 ): kotlinx.datetime.LocalDateTime? = null
             }
-        val catchup = DatevExportCatchupServiceImpl(noCursor, pausedXml, unused(), unused())
+        val catchup = DatevExportCatchupServiceImpl(noCursor, db.engine.transactor, pausedXml, unused(), unused())
 
         val refusal =
             assertFailsWith<PosException> {

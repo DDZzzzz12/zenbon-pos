@@ -1,184 +1,150 @@
 package org.example.project.features.printer.data.repository
 
-import org.example.project.core.domain.dto.printer.PrinterDto
 import org.example.project.core.domain.enums.setup.BeepMode
-import org.example.project.core.domain.enums.setup.IppDocumentFormat
 import org.example.project.core.domain.enums.setup.Language
-import org.example.project.core.domain.enums.setup.PrinterType
-import org.example.project.features.printer.database.tables.PrinterLocationTable
-import org.example.project.features.printer.domain.models.PrinterLocation
-import org.example.project.features.printer.domain.models.PrinterSetup
+import org.example.project.db.DatabaseEngine
+import org.example.project.ecr.db.EcrDatabases
+import org.example.project.ecr.db.PrinterQueries
+import org.example.project.features.printer.domain.models.PrinterLocationChange
+import org.example.project.features.printer.domain.models.PrinterLocationRecord
+import org.example.project.features.printer.domain.models.PrinterSetupChange
 import org.example.project.features.printer.domain.repository.PrinterLocationRepository
-import org.example.project.features.product.domain.models.ProductCategory
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.jdbc.*
-import org.jetbrains.exposed.v1.jdbc.SizedCollection
 
 /**
- * Implementation of PrinterLocationRepository for printer location data access.
+ * [PrinterLocationRepository] on any [DatabaseEngine] (SQLite or PostgreSQL): one
+ * set of queries (`Printer.sq`). Never opens a transaction; the calling service owns it.
  *
- * Provides concrete database operations for printer location management using
- * Exposed ORM. Exceptions propagate to the service layer for Result wrapping.
+ * Category ids that name no product category are dropped before the links are written, so a stale id in a request
+ * is ignored rather than a foreign-key error.
  */
-class PrinterLocationRepositoryImpl : PrinterLocationRepository {
-    override fun createPrinterLocation(
-        printerLocation: String,
-        printBill: Boolean,
-        language: Language,
-        beepMode: BeepMode,
-        printerSetup: PrinterDto.CreatePrinterSetupRequestDto,
-        categoryIds: List<Long>,
-    ): PrinterLocation {
-        val printerType = PrinterType.valueOf(printerSetup.printerType)
-        // First, create the printer setup entity
-        val newPrinterSetup =
-            PrinterSetup.Companion.new {
-                this.printerType = printerType
-                this.printerName = printerSetup.printerName
-                this.printerIp = printerSetup.printerIp
-                this.printerPort = printerSetup.printerPort
-                this.defaultPrinter = printerSetup.defaultPrinter
-                this.ippDocumentFormat =
-                    printerSetup.ippDocumentFormat?.let {
-                        IppDocumentFormat.valueOf(it)
-                    }
-            }
+class PrinterLocationRepositoryImpl(
+    private val engine: DatabaseEngine,
+) : PrinterLocationRepository {
+    private val queries: PrinterQueries = EcrDatabases.create(engine.driver).printerQueries
 
-        // Then create the location with the newly created printer setup
-        val location =
-            PrinterLocation.Companion.new {
-                this.printerLocation = printerLocation
-                this.printBill = printBill
-                this.language = language
-                this.beepMode = beepMode
-                this.isActive = true
-                this.printerSetup = newPrinterSetup
-            }
+    override fun create(change: PrinterLocationChange): PrinterLocationRecord {
+        val setup = change.setup
+        queries.insertSetup(
+            printer_type = setup.printerType.name,
+            printer_name = setup.printerName,
+            printer_ip = setup.printerIp,
+            printer_port = setup.printerPort?.toLong(),
+            default_printer = setup.defaultPrinter,
+            ipp_document_format = setup.ippDocumentFormat?.name,
+        )
+        val setupId = engine.sql.lastInsertId()
+        queries.insertLocation(
+            printer_location = change.printerLocation,
+            print_bill = change.printBill,
+            is_active = true,
+            language = change.language.name,
+            beep_mode = change.beepMode.name,
+            printer_setup_id = setupId,
+        )
+        val locationId = engine.sql.lastInsertId()
+        linkCategories(locationId, change.categoryIds)
+        return checkNotNull(findById(locationId)) { "Printer location $locationId vanished after its insert" }
+    }
 
-        // Assign categories if provided
-        if (categoryIds.isNotEmpty()) {
-            val categories = ProductCategory.Companion.forIds(categoryIds.map { it.toInt() })
-            location.productCategories = categories
+    override fun findById(id: Long): PrinterLocationRecord? = queries.selectLocationById(id, ::toRecord).executeAsOneOrNull()
+
+    override fun findBySetupId(setupId: Long): PrinterLocationRecord? = queries.selectLocationBySetupId(setupId, ::toRecord).executeAsOneOrNull()
+
+    override fun list(includeInactive: Boolean): List<PrinterLocationRecord> =
+        if (includeInactive) {
+            queries.selectLocations(::toRecord).executeAsList()
+        } else {
+            queries.selectActiveLocations(::toRecord).executeAsList()
         }
 
-        return location
+    override fun update(
+        id: Long,
+        change: PrinterLocationChange,
+    ): PrinterLocationRecord? {
+        val existing = findById(id) ?: return null
+        writeSetup(existing.setup.id, change.setup)
+        queries.updateLocation(
+            printerLocation = change.printerLocation,
+            printBill = change.printBill,
+            language = change.language.name,
+            beepMode = change.beepMode.name,
+            id = id,
+        )
+        queries.deleteCategoryLinks(id)
+        linkCategories(id, change.categoryIds)
+        return findById(id)
     }
 
-    override fun getPrinterLocationById(id: Long): PrinterLocation? = PrinterLocation.Companion.findById(id)
+    override fun setActive(
+        id: Long,
+        active: Boolean,
+    ): Boolean = queries.updateActive(active = active, id = id).value > 0
 
-    override fun getAllPrinterLocations(includeInactive: Boolean): List<PrinterLocation> {
-        val locations =
-            if (includeInactive) {
-                PrinterLocation.all()
-            } else {
-                PrinterLocation.find { PrinterLocationTable.isActive eq true }
-            }
-        return locations.toList()
+    override fun nameExists(
+        name: String,
+        excludeId: Long?,
+    ): Boolean =
+        if (excludeId == null) {
+            queries.selectIdByName(name).executeAsList().isNotEmpty()
+        } else {
+            queries.selectIdByNameExcluding(name = name, excludeId = excludeId).executeAsList().isNotEmpty()
+        }
+
+    override fun locationsByCategoryIds(categoryIds: Collection<Int>): Map<Int, List<PrinterLocationRecord>> {
+        if (categoryIds.isEmpty()) return emptyMap()
+        val links = queries.selectLinksByCategoryIds(categoryIds.map { it.toLong() }.distinct()).executeAsList()
+        val locations = links.map { it.printer_location_id }.distinct().associateWith { checkNotNull(findById(it)) }
+        return links
+            .groupBy({ it.product_category_id.toInt() }, { checkNotNull(locations[it.printer_location_id]) })
     }
 
-    override fun getActivePrinterLocations(): List<PrinterLocation> =
-        PrinterLocation.Companion
-            .find {
-                PrinterLocationTable.isActive eq true
-            }.toList()
+    private fun writeSetup(
+        setupId: Long,
+        setup: PrinterSetupChange,
+    ) {
+        queries.updateSetup(
+            printerType = setup.printerType.name,
+            printerName = setup.printerName,
+            printerIp = setup.printerIp,
+            printerPort = setup.printerPort?.toLong(),
+            defaultPrinter = setup.defaultPrinter,
+            ippDocumentFormat = setup.ippDocumentFormat?.name,
+            id = setupId,
+        )
+    }
 
-    override fun updatePrinterLocation(
+    private fun linkCategories(
+        locationId: Long,
+        categoryIds: List<Long>,
+    ) {
+        if (categoryIds.isEmpty()) return
+        val existing = queries.selectExistingCategoryIds(categoryIds).executeAsList().toSet()
+        categoryIds
+            .distinct()
+            .filter { it in existing }
+            .sorted()
+            .forEach { queries.insertCategoryLink(it, locationId) }
+    }
+
+    private fun toRecord(
         id: Long,
         printerLocation: String,
         printBill: Boolean,
-        language: Language,
-        beepMode: BeepMode,
-        printerSetup: PrinterDto.UpdatePrinterSetupRequestDto,
-        categoryIds: List<Long>,
-    ): PrinterLocation? {
-        val location = PrinterLocation.Companion.findById(id) ?: return null
-
-        // Update the associated printer setup
-        val printerType = PrinterType.valueOf(printerSetup.printerType)
-        location.printerSetup.printerType = printerType
-        location.printerSetup.printerName = printerSetup.printerName
-        location.printerSetup.printerIp = printerSetup.printerIp
-        location.printerSetup.printerPort = printerSetup.printerPort
-        location.printerSetup.defaultPrinter = printerSetup.defaultPrinter
-        location.printerSetup.ippDocumentFormat =
-            printerSetup.ippDocumentFormat?.let {
-                IppDocumentFormat.valueOf(it)
-            }
-
-        // Update location fields
-        location.printerLocation = printerLocation
-        location.printBill = printBill
-        location.language = language
-        location.beepMode = beepMode
-
-        // Update categories
-        val categories =
-            if (categoryIds.isNotEmpty()) {
-                ProductCategory.Companion.forIds(categoryIds.map { it.toInt() })
-            } else {
-                SizedCollection()
-            }
-        location.productCategories = categories
-
-        return location
-    }
-
-    override fun deactivatePrinterLocation(id: Long) {
-        val location =
-            PrinterLocation.Companion.findById(id)
-                ?: throw IllegalArgumentException("PrinterLocation with ID $id not found")
-
-        location.isActive = false
-    }
-
-    override fun activatePrinterLocation(id: Long) {
-        val location =
-            PrinterLocation.Companion.findById(id)
-                ?: throw IllegalArgumentException("PrinterLocation with ID $id not found")
-
-        location.isActive = true
-    }
-
-    override fun assignCategoriesToLocation(
-        id: Long,
-        categoryIds: List<Long>,
-    ) {
-        val location =
-            PrinterLocation.Companion.findById(id)
-                ?: throw IllegalArgumentException("PrinterLocation with ID $id not found")
-
-        // Update categories (replaces all existing assignments)
-        val categories =
-            if (categoryIds.isNotEmpty()) {
-                ProductCategory.Companion.forIds(categoryIds.map { it.toInt() })
-            } else {
-                SizedCollection()
-            }
-        location.productCategories = categories
-    }
-
-    override fun getPrinterLocationByName(locationName: String): PrinterLocation? =
-        PrinterLocation.Companion
-            .find {
-                PrinterLocationTable.printerLocation eq locationName
-            }.firstOrNull()
-
-    override fun printerLocationNameExists(
-        locationName: String,
-        excludeId: Long?,
-    ): Boolean {
-        val query =
-            if (excludeId != null) {
-                PrinterLocation.Companion.find {
-                    (PrinterLocationTable.printerLocation eq locationName) and
-                        (PrinterLocationTable.id neq excludeId)
-                }
-            } else {
-                PrinterLocation.Companion.find {
-                    PrinterLocationTable.printerLocation eq locationName
-                }
-            }
-        return !query.empty()
+        isActive: Boolean,
+        language: String,
+        beepMode: String,
+        printerSetupId: Long,
+    ): PrinterLocationRecord {
+        val setup = checkNotNull(queries.selectSetupById(printerSetupId).executeAsOneOrNull()) { "Printer setup $printerSetupId is missing" }
+        return PrinterLocationRecord(
+            id = id,
+            printerLocation = printerLocation,
+            printBill = printBill,
+            isActive = isActive,
+            language = Language.valueOf(language),
+            beepMode = BeepMode.valueOf(beepMode),
+            setup = setup.toRecord(),
+            categoryIds = queries.selectCategoryIdsOfLocation(id).executeAsList(),
+        )
     }
 }

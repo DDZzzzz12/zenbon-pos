@@ -9,9 +9,9 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -21,6 +21,7 @@ import kotlin.test.assertTrue
  * client maps to a localized sentence (QA admin21 NOTE-d21: the raw English "Price must be a valid
  * decimal number" reached the German product form under the generic VALIDATION_FAILED).
  */
+@Tag("testdb")
 @DisplayName("Product/extra price validation")
 class ProductPriceValidationTest {
     private var categoryId = 0
@@ -31,10 +32,10 @@ class ProductPriceValidationTest {
 
     @Test
     fun `a comma price on product create answers 400 PRICE_INVALID`() =
-        testApp(setupData = {
-            TestData.createManager()
-            categoryId = TestData.createCategory().id.value
-        }) { client ->
+        testDbApp(setupData = { db ->
+            db.seed.manager()
+            categoryId = db.seed.category().id
+        }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val response =
                 client.post("/api/products") {
@@ -48,10 +49,10 @@ class ProductPriceValidationTest {
 
     @Test
     fun `a negative price on product update answers 400 PRICE_INVALID`() =
-        testApp(setupData = {
-            TestData.createManager()
-            categoryId = TestData.createCategory().id.value
-        }) { client ->
+        testDbApp(setupData = { db ->
+            db.seed.manager()
+            categoryId = db.seed.category().id
+        }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val created =
                 client.post("/api/products") {
@@ -72,7 +73,7 @@ class ProductPriceValidationTest {
 
     @Test
     fun `an unreadable extra price answers 400 PRICE_INVALID`() =
-        testApp(setupData = { TestData.createManager() }) { client ->
+        testDbApp(setupData = { db -> db.seed.manager() }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val response =
                 client.post("/api/product-extras") {

@@ -23,6 +23,7 @@
 package org.example.project.features.tse.data.provider.local
 
 import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -32,6 +33,7 @@ import org.example.project.core.domain.dto.tse.TseDto
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.utils.TseCredentialPlaceholders
+import org.example.project.db.Transactor
 import org.example.project.features.terminal.data.service.TerminalCapabilityResolver
 import org.example.project.features.terminal.domain.repository.TerminalRepository
 import org.example.project.features.tse.data.service.TseDeviceInfoCache
@@ -80,6 +82,7 @@ class LocalTseAdminProvider(
     private val lifecycleManager: LocalTseLifecycleManager,
     private val terminalRepository: TerminalRepository,
     private val capabilityResolver: TerminalCapabilityResolver,
+    tx: Transactor,
     // Test seams for setup's mode handling. Production drives the real device and the persisted
     // shop configuration; null selects the device this provider's own lifecycle manager owns.
     commissioningDevice: TseCommissioningDevice? = null,
@@ -87,7 +90,7 @@ class LocalTseAdminProvider(
     private val writeTseConfig: suspend (TseConfigDto.TseConfig) -> Unit = { ShopConfigurationManager.setTseConfig(it) },
 ) : TseAdminProvider {
     private val logger = LoggerFactory.getLogger(LocalTseAdminProvider::class.java)
-    private val setupTerminal = TseSetupTerminal(terminalRepository)
+    private val setupTerminal = TseSetupTerminal(terminalRepository, tx)
     private val exportNaming = Mutex()
     private var lastExportStartMillis = 0L
     private val commissioningDevice: TseCommissioningDevice = commissioningDevice ?: localCommissioningDevice()
@@ -842,6 +845,9 @@ class LocalTseAdminProvider(
      * throw [PosException] directly per the B1 cross-walk (post-Task-5); this helper
      * just lets PosException propagate and wraps unexpected exceptions as
      * `PosException(TSE_OPERATION_FAILED, …, cause = e)`.
+     *
+     * A [CancellationException] is rethrown as it is: a cancelled request is not a TSE failure, and
+     * wrapping it turned a dropped connection into a 500 with an ERROR log line (follow-up 8).
      */
     private suspend fun <T> runOperation(
         name: String,
@@ -849,6 +855,8 @@ class LocalTseAdminProvider(
     ): T =
         try {
             block()
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: PosException) {
             throw e
         } catch (e: Exception) {

@@ -9,10 +9,6 @@ import org.example.project.features.customexport.domain.catalogue.ExportRelation
 import org.example.project.features.customexport.domain.catalogue.ExportTableRegistry
 import org.example.project.features.customexport.domain.catalogue.RelationHop
 import org.example.project.features.customexport.domain.catalogue.SchemaGraph
-import org.example.project.features.document.database.tables.InvoiceTable
-import org.example.project.features.partner.database.tables.BusinessPartnerTable
-import org.example.project.features.supplier.database.tables.SupplierBankAccountTable
-import org.example.project.features.supplier.database.tables.SupplierTable
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
@@ -34,7 +30,7 @@ import kotlin.test.assertTrue
  */
 @DisplayName("Aggregate fields attach to to-many paths")
 class AggregateFieldAssemblyTest {
-    private val partnerPaths: List<ExportRelationPath> = SchemaGraph.pathsFrom(BusinessPartnerTable)
+    private val partnerPaths: List<ExportRelationPath> = SchemaGraph.pathsFrom("business_partner")
 
     private fun path(key: String): ExportRelationPath =
         assertNotNull(
@@ -47,7 +43,7 @@ class AggregateFieldAssemblyTest {
         val bankAccounts = path("supplier_bank_account:by:partner_id")
 
         assertEquals(Cardinality.MANY, bankAccounts.cardinality)
-        assertEquals(SupplierBankAccountTable, bankAccounts.target)
+        assertEquals("supplier_bank_account", bankAccounts.target)
         assertTrue(
             bankAccounts.fields.isEmpty(),
             "a to-many path must offer no column: ${bankAccounts.fields.map { it.key }}",
@@ -60,7 +56,7 @@ class AggregateFieldAssemblyTest {
         val creditorRole = path("supplier:by:partner_id")
 
         assertEquals(Cardinality.ONE, creditorRole.cardinality)
-        assertEquals(SupplierTable, creditorRole.target)
+        assertEquals("supplier", creditorRole.target)
         assertTrue(creditorRole.fields.any { it.key == "supplier:by:partner_id.creditor_no" })
         assertTrue(
             creditorRole.aggregateFields.isEmpty(),
@@ -86,9 +82,11 @@ class AggregateFieldAssemblyTest {
                 hops =
                     listOf(
                         RelationHop(
-                            target = SupplierBankAccountTable,
-                            from = BusinessPartnerTable.id,
-                            to = SupplierBankAccountTable.partnerId,
+                            target = "supplier_bank_account",
+                            fromTable = "business_partner",
+                            fromColumn = "id",
+                            toTable = "supplier_bank_account",
+                            toColumn = "partner_id",
                         ),
                     ),
                 cardinality = Cardinality.ONE,
@@ -97,7 +95,7 @@ class AggregateFieldAssemblyTest {
             )
 
         assertTrue(
-            ExportTableRegistry.entryFor(SupplierBankAccountTable)?.aggregates?.isNotEmpty() == true,
+            ExportTableRegistry.entryFor("supplier_bank_account")?.aggregates?.isNotEmpty() == true,
             "this test proves nothing unless the target really does declare aggregates",
         )
         assertTrue(
@@ -136,7 +134,7 @@ class AggregateFieldAssemblyTest {
         val invoices = path("supplier:by:partner_id.invoice:by:supplier_id")
 
         assertEquals(Cardinality.MANY, invoices.cardinality)
-        assertEquals(InvoiceTable, invoices.target)
+        assertEquals("invoice", invoices.target)
         assertEquals(2, invoices.hops.size)
         assertEquals(
             listOf(
@@ -184,7 +182,7 @@ class AggregateFieldAssemblyTest {
             "the path's heading, which names the route; the table's own label is only its last hop",
         )
         assertEquals(invoices.label, count.group, "an aggregate sits under exactly its path's heading")
-        assertEquals(InvoiceTable, count.table)
+        assertEquals("invoice", count.table)
         assertEquals(invoices.key, count.path.key)
     }
 

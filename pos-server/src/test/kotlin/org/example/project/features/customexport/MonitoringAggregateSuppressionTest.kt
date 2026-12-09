@@ -1,21 +1,16 @@
 package org.example.project.features.customexport
 
-import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.customexport.CustomExportDto
 import org.example.project.core.domain.enums.auth.Capability
-import org.example.project.features.customexport.data.service.CustomExportServiceImpl
 import org.example.project.features.customexport.domain.catalogue.ExportAggregateField
 import org.example.project.features.customexport.domain.catalogue.ExportCatalogue
 import org.example.project.features.customexport.domain.catalogue.ExportTableRegistry
-import org.example.project.features.customexport.domain.models.ExportDefinition
-import org.example.project.features.customexport.domain.models.ExportDefinitionField
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.setup.domain.models.ShopInfo
+import org.example.project.features.customexport.domain.models.ExportDefinitionFieldRecord
+import org.example.project.features.customexport.domain.models.NewExportDefinition
+import org.example.project.features.customexport.domain.repository.ExportDefinitionRepository
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -45,12 +40,11 @@ import kotlin.test.assertTrue
  * also holds it to zero going forward: the day `bill` or `kassenbuch_header` declares an aggregate,
  * Ausgangsrechnungen becomes the third route, and this test is what notices.
  */
+@Tag("testdb")
 @DisplayName("No export summarises figures per person")
 class MonitoringAggregateSuppressionTest {
-    private val service = CustomExportServiceImpl()
-
     /** Whether an offered aggregate is reached by travelling through `employees`. */
-    private fun ExportAggregateField.crossesStaff(): Boolean = path.hops.any { it.target == EmployeeTable }
+    private fun ExportAggregateField.crossesStaff(): Boolean = path.hops.any { it.target == "employees" }
 
     /**
      * The catalogue-wide rule, asserted as an emptiness over every subject at once.
@@ -201,7 +195,7 @@ class MonitoringAggregateSuppressionTest {
     fun `the staff table is the only one marked as monitoring`() {
         val marked = ExportTableRegistry.entries.filter { it.aggregatesAreMonitoring }
 
-        assertEquals(listOf(EmployeeTable), marked.map { it.table })
+        assertEquals(listOf("employees"), marked.map { it.table })
         assertTrue(marked.single().columns.isNotEmpty(), "the flag withholds summaries, never the columns")
     }
 
@@ -215,35 +209,34 @@ class MonitoringAggregateSuppressionTest {
     @Test
     fun `a per-head figure on a cash-book export is refused at save`() {
         val held = setOf(Capability.CASHBOOK_READ, Capability.EMPLOYEE_READ, Capability.INVOICE_READ)
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                listOf(
-                    "employees:via:employee_id.sales_invoice:by:issued_by~sum@period",
-                    "employees:via:employee_id.sales_invoice:by:cancelled_by~count",
-                ).forEach { key ->
-                    val thrown =
-                        runCatching {
-                            service.save(
-                                CustomExportDto.SaveDefinitionRequestDto(
-                                    name = "Umsatz je Buchender",
-                                    subjectKey = "kassenbuch",
-                                    fields =
-                                        listOf(
-                                            CustomExportDto.DefinitionFieldDto("kassenbuch.beleg_nr", 0, "Beleg"),
-                                            CustomExportDto.DefinitionFieldDto(key, 1, "Umsatz"),
-                                        ),
-                                ),
-                                held,
-                                "admin",
-                            )
-                        }.exceptionOrNull()
+        exportTest { shop ->
+            val service = customExportService()
+            listOf(
+                "employees:via:employee_id.sales_invoice:by:issued_by~sum@period",
+                "employees:via:employee_id.sales_invoice:by:cancelled_by~count",
+            ).forEach { key ->
+                val thrown =
+                    runCatching {
+                        service.save(
+                            CustomExportDto.SaveDefinitionRequestDto(
+                                name = "Umsatz je Buchender",
+                                subjectKey = "kassenbuch",
+                                fields =
+                                    listOf(
+                                        CustomExportDto.DefinitionFieldDto("kassenbuch.beleg_nr", 0, "Beleg"),
+                                        CustomExportDto.DefinitionFieldDto(key, 1, "Umsatz"),
+                                    ),
+                            ),
+                            held,
+                            "admin",
+                        )
+                    }.exceptionOrNull()
 
-                    assertTrue(thrown is PosException, "'$key' was accepted onto a cash-book export: $thrown")
-                    assertTrue(
-                        thrown.message.orEmpty().contains("Leistungsdaten"),
-                        "the refusal must say why rather than read as a missing column: ${thrown.message}",
-                    )
-                }
+                assertTrue(thrown is PosException, "'$key' was accepted onto a cash-book export: $thrown")
+                assertTrue(
+                    thrown.message.orEmpty().contains("Leistungsdaten"),
+                    "the refusal must say why rather than read as a missing column: ${thrown.message}",
+                )
             }
         }
     }
@@ -259,40 +252,37 @@ class MonitoringAggregateSuppressionTest {
     @Test
     fun `a cash-book definition stored before the rule is refused at run`() {
         val held = setOf(Capability.CASHBOOK_READ, Capability.EMPLOYEE_READ, Capability.INVOICE_READ)
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                val definitionId =
-                    transaction {
-                        val definition =
-                            ExportDefinition.new {
-                                shop = ShopInfo.all().first()
-                                name = "Umsatz je Buchender"
-                                subjectKey = "kassenbuch"
-                                createdByEmployeeId = "admin"
-                            }
-                        ExportDefinitionField.new {
-                            this.definition = definition
-                            fieldKey = "kassenbuch.beleg_nr"
-                            position = 0
-                            heading = "Beleg"
-                        }
-                        ExportDefinitionField.new {
-                            this.definition = definition
-                            fieldKey = "employees:via:employee_id.sales_invoice:by:issued_by~sum"
-                            position = 1
-                            heading = "Umsatz"
-                        }
-                        definition.id.value
-                    }
+        exportTest { shop ->
+            val service = customExportService()
+            val definitionId =
+                seed.write {
+                    seed
+                        .repository<ExportDefinitionRepository>()
+                        .create(
+                            NewExportDefinition(
+                                shopId = shop,
+                                name = "Umsatz je Buchender",
+                                subjectKey = "kassenbuch",
+                                createdByEmployeeId = "admin",
+                                dateFrom = null,
+                                dateTo = null,
+                                enabledToggles = null,
+                                fields =
+                                    listOf(
+                                        ExportDefinitionFieldRecord("kassenbuch.beleg_nr", 0, "Beleg"),
+                                        ExportDefinitionFieldRecord("employees:via:employee_id.sales_invoice:by:issued_by~sum", 1, "Umsatz"),
+                                    ),
+                            ),
+                        ).id
+                }
 
-                val thrown = runCatching { service.run(definitionId, held) }.exceptionOrNull()
+            val thrown = runCatching { service.run(definitionId, held) }.exceptionOrNull()
 
-                assertTrue(thrown is PosException, "the stored per-head figure ran: $thrown")
-                assertTrue(
-                    thrown.message.orEmpty().contains("Leistungsdaten"),
-                    "the refusal must name the reason, not report a broken definition: ${thrown.message}",
-                )
-            }
+            assertTrue(thrown is PosException, "the stored per-head figure ran: $thrown")
+            assertTrue(
+                thrown.message.orEmpty().contains("Leistungsdaten"),
+                "the refusal must name the reason, not report a broken definition: ${thrown.message}",
+            )
         }
     }
 }

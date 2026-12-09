@@ -1,0 +1,6 @@
+Z_KASSE_ID;Z_ERSTELLUNG;Z_NR;BON_ID;POS_ZEILE;REF_TYP;REF_NAME;REF_DATUM;REF_Z_KASSE_ID;REF_Z_NR;REF_BON_ID
+"SN-1";"2026-03-02T22:00:00";1;"C-<uuid#1>";"";"Transaktion";"";"2026-03-02T22:00:00";"SN-1";1;"O-1"
+"SN-1";"2026-03-02T22:00:00";1;"B-7";"";"Transaktion";"";"2026-03-02T22:00:00";"SN-1";1;"B-6"
+"SN-1";"2026-03-02T22:00:00";1;"B-9";"";"Transaktion";"";"2026-03-02T22:00:00";"SN-1";1;"B-8"
+"SN-1";"2026-03-02T22:00:00";1;"B-10";"";"Transaktion";"";"2026-03-02T22:00:00";"SN-1";1;"B-8"
+"SN-1";"2026-03-02T22:00:00";1;"KB-10";"";"Transaktion";"";"2026-03-02T22:00:00";"SN-1";1;"KB-3"

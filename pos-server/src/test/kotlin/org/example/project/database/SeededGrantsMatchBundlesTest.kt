@@ -3,6 +3,7 @@ package org.example.project.database
 import org.example.project.core.auth.CapabilityBundles
 import org.example.project.testutils.PostgresTestDatabase
 import org.flywaydb.core.Flyway
+import org.flywaydb.core.api.MigrationVersion
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.DisplayName
@@ -19,12 +20,12 @@ import kotlin.test.assertEquals
  * ## The gap this closes
  *
  * There are two seed paths and neither is checked by the compiler: `V85__seed_permission_groups.sql`
- * is static SQL that was generated once and pasted in, and `SchemaManager.initializeDefaults` is
+ * is static SQL that was generated once and pasted in, and `BootSeeds.initializeDefaults` is
  * ordinary Kotlin. `SeededGroupsMatchBundlesTest` covers the second one — it runs against H2, which
  * never executes a Flyway migration — so until this test the *migration* half was unguarded. A
  * capability added to a bundle but forgotten in V85 reaches an upgraded production database as a
  * silent 403; one added to V85 but not to the bundle reaches it as a silent over-grant, and a fresh
- * H2/`SchemaManager` install would then disagree with an upgraded one.
+ * H2/`BootSeeds` install would then disagree with an upgraded one.
  *
  * ## Why it replaced `SquashEquivalenceTest`'s grant leg
  *
@@ -50,7 +51,7 @@ class SeededGrantsMatchBundlesTest {
     fun setUpAndMigrate() {
         pg = PostgresTestDatabase.start()
         pg.dataSource.connection.use { MigrationChainTest.seedPreV78State(it) }
-        val result =
+        val flyway = { target: MigrationVersion ->
             Flyway
                 .configure()
                 .dataSource(pg.dataSource)
@@ -58,13 +59,18 @@ class SeededGrantsMatchBundlesTest {
                 .baselineOnMigrate(true)
                 .baselineVersion("77")
                 .baselineDescription("pre-fiscal base (hand-seeded fiscal tables)")
+                .target(target)
                 .load()
-                .migrate()
-        check(result.success) { "Flyway migrate() from $MIGRATION_LOCATION failed" }
+        }
+        // V142 refuses the seed's two deliberate duplicates, so they are removed before the rest of the chain runs.
+        val belowAlignment = flyway(MigrationChainTest.LAST_ON_SEEDED_BASE).migrate()
+        pg.dataSource.connection.use { MigrationChainTest.removePlantedDuplicates(it) }
+        val rest = flyway(MigrationVersion.LATEST).migrate()
+        check(belowAlignment.success && rest.success) { "Flyway migrate() from $MIGRATION_LOCATION failed" }
         // The seed must be seen to execute. A chain that baselined past it would compare an empty
         // grant table against the bundles and fail for the wrong reason, or — worse, if the
         // assertion were ever loosened — pass vacuously.
-        val executed = result.migrations.map { it.description }.toSet()
+        val executed = (belowAlignment.migrations + rest.migrations).map { it.description }.toSet()
         check(SEED_DESCRIPTION in executed) {
             "$SEED_DESCRIPTION did not execute — the comparison would not be about the seed at all; " +
                 "executed=$executed"

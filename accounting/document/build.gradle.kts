@@ -11,6 +11,9 @@ dependencies {
     api(projects.accountingData)
     implementation(projects.fiscalData)
 
+    // SQLDelight stores of the accounting tables, on the :platform-db framework.
+    implementation(projects.accountingSqldelight)
+
     // Server-common utilities (dbQuery, formatters, error handling)
     implementation(projects.platformServerCommon)
     implementation(projects.ecrReceipt)

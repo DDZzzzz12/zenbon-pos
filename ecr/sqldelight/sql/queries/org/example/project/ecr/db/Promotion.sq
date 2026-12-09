@@ -1,0 +1,86 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- Both name columns are written quoted and referenced table-qualified (promotion."name", product."name"):
+-- NAME is an SQL:2003 keyword and Exposed creates the column quoted, so an unquoted reference does not
+-- find it on H2. The target product's name is joined in and aliased, so the two names cannot collide.
+--
+-- discount_value is numeric(19,4): the adapter writes it rounded HALF_UP to four digits on every engine.
+-- The validity window is compared on the timestamp text the adapter writes, which is fixed-width, so the
+-- comparison is chronological on SQLite as well. No query sums a money column; usage reads the rows and
+-- the repository adds them exactly.
+
+selectAll:
+SELECT promotion.id, promotion."name", promotion.description, promotion.discount_type, promotion.discount_value,
+       promotion.scope, promotion.target_product_id, product."name" AS target_product_name,
+       promotion.is_multi_use, promotion.combinable, promotion.valid_from, promotion.valid_until,
+       promotion.is_active, promotion.created_by, promotion.created_at
+FROM promotion
+LEFT JOIN product ON product.id = promotion.target_product_id
+ORDER BY promotion.id;
+
+-- Active, started (valid_from <= now) and not yet over (valid_until is open or >= now), both bounds inclusive.
+selectActive:
+SELECT promotion.id, promotion."name", promotion.description, promotion.discount_type, promotion.discount_value,
+       promotion.scope, promotion.target_product_id, product."name" AS target_product_name,
+       promotion.is_multi_use, promotion.combinable, promotion.valid_from, promotion.valid_until,
+       promotion.is_active, promotion.created_by, promotion.created_at
+FROM promotion
+LEFT JOIN product ON product.id = promotion.target_product_id
+WHERE promotion.is_active = TRUE
+  AND promotion.valid_from <= :now
+  AND (promotion.valid_until IS NULL OR promotion.valid_until >= :now)
+ORDER BY promotion.id;
+
+selectById:
+SELECT promotion.id, promotion."name", promotion.description, promotion.discount_type, promotion.discount_value,
+       promotion.scope, promotion.target_product_id, product."name" AS target_product_name,
+       promotion.is_multi_use, promotion.combinable, promotion.valid_from, promotion.valid_until,
+       promotion.is_active, promotion.created_by, promotion.created_at
+FROM promotion
+LEFT JOIN product ON product.id = promotion.target_product_id
+WHERE promotion.id = ?;
+
+-- The promotions among the given ids, by id (a bill batch-reads the ones it applies; an empty list is guarded in
+-- Kotlin).
+selectByIds:
+SELECT promotion.id, promotion."name", promotion.description, promotion.discount_type, promotion.discount_value,
+       promotion.scope, promotion.target_product_id, product."name" AS target_product_name,
+       promotion.is_multi_use, promotion.combinable, promotion.valid_from, promotion.valid_until,
+       promotion.is_active, promotion.created_by, promotion.created_at
+FROM promotion
+LEFT JOIN product ON product.id = promotion.target_product_id
+WHERE promotion.id IN ?
+ORDER BY promotion.id;
+
+insert:
+INSERT INTO promotion("name", description, discount_type, discount_value, scope, target_product_id, is_multi_use,
+                      combinable, valid_from, valid_until, is_active, created_by, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+-- Every editable field is written; created_by and created_at never change.
+update:
+UPDATE promotion
+SET "name" = :name,
+    description = :description,
+    discount_type = :discountType,
+    discount_value = :discountValue,
+    scope = :scope,
+    target_product_id = :targetProductId,
+    is_multi_use = :isMultiUse,
+    combinable = :combinable,
+    valid_from = :validFrom,
+    valid_until = :validUntil,
+    is_active = :isActive
+WHERE id = :id;
+
+-- Soft delete: bill_promotion rows keep pointing at the promotion.
+deactivate:
+UPDATE promotion SET is_active = FALSE WHERE id = :id;
+
+-- bill_promotion belongs to the bill path; it is only read here.
+countUsage:
+SELECT COUNT(*) FROM bill_promotion WHERE promotion_id = ?;
+
+selectDeductedAmounts:
+SELECT deducted_amount FROM bill_promotion WHERE promotion_id = ? ORDER BY id;

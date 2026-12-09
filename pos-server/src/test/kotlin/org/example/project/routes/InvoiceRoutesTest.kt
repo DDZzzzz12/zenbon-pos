@@ -10,14 +10,15 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
 import kotlinx.datetime.LocalDateTime
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
-import org.example.project.features.employee.domain.models.Employee
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.documents.createDocument
+import org.example.project.testutils.seed.documents.invoice
+import org.example.project.testutils.seed.documents.upsertInvoiceBooking
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import java.util.UUID
@@ -36,30 +37,25 @@ import kotlin.test.assertTrue
  * service layer.
  */
 @DisplayName("Invoice Routes")
+@Tag("testdb")
 class InvoiceRoutesTest {
-    private val repo = DocumentRepositoryImpl()
-
     /** uploadedBy is a real FK: a random UUID fails the write with "Employee not found". */
-    private fun uploaderId(): UUID =
-        Employee
-            .all()
-            .first()
-            .id.value
+    private fun uploaderId(db: TestDbScope): UUID = db.seed.employeeByUsername("admin").id
 
-    private fun createDocument(): Long =
-        repo
-            .create(
+    private fun createDocument(db: TestDbScope): Long =
+        db.seed
+            .createDocument(
                 filename = "scan.pdf",
                 fileType = "INVOICE",
                 filePath = "documents/scan.pdf",
                 fileSize = 1_024L,
                 uploadedAt = LocalDateTime(2026, 3, 1, 9, 0),
-                uploadedBy = uploaderId(),
+                uploadedBy = uploaderId(db),
                 contentHash = "hash-${System.nanoTime()}",
                 metadataJson = null,
                 ocrText = null,
                 mediaType = "application/pdf",
-            ).id.value
+            ).id
 
     private fun json(body: String) = TextContent(body, ContentType.Application.Json)
 
@@ -68,14 +64,14 @@ class InvoiceRoutesTest {
     inner class GetDocumentInvoice {
         @Test
         fun `returns 200 with the aggregate once an invoice exists`() {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+            }) { client, db ->
                 val documentId =
-                    transaction {
-                        val id = createDocument()
-                        repo.createInvoice(
+                    run {
+                        val id = createDocument(db)
+                        db.seed.invoice(
                             sourceDocumentId = id,
                             invoiceNumber = "RE-GET-1",
                             sellerName = "Lieferant GmbH",
@@ -97,11 +93,11 @@ class InvoiceRoutesTest {
 
         @Test
         fun `returns 404 for a document with no invoice`() {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-            }) { client ->
-                val documentId = transaction { createDocument() }
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+            }) { client, db ->
+                val documentId = createDocument(db)
                 val token = TestAuthHelper.loginAsAdmin(client)
                 assertEquals(
                     HttpStatusCode.NotFound,
@@ -112,7 +108,7 @@ class InvoiceRoutesTest {
 
         @Test
         fun `returns 400 for invalid ID`() {
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 assertEquals(
                     HttpStatusCode.BadRequest,
@@ -123,7 +119,7 @@ class InvoiceRoutesTest {
 
         @Test
         fun `returns 401 without auth`() {
-            testApp { client ->
+            testDbApp { client, _ ->
                 assertEquals(HttpStatusCode.Unauthorized, client.get("/api/documents/1/invoice").status)
             }
         }
@@ -134,11 +130,11 @@ class InvoiceRoutesTest {
     inner class CreateDocumentInvoice {
         @Test
         fun `returns 201 and stamps MANUAL provenance`() {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-            }) { client ->
-                val documentId = transaction { createDocument() }
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+            }) { client, db ->
+                val documentId = createDocument(db)
                 val token = TestAuthHelper.loginAsAdmin(client)
 
                 val response =
@@ -162,7 +158,7 @@ class InvoiceRoutesTest {
 
         @Test
         fun `returns 400 for invalid ID`() {
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/documents/invalid/invoice") {
@@ -175,7 +171,7 @@ class InvoiceRoutesTest {
 
         @Test
         fun `returns 401 without auth`() {
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.post("/api/documents/1/invoice") { setBody(json("{}")) }
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -187,13 +183,13 @@ class InvoiceRoutesTest {
     inner class UpdateInvoiceContent {
         @Test
         fun `returns 200 for a manually entered invoice`() {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+            }) { client, db ->
                 val invoiceId =
-                    transaction {
-                        repo.createInvoice(sourceDocumentId = createDocument(), invoiceNumber = "RE-M-1").id.value
+                    run {
+                        db.seed.invoice(sourceDocumentId = createDocument(db), invoiceNumber = "RE-M-1").id
                     }
                 val token = TestAuthHelper.loginAsAdmin(client)
 
@@ -211,20 +207,20 @@ class InvoiceRoutesTest {
         // caller is permitted -- the invoice's state forbids the write.
         @Test
         fun `returns 409 for an invoice that came from a supplier e-invoice`() {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+            }) { client, db ->
                 val invoiceId =
-                    transaction {
-                        repo
-                            .createInvoice(
-                                sourceDocumentId = createDocument(),
+                    run {
+                        db.seed
+                            .invoice(
+                                sourceDocumentId = createDocument(db),
                                 eInvoiceFormat = "ubl",
                                 extractionSource = "EINVOICE_XML",
                                 invoiceNumber = "RE-XML-1",
                                 sellerName = "Lieferant aus XML GmbH",
-                            ).id.value
+                            ).id
                     }
                 val token = TestAuthHelper.loginAsAdmin(client)
 
@@ -244,7 +240,7 @@ class InvoiceRoutesTest {
 
         @Test
         fun `returns 400 for invalid ID`() {
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.put("/api/invoices/invalid") {
@@ -257,7 +253,7 @@ class InvoiceRoutesTest {
 
         @Test
         fun `returns 401 without auth`() {
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.put("/api/invoices/1") { setBody(json("{}")) }
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -269,20 +265,20 @@ class InvoiceRoutesTest {
     inner class UpdateInvoiceBooking {
         @Test
         fun `returns 200 and clears a named field`() {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+            }) { client, db ->
                 val invoiceId =
-                    transaction {
+                    run {
                         val invoice =
-                            repo.createInvoice(sourceDocumentId = createDocument(), invoiceNumber = "RE-B-1")
-                        repo.upsertInvoiceBooking(
-                            invoice.id.value,
+                            db.seed.invoice(sourceDocumentId = createDocument(db), invoiceNumber = "RE-B-1")
+                        db.seed.upsertInvoiceBooking(
+                            invoice.id,
                             accountNo = "3400",
                             paidAt = LocalDateTime(2026, 2, 1, 9, 15, 30),
                         )
-                        invoice.id.value
+                        invoice.id
                     }
                 val token = TestAuthHelper.loginAsAdmin(client)
 
@@ -300,7 +296,7 @@ class InvoiceRoutesTest {
 
         @Test
         fun `returns 400 for invalid ID`() {
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.put("/api/invoices/invalid/booking") {
@@ -313,7 +309,7 @@ class InvoiceRoutesTest {
 
         @Test
         fun `returns 401 without auth`() {
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.put("/api/invoices/1/booking") { setBody(json("{}")) }
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -325,11 +321,11 @@ class InvoiceRoutesTest {
     inner class UpdateDocumentStatus {
         @Test
         fun `returns 200 for REVIEWED`() {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-            }) { client ->
-                val documentId = transaction { createDocument() }
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+            }) { client, db ->
+                val documentId = createDocument(db)
                 val token = TestAuthHelper.loginAsAdmin(client)
 
                 val response =
@@ -344,11 +340,11 @@ class InvoiceRoutesTest {
 
         @Test
         fun `returns 400 for a parser-owned status`() {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-            }) { client ->
-                val documentId = transaction { createDocument() }
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+            }) { client, db ->
+                val documentId = createDocument(db)
                 val token = TestAuthHelper.loginAsAdmin(client)
 
                 val response =
@@ -362,7 +358,7 @@ class InvoiceRoutesTest {
 
         @Test
         fun `returns 400 for invalid ID`() {
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.put("/api/documents/invalid/status") {
@@ -375,7 +371,7 @@ class InvoiceRoutesTest {
 
         @Test
         fun `returns 401 without auth`() {
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response =
                     client.put("/api/documents/1/status") { setBody(json("""{"status":"REVIEWED"}""")) }
                 assertEquals(HttpStatusCode.Unauthorized, response.status)

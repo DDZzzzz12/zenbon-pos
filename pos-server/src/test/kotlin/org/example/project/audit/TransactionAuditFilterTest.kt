@@ -2,28 +2,34 @@ package org.example.project.audit
 
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.audit.TransactionAuditDto
+import org.example.project.features.audit.data.repository.AuditWriteRepositoryImpl
 import org.example.project.features.audit.data.repository.TransactionAuditRepositoryImpl
-import org.example.project.testutils.TestDatabase
-import org.example.project.utils.dbQuery
+import org.example.project.features.audit.domain.models.NewTransactionAudit
+import org.example.project.money.Decimal
+import org.example.project.testutils.seed.TestDbScope
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 
-/** Verifies global search, amount range, and authorization-type filters. */
+/** Verifies global search, amount range, and authorization-type filters. On TestDb. */
+@Tag("testdb")
 class TransactionAuditFilterTest {
-    private val repository = TransactionAuditRepositoryImpl()
+    private lateinit var db: TestDbScope
+    private val repository by lazy { TransactionAuditRepositoryImpl(db.engine) }
+    private val writes by lazy { AuditWriteRepositoryImpl(db.engine) }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
     }
 
     @AfterEach
-    fun tearDown() = TestDatabase.teardown()
+    fun tearDown() = db.close()
 
     @Suppress("LongParameterList")
-    private suspend fun insertAudit(
+    private fun insertAudit(
         transactionId: String,
         entityName: String? = null,
         entityId: String = "e-1",
@@ -32,34 +38,37 @@ class TransactionAuditFilterTest {
         employeeNumber: String = "1001",
         authorizationType: String = "DIRECT",
         amountImpact: Double? = null,
-    ) = dbQuery {
-        repository.create(
-            transactionId = transactionId,
-            employeeId = "emp-1",
-            employeeName = null,
-            employeeNumber = employeeNumber,
-            authorizationType = authorizationType,
-            authorizingManagerId = null,
-            authorizingManagerName = null,
-            operation = "CREATE_ORDER",
-            entityType = "ORDER",
-            entityId = entityId,
-            entityName = entityName,
-            beforeState = null,
-            afterState = null,
-            changesSummary = changesSummary,
-            deviceId = null,
-            ipAddress = null,
-            reason = reason,
-            amountImpact = amountImpact,
-            currencyCode = "EUR",
-            metadata = null,
-            timestamp = "2026-06-01T10:00:00",
-            fiscalRecordId = null,
+    ) = db.seed.write {
+        writes.insertTransactionAudit(
+            NewTransactionAudit(
+                transactionId = transactionId,
+                employeeId = "emp-1",
+                employeeNumber = employeeNumber,
+                authorizationType = authorizationType,
+                authorizingManagerId = null,
+                authorizingManagerName = null,
+                operation = "CREATE_ORDER",
+                entityType = "ORDER",
+                entityId = entityId,
+                entityName = entityName,
+                beforeState = null,
+                afterState = null,
+                changesSummary = changesSummary,
+                deviceId = null,
+                ipAddress = null,
+                reason = reason,
+                amountImpact = amountImpact?.let { Decimal.parse(it.toString()) },
+                currencyCode = "EUR",
+                metadata = null,
+                timestamp = "2026-06-01T10:00:00",
+                fiscalRecordId = null,
+                traceId = null,
+                createdAt = "2026-06-01T10:00:00",
+            ),
         )
     }
 
-    private suspend fun count(query: TransactionAuditDto.PaginatedTransactionAuditQueryDto): Long = dbQuery { repository.findPaginated(query).first }
+    private fun count(query: TransactionAuditDto.PaginatedTransactionAuditQueryDto): Long = db.seed.read { repository.findPaginated(query).first }
 
     @Test
     fun `search matches entityName case-insensitively`() =

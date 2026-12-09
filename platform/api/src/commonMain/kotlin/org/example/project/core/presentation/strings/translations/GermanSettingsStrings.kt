@@ -576,6 +576,9 @@ object GermanSettingsStrings {
             TseSettingsKeys.cancelEntryReasonLabel to "Grund (Pflichtfeld)",
             TseSettingsKeys.cancelEntryReasonRequired to "Ein Grund ist erforderlich",
             TseSettingsKeys.cancelEntryConfirm to "Signierung abbrechen",
+            TseSettingsKeys.retryEntrySigned to "Eintrag signiert",
+            TseSettingsKeys.retryEntryNotSigned to "Nicht signiert – der Eintrag bleibt in der Warteschlange",
+            TseSettingsKeys.entryCancelled to "Signierung abgebrochen",
             // --- TSE 2.0 (SDK 6.0) ---
             TseSettingsKeys.tseGeneration to "TSE-Generation",
             TseSettingsKeys.tseGenerationV2 to "TSE 2.0",
@@ -626,6 +629,7 @@ object GermanSettingsStrings {
             SettingsKeys.openTime to "Öffnung",
             SettingsKeys.closeTime to "Schluss",
             SettingsKeys.noOverrides to "Keine Sonderöffnungszeiten konfiguriert",
+            SettingsKeys.overrideExistsForDate to "Für den {0} gibt es bereits eine Sonderöffnungszeit. Bitte diese bearbeiten.",
             SettingsKeys.saveSchedule to "Zeitplan speichern",
             SettingsKeys.openingMustPrecedeClosing to
                 "Die Öffnungszeit muss vor der Schließzeit liegen. Über Mitternacht bitte zwei Zeitfenster anlegen (z. B. 18:00–23:59 und am Folgetag 00:00–02:00).",

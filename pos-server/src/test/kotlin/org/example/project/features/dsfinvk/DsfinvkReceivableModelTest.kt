@@ -3,21 +3,15 @@ package org.example.project.features.dsfinvk
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.bill.PaymentStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.payment.domain.models.PaymentType
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.features.payment.domain.repository.PaymentTypeRepository
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -34,18 +28,21 @@ import kotlin.test.assertTrue
  * owed at the sale. The shape mirrors [DsfinvkVoucherRedemptionModelTest] deliberately — a voucher
  * share and a receivable share are both "not a tender", and the export treats them the same way.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K Forderungsentstehung for an auf-Rechnung bill (4c)")
 class DsfinvkReceivableModelTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     /** One bill of [gross], settled with an optional cash leg and an optional receivable leg. */
@@ -55,53 +52,51 @@ class DsfinvkReceivableModelTest {
         cash: String?,
     ): Long {
         var billId = 0L
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            val zBon = TestData.createZBonFullDay(shop, admin, nummer = 1L)
-            val cashType = TestData.createPaymentType("Bar", isCash = true)
-            val transferType =
-                TestData.createPaymentType("Ueberweisung", isCash = false).also {
-                    PaymentType.findById(it.id)!!.createsReceivable = true
-                }
-            val tws = TestData.createTableWithSession("RCV1")
-            val session = TableSession.findById(tws.session.id)!!
-            val now = currentTimeStamp()
-            val bill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "4712"
-                    this.billAmount = BigDecimal(gross)
-                    this.paidAmount = BigDecimal(gross)
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
-            billId = bill.id.value
-            receivable?.let {
-                Payment.new {
-                    this.bill = bill
-                    this.paymentType = transferType
-                    this.amount = BigDecimal(it)
-                    this.currency = "EUR"
-                    this.paymentStatus = PaymentStatus.COMPLETED
-                    this.paymentTime = now
-                    this.createsReceivable = true
-                }
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val zBon = db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
+        val cashType = db.seed.paymentType("Bar", isCash = true)
+        val transferType =
+            db.seed.paymentType("Ueberweisung", isCash = false).also {
+                db.seed.write { db.seed.repository<PaymentTypeRepository>().updatePaymentType(it.id, createsReceivable = true) }
             }
-            cash?.let {
-                Payment.new {
-                    this.bill = bill
-                    this.paymentType = cashType
-                    this.amount = BigDecimal(it)
-                    this.currency = "EUR"
-                    this.paymentStatus = PaymentStatus.COMPLETED
-                    this.paymentTime = now
-                    this.createsReceivable = false
-                }
-            }
+        val tws = db.seed.tableSession("RCV1")
+        val session = tws.sessionId
+        val now = currentTimeStamp()
+        val bill =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "4712",
+                billAmount = BigDecimal(gross),
+                paidAmount = BigDecimal(gross),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
+        billId = bill
+        receivable?.let {
+            db.fiscal.payment(
+                billId = bill,
+                paymentTypeId = transferType.id,
+                amount = BigDecimal(it),
+                currency = "EUR",
+                paymentStatus = PaymentStatus.COMPLETED,
+                paymentTime = now,
+                createsReceivable = true,
+            )
+        }
+        cash?.let {
+            db.fiscal.payment(
+                billId = bill,
+                paymentTypeId = cashType.id,
+                amount = BigDecimal(it),
+                currency = "EUR",
+                paymentStatus = PaymentStatus.COMPLETED,
+                paymentTime = now,
+                createsReceivable = false,
+            )
         }
         return billId
     }

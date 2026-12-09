@@ -10,6 +10,7 @@ import org.example.project.core.domain.dto.datevexportlog.CatchupResultDto
 import org.example.project.core.domain.enums.setting.DatevExportCadence
 import org.example.project.core.domain.enums.setting.DatevExportSource
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
 import org.example.project.features.datevexportlog.domain.models.DatevExportType
 import org.example.project.features.datevexportlog.domain.repository.DatevExportLogRepository
 import org.example.project.features.datevexportlog.domain.service.DatevExportCatchupService
@@ -17,12 +18,12 @@ import org.example.project.features.kassenbuch.domain.service.DatevApExportServi
 import org.example.project.features.kassenbuch.domain.service.DatevBuchungsstapelExportService
 import org.example.project.features.kassenbuch.domain.service.DatevXmlExportService
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 import org.example.project.utils.formatter.currentTimeStamp
 import java.util.UUID
 
 class DatevExportCatchupServiceImpl(
     private val logRepo: DatevExportLogRepository,
+    private val tx: Transactor,
     private val xmlExport: DatevXmlExportService,
     private val apExport: DatevApExportService,
     private val buchExport: DatevBuchungsstapelExportService,
@@ -32,7 +33,7 @@ class DatevExportCatchupServiceImpl(
         cadence: DatevExportCadence,
     ): CatchupPreviewDto {
         requireSchedulable(type)
-        val cursor = dbQuery { logRepo.findLatestEnd(type) }
+        val cursor = tx.run { logRepo.findLatestEnd(type) }
         val now = currentTimeStamp()
         val periods = PeriodEnumerator.missingPeriods(cursor, now, cadence)
         return CatchupPreviewDto(periods.map(::periodDtoOf))
@@ -50,7 +51,7 @@ class DatevExportCatchupServiceImpl(
         exportedByUserId: UUID,
     ): CatchupResultDto {
         requireSchedulable(type)
-        val cursor = dbQuery { logRepo.findLatestEnd(type) }
+        val cursor = tx.run { logRepo.findLatestEnd(type) }
         val now = currentTimeStamp()
         val periods = PeriodEnumerator.missingPeriods(cursor, now, cadence)
 

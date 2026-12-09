@@ -83,19 +83,19 @@ class SalesInvoiceEditorViewModel(
         }
     }
 
-    fun onBuyerNameChange(value: String) = update { it.copy(buyerName = value) }
+    fun onBuyerNameChange(value: String) = update { it.copy(buyerName = value.take(SalesInvoiceDto.BuyerLimits.NAME)) }
 
-    fun onBuyerVatIdChange(value: String) = update { it.copy(buyerVatId = value) }
+    fun onBuyerVatIdChange(value: String) = update { it.copy(buyerVatId = value.take(SalesInvoiceDto.BuyerLimits.VAT_ID)) }
 
-    fun onBuyerStreetChange(value: String) = update { it.copy(buyerStreet = value) }
+    fun onBuyerStreetChange(value: String) = update { it.copy(buyerStreet = value.take(SalesInvoiceDto.BuyerLimits.STREET)) }
 
-    fun onBuyerZipChange(value: String) = update { it.copy(buyerZip = value) }
+    fun onBuyerZipChange(value: String) = update { it.copy(buyerZip = value.take(SalesInvoiceDto.BuyerLimits.ZIP)) }
 
-    fun onBuyerCityChange(value: String) = update { it.copy(buyerCity = value) }
+    fun onBuyerCityChange(value: String) = update { it.copy(buyerCity = value.take(SalesInvoiceDto.BuyerLimits.CITY)) }
 
-    fun onBuyerCountryChange(value: String) = update { it.copy(buyerCountry = value) }
+    fun onBuyerCountryChange(value: String) = update { it.copy(buyerCountry = value.take(SalesInvoiceDto.BuyerLimits.COUNTRY)) }
 
-    fun onBuyerEmailChange(value: String) = update { it.copy(buyerEmail = value) }
+    fun onBuyerEmailChange(value: String) = update { it.copy(buyerEmail = value.take(SalesInvoiceDto.BuyerLimits.EMAIL)) }
 
     fun onServiceDateChange(value: String) = update { it.copy(serviceDate = value) }
 

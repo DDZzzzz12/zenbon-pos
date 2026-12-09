@@ -62,10 +62,12 @@ import org.example.project.core.domain.dto.printer.PrinterDto
 import org.example.project.core.domain.dto.product.ProductCategoryDto
 import org.example.project.core.domain.enums.setup.BeepMode
 import org.example.project.core.domain.enums.setup.Language
+import org.example.project.core.presentation.strings.LocalAppLanguage
 import org.example.project.core.presentation.strings.getString
 import org.example.project.core.presentation.strings.keys.CommonKeys
 import org.example.project.core.presentation.strings.keys.PrinterSettingsKeys
 import org.example.project.core.presentation.strings.str
+import org.example.project.core.utils.enumStrings.categoryDisplayName
 import org.example.project.ui.components.PosAutoSizeText
 import org.example.project.ui.components.PosButton
 import org.example.project.ui.components.PosCard
@@ -714,7 +716,7 @@ private fun CategoryFilterChip(
         onClick = onToggle,
         label = {
             Text(
-                text = category.name,
+                text = categoryDisplayName(category.name, LocalAppLanguage.current),
                 style = MaterialTheme.typography.bodySmall,
                 maxLines = 1,
             )

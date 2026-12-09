@@ -12,21 +12,19 @@ import org.example.project.core.domain.enums.datev.KassenbuchSpecialBooking
 import org.example.project.core.domain.enums.datev.Kontenrahmen
 import org.example.project.core.utils.datev.DatevAccountMappingDefaults
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
 import org.example.project.features.kassenbuch.data.service.DatevBuchungsstapelMappingGate
 import org.example.project.features.kassenbuch.data.service.KassenbuchBuchungsstapelRowMapper
 import org.example.project.features.setup.database.tables.ConfigKey
-import org.example.project.features.setup.database.tables.ShopConfigurationTable
-import org.example.project.features.setup.domain.models.ShopInfo
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TippedDayFixture
-import org.example.project.testutils.TippedDayFixture.Sale
-import org.example.project.testutils.testApp
-import org.example.project.testutils.testKassenbuchDocuments
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
-import org.jetbrains.exposed.v1.jdbc.upsert
+import org.example.project.testutils.seed.SeededTippedDay.Sale
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.ClosingTippedDay
+import org.example.project.testutils.seed.closing.kassenbuchExportViews
+import org.example.project.testutils.seed.firstShop
+import org.example.project.testutils.seed.rawSetting
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.time.LocalDate
 import kotlin.test.assertEquals
@@ -48,7 +46,12 @@ import kotlin.test.fail
  * process-wide and leaks between tests.
  */
 @DisplayName("DATEV account mapping: the employee-tip slot is backfilled into old stored mappings (F51)")
+@Tag("testdb")
 class DatevAccountMappingBackfillTest {
+    private lateinit var db: TestDbScope
+
+    private lateinit var fixture: ClosingTippedDay
+
     /** A mapping exactly as a pre-F51 build stored it: the chart's seed without the new slot. */
     private fun preF51Blob(kontenrahmen: Kontenrahmen): JsonObject {
         val seed = DatevAccountMappingDefaults.seed(kontenrahmen, emptyList())
@@ -58,21 +61,9 @@ class DatevAccountMappingBackfillTest {
         return blob
     }
 
+    /** Stores [blob] raw, as a pre-F51 build left it (no repository write would keep the old shape). */
     private fun store(blob: JsonObject) {
-        transaction {
-            val shopId =
-                ShopInfo
-                    .all()
-                    .first()
-                    .id.value
-            ShopConfigurationTable.upsert {
-                it[ShopConfigurationTable.shopId] = shopId
-                it[ShopConfigurationTable.key] = ConfigKey.DATEV_ACCOUNT_MAPPING.key
-                it[ShopConfigurationTable.value] = blob
-                it[ShopConfigurationTable.description] = "stored by a pre-F51 build"
-                it[ShopConfigurationTable.updatedAt] = null
-            }
-        }
+        db.seed.rawSetting(db.seed.firstShop().shopId, ConfigKey.DATEV_ACCOUNT_MAPPING, blob.toString())
         runBlocking { ShopConfigurationManager.refreshConfiguration() }
     }
 
@@ -83,7 +74,10 @@ class DatevAccountMappingBackfillTest {
 
     @Test
     fun `an SKR03 mapping stored without the slot reads back with 1590 and validates`() =
-        testApp(setupData = { TestData.createShopInfo() }) { _ ->
+        testDbApp(setupData = {
+            db = it
+            db.seed.shop()
+        }) { _, _ ->
             store(preF51Blob(Kontenrahmen.SKR03))
 
             val mapping = readMapping()
@@ -93,7 +87,10 @@ class DatevAccountMappingBackfillTest {
 
     @Test
     fun `an SKR04 mapping stored without the slot reads back with 1370`() =
-        testApp(setupData = { TestData.createShopInfo() }) { _ ->
+        testDbApp(setupData = {
+            db = it
+            db.seed.shop()
+        }) { _, _ ->
             store(preF51Blob(Kontenrahmen.SKR04))
 
             assertEquals(1370, readMapping().special[KassenbuchSpecialBooking.EMPLOYEE_TIP]?.konto)
@@ -101,7 +98,10 @@ class DatevAccountMappingBackfillTest {
 
     @Test
     fun `an operator's own employee-tip account is never overwritten`() =
-        testApp(setupData = { TestData.createShopInfo() }) { _ ->
+        testDbApp(setupData = {
+            db = it
+            db.seed.shop()
+        }) { _, _ ->
             val seed = DatevAccountMappingDefaults.seed(Kontenrahmen.SKR03, emptyList())
             val own =
                 seed.copy(special = seed.special + (KassenbuchSpecialBooking.EMPLOYEE_TIP to DatevAccountMappingDto.AccountCell(1755)))
@@ -126,25 +126,28 @@ class DatevAccountMappingBackfillTest {
      */
     @Test
     fun `a tipped day exports through an old stored mapping without a 409`() {
-        val fixture = TippedDayFixture("backfill-device", "BFL")
         try {
-            exportTippedDay(fixture)
+            exportTippedDay()
         } finally {
             BillNumberTracker.clearAll()
         }
     }
 
-    private fun exportTippedDay(fixture: TippedDayFixture) =
-        testApp(setupData = { fixture.seed(listOf(Sale("anna", "3.00"))) }) { client ->
+    private fun exportTippedDay() =
+        testDbApp(setupData = {
+            db = it
+            fixture = ClosingTippedDay(it.seed, "backfill-device", "BFL")
+            fixture.seed(listOf(Sale("anna", "3.00")))
+        }) { client, _ ->
             fixture.close(client)
             store(preF51Blob(Kontenrahmen.SKR03))
 
-            transaction {
+            run {
                 val mapping = DatevBuchungsstapelMappingGate.requireConfigured(runBlocking { ShopConfigurationManager.getDatevAccountMapping() })
                 val today = LocalDate.now()
                 val headers =
-                    KassenbuchRepositoryImpl(testKassenbuchDocuments()).getEntriesByDateRange(
-                        shop = ShopInfo.all().first(),
+                    db.seed.kassenbuchExportViews(
+                        shopId = db.seed.firstShop().shopId,
                         startDate = today.minusDays(1).toString(),
                         endDate = today.plusDays(1).toString(),
                     )

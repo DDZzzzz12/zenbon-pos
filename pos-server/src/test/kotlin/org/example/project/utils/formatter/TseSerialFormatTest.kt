@@ -57,8 +57,9 @@ class TseSerialFormatTest {
 
     @Test
     fun `the simulator's serials are never decoded`() {
-        // Both forms are listed in SimulatedSignatureRepository.SIMULATED_SERIALS, and V82's
-        // backfill passes exactly these through — the helper must agree with it byte for byte.
+        // Both forms are listed in SimulatedSignatureRepository.SIMULATED_SERIALS (the companion of the
+        // :fiscal-data interface), and V82's backfill passes exactly these through — the helper must
+        // agree with it byte for byte.
         assertEquals("U0lNLVRTRS0wMDE=", TseSerialFormat.normalizeToHex("U0lNLVRTRS0wMDE="))
         assertEquals("53494D2D5453452D303031", TseSerialFormat.normalizeToHex("53494D2D5453452D303031"))
         assertEquals("SIM-TSE-001", TseSerialFormat.normalizeToHex("SIM-TSE-001"))

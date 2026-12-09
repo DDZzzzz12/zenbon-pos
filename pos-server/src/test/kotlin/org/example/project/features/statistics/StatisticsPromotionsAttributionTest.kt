@@ -4,17 +4,15 @@ import kotlinx.datetime.LocalDate
 import kotlinx.datetime.atTime
 import org.example.project.core.domain.enums.promotion.DiscountType
 import org.example.project.core.domain.enums.promotion.PromotionScope
-import org.example.project.features.bill.data.service.MapperBillSummaries
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.promotion.database.tables.BillPromotionTable
-import org.example.project.features.promotion.database.tables.PromotionTable
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.statistics.data.repository.StatisticsRepositoryImpl
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.billRow
+import org.example.project.testutils.seed.platform.row
+import org.example.project.testutils.seed.platform.statisticsRepository
+import org.example.project.testutils.seed.platform.tableWithSessionRef
+import org.example.project.testutils.seed.platform.zBonRef
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -28,9 +26,12 @@ import kotlin.test.assertTrue
  * Same fixture shape as the Katalog attribution test: a bill rung at 23:30 on May 31 whose Z-Bon
  * closes on June 1 is June 1's business, so its promotion rows must NOT appear in May.
  */
+@Tag("testdb")
 @DisplayName("Promotions Z-Bon attribution + grouping")
 class StatisticsPromotionsAttributionTest {
-    private val repo = StatisticsRepositoryImpl(MapperBillSummaries(SalesInvoiceBillInvoiceLink()))
+    private lateinit var db: TestDbScope
+
+    private val repo by lazy { db.statisticsRepository() }
 
     private val zbonStart = LocalDate(2026, 5, 31).atTime(23, 0, 0)
     private val zbonEnd = LocalDate(2026, 6, 1).atTime(22, 0, 0)
@@ -41,11 +42,11 @@ class StatisticsPromotionsAttributionTest {
     private val juneEnd = LocalDate(2026, 6, 30).atTime(23, 59, 59)
 
     private fun seedPromotionFixture() {
-        val admin = TestData.createAdmin()
-        val shop = TestData.createShopInfo()
-        val tws = TestData.createTableWithSession("PROMO")
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val tws = db.seed.tableWithSessionRef("PROMO")
         val zbon =
-            TestData.createZBon(
+            db.seed.zBonRef(
                 shop = shop,
                 employee = admin,
                 start = zbonStart,
@@ -53,65 +54,72 @@ class StatisticsPromotionsAttributionTest {
                 nummer = 1L,
             )
 
-        transaction {
+        run {
             val session = tws.session
             val bill =
-                Bill.new {
-                    this.employeeId = session.employeeId
-                    this.tableSession = session
-                    this.billNumber = "PROMO-1"
-                    this.billAmount = BigDecimal("20.0000")
-                    this.paidAmount = BigDecimal("20.0000")
-                    this.startTime = LocalDate(2026, 5, 31).atTime(23, 30, 0)
-                    this.endTime = LocalDate(2026, 5, 31).atTime(23, 30, 0)
-                    this.isTraining = false
-                    this.zBon = zbon
-                }
+                db.seed.billRow(
+                    "employee_id" to session.employeeId,
+                    "table_session" to session.id,
+                    "bill_number" to "PROMO-1",
+                    "bill_amount" to BigDecimal("20.0000"),
+                    "paid_amount" to BigDecimal("20.0000"),
+                    "start_time" to LocalDate(2026, 5, 31).atTime(23, 30, 0),
+                    "end_time" to LocalDate(2026, 5, 31).atTime(23, 30, 0),
+                    "is_training" to false,
+                    "zbon_id" to zbon.id,
+                )
 
             val happyHourId =
-                PromotionTable.insert {
-                    it[name] = "Happy Hour -20%"
-                    it[discountType] = DiscountType.PERCENTAGE
-                    it[discountValue] = BigDecimal("20.0000")
-                    it[scope] = PromotionScope.BILL_WIDE
-                    it[validFrom] = LocalDate(2026, 1, 1).atTime(0, 0, 0)
-                    it[createdBy] = admin.id
-                    it[createdAt] = LocalDate(2026, 1, 1).atTime(0, 0, 0)
-                } get PromotionTable.id
+                db.seed
+                    .row(
+                        "promotion",
+                        "name" to "Happy Hour -20%",
+                        "discount_type" to DiscountType.PERCENTAGE,
+                        "discount_value" to BigDecimal("20.0000"),
+                        "scope" to PromotionScope.BILL_WIDE,
+                        "valid_from" to LocalDate(2026, 1, 1).atTime(0, 0, 0),
+                        "created_by" to admin.id,
+                        "created_at" to LocalDate(2026, 1, 1).atTime(0, 0, 0),
+                    ).id
 
             val freeDrinkId =
-                PromotionTable.insert {
-                    it[name] = "Free drink"
-                    it[discountType] = DiscountType.FREE_ITEM
-                    it[discountValue] = BigDecimal("3.5000")
-                    it[scope] = PromotionScope.ITEM_SPECIFIC
-                    it[validFrom] = LocalDate(2026, 1, 1).atTime(0, 0, 0)
-                    it[createdBy] = admin.id
-                    it[createdAt] = LocalDate(2026, 1, 1).atTime(0, 0, 0)
-                } get PromotionTable.id
+                db.seed
+                    .row(
+                        "promotion",
+                        "name" to "Free drink",
+                        "discount_type" to DiscountType.FREE_ITEM,
+                        "discount_value" to BigDecimal("3.5000"),
+                        "scope" to PromotionScope.ITEM_SPECIFIC,
+                        "valid_from" to LocalDate(2026, 1, 1).atTime(0, 0, 0),
+                        "created_by" to admin.id,
+                        "created_at" to LocalDate(2026, 1, 1).atTime(0, 0, 0),
+                    ).id
 
             // Two applications of the same promotion on one bill (bill_promotion row per application).
-            BillPromotionTable.insert {
-                it[billId] = bill.id
-                it[promotionId] = happyHourId
-                it[deductedAmount] = BigDecimal("4.0000")
-                it[appliedBy] = admin.id
-                it[appliedAt] = LocalDate(2026, 5, 31).atTime(23, 30, 0)
-            }
-            BillPromotionTable.insert {
-                it[billId] = bill.id
-                it[promotionId] = happyHourId
-                it[deductedAmount] = BigDecimal("4.0000")
-                it[appliedBy] = admin.id
-                it[appliedAt] = LocalDate(2026, 5, 31).atTime(23, 30, 0)
-            }
-            BillPromotionTable.insert {
-                it[billId] = bill.id
-                it[promotionId] = freeDrinkId
-                it[deductedAmount] = BigDecimal("3.5000")
-                it[appliedBy] = admin.id
-                it[appliedAt] = LocalDate(2026, 5, 31).atTime(23, 30, 0)
-            }
+            db.seed.row(
+                "bill_promotion",
+                "bill_id" to bill.id,
+                "promotion_id" to happyHourId,
+                "deducted_amount" to BigDecimal("4.0000"),
+                "applied_by" to admin.id,
+                "applied_at" to LocalDate(2026, 5, 31).atTime(23, 30, 0),
+            )
+            db.seed.row(
+                "bill_promotion",
+                "bill_id" to bill.id,
+                "promotion_id" to happyHourId,
+                "deducted_amount" to BigDecimal("4.0000"),
+                "applied_by" to admin.id,
+                "applied_at" to LocalDate(2026, 5, 31).atTime(23, 30, 0),
+            )
+            db.seed.row(
+                "bill_promotion",
+                "bill_id" to bill.id,
+                "promotion_id" to freeDrinkId,
+                "deducted_amount" to BigDecimal("3.5000"),
+                "applied_by" to admin.id,
+                "applied_at" to LocalDate(2026, 5, 31).atTime(23, 30, 0),
+            )
         }
     }
 
@@ -127,10 +135,13 @@ class StatisticsPromotionsAttributionTest {
 
     @Test
     fun `promotion rows book to the Z-Bon day and group per promotion`() =
-        testApp(
-            setupData = { seedPromotionFixture() },
-        ) { _ ->
-            transaction {
+        testDbApp(
+            setupData = { scope ->
+                db = scope
+                seedPromotionFixture()
+            },
+        ) { _, _ ->
+            db.seed.read {
                 // May must NOT claim the late bill's promotions: its Z-Bon closed on June 1.
                 val mayPromotions = repo.getPromotionBreakdown(mayStart, mayEnd, "EUR", trainingOnly = false)
                 assertTrue(

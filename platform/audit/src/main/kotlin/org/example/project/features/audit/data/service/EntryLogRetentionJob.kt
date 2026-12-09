@@ -4,15 +4,16 @@ import kotlinx.datetime.DateTimePeriod
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.minus
 import kotlinx.datetime.toLocalDateTime
+import org.example.project.db.Transactor
 import org.example.project.features.audit.domain.repository.EntryLogRepository
-import org.example.project.utils.dbQuery
 import kotlin.time.Clock
 
 class EntryLogRetentionJob(
     private val repository: EntryLogRepository,
+    private val tx: Transactor,
 ) {
     suspend fun pruneOlderThanDays(days: Int): Int =
-        dbQuery {
+        tx.run {
             val tz = TimeZone.currentSystemDefault()
             val cutoff =
                 Clock.System

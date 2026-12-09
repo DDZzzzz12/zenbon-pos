@@ -11,12 +11,14 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.LocalTime
-import org.example.project.features.openinghours.domain.models.OpeningHoursOverride
+import org.example.project.features.openinghours.domain.repository.OpeningHoursRepository
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.firstShopId
+import org.example.project.testutils.seed.platform.openingHoursOverride
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 
@@ -27,6 +29,7 @@ import kotlin.test.assertEquals
  * one day, so a reversed slot would refuse every reservation. The override paths had no check at all.
  */
 @DisplayName("Opening hours — slot order")
+@Tag("testdb")
 class OpeningHoursSlotOrderTest {
     private suspend fun assertStatus(
         expected: HttpStatusCode,
@@ -37,10 +40,10 @@ class OpeningHoursSlotOrderTest {
 
     @Test
     fun `weekly plan refuses an opening time after the closing time`() =
-        testApp(setupData = {
-            TestData.createManager()
-            TestData.createShopInfo()
-        }) { client ->
+        testDbApp(setupData = { db ->
+            db.seed.manager()
+            db.seed.shop()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val response =
                 client.put("/api/opening-hours") {
@@ -52,10 +55,10 @@ class OpeningHoursSlotOrderTest {
 
     @Test
     fun `override create refuses an opening time after the closing time`() =
-        testApp(setupData = {
-            TestData.createManager()
-            TestData.createShopInfo()
-        }) { client ->
+        testDbApp(setupData = { db ->
+            db.seed.manager()
+            db.seed.shop()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val response =
                 client.post("/api/opening-hours/overrides") {
@@ -67,18 +70,18 @@ class OpeningHoursSlotOrderTest {
 
     @Test
     fun `override update refuses moving one end past the other`() =
-        testApp(setupData = {
-            TestData.createManager()
-            TestData.createShopInfo()
-            TestData.createOpeningHoursOverride(
+        testDbApp(setupData = { db ->
+            db.seed.manager()
+            db.seed.shop()
+            db.seed.openingHoursOverride(
                 date = LocalDate(2026, 12, 24),
                 openTime = LocalTime(12, 0),
                 closeTime = LocalTime(18, 0),
                 isClosed = false,
             )
-        }) { client ->
+        }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
-            val id = overrideId()
+            val id = overrideId(db)
             val refused =
                 client.put("/api/opening-hours/overrides/$id") {
                     bearerAuth(token)
@@ -96,10 +99,10 @@ class OpeningHoursSlotOrderTest {
 
     @Test
     fun `a closed override needs no times`() =
-        testApp(setupData = {
-            TestData.createManager()
-            TestData.createShopInfo()
-        }) { client ->
+        testDbApp(setupData = { db ->
+            db.seed.manager()
+            db.seed.shop()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val response =
                 client.post("/api/opening-hours/overrides") {
@@ -109,11 +112,12 @@ class OpeningHoursSlotOrderTest {
             assertStatus(HttpStatusCode.Created, response)
         }
 
-    private fun overrideId(): Long =
-        transaction {
-            OpeningHoursOverride
-                .all()
-                .first()
-                .id.value
-        }
+    private fun overrideId(db: TestDbScope): Long {
+        val shopId = db.seed.firstShopId()
+        val overrides = db.seed.repository<OpeningHoursRepository>()
+        return db.seed
+            .read { overrides.getOverridesByDateRange(LocalDate(2000, 1, 1), LocalDate(2100, 1, 1), shopId) }
+            .first()
+            .id
+    }
 }

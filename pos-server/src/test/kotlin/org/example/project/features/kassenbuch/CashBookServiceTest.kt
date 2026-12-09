@@ -8,22 +8,22 @@ import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.enums.kassenbuch.CashBookCloseInterval
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
+import org.example.project.features.kassenbuch.data.repository.CashBookRecordRepositoryImpl
+import org.example.project.features.kassenbuch.data.repository.KassenbuchRecordRepositoryImpl
 import org.example.project.features.kassenbuch.data.service.CashBookServiceImpl
-import org.example.project.features.setup.data.repository.ShopInfoRepositoryImpl
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.terminal.data.repository.TerminalRepositoryImpl
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testKassenbuchDocuments
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.currentBalance
+import org.example.project.testutils.seed.kassenbuchEntry
+import org.example.project.testutils.seed.nextBelegNr
+import org.example.project.testutils.seed.operationAuditor
+import org.example.project.utils.formatter.currentTimeStamp
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
+import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -33,55 +33,55 @@ import kotlin.test.assertTrue
  * Task 26 — cash-book CRUD. Covers [CashBookServiceImpl] directly; the route-mounting/permission
  * proof lives in [org.example.project.routes.CashBookCloseRoutesTest].
  */
+@Tag("testdb")
 class CashBookServiceTest {
-    private lateinit var books: CashBookRepositoryImpl
-    private lateinit var kassenbuch: KassenbuchRepositoryImpl
+    private lateinit var db: TestDbScope
+    private val records by lazy { CashBookRecordRepositoryImpl(db.engine, ::currentTimeStamp) }
+    private lateinit var employeeId: UUID
     private lateinit var service: CashBookServiceImpl
-    private lateinit var shop: ShopInfo
+    private var shopId = 0L
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
-        books = CashBookRepositoryImpl()
-        kassenbuch = KassenbuchRepositoryImpl(testKassenbuchDocuments())
+        db = TestDbScope.open()
         service =
             CashBookServiceImpl(
-                cashBookRepository = books,
-                kassenbuchRepository = kassenbuch,
-                shopInfoRepository = ShopInfoRepositoryImpl(),
+                books = records,
+                kassenbuch = KassenbuchRecordRepositoryImpl(db.engine),
+                shops = db.seed.repository(),
+                terminals = db.seed.repository(),
                 // The real manager: with no DEFAULT_CURRENCY row it falls back to "EUR", which is
                 // exactly what the response should then carry.
                 configManager = ShopConfigurationManager,
-                terminalRepository = TerminalRepositoryImpl(),
+                auditor = db.seed.operationAuditor(),
+                tx = db.engine.transactor,
             )
-        shop = TestData.createShopInfo()
-        TestData.createAdmin()
+        shopId = db.seed.shop().shopId
+        employeeId = db.seed.admin().id
     }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
     private fun deposit(
         bookId: Long,
         amount: String,
     ) {
-        transaction {
-            val employee = Employee.all().first()
-            kassenbuch.createEntry(
-                shop = shop,
-                employee = employee,
-                headerData =
-                    KassenbuchDto.KassenbuchData(
-                        entryType = KassenbuchEntryType.CASH_DEPOSIT,
-                        belegNr = kassenbuch.nextBelegNrBlocking(bookId),
-                        vorzBetrag = amount,
-                        belegDatum = "01.08.2026",
-                        belegtext = "Test",
-                        cashBookId = bookId,
-                    ),
-                lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = amount, ustSatz = null)),
-            )
-        }
+        // The H2 fixture booked as `Employee.all().first()`; who books a deposit is irrelevant to these checks.
+        db.seed.kassenbuchEntry(
+            shopId = shopId,
+            employeeId = employeeId,
+            headerData =
+                KassenbuchDto.KassenbuchData(
+                    entryType = KassenbuchEntryType.CASH_DEPOSIT,
+                    belegNr = db.seed.nextBelegNr(shopId, bookId),
+                    vorzBetrag = amount,
+                    belegDatum = "01.08.2026",
+                    belegtext = "Test",
+                    cashBookId = bookId,
+                ),
+            lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = amount, ustSatz = null)),
+        )
     }
 
     private fun updateRequest(
@@ -116,10 +116,8 @@ class CashBookServiceTest {
             }
 
         assertFalse(response.isFiscal, "a book created over HTTP must never be fiscal")
-        transaction {
-            val stored = books.findById(response.id) ?: error("book not persisted")
-            assertFalse(stored.isFiscal)
-        }
+        val stored = db.seed.read { CashBookRecordRepositoryImpl(db.engine, ::currentTimeStamp).findById(response.id) } ?: error("book not persisted")
+        assertFalse(stored.isFiscal)
     }
 
     // -------------------------------------------------------------------------
@@ -138,7 +136,7 @@ class CashBookServiceTest {
 
         // The live defect: the second POST answered 201 and produced two books called "Tresor".
         assertNameTaken { service.create(CashBookDto.CreateRequestDto(name = "Tresor", datevAccount = "1010")) }
-        assertEquals(1, transaction { books.findByShop(shop, includeInactive = true).count { it.name == "Tresor" } })
+        assertEquals(1, db.seed.read { records.findByShop(shopId, includeInactive = true).count { it.name == "Tresor" } })
     }
 
     @Test
@@ -150,14 +148,14 @@ class CashBookServiceTest {
 
     @Test
     fun `the fiscal Ladenkasse's name cannot be reused`() {
-        transaction { books.fiscalBookFor(shop) }
+        db.seed.fiscalBook(shopId)
 
         assertNameTaken { service.create(CashBookDto.CreateRequestDto(name = "LADENKASSE", datevAccount = "1010")) }
     }
 
     @Test
     fun `a deactivated book still holds its name`() {
-        val old = transaction { books.create(shop, "Nebenkasse", false, "1010").id.value }
+        val old = db.seed.cashBook(shopId, "Nebenkasse", false, "1010").id
         runBlocking { service.update(old, updateRequest(name = "Nebenkasse", isActive = false)) }
 
         assertNameTaken { service.create(CashBookDto.CreateRequestDto(name = "Nebenkasse", datevAccount = "1020")) }
@@ -165,15 +163,15 @@ class CashBookServiceTest {
 
     @Test
     fun `renaming onto another book's name is refused`() {
-        transaction { books.create(shop, "Tresor", false, "1010") }
-        val safe = transaction { books.create(shop, "Safe", false, "1020").id.value }
+        db.seed.cashBook(shopId, "Tresor", false, "1010")
+        val safe = db.seed.cashBook(shopId, "Safe", false, "1020").id
 
         assertNameTaken { service.update(safe, updateRequest(name = "Tresor", datevAccount = "1020")) }
     }
 
     @Test
     fun `a book may keep or re-case its own name`() {
-        val tresor = transaction { books.create(shop, "Tresor", false, "1010").id.value }
+        val tresor = db.seed.cashBook(shopId, "Tresor", false, "1010").id
 
         val response = runBlocking { service.update(tresor, updateRequest(name = " TRESOR ")) }
 
@@ -186,7 +184,7 @@ class CashBookServiceTest {
 
     @Test
     fun `deactivating a book with a non-zero balance is refused`() {
-        val tresor = transaction { books.create(shop, "Tresor", false, "1010").id.value }
+        val tresor = db.seed.cashBook(shopId, "Tresor", false, "1010").id
         deposit(tresor, "50.00")
 
         // If the guard were missing, this update would succeed and silently strand the 50.00
@@ -199,7 +197,7 @@ class CashBookServiceTest {
 
     @Test
     fun `deactivating an empty book succeeds`() {
-        val tresor = transaction { books.create(shop, "Tresor", false, "1010").id.value }
+        val tresor = db.seed.cashBook(shopId, "Tresor", false, "1010").id
 
         val response = runBlocking { service.update(tresor, updateRequest(isActive = false)) }
 
@@ -208,7 +206,7 @@ class CashBookServiceTest {
 
     @Test
     fun `the fiscal book cannot be deactivated`() {
-        val kasse = transaction { books.fiscalBookFor(shop).id.value }
+        val kasse = db.seed.fiscalBook(shopId).id
 
         // Zero balance on purpose — the guard must trip on isFiscal alone, not on balance. If the
         // service only checked balance, a fresh (zero-balance) fiscal book would wrongly pass.
@@ -224,8 +222,8 @@ class CashBookServiceTest {
 
     @Test
     fun `list returns each book with its own balance`() {
-        val tresor = transaction { books.create(shop, "Tresor", false, "1010").id.value }
-        val safe = transaction { books.create(shop, "Safe", false, "1020").id.value }
+        val tresor = db.seed.cashBook(shopId, "Tresor", false, "1010").id
+        val safe = db.seed.cashBook(shopId, "Safe", false, "1020").id
         deposit(tresor, "50.00")
         deposit(safe, "500.00")
 
@@ -243,7 +241,7 @@ class CashBookServiceTest {
         // The point of the field: a book with nothing booked in the client's viewed period still
         // has to render its balance in a unit, and the client must not have to guess one from an
         // unrelated payload.
-        transaction { books.create(shop, "Tresor", false, "1010") }
+        db.seed.cashBook(shopId, "Tresor", false, "1010")
 
         val result = runBlocking { service.list() }
 
@@ -253,7 +251,7 @@ class CashBookServiceTest {
 
     @Test
     fun `a deactivated book is listed only when includeInactive is asked for`() {
-        val tresor = transaction { books.create(shop, "Tresor", false, "1010").id.value }
+        val tresor = db.seed.cashBook(shopId, "Tresor", false, "1010").id
         runBlocking { service.update(tresor, updateRequest(name = "Tresor", datevAccount = "1010", isActive = false)) }
 
         assertTrue(runBlocking { service.list() }.none { it.id == tresor }, "daily operation never offers a deactivated book")

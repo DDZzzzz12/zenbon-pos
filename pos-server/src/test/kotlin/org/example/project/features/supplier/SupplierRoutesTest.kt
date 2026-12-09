@@ -12,11 +12,11 @@ import io.ktor.http.contentType
 import kotlinx.serialization.json.Json
 import org.example.project.core.domain.dto.supplier.SupplierDto
 import org.example.project.core.error.ProblemDetail
-import org.example.project.features.supplier.domain.models.Supplier
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.accounting.fx
+import org.example.project.testutils.seed.testDbApp
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -24,31 +24,39 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * HTTP surface for creditor master data. `knownIbans` reads a lazily-loaded Exposed relation, so
+ * HTTP surface for creditor master data. `knownIbans` was a lazily-loaded Exposed relation, so
  * the last test proves the entity→DTO mapping ran while the transaction was still open.
  */
+@Tag("testdb")
 class SupplierRoutesTest {
+    private lateinit var db: TestDbScope
+
+    private fun bind(scope: TestDbScope) {
+        db = scope
+    }
+
     private val json =
         Json {
             ignoreUnknownKeys = true
             isLenient = true
         }
 
-    private fun baseData() {
-        TestData.createShopInfo()
-        TestData.createAdmin()
-        TestData.createManager()
+    private fun baseData(scope: TestDbScope) {
+        db = scope
+        scope.seed.shop()
+        scope.seed.admin()
+        scope.seed.manager()
     }
 
     @Test
     fun `listing suppliers requires authentication`() =
-        testApp(setupData = { baseData() }) { client ->
+        testDbApp(setupData = { baseData(it) }) { client, _ ->
             assertEquals(HttpStatusCode.Unauthorized, client.get("/api/suppliers").status)
         }
 
     @Test
     fun `a manager can create and then list a supplier`() =
-        testApp(setupData = { baseData() }) { client ->
+        testDbApp(setupData = { baseData(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             val created =
                 client.post("/api/suppliers") {
@@ -71,7 +79,7 @@ class SupplierRoutesTest {
 
     @Test
     fun `a blank name is rejected with 400`() =
-        testApp(setupData = { baseData() }) { client ->
+        testDbApp(setupData = { baseData(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             val response =
                 client.post("/api/suppliers") {
@@ -85,7 +93,7 @@ class SupplierRoutesTest {
     /** NEW-20: a supplier's e-mail is the same `business_partner.email` a debtor's is, and gets the same check. */
     @Test
     fun `a malformed e-mail is rejected with 400 and an email field error`() =
-        testApp(setupData = { baseData() }) { client ->
+        testDbApp(setupData = { baseData(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             val response =
                 client.post("/api/suppliers") {
@@ -96,12 +104,20 @@ class SupplierRoutesTest {
             assertEquals(HttpStatusCode.BadRequest, response.status)
             val problem = json.decodeFromString(ProblemDetail.serializer(), response.bodyAsText())
             assertEquals(listOf("email" to "INVALID_FORMAT"), problem.errors?.map { it.field to it.code })
-            transaction { assertEquals(0L, Supplier.all().count(), "nothing was written") }
+            db.seed.write {
+                assertEquals(
+                    0L,
+                    db.fx.suppliers
+                        .all()
+                        .count(),
+                    "nothing was written",
+                )
+            }
         }
 
     @Test
     fun `a duplicate VAT id is rejected with 409, not 500`() =
-        testApp(setupData = { baseData() }) { client ->
+        testDbApp(setupData = { baseData(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             val body =
                 json.encodeToString(
@@ -135,7 +151,7 @@ class SupplierRoutesTest {
 
     @Test
     fun `an update keeps its own VAT id but cannot steal another's`() =
-        testApp(setupData = { baseData() }) { client ->
+        testDbApp(setupData = { baseData(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
 
             suspend fun create(
@@ -183,7 +199,7 @@ class SupplierRoutesTest {
 
     @Test
     fun `an unknown id is 404`() =
-        testApp(setupData = { baseData() }) { client ->
+        testDbApp(setupData = { baseData(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             assertEquals(
                 HttpStatusCode.NotFound,
@@ -193,7 +209,7 @@ class SupplierRoutesTest {
 
     @Test
     fun `a non-numeric id is 400`() =
-        testApp(setupData = { baseData() }) { client ->
+        testDbApp(setupData = { baseData(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             assertEquals(
                 HttpStatusCode.BadRequest,
@@ -203,7 +219,7 @@ class SupplierRoutesTest {
 
     @Test
     fun `an update stamps updatedAt`() =
-        testApp(setupData = { baseData() }) { client ->
+        testDbApp(setupData = { baseData(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             val created =
                 client.post("/api/suppliers") {
@@ -213,7 +229,14 @@ class SupplierRoutesTest {
                 }
             val id = json.decodeFromString<SupplierDto.ResponseDto>(created.bodyAsText()).id
             // A row that has never been updated shows null — that is what createdAt is for.
-            assertEquals(null, transaction { Supplier.findById(id)!!.updatedAt })
+            assertEquals(
+                null,
+                db.seed.write {
+                    db.fx.suppliers
+                        .findById(id)!!
+                        .updatedAt
+                },
+            )
 
             val updated =
                 client.put("/api/suppliers/$id") {
@@ -222,12 +245,18 @@ class SupplierRoutesTest {
                     setBody(json.encodeToString(SupplierDto.UpdateRequestDto(name = "Metro Cash & Carry")))
                 }
             assertEquals(HttpStatusCode.OK, updated.status)
-            assertNotNull(transaction { Supplier.findById(id)!!.updatedAt })
+            assertNotNull(
+                db.seed.write {
+                    db.fx.suppliers
+                        .findById(id)!!
+                        .updatedAt
+                },
+            )
         }
 
     @Test
     fun `the SEPA creditor id round-trips through the PUT, and an absent one stays null`() =
-        testApp(setupData = { baseData() }) { client ->
+        testDbApp(setupData = { baseData(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             val created =
                 client.post("/api/suppliers") {
@@ -280,7 +309,7 @@ class SupplierRoutesTest {
 
     @Test
     fun `known IBANs survive the response mapping`() =
-        testApp(setupData = { baseData() }) { client ->
+        testDbApp(setupData = { baseData(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             val created =
                 client.post("/api/suppliers") {
@@ -306,10 +335,11 @@ class SupplierRoutesTest {
     // FO-03: the adminApp hides the supplier save/confirm below CREDITOR_WRITE; the routes must refuse too.
     @Test
     fun `a cashier cannot create or update a supplier`() =
-        testApp(setupData = {
-            baseData()
-            TestData.createCashier()
-        }) { client ->
+        testDbApp(setupData = { db ->
+            bind(db)
+            baseData(db)
+            db.seed.cashier()
+        }) { client, _ ->
             val token = TestAuthHelper.loginAsCashier(client)
             for (
             response in

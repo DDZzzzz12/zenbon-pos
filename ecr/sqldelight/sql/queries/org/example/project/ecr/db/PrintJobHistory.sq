@@ -1,0 +1,31 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- The print audit trail. Enums (print_type, printer_type, status) are stored as their names. An insert reads its
+-- id back with lastInsertId. Reads carry the location's name through a LEFT JOIN (a job may have no location) and
+-- list newest first, ties by id descending; both ends of the date range are inclusive.
+
+insertJob:
+INSERT INTO print_job_history(print_type, printer_type, document_id, status, error_message, printed_at, printed_by, printer_location_id)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+
+selectJobsByDateRange:
+SELECT print_job_history.id, print_job_history.print_type, print_job_history.printer_type, print_job_history.document_id,
+       print_job_history.status, print_job_history.error_message, print_job_history.printed_at, print_job_history.printed_by,
+       print_job_history.printer_location_id, printer_location.printer_location AS printer_location_name
+FROM print_job_history
+LEFT JOIN printer_location ON printer_location.id = print_job_history.printer_location_id
+WHERE print_job_history.printed_at >= :start AND print_job_history.printed_at <= :end
+ORDER BY print_job_history.printed_at DESC, print_job_history.id DESC
+LIMIT :limit;
+
+selectJobsByLocation:
+SELECT print_job_history.id, print_job_history.print_type, print_job_history.printer_type, print_job_history.document_id,
+       print_job_history.status, print_job_history.error_message, print_job_history.printed_at, print_job_history.printed_by,
+       print_job_history.printer_location_id, printer_location.printer_location AS printer_location_name
+FROM print_job_history
+LEFT JOIN printer_location ON printer_location.id = print_job_history.printer_location_id
+WHERE print_job_history.printer_location_id = :locationId
+  AND print_job_history.printed_at >= :start AND print_job_history.printed_at <= :end
+ORDER BY print_job_history.printed_at DESC, print_job_history.id DESC
+LIMIT :limit;

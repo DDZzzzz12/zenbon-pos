@@ -9,21 +9,17 @@ import org.example.project.core.domain.enums.bill.TipRecipient
 import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.promotion.DiscountType
 import org.example.project.core.domain.enums.promotion.PromotionScope
-import org.example.project.features.bill.data.service.MapperBillSummaries
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.database.tables.PaymentTable
-import org.example.project.features.product.domain.models.Product
-import org.example.project.features.promotion.database.tables.BillPromotionTable
-import org.example.project.features.promotion.database.tables.PromotionTable
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.statistics.data.repository.StatisticsRepositoryImpl
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.features.product.domain.models.ProductRecord
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.BillRef
+import org.example.project.testutils.seed.platform.billRow
+import org.example.project.testutils.seed.platform.row
+import org.example.project.testutils.seed.platform.statisticsRepository
+import org.example.project.testutils.seed.platform.tableWithSessionRef
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -36,9 +32,12 @@ import kotlin.test.assertEquals
  * less the item promotions granted on them. The bill-wide promotions and the owner tips, which belong
  * to no line, come back once as reconciliation figures, and the three add up to the overview's Umsatz.
  */
+@Tag("testdb")
 @DisplayName("Katalog categories reconcile with the Umsatz tile")
 class StatisticsCatalogReconciliationTest {
-    private val repo = StatisticsRepositoryImpl(MapperBillSummaries(SalesInvoiceBillInvoiceLink()))
+    private lateinit var db: TestDbScope
+
+    private val repo by lazy { db.statisticsRepository() }
 
     private val today = currentTimeStamp().date
     private val rangeStart = today.minus(1, DateTimeUnit.DAY).atTime(0, 0, 0)
@@ -53,101 +52,107 @@ class StatisticsCatalogReconciliationTest {
     )
 
     private fun seed() {
-        val admin = TestData.createAdmin()
-        val drinks = TestData.createCategory(name = "Drinks")
-        val food = TestData.createCategory(name = "Food")
-        val cola = TestData.createProduct(categoryId = drinks.id.value, productName = "Cola", productNumber = "REC-COLA", price = BigDecimal("4.5000"))
-        val pasta = TestData.createProduct(categoryId = food.id.value, productName = "Nudeln", productNumber = "REC-PASTA", price = BigDecimal("12.0000"))
-        val vat = TestData.createDefaultVatRates().first { it.vatRate == BigDecimal("0.1900") }
-        val cash = TestData.createPaymentType(name = "Cash")
-        val tws = TestData.createTableWithSession("RECON")
+        val admin = db.seed.admin()
+        val drinks = db.seed.category(name = "Drinks")
+        val food = db.seed.category(name = "Food")
+        val cola = db.seed.product(categoryId = drinks.id, name = "Cola", productNumber = "REC-COLA", price = "4.5000")
+        val pasta = db.seed.product(categoryId = food.id, name = "Nudeln", productNumber = "REC-PASTA", price = "12.0000")
+        val vat = db.seed.defaultVatRates()[0]
+        val cash = db.seed.paymentType(name = "Cash")
+        val tws = db.seed.tableWithSessionRef("RECON")
         val billTime = today.atTime(12, 0, 0)
 
-        transaction {
+        run {
             val session = tws.session
 
             fun promotion(
                 name: String,
                 scope: PromotionScope,
-            ) = PromotionTable.insert {
-                it[PromotionTable.name] = name
-                it[discountType] = DiscountType.FIXED_AMOUNT
-                it[discountValue] = BigDecimal("1.0000")
-                it[PromotionTable.scope] = scope
-                it[validFrom] = billTime
-                it[createdBy] = admin.id
-                it[createdAt] = billTime
-            } get PromotionTable.id
+            ) = db.seed
+                .row(
+                    "promotion",
+                    "name" to name,
+                    "discount_type" to DiscountType.FIXED_AMOUNT,
+                    "discount_value" to BigDecimal("1.0000"),
+                    "scope" to scope,
+                    "valid_from" to billTime,
+                    "created_by" to admin.id,
+                    "created_at" to billTime,
+                ).id
             val itemPromo = promotion("Nudel-Aktion", PromotionScope.ITEM_SPECIFIC)
             val billPromo = promotion("Abendrabatt", PromotionScope.BILL_WIDE)
 
             fun bill(
                 number: String,
                 sale: Sale,
-            ): Bill {
+            ): BillRef {
                 val paid = BigDecimal(sale.gross) - BigDecimal(sale.promotion) + BigDecimal(sale.tips)
                 val bill =
-                    Bill.new {
-                        this.employeeId = session.employeeId
-                        this.tableSession = session
-                        this.billNumber = number
-                        this.billAmount = BigDecimal(sale.gross)
-                        this.promotionAmount = BigDecimal(sale.promotion)
-                        this.discountAmount = BigDecimal(sale.discount)
-                        this.tips = BigDecimal(sale.tips)
-                        this.tipRecipient = sale.recipient
-                        this.paidAmount = paid
-                        this.startTime = billTime
-                        this.endTime = billTime
-                        this.isTraining = false
-                    }
-                PaymentTable.insert {
-                    it[billId] = bill.id
-                    it[paymentTypeId] = cash.id
-                    it[amount] = paid
-                    it[paymentStatus] = PaymentStatus.COMPLETED
-                    it[paymentTime] = billTime
-                    it[currency] = "EUR"
-                }
+                    db.seed.billRow(
+                        "employee_id" to session.employeeId,
+                        "table_session" to session.id,
+                        "bill_number" to number,
+                        "bill_amount" to BigDecimal(sale.gross),
+                        "promotion_amount" to BigDecimal(sale.promotion),
+                        "discount_amount" to BigDecimal(sale.discount),
+                        "tips" to BigDecimal(sale.tips),
+                        "tip_recipient" to sale.recipient,
+                        "paid_amount" to paid,
+                        "start_time" to billTime,
+                        "end_time" to billTime,
+                        "is_training" to false,
+                    )
+                db.seed.row(
+                    "payment",
+                    "bill_id" to bill.id,
+                    "payment_type_id" to cash.id,
+                    "amount" to paid,
+                    "payment_status" to PaymentStatus.COMPLETED,
+                    "payment_time" to billTime,
+                    "currency" to "EUR",
+                )
                 return bill
             }
 
             fun line(
-                bill: Bill,
-                product: Product,
+                bill: BillRef,
+                product: ProductRecord,
                 unit: String,
                 charged: String,
-            ) = OrderItem.new {
-                this.session = session
-                this.bill = bill
-                this.product = product
-                this.unitPrice = BigDecimal(unit)
-                this.finalPrice = BigDecimal(charged)
-                this.itemStatus = ItemStatus.PAID
-                this.vat = vat
-                this.takeAway = false
-            }
+            ) = db.seed.row(
+                "t_order_item",
+                "table_session_id" to session.id,
+                "bill_id" to bill.id,
+                "product_id" to product.id,
+                "unit_price" to BigDecimal(unit),
+                "final_price" to BigDecimal(charged),
+                "item_status" to ItemStatus.PAID,
+                "vat_id" to vat,
+                "take_away" to false,
+            )
 
             // Bill A: Cola 4,50 + 0,50 extra = 5,00; Nudeln 12,00 with a 2,00 item promotion; a
             // 1,00 bill-wide promotion; a 4,00 OWNER tip. billAmount 17,00, promotions 3,00.
             val a = bill("REC-A", Sale(gross = "17.0000", promotion = "3.0000", tips = "4.0000", recipient = TipRecipient.OWNER))
             line(a, cola, unit = "4.5000", charged = "5.0000")
             val pastaLine = line(a, pasta, unit = "12.0000", charged = "12.0000")
-            BillPromotionTable.insert {
-                it[billId] = a.id
-                it[promotionId] = itemPromo
-                it[orderItemId] = pastaLine.id
-                it[deductedAmount] = BigDecimal("2.0000")
-                it[appliedBy] = admin.id
-                it[appliedAt] = billTime
-            }
-            BillPromotionTable.insert {
-                it[billId] = a.id
-                it[promotionId] = billPromo
-                it[deductedAmount] = BigDecimal("1.0000")
-                it[appliedBy] = admin.id
-                it[appliedAt] = billTime
-            }
+            db.seed.row(
+                "bill_promotion",
+                "bill_id" to a.id,
+                "promotion_id" to itemPromo,
+                "order_item_id" to pastaLine.id,
+                "deducted_amount" to BigDecimal("2.0000"),
+                "applied_by" to admin.id,
+                "applied_at" to billTime,
+            )
+            db.seed.row(
+                "bill_promotion",
+                "bill_id" to a.id,
+                "promotion_id" to billPromo,
+                "deducted_amount" to BigDecimal("1.0000"),
+                "applied_by" to admin.id,
+                "applied_at" to billTime,
+            )
 
             // Bill B: Cola at a 50 % manual line discount (2,25 charged) and a 2,00 EMPLOYEE tip,
             // which is not turnover.
@@ -164,8 +169,11 @@ class StatisticsCatalogReconciliationTest {
 
     @Test
     fun `categories are charged revenue net of item promotions and reconcile with the Umsatz tile`() =
-        testApp(setupData = { seed() }) { _ ->
-            transaction {
+        testDbApp(setupData = { scope ->
+            db = scope
+            seed()
+        }) { _, _ ->
+            db.seed.read {
                 val categories = repo.getCategoryPerformance(rangeStart, rangeEnd, "EUR", trainingOnly = false)
                 val byName = categories.categoryMetrics.associateBy { it.categoryName }
                 assertMoney("7.25", byName.getValue("Drinks").totalRevenue, "5,00 incl. extra + 2,25 after the line discount")
@@ -181,8 +189,11 @@ class StatisticsCatalogReconciliationTest {
 
     @Test
     fun `product revenue is the same net figure the categories regroup`() =
-        testApp(setupData = { seed() }) { _ ->
-            transaction {
+        testDbApp(setupData = { scope ->
+            db = scope
+            seed()
+        }) { _, _ ->
+            db.seed.read {
                 val products = repo.getBestSellers(rangeStart, rangeEnd, "EUR", trainingOnly = false)
                 assertEquals(listOf("Nudeln", "Cola"), products.topProductsByRevenue.map { it.productName }, "ranked by net revenue")
                 assertMoney("10.00", products.topProductsByRevenue[0].revenue, "Nudeln")

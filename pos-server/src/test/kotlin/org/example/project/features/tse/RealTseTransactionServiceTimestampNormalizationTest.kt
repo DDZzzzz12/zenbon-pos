@@ -4,18 +4,15 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import org.example.project.core.domain.dto.tse.TseDto
 import org.example.project.core.domain.enums.tse.TseEntityType
-import org.example.project.features.audit.data.repository.TransactionAuditRepositoryImpl
-import org.example.project.features.audit.data.service.TransactionAuditServiceImpl
 import org.example.project.features.tse.data.repository.TseTransactionRepositoryImpl
 import org.example.project.features.tse.data.service.RealTseTransactionServiceImpl
-import org.example.project.features.tse.data.service.TseVorgangSigner
-import org.example.project.features.tse.domain.models.TseTransaction
 import org.example.project.features.tse.domain.provider.TseSignProvider
-import org.example.project.testutils.TestDatabase
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscal.fiscal
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -28,20 +25,24 @@ import kotlin.test.assertNotNull
  * `System.currentTimeMillis()` unmodified), while real NORMAL-mode hardware and the
  * simulated StartTransaction path already return epoch seconds.
  *
- * `RealTseTransactionServiceImpl` is the persistence seam: it must normalize any
- * TSE-provided timestamp to epoch seconds (via `toEpochSeconds`) before storing it as
- * `tseTimestamp` / `tseStartTimestamp`, regardless of which unit the provider handed back.
+ * `RealTseTransactionServiceImpl.signTransaction` hands the Vorgang to `TseVorgangSigner`, the
+ * persistence seam: it must normalize any TSE-provided timestamp to epoch seconds (via
+ * `TseTimestampNormalizer.toEpochSeconds`) before storing it as `tseTimestamp` /
+ * `tseStartTimestamp`, regardless of which unit the provider handed back.
  */
+@Tag("testdb")
 @DisplayName("RealTseTransactionServiceImpl — TSE timestamp normalization (RA-3)")
 class RealTseTransactionServiceTimestampNormalizationTest {
+    private lateinit var db: TestDbScope
+
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
@@ -65,9 +66,7 @@ class RealTseTransactionServiceTimestampNormalizationTest {
         assertNotNull(created, "signTransaction must persist a TseTransaction")
 
         val storedTseTimestamp =
-            transaction {
-                TseTransaction.findById(created.id.value)!!.tseTimestamp
-            }
+            db.sql.rows("SELECT tse_timestamp FROM tse_transaction WHERE id = ?", created.id).single()["tse_timestamp"] as Long?
 
         assertEquals(
             expectedSeconds,
@@ -97,9 +96,7 @@ class RealTseTransactionServiceTimestampNormalizationTest {
         assertNotNull(created, "signTransaction must persist a TseTransaction")
 
         val storedTseTimestamp =
-            transaction {
-                TseTransaction.findById(created.id.value)!!.tseTimestamp
-            }
+            db.sql.rows("SELECT tse_timestamp FROM tse_transaction WHERE id = ?", created.id).single()["tse_timestamp"] as Long?
 
         assertEquals(
             secondsTimestamp,
@@ -108,54 +105,11 @@ class RealTseTransactionServiceTimestampNormalizationTest {
         )
     }
 
-    @Test
-    fun `SIMULATION-mode millis timestamp from finishTransaction is normalized to epoch seconds`() {
-        val millisTimestamp = 1_752_000_000_000L
-        val expectedSeconds = 1_752_000_000L
-
-        val service =
-            signingService(FakeTseSignProvider(timestamp = millisTimestamp))
-
-        val started =
-            runBlocking {
-                service.startTransaction(
-                    processType = "Bestellung-V1",
-                    processData = "start-process-data",
-                    referenceId = null,
-                    clientId = "TERM-RA3-3",
-                )
-            }
-        assertNotNull(started, "startTransaction must persist a TseTransaction")
-
-        val finished =
-            runBlocking {
-                service.finishTransaction(
-                    tseTransactionId = started.id.value,
-                    finalProcessData = "final-process-data",
-                    clientId = "TERM-RA3-3",
-                )
-            }
-        assertNotNull(finished, "finishTransaction must update the TseTransaction")
-
-        val storedTseTimestamp =
-            transaction {
-                TseTransaction.findById(started.id.value)!!.tseTimestamp
-            }
-
-        assertEquals(
-            expectedSeconds,
-            storedTseTimestamp,
-            "a millis-valued TSE FinishTransaction log time must be normalized to epoch seconds before " +
-                "being persisted as tseTimestamp",
-        )
-    }
-
     private fun signingService(provider: TseSignProvider): RealTseTransactionServiceImpl {
-        val repository = TseTransactionRepositoryImpl()
+        val repository = TseTransactionRepositoryImpl(db.engine)
         return RealTseTransactionServiceImpl(
-            repository,
             provider,
-            TseVorgangSigner(provider, repository, TransactionAuditServiceImpl(TransactionAuditRepositoryImpl(), Json)),
+            db.fiscal.vorgangSigner(provider, repository, db.fiscal.auditService(Json)),
         )
     }
 

@@ -1,14 +1,13 @@
 package org.example.project.features.customexport.domain.catalogue
 
 import org.example.project.core.domain.enums.auth.Capability
-import org.jetbrains.exposed.v1.core.Column
 
 /**
  * One field an operator may tick.
  *
- * [column] is a `Column<*>` and not a general `Expression<*>` on purpose: a column knows the table it
- * belongs to, which is what lets the denylist test prove that no declared field reaches denied data.
- * A computed expression could not be checked, so the catalogue does not allow one.
+ * [table] and [column] name one column and not a general expression on purpose: a field always
+ * names the table it belongs to, which is what lets the denylist test prove that no declared field
+ * reaches denied data. A computed expression could not be checked, so the catalogue does not allow one.
  *
  * @property key stable identifier, e.g. `partner.vat_id`. **This is what a saved definition stores**,
  *   so renaming a database column costs one edit here rather than breaking every stored export.
@@ -28,7 +27,10 @@ data class ExportField(
     override val label: String,
     override val type: ExportFieldType,
     override val capability: Capability,
-    val column: Column<*>,
+    /** The SQL name of the table [column] belongs to. */
+    val table: String,
+    /** The column's SQL name. */
+    val column: String,
     /**
      * The picker's section heading for this field, or null for a column of the subject's own table.
      *

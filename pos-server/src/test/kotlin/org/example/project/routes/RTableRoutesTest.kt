@@ -8,16 +8,17 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
 import org.example.project.testutils.assertStatus
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
+@Tag("testdb")
 @DisplayName("RTable Routes")
 class RTableRoutesTest {
     @Nested
@@ -25,13 +26,13 @@ class RTableRoutesTest {
     inner class GetAllTables {
         @Test
         fun `returns 200 with tables`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createTable("T1", 4)
-                    TestData.createTable("T2", 6)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.table("T1", 4)
+                    db.seed.table("T2", 6)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/tables") {
@@ -45,9 +46,9 @@ class RTableRoutesTest {
 
         @Test
         fun `returns 400 for invalid status filter`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/tables?status=INVALID") {
@@ -58,7 +59,7 @@ class RTableRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/tables")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -69,12 +70,12 @@ class RTableRoutesTest {
     inner class GetTableById {
         @Test
         fun `returns 200 with table`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createTable("T1", 4)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.table("T1", 4)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/tables/1") {
@@ -87,9 +88,9 @@ class RTableRoutesTest {
 
         @Test
         fun `returns 404 for non-existent table`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/tables/99999") {
@@ -100,9 +101,9 @@ class RTableRoutesTest {
 
         @Test
         fun `returns 400 for invalid id`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/tables/invalid") {
@@ -113,7 +114,7 @@ class RTableRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/tables/1")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -124,9 +125,9 @@ class RTableRoutesTest {
     inner class CreateTable {
         @Test
         fun `returns 201 when creating table`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val requestBody = """{"tableNumber":"T10","seats":6,"locationTypeId":1}"""
                 val response =
@@ -141,9 +142,9 @@ class RTableRoutesTest {
 
         @Test
         fun `returns 400 for invalid request`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val requestBody = """{"tableNumber":"","seats":6,"locationTypeId":1}"""
                 assertStatus(HttpStatusCode.BadRequest) {
@@ -156,7 +157,7 @@ class RTableRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/tables") {
                         setBody(TextContent("""{"tableNumber":"T1","seats":4,"locationTypeId":1}""", ContentType.Application.Json))
@@ -170,12 +171,12 @@ class RTableRoutesTest {
     inner class UpdateTable {
         @Test
         fun `returns 200 when updating table`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createTable("T1", 4)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.table("T1", 4)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val requestBody = """{"seats":8}"""
                 val response =
@@ -188,9 +189,9 @@ class RTableRoutesTest {
 
         @Test
         fun `returns 400 for invalid id`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val requestBody = """{"seats":8}"""
                 val response =
@@ -203,7 +204,7 @@ class RTableRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.put("/api/tables/1") {
                         setBody(TextContent("""{"seats":8}""", ContentType.Application.Json))
@@ -217,12 +218,12 @@ class RTableRoutesTest {
     inner class DeleteTable {
         @Test
         fun `returns 200 when deleting table`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createTable("T1", 4)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.table("T1", 4)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.delete("/api/tables/1") {
@@ -233,9 +234,9 @@ class RTableRoutesTest {
 
         @Test
         fun `returns 400 for invalid id`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.delete("/api/tables/invalid") {
@@ -246,7 +247,7 @@ class RTableRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.delete("/api/tables/1")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -257,13 +258,13 @@ class RTableRoutesTest {
     inner class SearchTables {
         @Test
         fun `returns 200 with matching tables`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createTable("T1", 4)
-                    TestData.createTable("T2", 6)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.table("T1", 4)
+                    db.seed.table("T2", 6)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/tables/search?q=T1") {
@@ -274,9 +275,9 @@ class RTableRoutesTest {
 
         @Test
         fun `returns 400 when query parameter missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/tables/search") {
@@ -287,7 +288,7 @@ class RTableRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/tables/search?q=T1")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -298,9 +299,9 @@ class RTableRoutesTest {
     inner class GetCurrentSession {
         @Test
         fun `returns 400 for invalid table id`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/tables/invalid/currentSession") {
@@ -311,7 +312,7 @@ class RTableRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/tables/1/currentSession")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }

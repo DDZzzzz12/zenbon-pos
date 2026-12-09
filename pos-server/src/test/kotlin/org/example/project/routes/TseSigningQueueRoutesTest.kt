@@ -3,12 +3,14 @@ package org.example.project.routes
 import io.ktor.client.request.*
 import io.ktor.http.*
 import io.ktor.http.content.*
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 
+@Tag("testdb")
 @DisplayName("TSE Signing Queue Routes — Auth Requirements")
 class TseSigningQueueRoutesTest {
     @Nested
@@ -16,7 +18,7 @@ class TseSigningQueueRoutesTest {
     inner class GetQueueStatus {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/tse/queue/status")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -27,7 +29,7 @@ class TseSigningQueueRoutesTest {
     inner class ListEntries {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/tse/queue/entries")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -38,7 +40,7 @@ class TseSigningQueueRoutesTest {
     inner class GetEntry {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/tse/queue/entries/1")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -49,7 +51,7 @@ class TseSigningQueueRoutesTest {
     inner class RetryEntry {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.post("/api/tse/queue/entries/1/retry")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -60,7 +62,7 @@ class TseSigningQueueRoutesTest {
     inner class CancelEntry {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.post("/api/tse/queue/entries/1/cancel")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -71,7 +73,7 @@ class TseSigningQueueRoutesTest {
     inner class PauseService {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.post("/api/tse/queue/pause")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -82,7 +84,7 @@ class TseSigningQueueRoutesTest {
     inner class ResumeService {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.post("/api/tse/queue/resume")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -93,7 +95,7 @@ class TseSigningQueueRoutesTest {
     inner class TriggerRetry {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.post("/api/tse/queue/trigger")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -104,7 +106,7 @@ class TseSigningQueueRoutesTest {
     inner class Cleanup {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/tse/queue/cleanup") {
                         setBody(TextContent("{}", ContentType.Application.Json))

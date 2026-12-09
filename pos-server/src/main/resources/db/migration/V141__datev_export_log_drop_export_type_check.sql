@@ -1,0 +1,11 @@
+-- V141__datev_export_log_drop_export_type_check.sql
+--
+-- V70 created datev_export_log with chk_export_type, which allows only KASSENBUCH, AP_LEDGER and BUCHUNGSSTAPEL.
+-- The export types added since (AR_LEDGER, the outgoing-invoice export; BUCHUNGSSTAPEL_MIT_BELEGEN) are refused by it,
+-- so on an install upgraded through V70 those exports fail when they write their log row. Fresh installs never ran
+-- V70 (their schema is built and Flyway baselined at the latest version) and the restore base (base_schema_v76.sql)
+-- has no such check, so neither carries it. Dropping it gives upgraded installs the fresh shape; the allowed values
+-- are the DatevExportType enum, which the application enforces.
+-- IF EXISTS on the table too: every real install has it (V70 or the fresh schema), but the migration-chain tests
+-- start from a hand-built base without it.
+ALTER TABLE IF EXISTS datev_export_log DROP CONSTRAINT IF EXISTS chk_export_type;

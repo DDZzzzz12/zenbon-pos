@@ -4,9 +4,7 @@ import io.ktor.http.HttpStatusCode
 import org.example.project.core.auth.BillingAuthority
 import org.example.project.core.domain.enums.employee.EmployeeRole
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.employee.domain.models.Employee
 import org.example.project.infrastructure.errors.PosException
-import java.util.UUID
 
 /**
  * Refuses billing — creating a bill (whole or partial, cash or card), a Zahlartwechsel, a Storno, or
@@ -29,20 +27,4 @@ fun requireMayBillAs(attributedRole: EmployeeRole) {
         HttpStatusCode.Forbidden,
         "No billing under the station account — the table is billed by a person",
     )
-}
-
-/**
- * As above, for a caller holding only the attributed employee's id (the card-payment route, which
- * must refuse before the card is charged). An id naming no employee is refused too: nothing could be
- * registered under it. Requires an ambient transaction.
- */
-fun requireMayBillAs(attributedEmployeeId: String) {
-    val employee =
-        runCatching { UUID.fromString(attributedEmployeeId) }.getOrNull()?.let { Employee.findById(it) }
-            ?: throw PosException(
-                PosErrorCode.AUTH_FORBIDDEN,
-                HttpStatusCode.Forbidden,
-                "No billing under an unknown employee",
-            )
-    requireMayBillAs(employee.role)
 }

@@ -9,13 +9,11 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.long
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -27,13 +25,14 @@ import kotlin.test.assertTrue
  * [org.example.project.features.kassenbuch.CashBookTransferTest].
  */
 @DisplayName("Cash Book Transfer Routes")
+@Tag("testdb")
 class CashBookRoutesTest {
     @Nested
     @DisplayName("POST /api/v1/kassenbuch/transfers")
     inner class CreateTransfer {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response =
                     client.post("/api/v1/kassenbuch/transfers") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -43,9 +42,9 @@ class CashBookRoutesTest {
 
         @Test
         fun `returns 403 for cashier role`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response =
                     client.post("/api/v1/kassenbuch/transfers") {
@@ -57,9 +56,9 @@ class CashBookRoutesTest {
 
         @Test
         fun `returns 400 for invalid request body`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/v1/kassenbuch/transfers") {
@@ -71,9 +70,9 @@ class CashBookRoutesTest {
 
         @Test
         fun `returns 400 when fromBookId equals toBookId`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val json =
                     """
@@ -98,12 +97,12 @@ class CashBookRoutesTest {
     inner class CreateBook {
         @Test
         fun `a second book with an existing name answers 409 CASH_BOOK_NAME_ALREADY_TAKEN`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val body = """{"name":"Tresor","datevAccount":"1010"}"""
 
@@ -130,7 +129,7 @@ class CashBookRoutesTest {
     inner class ReverseTransfer {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response =
                     client.post("/api/v1/kassenbuch/transfers/some-id/reverse") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -140,9 +139,9 @@ class CashBookRoutesTest {
 
         @Test
         fun `returns 403 for cashier role`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response =
                     client.post("/api/v1/kassenbuch/transfers/some-id/reverse") {
@@ -154,9 +153,9 @@ class CashBookRoutesTest {
 
         @Test
         fun `returns 400 for blank reason`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/v1/kassenbuch/transfers/some-id/reverse") {
@@ -172,7 +171,7 @@ class CashBookRoutesTest {
     inner class SigningTerminal {
         @Test
         fun `candidates answer 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 assertEquals(
                     HttpStatusCode.Unauthorized,
                     client.get("/api/v1/kassenbuch/books/1/signing-terminal/candidates").status,
@@ -181,9 +180,9 @@ class CashBookRoutesTest {
 
         @Test
         fun `a cashier is refused on both routes`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val candidates =
                     client.get("/api/v1/kassenbuch/books/1/signing-terminal/candidates") { bearerAuth(token) }
@@ -198,13 +197,13 @@ class CashBookRoutesTest {
 
         @Test
         fun `a manager lists candidates and clears the designation`() =
-            testApp(
-                setupData = {
-                    val shop = TestData.createShopInfo()
-                    TestData.createManager()
-                    transaction { CashBookRepositoryImpl().fiscalBookFor(shop) }
+            testDbApp(
+                setupData = { db ->
+                    val shop = db.seed.shop()
+                    db.seed.manager()
+                    db.seed.fiscalBook(shop.shopId)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val bookId = fiscalBookId(client, token)
                 val candidates =

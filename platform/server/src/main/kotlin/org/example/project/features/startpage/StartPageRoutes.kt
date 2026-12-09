@@ -2,11 +2,14 @@ package org.example.project.features.startpage
 
 import io.ktor.http.ContentType
 import io.ktor.http.Cookie
+import io.ktor.http.CookieEncoding
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.OutgoingContent
+import io.ktor.http.renderSetCookieHeader
 import io.ktor.http.withCharset
 import io.ktor.server.application.ApplicationCall
+import io.ktor.server.plugins.ContentTransformationException
 import io.ktor.server.request.receiveParameters
 import io.ktor.server.response.header
 import io.ktor.server.response.respond
@@ -19,9 +22,11 @@ import kotlinx.coroutines.CancellationException
 import org.example.project.BuildConfig
 import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.domain.enums.setup.StartPageTarget
-import org.example.project.features.setup.domain.models.ShopInfo
+import org.example.project.core.error.FieldError
+import org.example.project.core.error.PosErrorCode
 import org.example.project.features.setup.domain.service.InitialSetupService
-import org.example.project.utils.dbQuery
+import org.example.project.features.setup.domain.service.ShopInfoService
+import org.example.project.infrastructure.errors.PosException
 import org.koin.ktor.ext.inject
 import org.slf4j.LoggerFactory
 
@@ -40,6 +45,7 @@ private val HTML_UTF8 = ContentType.Text.Html.withCharset(Charsets.UTF_8)
 fun Route.startPageRoutes() {
     val configManager by inject<IShopConfigurationManager>()
     val setupService by inject<InitialSetupService>()
+    val shopInfoService by inject<ShopInfoService>()
     // Per application: the remembered "initialised" never outlives the application that observed it.
     val probe = SetupStateProbe(setupService)
 
@@ -68,7 +74,7 @@ fun Route.startPageRoutes() {
                 }
                 val model =
                     StartPageRenderer.Model(
-                        shopName = firstShopName(),
+                        shopName = firstShopName(shopInfoService),
                         version = BuildConfig.APP_VERSION,
                         entries = available,
                         browserDefault = StartPageTarget.fromWire(cookie)?.takeUnless { decision.clearCookie },
@@ -104,14 +110,14 @@ fun Route.startPageRoutes() {
     /**
      * Set or reset this browser's default page.
      *
-     * Description: Public form post from the start page. `target` is `admin`, `pos` or `none`; anything else is a 400. Stores the choice in the cookie `pos_start` (one year, HttpOnly, SameSite=Lax) and answers 303 to the chosen page (or to `/?start` for `none`). Not a security setting: it only decides where `/` forwards, every target still requires its own login and pairing, and a forged value can only name an allowlisted page — so no CSRF token.
+     * Description: Public form post from the start page. `target` is `admin`, `pos` or `none`; anything else — including a body that is not a form (missing or wrong content type) — is a 400. Stores the choice in the cookie `pos_start` (one year, HttpOnly, SameSite=Lax) and answers 303 to the chosen page (or to `/?start` for `none`). Not a security setting: it only decides where `/` forwards, every target still requires its own login and pairing, and a forged value can only name an allowlisted page — so no CSRF token.
      *
      * Tag: infrastructure
      * Response: 303 Forwarded to the chosen page, or back to the start page for `none`.
-     * Response: 400 Unknown target.
+     * Response: 400 Unknown target, the body is not a form post, or `pos` while no browser station is enabled (`BROWSER_STATIONS_OFF`).
      */
     post("/start-page") {
-        val target = StartPageTarget.fromWire(call.receiveParameters()["target"])
+        val target = StartPageTarget.fromWire(call.receiveFormTarget())
         call.applySecurityHeaders()
         val path = target?.path
         when {
@@ -121,7 +127,16 @@ fun Route.startPageRoutes() {
                 call.redirect("/?start", HttpStatusCode.SeeOther)
             }
             else -> {
-                call.response.cookies.append(startCookie(target.wire, ONE_YEAR_SECONDS))
+                // Same refusal as the server-wide setting: `/` would forward to a till nobody may open.
+                if (target == StartPageTarget.POS && configManager.getBrowserStationRoles().isEmpty()) {
+                    throw PosException(
+                        code = PosErrorCode.VALIDATION_FAILED,
+                        httpStatus = HttpStatusCode.BadRequest,
+                        message = "The till cannot be the start page while browser stations are off",
+                        fields = listOf(FieldError(field = "target", code = "BROWSER_STATIONS_OFF")),
+                    )
+                }
+                call.setStartCookie(target.wire, ONE_YEAR_SECONDS)
                 call.redirect(path, HttpStatusCode.SeeOther)
             }
         }
@@ -133,19 +148,22 @@ fun Route.startPageRoutes() {
  * rather than ShopInfoService.getAllShopInfo(), which logs at INFO on every call and would let anonymous
  * visitors to `/` flood the log. A missing or unreadable record falls back to the generic title.
  */
-private suspend fun firstShopName(): String? =
+private suspend fun firstShopName(shopInfoService: ShopInfoService): String? =
     try {
-        dbQuery {
-            ShopInfo
-                .all()
-                .limit(1)
-                .firstOrNull()
-                ?.shopName
-        }
+        shopInfoService.firstShopName()
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
         logger.warn("Start page: shop name unavailable", e)
+        null
+    }
+
+/** The posted `target`, or null when the body is not a form (no or wrong content type) — a 400, not a 500. */
+private suspend fun ApplicationCall.receiveFormTarget(): String? =
+    try {
+        receiveParameters()["target"]
+    } catch (e: ContentTransformationException) {
+        logger.debug("Start page: post without a form body", e)
         null
     }
 
@@ -164,7 +182,31 @@ private fun ApplicationCall.applySecurityHeaders() {
 }
 
 private fun ApplicationCall.clearStartCookie() {
-    response.cookies.append(startCookie("", 0))
+    setStartCookie("", 0)
+}
+
+/**
+ * Written as a raw header: `response.cookies.append` always adds Ktor's own `$x-enc` encoding attribute,
+ * which is no part of a cookie and only confuses clients. The value is a plain wire token, so nothing needs encoding.
+ */
+private fun ApplicationCall.setStartCookie(
+    value: String,
+    maxAge: Int,
+) {
+    val cookie = startCookie(value, maxAge)
+    response.header(
+        HttpHeaders.SetCookie,
+        renderSetCookieHeader(
+            name = cookie.name,
+            value = cookie.value,
+            encoding = CookieEncoding.RAW,
+            maxAge = cookie.maxAge,
+            path = cookie.path,
+            httpOnly = cookie.httpOnly,
+            extensions = cookie.extensions,
+            includeEncoding = false,
+        ),
+    )
 }
 
 private fun startCookie(

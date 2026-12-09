@@ -1,0 +1,59 @@
+-- business_partner: the company both accounting roles point at. "name" is the only quoted identifier: bare as
+-- an INSERT column and SET target, business_partner."name" everywhere else. A merge keeps the losing row with a
+-- pointer to the survivor (merged_into_partner_id); "live" means not merged. This file holds every write of the
+-- party (insert, identity edit, merge pointer) for both roles; the role files (Supplier.sq, Debtor.sq) write only their role.
+
+selectById:
+SELECT business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM business_partner
+WHERE business_partner.id = :id;
+
+selectLive:
+SELECT business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM business_partner
+WHERE business_partner.merged_into_partner_id IS NULL
+ORDER BY business_partner.id;
+
+selectLiveByShop:
+SELECT business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM business_partner
+WHERE business_partner.merged_into_partner_id IS NULL AND business_partner.shop_id = :shopId
+ORDER BY business_partner.id;
+
+insert:
+INSERT INTO business_partner ("name", shop_id, legal_name, vat_id, tax_number, street, zip, city, country, email, phone,
+                              normalized_name, created_at)
+VALUES (:name, :shopId, :legalName, :vatId, :taxNumber, :street, :zip, :city, :country, :email, :phone,
+        :normalizedName, :createdAt);
+
+updateIdentity:
+UPDATE business_partner
+SET "name" = :name, normalized_name = :normalizedName, legal_name = :legalName, vat_id = :vatId,
+    tax_number = :taxNumber, street = :street, zip = :zip, city = :city, country = :country, email = :email,
+    phone = :phone, updated_at = :updatedAt
+WHERE business_partner.id = :id;
+
+markMerged:
+UPDATE business_partner
+SET merged_into_partner_id = :survivorId, updated_at = :updatedAt
+WHERE business_partner.id = :id;
+
+-- The role flags of the partner DTO: which of these parties carry a creditor / a debtor role. The roles
+-- themselves are written by their own files (Supplier.sq, Debtor.sq).
+selectCreditorPartnerIds:
+SELECT supplier.partner_id FROM supplier WHERE supplier.partner_id IN ?;
+
+selectDebtorPartnerIds:
+SELECT debtor.partner_id FROM debtor WHERE debtor.partner_id IN ?;

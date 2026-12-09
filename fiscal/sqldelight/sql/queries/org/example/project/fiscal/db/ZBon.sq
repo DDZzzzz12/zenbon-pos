@@ -1,0 +1,294 @@
+-- The zbon rows (the closings). Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode); no RETURNING,
+-- FOR UPDATE, ON CONFLICT or SELECT *, no SUM over money. zbon_nummer is a bigint: MAX over it is allowed. Every IN list
+-- holds at most 500 ids: the repository chunks. No zbon column is an H2 keyword Exposed quotes, so none is quoted.
+--
+-- The full selects share one explicit column list in ZBonRecord's order. Their order is the entity read's; where it had
+-- none, or sorted by a column that can tie, zbon_id breaks the tie (ascending for "the first", descending after a
+-- descending sort).
+
+selectNumbersByIds:
+SELECT zbon.zbon_id, zbon.zbon_nummer
+FROM zbon
+WHERE zbon.zbon_id IN :zBonIds;
+
+-- The shop's highest zbon_nummer. uq_zbon_shop_nummer (shop_info_id, zbon_nummer) makes the number unique per shop on
+-- fresh and upgraded installs alike; the id tie-break only keeps the read deterministic.
+selectLatestOfShop:
+SELECT zbon.zbon_id, zbon.zbon_nummer, zbon.end_time, zbon.closing_balance
+FROM zbon
+WHERE zbon.shop_info_id = :shopId
+ORDER BY zbon.zbon_nummer DESC, zbon.zbon_id DESC
+LIMIT 1;
+
+-- Whether any shop has a Z-Bon: the balance-snapshot guard's "has any closing happened" (any shop, as the entity read).
+selectAnyExists:
+SELECT zbon.zbon_id
+FROM zbon
+LIMIT 1;
+
+selectById:
+SELECT zbon.zbon_id, zbon.shop_info_id, zbon.employee_id, zbon.start_time, zbon.end_time, zbon.cancelled_amount,
+       zbon.total_discounts, zbon.total_promotions, zbon.total_pos_revenue, zbon.total_receivable_cleared,
+       zbon.admin_tip_revenue, zbon.opening_balance, zbon.expenses, zbon.cash_revenue, zbon.closing_balance,
+       zbon.created_at, zbon.training_revenue, zbon.training_bill_count, zbon.refund_amount, zbon.storno_bill_count,
+       zbon.rebook_storno_count, zbon.rebook_storno_amount, zbon.zbon_nummer, zbon.stamm_name, zbon.stamm_strasse,
+       zbon.stamm_plz, zbon.stamm_ort, zbon.stamm_land, zbon.stamm_stnr, zbon.stamm_ustid, zbon.stamm_kasse_snapshot_at,
+       zbon.stamm_kasse_brand, zbon.stamm_kasse_modell, zbon.stamm_kasse_sw_brand, zbon.stamm_kasse_sw_version
+FROM zbon
+WHERE zbon.zbon_id = :id
+;
+
+-- Every closing, any shop (the entity's ZBon.all() had no order).
+selectAll:
+SELECT zbon.zbon_id, zbon.shop_info_id, zbon.employee_id, zbon.start_time, zbon.end_time, zbon.cancelled_amount,
+       zbon.total_discounts, zbon.total_promotions, zbon.total_pos_revenue, zbon.total_receivable_cleared,
+       zbon.admin_tip_revenue, zbon.opening_balance, zbon.expenses, zbon.cash_revenue, zbon.closing_balance,
+       zbon.created_at, zbon.training_revenue, zbon.training_bill_count, zbon.refund_amount, zbon.storno_bill_count,
+       zbon.rebook_storno_count, zbon.rebook_storno_amount, zbon.zbon_nummer, zbon.stamm_name, zbon.stamm_strasse,
+       zbon.stamm_plz, zbon.stamm_ort, zbon.stamm_land, zbon.stamm_stnr, zbon.stamm_ustid, zbon.stamm_kasse_snapshot_at,
+       zbon.stamm_kasse_brand, zbon.stamm_kasse_modell, zbon.stamm_kasse_sw_brand, zbon.stamm_kasse_sw_version
+FROM zbon
+ORDER BY zbon.zbon_id;
+
+-- The period start's closing: the highest id, any shop.
+selectLatestById:
+SELECT zbon.zbon_id, zbon.shop_info_id, zbon.employee_id, zbon.start_time, zbon.end_time, zbon.cancelled_amount,
+       zbon.total_discounts, zbon.total_promotions, zbon.total_pos_revenue, zbon.total_receivable_cleared,
+       zbon.admin_tip_revenue, zbon.opening_balance, zbon.expenses, zbon.cash_revenue, zbon.closing_balance,
+       zbon.created_at, zbon.training_revenue, zbon.training_bill_count, zbon.refund_amount, zbon.storno_bill_count,
+       zbon.rebook_storno_count, zbon.rebook_storno_amount, zbon.zbon_nummer, zbon.stamm_name, zbon.stamm_strasse,
+       zbon.stamm_plz, zbon.stamm_ort, zbon.stamm_land, zbon.stamm_stnr, zbon.stamm_ustid, zbon.stamm_kasse_snapshot_at,
+       zbon.stamm_kasse_brand, zbon.stamm_kasse_modell, zbon.stamm_kasse_sw_brand, zbon.stamm_kasse_sw_version
+FROM zbon
+ORDER BY zbon.zbon_id DESC
+LIMIT 1;
+
+selectLatestByCreatedAt:
+SELECT zbon.zbon_id, zbon.shop_info_id, zbon.employee_id, zbon.start_time, zbon.end_time, zbon.cancelled_amount,
+       zbon.total_discounts, zbon.total_promotions, zbon.total_pos_revenue, zbon.total_receivable_cleared,
+       zbon.admin_tip_revenue, zbon.opening_balance, zbon.expenses, zbon.cash_revenue, zbon.closing_balance,
+       zbon.created_at, zbon.training_revenue, zbon.training_bill_count, zbon.refund_amount, zbon.storno_bill_count,
+       zbon.rebook_storno_count, zbon.rebook_storno_amount, zbon.zbon_nummer, zbon.stamm_name, zbon.stamm_strasse,
+       zbon.stamm_plz, zbon.stamm_ort, zbon.stamm_land, zbon.stamm_stnr, zbon.stamm_ustid, zbon.stamm_kasse_snapshot_at,
+       zbon.stamm_kasse_brand, zbon.stamm_kasse_modell, zbon.stamm_kasse_sw_brand, zbon.stamm_kasse_sw_version
+FROM zbon
+ORDER BY zbon.created_at DESC, zbon.zbon_id DESC
+LIMIT 1;
+
+-- MAX over no row is NULL: the shop has no closing yet.
+selectMaxNummerOfShop:
+SELECT MAX(zbon.zbon_nummer)
+FROM zbon
+WHERE zbon.shop_info_id = :shopId;
+
+-- Any shop: the balance gate's previous closing (zbon_nummer - 1).
+selectByNummer:
+SELECT zbon.zbon_id, zbon.shop_info_id, zbon.employee_id, zbon.start_time, zbon.end_time, zbon.cancelled_amount,
+       zbon.total_discounts, zbon.total_promotions, zbon.total_pos_revenue, zbon.total_receivable_cleared,
+       zbon.admin_tip_revenue, zbon.opening_balance, zbon.expenses, zbon.cash_revenue, zbon.closing_balance,
+       zbon.created_at, zbon.training_revenue, zbon.training_bill_count, zbon.refund_amount, zbon.storno_bill_count,
+       zbon.rebook_storno_count, zbon.rebook_storno_amount, zbon.zbon_nummer, zbon.stamm_name, zbon.stamm_strasse,
+       zbon.stamm_plz, zbon.stamm_ort, zbon.stamm_land, zbon.stamm_stnr, zbon.stamm_ustid, zbon.stamm_kasse_snapshot_at,
+       zbon.stamm_kasse_brand, zbon.stamm_kasse_modell, zbon.stamm_kasse_sw_brand, zbon.stamm_kasse_sw_version
+FROM zbon
+WHERE zbon.zbon_nummer = :nummer
+ORDER BY zbon.zbon_id
+LIMIT 1;
+
+-- The overlap check of a new period: strictly after its start.
+selectFirstOverlapping:
+SELECT zbon.zbon_id, zbon.shop_info_id, zbon.employee_id, zbon.start_time, zbon.end_time, zbon.cancelled_amount,
+       zbon.total_discounts, zbon.total_promotions, zbon.total_pos_revenue, zbon.total_receivable_cleared,
+       zbon.admin_tip_revenue, zbon.opening_balance, zbon.expenses, zbon.cash_revenue, zbon.closing_balance,
+       zbon.created_at, zbon.training_revenue, zbon.training_bill_count, zbon.refund_amount, zbon.storno_bill_count,
+       zbon.rebook_storno_count, zbon.rebook_storno_amount, zbon.zbon_nummer, zbon.stamm_name, zbon.stamm_strasse,
+       zbon.stamm_plz, zbon.stamm_ort, zbon.stamm_land, zbon.stamm_stnr, zbon.stamm_ustid, zbon.stamm_kasse_snapshot_at,
+       zbon.stamm_kasse_brand, zbon.stamm_kasse_modell, zbon.stamm_kasse_sw_brand, zbon.stamm_kasse_sw_version
+FROM zbon
+WHERE zbon.shop_info_id = :shopId
+  AND zbon.end_time > :start
+ORDER BY zbon.zbon_id
+LIMIT 1;
+
+selectEndedBetween:
+SELECT zbon.zbon_id, zbon.shop_info_id, zbon.employee_id, zbon.start_time, zbon.end_time, zbon.cancelled_amount,
+       zbon.total_discounts, zbon.total_promotions, zbon.total_pos_revenue, zbon.total_receivable_cleared,
+       zbon.admin_tip_revenue, zbon.opening_balance, zbon.expenses, zbon.cash_revenue, zbon.closing_balance,
+       zbon.created_at, zbon.training_revenue, zbon.training_bill_count, zbon.refund_amount, zbon.storno_bill_count,
+       zbon.rebook_storno_count, zbon.rebook_storno_amount, zbon.zbon_nummer, zbon.stamm_name, zbon.stamm_strasse,
+       zbon.stamm_plz, zbon.stamm_ort, zbon.stamm_land, zbon.stamm_stnr, zbon.stamm_ustid, zbon.stamm_kasse_snapshot_at,
+       zbon.stamm_kasse_brand, zbon.stamm_kasse_modell, zbon.stamm_kasse_sw_brand, zbon.stamm_kasse_sw_version
+FROM zbon
+WHERE zbon.end_time >= :start
+  AND zbon.end_time <= :end
+ORDER BY zbon.start_time DESC, zbon.zbon_id DESC;
+
+selectRecent:
+SELECT zbon.zbon_id, zbon.shop_info_id, zbon.employee_id, zbon.start_time, zbon.end_time, zbon.cancelled_amount,
+       zbon.total_discounts, zbon.total_promotions, zbon.total_pos_revenue, zbon.total_receivable_cleared,
+       zbon.admin_tip_revenue, zbon.opening_balance, zbon.expenses, zbon.cash_revenue, zbon.closing_balance,
+       zbon.created_at, zbon.training_revenue, zbon.training_bill_count, zbon.refund_amount, zbon.storno_bill_count,
+       zbon.rebook_storno_count, zbon.rebook_storno_amount, zbon.zbon_nummer, zbon.stamm_name, zbon.stamm_strasse,
+       zbon.stamm_plz, zbon.stamm_ort, zbon.stamm_land, zbon.stamm_stnr, zbon.stamm_ustid, zbon.stamm_kasse_snapshot_at,
+       zbon.stamm_kasse_brand, zbon.stamm_kasse_modell, zbon.stamm_kasse_sw_brand, zbon.stamm_kasse_sw_version
+FROM zbon
+ORDER BY zbon.created_at DESC, zbon.zbon_id DESC
+LIMIT :limit;
+
+-- The history window: a closing that started before it and ended inside it is included.
+selectOverlappingDays:
+SELECT zbon.zbon_id, zbon.shop_info_id, zbon.employee_id, zbon.start_time, zbon.end_time, zbon.cancelled_amount,
+       zbon.total_discounts, zbon.total_promotions, zbon.total_pos_revenue, zbon.total_receivable_cleared,
+       zbon.admin_tip_revenue, zbon.opening_balance, zbon.expenses, zbon.cash_revenue, zbon.closing_balance,
+       zbon.created_at, zbon.training_revenue, zbon.training_bill_count, zbon.refund_amount, zbon.storno_bill_count,
+       zbon.rebook_storno_count, zbon.rebook_storno_amount, zbon.zbon_nummer, zbon.stamm_name, zbon.stamm_strasse,
+       zbon.stamm_plz, zbon.stamm_ort, zbon.stamm_land, zbon.stamm_stnr, zbon.stamm_ustid, zbon.stamm_kasse_snapshot_at,
+       zbon.stamm_kasse_brand, zbon.stamm_kasse_modell, zbon.stamm_kasse_sw_brand, zbon.stamm_kasse_sw_version
+FROM zbon
+WHERE zbon.start_time <= :end
+  AND zbon.end_time >= :start
+ORDER BY zbon.start_time DESC, zbon.zbon_id DESC;
+
+selectIdsWithoutStammdatenOfShop:
+SELECT zbon.zbon_id
+FROM zbon
+WHERE zbon.shop_info_id = :shopId
+  AND zbon.stamm_name IS NULL
+ORDER BY zbon.zbon_id;
+
+selectIdsWithoutKassenStammdatenOfShop:
+SELECT zbon.zbon_id
+FROM zbon
+WHERE zbon.shop_info_id = :shopId
+  AND zbon.stamm_kasse_snapshot_at IS NULL
+ORDER BY zbon.zbon_id;
+
+selectWithoutKassenStammdaten:
+SELECT zbon.zbon_id, zbon.shop_info_id, zbon.employee_id, zbon.start_time, zbon.end_time, zbon.cancelled_amount,
+       zbon.total_discounts, zbon.total_promotions, zbon.total_pos_revenue, zbon.total_receivable_cleared,
+       zbon.admin_tip_revenue, zbon.opening_balance, zbon.expenses, zbon.cash_revenue, zbon.closing_balance,
+       zbon.created_at, zbon.training_revenue, zbon.training_bill_count, zbon.refund_amount, zbon.storno_bill_count,
+       zbon.rebook_storno_count, zbon.rebook_storno_amount, zbon.zbon_nummer, zbon.stamm_name, zbon.stamm_strasse,
+       zbon.stamm_plz, zbon.stamm_ort, zbon.stamm_land, zbon.stamm_stnr, zbon.stamm_ustid, zbon.stamm_kasse_snapshot_at,
+       zbon.stamm_kasse_brand, zbon.stamm_kasse_modell, zbon.stamm_kasse_sw_brand, zbon.stamm_kasse_sw_version
+FROM zbon
+WHERE zbon.stamm_kasse_snapshot_at IS NULL
+ORDER BY zbon.zbon_id;
+
+-- The closings a DSFinV-K export covers: [start, endExclusive) on created_at, by zbon_nummer then id.
+selectCreatedIn:
+SELECT zbon.zbon_id, zbon.shop_info_id, zbon.employee_id, zbon.start_time, zbon.end_time, zbon.cancelled_amount,
+       zbon.total_discounts, zbon.total_promotions, zbon.total_pos_revenue, zbon.total_receivable_cleared,
+       zbon.admin_tip_revenue, zbon.opening_balance, zbon.expenses, zbon.cash_revenue, zbon.closing_balance,
+       zbon.created_at, zbon.training_revenue, zbon.training_bill_count, zbon.refund_amount, zbon.storno_bill_count,
+       zbon.rebook_storno_count, zbon.rebook_storno_amount, zbon.zbon_nummer, zbon.stamm_name, zbon.stamm_strasse,
+       zbon.stamm_plz, zbon.stamm_ort, zbon.stamm_land, zbon.stamm_stnr, zbon.stamm_ustid, zbon.stamm_kasse_snapshot_at,
+       zbon.stamm_kasse_brand, zbon.stamm_kasse_modell, zbon.stamm_kasse_sw_brand, zbon.stamm_kasse_sw_version
+FROM zbon
+WHERE zbon.created_at >= :start
+  AND zbon.created_at < :endExclusive
+ORDER BY zbon.zbon_nummer, zbon.zbon_id;
+
+-- The monthly close's closings: [start, endExclusive) on end_time, by start_time then id.
+selectClosedIn:
+SELECT zbon.zbon_id, zbon.shop_info_id, zbon.employee_id, zbon.start_time, zbon.end_time, zbon.cancelled_amount,
+       zbon.total_discounts, zbon.total_promotions, zbon.total_pos_revenue, zbon.total_receivable_cleared,
+       zbon.admin_tip_revenue, zbon.opening_balance, zbon.expenses, zbon.cash_revenue, zbon.closing_balance,
+       zbon.created_at, zbon.training_revenue, zbon.training_bill_count, zbon.refund_amount, zbon.storno_bill_count,
+       zbon.rebook_storno_count, zbon.rebook_storno_amount, zbon.zbon_nummer, zbon.stamm_name, zbon.stamm_strasse,
+       zbon.stamm_plz, zbon.stamm_ort, zbon.stamm_land, zbon.stamm_stnr, zbon.stamm_ustid, zbon.stamm_kasse_snapshot_at,
+       zbon.stamm_kasse_brand, zbon.stamm_kasse_modell, zbon.stamm_kasse_sw_brand, zbon.stamm_kasse_sw_version
+FROM zbon
+WHERE zbon.end_time >= :start
+  AND zbon.end_time < :endExclusive
+ORDER BY zbon.start_time, zbon.zbon_id;
+
+-- The monthly close's previous closing: the last to end strictly before :before; the highest id on a tie.
+selectLastClosedBefore:
+SELECT zbon.zbon_id, zbon.shop_info_id, zbon.employee_id, zbon.start_time, zbon.end_time, zbon.cancelled_amount,
+       zbon.total_discounts, zbon.total_promotions, zbon.total_pos_revenue, zbon.total_receivable_cleared,
+       zbon.admin_tip_revenue, zbon.opening_balance, zbon.expenses, zbon.cash_revenue, zbon.closing_balance,
+       zbon.created_at, zbon.training_revenue, zbon.training_bill_count, zbon.refund_amount, zbon.storno_bill_count,
+       zbon.rebook_storno_count, zbon.rebook_storno_amount, zbon.zbon_nummer, zbon.stamm_name, zbon.stamm_strasse,
+       zbon.stamm_plz, zbon.stamm_ort, zbon.stamm_land, zbon.stamm_stnr, zbon.stamm_ustid, zbon.stamm_kasse_snapshot_at,
+       zbon.stamm_kasse_brand, zbon.stamm_kasse_modell, zbon.stamm_kasse_sw_brand, zbon.stamm_kasse_sw_version
+FROM zbon
+WHERE zbon.end_time < :before
+ORDER BY zbon.end_time DESC, zbon.zbon_id DESC
+LIMIT 1;
+
+-- The closings among :ids (at most 500 per call: the repository chunks).
+selectByIds:
+SELECT zbon.zbon_id, zbon.shop_info_id, zbon.employee_id, zbon.start_time, zbon.end_time, zbon.cancelled_amount,
+       zbon.total_discounts, zbon.total_promotions, zbon.total_pos_revenue, zbon.total_receivable_cleared,
+       zbon.admin_tip_revenue, zbon.opening_balance, zbon.expenses, zbon.cash_revenue, zbon.closing_balance,
+       zbon.created_at, zbon.training_revenue, zbon.training_bill_count, zbon.refund_amount, zbon.storno_bill_count,
+       zbon.rebook_storno_count, zbon.rebook_storno_amount, zbon.zbon_nummer, zbon.stamm_name, zbon.stamm_strasse,
+       zbon.stamm_plz, zbon.stamm_ort, zbon.stamm_land, zbon.stamm_stnr, zbon.stamm_ustid, zbon.stamm_kasse_snapshot_at,
+       zbon.stamm_kasse_brand, zbon.stamm_kasse_modell, zbon.stamm_kasse_sw_brand, zbon.stamm_kasse_sw_version
+FROM zbon
+WHERE zbon.zbon_id IN :ids
+ORDER BY zbon.zbon_id;
+
+-- One closing as the period opens it: every column written (amounts and counts zero, from the repository), none left to
+-- a column default. The id is read back with lastInsertId().
+insert:
+INSERT INTO zbon (shop_info_id, employee_id, start_time, end_time, cancelled_amount, total_discounts, total_promotions,
+                  total_pos_revenue, total_receivable_cleared, admin_tip_revenue, opening_balance, expenses, cash_revenue,
+                  closing_balance, created_at, training_revenue, training_bill_count, refund_amount, storno_bill_count,
+                  rebook_storno_count, rebook_storno_amount, zbon_nummer, stamm_name, stamm_strasse, stamm_plz, stamm_ort,
+                  stamm_land, stamm_stnr, stamm_ustid, stamm_kasse_snapshot_at, stamm_kasse_brand, stamm_kasse_modell,
+                  stamm_kasse_sw_brand, stamm_kasse_sw_version)
+VALUES (:shopInfoId, :employeeId, :startTime, :endTime, :cancelledAmount, :totalDiscounts, :totalPromotions,
+        :totalPosRevenue, :totalReceivableCleared, :adminTipRevenue, :openingBalance, :expenses, :cashRevenue,
+        :closingBalance, :createdAt, :trainingRevenue, :trainingBillCount, :refundAmount, :stornoBillCount,
+        :rebookStornoCount, :rebookStornoAmount, :zbonNummer, :stammName, :stammStrasse, :stammPlz, :stammOrt,
+        :stammLand, :stammStnr, :stammUstId, :stammKasseSnapshotAt, :stammKasseBrand, :stammKasseModell,
+        :stammKasseSwBrand, :stammKasseSwVersion);
+
+-- The closing's figures, written once its bills and Kassenbuch are summed; no other column.
+updateTotals:
+UPDATE zbon
+SET cancelled_amount = :cancelledAmount,
+    refund_amount = :refundAmount,
+    storno_bill_count = :stornoBillCount,
+    rebook_storno_count = :rebookStornoCount,
+    rebook_storno_amount = :rebookStornoAmount,
+    training_revenue = :trainingRevenue,
+    training_bill_count = :trainingBillCount,
+    total_receivable_cleared = :totalReceivableCleared,
+    total_pos_revenue = :totalPosRevenue,
+    admin_tip_revenue = :adminTipRevenue,
+    total_discounts = :totalDiscounts,
+    total_promotions = :totalPromotions,
+    opening_balance = :openingBalance,
+    expenses = :expenses,
+    cash_revenue = :cashRevenue,
+    closing_balance = :closingBalance,
+    end_time = :endTime
+WHERE zbon.zbon_id = :id;
+
+-- Freeze-on-edit of the shop snapshot: never over an existing one (stamm_name is its discriminator).
+fillStammdaten:
+UPDATE zbon
+SET stamm_name = :stammName,
+    stamm_strasse = :stammStrasse,
+    stamm_plz = :stammPlz,
+    stamm_ort = :stammOrt,
+    stamm_land = :stammLand,
+    stamm_stnr = :stammStnr,
+    stamm_ustid = :stammUstId
+WHERE zbon.zbon_id IN :ids
+  AND zbon.stamm_name IS NULL;
+
+-- Freeze-on-rewrite of the cash-register snapshot: never over an existing one (stamm_kasse_snapshot_at is its
+-- discriminator).
+fillKassenStammdaten:
+UPDATE zbon
+SET stamm_kasse_brand = :stammKasseBrand,
+    stamm_kasse_modell = :stammKasseModell,
+    stamm_kasse_sw_brand = :stammKasseSwBrand,
+    stamm_kasse_sw_version = :stammKasseSwVersion,
+    stamm_kasse_snapshot_at = :stammKasseSnapshotAt
+WHERE zbon.zbon_id IN :ids
+  AND zbon.stamm_kasse_snapshot_at IS NULL;

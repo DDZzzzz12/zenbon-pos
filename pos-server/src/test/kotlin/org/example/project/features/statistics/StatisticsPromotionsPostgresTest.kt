@@ -1,22 +1,15 @@
 package org.example.project.features.statistics
 
-import com.zaxxer.hikari.HikariConfig
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.atTime
 import org.example.project.core.domain.enums.promotion.DiscountType
 import org.example.project.core.domain.enums.promotion.PromotionScope
-import org.example.project.database.DatabaseFactory
-import org.example.project.features.bill.data.service.MapperBillSummaries
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.promotion.database.tables.BillPromotionTable
-import org.example.project.features.promotion.database.tables.PromotionTable
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.statistics.data.repository.StatisticsRepositoryImpl
-import org.example.project.infrastructure.plugins.initDB
-import org.example.project.testutils.PostgresTestDatabase
-import org.example.project.testutils.TestData
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.billRow
+import org.example.project.testutils.seed.platform.row
+import org.example.project.testutils.seed.platform.statisticsRepository
+import org.example.project.testutils.seed.platform.tableWithSessionRef
+import org.example.project.testutils.seed.platform.zBonRef
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.DisplayName
@@ -29,17 +22,17 @@ import kotlin.test.assertEquals
 
 /**
  * Runs the promotions grouped query (`getPromotionBreakdown`) against a real PostgreSQL (zonky
- * embedded PG), not H2. The grouping uses `COALESCE(zbon.end_time, now)` — Postgres enforces the
+ * embedded PG). The grouping uses `COALESCE(zbon.end_time, now)` — Postgres enforces the
  * grouped SELECT expression to match the GROUP BY expression exactly, so a bound-parameter fallback
- * (a fresh `$N` per occurrence) would throw "must appear in the GROUP BY clause". H2 tolerates it.
+ * (a fresh `$N` per occurrence) would throw "must appear in the GROUP BY clause". H2 tolerated it.
  * The assertion that matters is that the query *executes*.
  */
-@Tag("postgres")
+@Tag("testdb")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @DisplayName("Promotions grouped query runs on real PostgreSQL")
 class StatisticsPromotionsPostgresTest {
-    private lateinit var pg: PostgresTestDatabase
-    private val repo = StatisticsRepositoryImpl(MapperBillSummaries(SalesInvoiceBillInvoiceLink()))
+    private lateinit var db: TestDbScope
+    private val repo by lazy { db.statisticsRepository() }
 
     private val day = LocalDate(2026, 6, 10)
     private val windowStart = LocalDate(2026, 6, 1).atTime(0, 0, 0)
@@ -47,83 +40,74 @@ class StatisticsPromotionsPostgresTest {
 
     @BeforeAll
     fun startDatabase() {
-        pg = PostgresTestDatabase.start()
         stopKoin()
-        if (DatabaseFactory.isInitialized()) DatabaseFactory.close()
-        initDB(
-            HikariConfig().apply {
-                jdbcUrl = pg.jdbcUrl
-                driverClassName = "org.postgresql.Driver"
-                username = "postgres"
-                password = "postgres"
-                maximumPoolSize = 4
-                isAutoCommit = false
-            },
-            runMigrations = false,
-        )
+        db = TestDbScope.open()
 
-        val admin = TestData.createAdmin()
-        val shop = TestData.createShopInfo()
-        val tws = TestData.createTableWithSession("PGPRO")
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val tws = db.seed.tableWithSessionRef("PGPRO")
         val zbon =
-            TestData.createZBon(
+            db.seed.zBonRef(
                 shop = shop,
                 employee = admin,
                 start = day.atTime(0, 0, 0),
                 end = day.atTime(23, 59, 59),
                 nummer = 1L,
             )
-        transaction {
+        run {
             val session = tws.session
             val bill =
-                Bill.new {
-                    this.employeeId = session.employeeId
-                    this.tableSession = session
-                    this.billNumber = "PGPRO-1"
-                    this.billAmount = BigDecimal("20.0000")
-                    this.paidAmount = BigDecimal("20.0000")
-                    this.startTime = day.atTime(12, 0, 0)
-                    this.endTime = day.atTime(12, 0, 0)
-                    this.isTraining = false
-                    this.zBon = zbon
-                }
+                db.seed.billRow(
+                    "employee_id" to session.employeeId,
+                    "table_session" to session.id,
+                    "bill_number" to "PGPRO-1",
+                    "bill_amount" to BigDecimal("20.0000"),
+                    "paid_amount" to BigDecimal("20.0000"),
+                    "start_time" to day.atTime(12, 0, 0),
+                    "end_time" to day.atTime(12, 0, 0),
+                    "is_training" to false,
+                    "zbon_id" to zbon.id,
+                )
             val happyHourId =
-                PromotionTable.insert {
-                    it[name] = "Happy Hour -20%"
-                    it[discountType] = DiscountType.PERCENTAGE
-                    it[discountValue] = BigDecimal("20.0000")
-                    it[scope] = PromotionScope.BILL_WIDE
-                    it[validFrom] = day.atTime(0, 0, 0)
-                    it[createdBy] = admin.id
-                    it[createdAt] = day.atTime(0, 0, 0)
-                } get PromotionTable.id
-            BillPromotionTable.insert {
-                it[billId] = bill.id
-                it[promotionId] = happyHourId
-                it[deductedAmount] = BigDecimal("4.0000")
-                it[appliedBy] = admin.id
-                it[appliedAt] = day.atTime(12, 0, 0)
-            }
-            BillPromotionTable.insert {
-                it[billId] = bill.id
-                it[promotionId] = happyHourId
-                it[deductedAmount] = BigDecimal("4.0000")
-                it[appliedBy] = admin.id
-                it[appliedAt] = day.atTime(12, 0, 0)
-            }
+                db.seed
+                    .row(
+                        "promotion",
+                        "name" to "Happy Hour -20%",
+                        "discount_type" to DiscountType.PERCENTAGE,
+                        "discount_value" to BigDecimal("20.0000"),
+                        "scope" to PromotionScope.BILL_WIDE,
+                        "valid_from" to day.atTime(0, 0, 0),
+                        "created_by" to admin.id,
+                        "created_at" to day.atTime(0, 0, 0),
+                    ).id
+            db.seed.row(
+                "bill_promotion",
+                "bill_id" to bill.id,
+                "promotion_id" to happyHourId,
+                "deducted_amount" to BigDecimal("4.0000"),
+                "applied_by" to admin.id,
+                "applied_at" to day.atTime(12, 0, 0),
+            )
+            db.seed.row(
+                "bill_promotion",
+                "bill_id" to bill.id,
+                "promotion_id" to happyHourId,
+                "deducted_amount" to BigDecimal("4.0000"),
+                "applied_by" to admin.id,
+                "applied_at" to day.atTime(12, 0, 0),
+            )
         }
     }
 
     @AfterAll
     fun stopDatabase() {
-        DatabaseFactory.close()
-        pg.close()
+        db.close()
     }
 
     @Test
     fun `getPromotionBreakdown grouped query executes and attributes by the Z-Bon day`() {
         val promotions =
-            transaction {
+            db.seed.read {
                 repo.getPromotionBreakdown(windowStart, windowEnd, "EUR", trainingOnly = false)
             }
         val happyHour = promotions.single { it.name == "Happy Hour -20%" }

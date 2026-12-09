@@ -14,21 +14,25 @@ import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import org.example.project.core.domain.dto.reservation.ReservationRuleDto
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
+import org.example.project.features.reservation.domain.models.NewReservationRule
+import org.example.project.features.reservation.domain.models.ReservationRuleChange
+import org.example.project.features.reservation.domain.models.ReservationRuleRecord
 import org.example.project.features.reservation.domain.repository.ReservationRuleRepository
 import org.example.project.features.reservation.domain.service.ReservationRuleService
 import org.example.project.features.reservation.mapper.toResponse
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 import org.slf4j.LoggerFactory
 
 class ReservationRuleServiceImpl(
     private val repository: ReservationRuleRepository,
+    private val tx: Transactor,
 ) : ReservationRuleService {
     private val logger = LoggerFactory.getLogger(ReservationRuleServiceImpl::class.java)
 
     override suspend fun getById(id: Long): ReservationRuleDto.ResponseDto =
-        dbQuery {
-            val rule = repository.getById(id) ?: throw ruleNotFound(id)
+        tx.run {
+            val rule = repository.findById(id) ?: throw ruleNotFound(id)
             rule.toResponse()
         }
 
@@ -49,8 +53,8 @@ class ReservationRuleServiceImpl(
             } catch (e: IllegalArgumentException) {
                 throw validationFailed("Invalid endDate '$endDate' (expected ISO yyyy-MM-dd)")
             }
-        return dbQuery {
-            repository.getByDateRange(start, end).map { it.toResponse() }
+        return tx.run {
+            repository.listByDateRange(start, end).map { it.toResponse() }
         }
     }
 
@@ -68,8 +72,8 @@ class ReservationRuleServiceImpl(
                 throw validationFailed("Invalid ruleDate '${request.ruleDate}' (expected ISO yyyy-MM-dd)")
             }
 
-        return dbQuery {
-            val existing = repository.getByDate(ruleDate)
+        return tx.run(write = true) {
+            val existing = repository.findByDate(ruleDate)
             if (existing != null) {
                 throw ruleConflict("A reservation rule already exists for date ${request.ruleDate}")
             }
@@ -81,12 +85,14 @@ class ReservationRuleServiceImpl(
 
             val rule =
                 repository.create(
-                    ruleDate = ruleDate,
-                    ruleType = request.ruleType,
-                    durationMinutes = request.durationMinutes,
-                    timeSlots = timeSlotsJson,
-                    startTime = request.startTime?.let { LocalTime.parse(it) },
-                    endTime = request.endTime?.let { LocalTime.parse(it) },
+                    NewReservationRule(
+                        ruleDate = ruleDate,
+                        ruleType = request.ruleType,
+                        durationMinutes = request.durationMinutes,
+                        timeSlots = timeSlotsJson,
+                        startTime = request.startTime?.let { LocalTime.parse(it) },
+                        endTime = request.endTime?.let { LocalTime.parse(it) },
+                    ),
                 )
             rule.toResponse()
         }
@@ -97,32 +103,41 @@ class ReservationRuleServiceImpl(
         request: ReservationRuleDto.UpdateRequestDto,
     ): ReservationRuleDto.ResponseDto {
         logger.info("update: id=$id")
-        return dbQuery {
-            val rule = repository.getById(id) ?: throw ruleNotFound(id)
-
-            request.ruleType?.let { rule.ruleType = it }
-            request.durationMinutes?.let { rule.durationMinutes = it }
-            request.timeSlots?.let { slots ->
-                rule.timeSlots = Json.encodeToString(ListSerializer(String.serializer()), slots)
-            }
-            try {
-                request.startTime?.let { rule.startTime = LocalTime.parse(it) }
-                request.endTime?.let { rule.endTime = LocalTime.parse(it) }
-            } catch (e: IllegalArgumentException) {
-                throw validationFailed(e.message ?: "Invalid time format")
-            }
-
-            val updated = repository.update(rule)
+        return tx.run(write = true) {
+            val rule = repository.findById(id) ?: throw ruleNotFound(id)
+            val updated = repository.update(id, mergeChange(rule, request)) ?: throw ruleNotFound(id)
             updated.toResponse()
         }
     }
 
     override suspend fun delete(id: Long) {
         logger.info("delete: id=$id")
-        dbQuery {
-            repository.getById(id) ?: throw ruleNotFound(id)
-            repository.delete(id)
+        tx.run(write = true) {
+            if (!repository.delete(id)) throw ruleNotFound(id)
         }
+    }
+
+    /** The request laid over the stored rule: a null request field keeps the stored value. */
+    private fun mergeChange(
+        rule: ReservationRuleRecord,
+        request: ReservationRuleDto.UpdateRequestDto,
+    ): ReservationRuleChange {
+        val timeSlots = request.timeSlots?.let { Json.encodeToString(ListSerializer(String.serializer()), it) } ?: rule.timeSlots
+        val startTime: LocalTime?
+        val endTime: LocalTime?
+        try {
+            startTime = request.startTime?.let { LocalTime.parse(it) } ?: rule.startTime
+            endTime = request.endTime?.let { LocalTime.parse(it) } ?: rule.endTime
+        } catch (e: IllegalArgumentException) {
+            throw validationFailed(e.message ?: "Invalid time format")
+        }
+        return ReservationRuleChange(
+            ruleType = request.ruleType ?: rule.ruleType,
+            durationMinutes = request.durationMinutes ?: rule.durationMinutes,
+            timeSlots = timeSlots,
+            startTime = startTime,
+            endTime = endTime,
+        )
     }
 
     // --- PosException helpers ---

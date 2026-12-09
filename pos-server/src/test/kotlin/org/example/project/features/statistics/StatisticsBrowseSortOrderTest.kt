@@ -3,14 +3,15 @@ package org.example.project.features.statistics
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.atTime
 import org.example.project.core.domain.dto.statistics.StatisticsDto
-import org.example.project.features.bill.data.service.MapperBillSummaries
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.statistics.data.repository.StatisticsRepositoryImpl
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.RowRef
+import org.example.project.testutils.seed.platform.billRow
+import org.example.project.testutils.seed.platform.statisticsRepository
+import org.example.project.testutils.seed.platform.tableWithSessionRef
+import org.example.project.testutils.seed.platform.zBonRef
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -31,9 +32,12 @@ import kotlin.test.assertEquals
  * half *before* `SORT-LATE-BILL`, yet belongs to a Z-Bon closing a day *later*. Sorting on either
  * clock alone produces a different answer, which is what makes these assertions discriminating.
  */
+@Tag("testdb")
 @DisplayName("Bill list sort order follows Z-Bon attribution")
 class StatisticsBrowseSortOrderTest {
-    private val repo = StatisticsRepositoryImpl(MapperBillSummaries(SalesInvoiceBillInvoiceLink()))
+    private lateinit var db: TestDbScope
+
+    private val repo by lazy { db.statisticsRepository() }
 
     private val windowStart = LocalDate(2026, 5, 1).atTime(0, 0, 0)
     private val windowEnd = LocalDate(2026, 6, 30).atTime(23, 59, 59)
@@ -51,12 +55,12 @@ class StatisticsBrowseSortOrderTest {
      * share a Z-Bon, so only their own timestamps can order them.
      */
     private fun seedSortFixture() {
-        val admin = TestData.createAdmin()
-        val shop = TestData.createShopInfo()
-        val tws = TestData.createTableWithSession("SORTATTR")
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val tws = db.seed.tableWithSessionRef("SORTATTR")
 
         val closingJune1 =
-            TestData.createZBon(
+            db.seed.zBonRef(
                 shop = shop,
                 employee = admin,
                 start = LocalDate(2026, 5, 31).atTime(8, 0, 0),
@@ -64,7 +68,7 @@ class StatisticsBrowseSortOrderTest {
                 nummer = 1L,
             )
         val closingJune2 =
-            TestData.createZBon(
+            db.seed.zBonRef(
                 shop = shop,
                 employee = admin,
                 start = LocalDate(2026, 6, 1).atTime(8, 0, 0),
@@ -72,26 +76,26 @@ class StatisticsBrowseSortOrderTest {
                 nummer = 2L,
             )
 
-        transaction {
+        run {
             val session = tws.session
 
             fun bill(
                 number: String,
                 endsAt: kotlinx.datetime.LocalDateTime,
-                zbon: org.example.project.features.zBon.domain.models.ZBon,
+                zbon: RowRef,
             ) {
-                Bill.new {
-                    this.employeeId = session.employeeId
-                    this.tableSession = session
-                    this.billNumber = number
-                    this.billAmount = BigDecimal("10.0000")
-                    this.paidAmount = BigDecimal("10.0000")
-                    this.tips = BigDecimal("0.0000")
-                    this.startTime = endsAt
-                    this.endTime = endsAt
-                    this.isTraining = false
-                    this.zBon = zbon
-                }
+                db.seed.billRow(
+                    "employee_id" to session.employeeId,
+                    "table_session" to session.id,
+                    "bill_number" to number,
+                    "bill_amount" to BigDecimal("10.0000"),
+                    "paid_amount" to BigDecimal("10.0000"),
+                    "tips" to BigDecimal("0.0000"),
+                    "start_time" to endsAt,
+                    "end_time" to endsAt,
+                    "is_training" to false,
+                    "zbon_id" to zbon.id,
+                )
             }
 
             bill("SORT-LATE-BILL", LocalDate(2026, 5, 31).atTime(23, 30, 0), closingJune1)
@@ -109,8 +113,11 @@ class StatisticsBrowseSortOrderTest {
     @Test
     @DisplayName("RECENT orders by attributed day first, then by the bill's own time within it")
     fun recentFollowsAttribution() =
-        testApp(setupData = { seedSortFixture() }) { _ ->
-            transaction {
+        testDbApp(setupData = { scope ->
+            db = scope
+            seedSortFixture()
+        }) { _, _ ->
+            run {
                 assertEquals(
                     listOf("SORT-EARLY-BILL", "SORT-LATE-BILL", "SORT-SAME-DAY"),
                     billNumbers(StatisticsDto.StatisticsSortOption.RECENT),
@@ -123,8 +130,11 @@ class StatisticsBrowseSortOrderTest {
     @Test
     @DisplayName("OLDEST is the exact reverse")
     fun oldestIsTheReverse() =
-        testApp(setupData = { seedSortFixture() }) { _ ->
-            transaction {
+        testDbApp(setupData = { scope ->
+            db = scope
+            seedSortFixture()
+        }) { _, _ ->
+            run {
                 assertEquals(
                     listOf("SORT-SAME-DAY", "SORT-LATE-BILL", "SORT-EARLY-BILL"),
                     billNumbers(StatisticsDto.StatisticsSortOption.OLDEST),
@@ -136,8 +146,11 @@ class StatisticsBrowseSortOrderTest {
     @Test
     @DisplayName("bills sharing a Z-Bon keep real chronological order inside the day")
     fun intraDayOrderSurvives() =
-        testApp(setupData = { seedSortFixture() }) { _ ->
-            transaction {
+        testDbApp(setupData = { scope ->
+            db = scope
+            seedSortFixture()
+        }) { _, _ ->
+            run {
                 // The load-bearing case. SORT-LATE-BILL and SORT-SAME-DAY share a Z-Bon, so their
                 // attributed times are identical — attributed time alone cannot order them, and
                 // without the endTime term their order would be whatever the database happened to
@@ -157,8 +170,11 @@ class StatisticsBrowseSortOrderTest {
     @Test
     @DisplayName("amount sorts are unaffected by attribution")
     fun amountSortsIgnoreAttribution() =
-        testApp(setupData = { seedSortFixture() }) { _ ->
-            transaction {
+        testDbApp(setupData = { scope ->
+            db = scope
+            seedSortFixture()
+        }) { _, _ ->
+            run {
                 // All three bills are 10.00, so an amount sort falls entirely through to the id
                 // tiebreaker. The assertion is that it is stable and total, not that it is
                 // chronological — amount ordering is independent of the trading day.

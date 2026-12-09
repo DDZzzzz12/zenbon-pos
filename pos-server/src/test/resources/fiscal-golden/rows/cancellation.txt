@@ -1,0 +1,2 @@
+id|batch_id|zbon_id|tse_transaction_id|tse_signing_status
+1|<uuid#4>|1|13|SIGNED

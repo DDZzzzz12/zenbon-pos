@@ -9,30 +9,24 @@ import org.example.project.core.domain.dto.tse.TseDto
 import org.example.project.core.domain.enums.tse.TseEntityType
 import org.example.project.core.domain.enums.tse.TseLateSigningReason
 import org.example.project.core.domain.enums.tse.TseSigningStatus
-import org.example.project.features.audit.data.repository.TransactionAuditRepositoryImpl
-import org.example.project.features.audit.data.service.TransactionAuditServiceImpl
-import org.example.project.features.audit.database.tables.TransactionAuditLogTable
+import org.example.project.features.audit.domain.models.NewEntryLog
+import org.example.project.features.audit.domain.models.NewTransactionAudit
+import org.example.project.features.audit.domain.repository.AuditWriteRepository
 import org.example.project.features.audit.domain.service.TransactionAuditService
-import org.example.project.features.bill.data.repository.BillRepositoryImpl
-import org.example.project.features.bill.domain.models.Bill
 import org.example.project.features.monthlyclose.data.service.checks.UnsignedTseCheck
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.tse.data.repository.TseSigningQueueRepositoryImpl
-import org.example.project.features.tse.data.repository.TseTransactionRepositoryImpl
+import org.example.project.features.tse.data.repository.TseLateSigningRepositoryImpl
 import org.example.project.features.tse.data.service.TseSigningQueueServiceImpl
 import org.example.project.features.tse.domain.provider.TseSignProvider
 import org.example.project.infrastructure.plugins.TRACE_ID_MDC_KEY
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscal.billRow
+import org.example.project.testutils.seed.fiscal.fiscal
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.slf4j.MDC
-import java.math.BigDecimal
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -52,10 +46,15 @@ import kotlin.test.assertTrue
  * Both halves matter and neither is sufficient alone: an audit entry nobody reads does not stop a
  * close from passing, and a failing close without an audit entry cannot say who abandoned what.
  */
+@Tag("testdb")
 @DisplayName("Abandoned Nachsignierung is recorded and surfaces at the close (M8)")
 class CancelEntryAuditTest {
+    private lateinit var db: TestDbScope
+
     @BeforeEach
-    fun setup() = TestDatabase.setup()
+    fun setup() {
+        db = TestDbScope.open()
+    }
 
     /**
      * `MDC.remove` is load-bearing. MDC is thread-local and JUnit reuses the thread, so without it
@@ -65,7 +64,7 @@ class CancelEntryAuditTest {
     @AfterEach
     fun teardown() {
         MDC.remove(TRACE_ID_MDC_KEY)
-        TestDatabase.teardown()
+        db.close()
     }
 
     /**
@@ -81,16 +80,9 @@ class CancelEntryAuditTest {
      * Reaching the real row is therefore the regression test for that too: both tests below fail
      * with `Collection is empty` if the encoding regresses.
      */
-    private fun realAuditService() = TransactionAuditServiceImpl(TransactionAuditRepositoryImpl(), Json)
+    private fun realAuditService() = db.fiscal.auditService(Json)
 
-    private fun lastAuditRow() =
-        transaction {
-            TransactionAuditLogTable
-                .selectAll()
-                .orderBy(TransactionAuditLogTable.id to SortOrder.DESC)
-                .limit(1)
-                .single()
-        }
+    private fun lastAuditRow(): Map<String, Any?> = db.sql.rows("SELECT operation, trace_id FROM transaction_audit_log ORDER BY id DESC LIMIT 1").single()
 
     private fun enqueueAndCancel(
         svc: TseSigningQueueServiceImpl,
@@ -129,12 +121,7 @@ class CancelEntryAuditTest {
     @DisplayName("abandoning a signature from a request records that request's trace id")
     fun `cancelling under a request records its trace id`() {
         val svc =
-            TseSigningQueueServiceImpl(
-                TseSigningQueueRepositoryImpl(),
-                TseTransactionRepositoryImpl(),
-                DeadProvider(),
-                realAuditService(),
-            )
+            db.fiscal.queueService(DeadProvider(), realAuditService())
 
         MDC.put(TRACE_ID_MDC_KEY, CANCEL_TRACE)
         enqueueAndCancel(svc, referenceId = "93")
@@ -142,10 +129,10 @@ class CancelEntryAuditTest {
         val row = lastAuditRow()
         assertEquals(
             "TSE_QUEUE_CANCELLED",
-            row[TransactionAuditLogTable.operation],
+            row["operation"],
             "the assertion below means nothing unless this is the abandonment row",
         )
-        assertEquals(CANCEL_TRACE, row[TransactionAuditLogTable.traceId])
+        assertEquals(CANCEL_TRACE, row["trace_id"])
     }
 
     /** The complement: nothing is fabricated when there is no request behind the call. */
@@ -153,30 +140,24 @@ class CancelEntryAuditTest {
     @DisplayName("abandoning a signature with no request behind it records no trace id")
     fun `cancelling without a request behind it records no trace id`() {
         val svc =
-            TseSigningQueueServiceImpl(
-                TseSigningQueueRepositoryImpl(),
-                TseTransactionRepositoryImpl(),
-                DeadProvider(),
-                realAuditService(),
-            )
+            db.fiscal.queueService(DeadProvider(), realAuditService())
 
         enqueueAndCancel(svc, referenceId = "94")
 
         val row = lastAuditRow()
-        assertEquals("TSE_QUEUE_CANCELLED", row[TransactionAuditLogTable.operation])
-        assertNull(row[TransactionAuditLogTable.traceId])
+        assertEquals("TSE_QUEUE_CANCELLED", row["operation"])
+        assertNull(row["trace_id"])
     }
 
+    /**
+     * The row is written inside the cancel's own transaction, through the audit write repository rather than the
+     * audit service, so the abandonment and its record commit together; [RecordingAuditRows] captures it there.
+     */
     @Test
     fun `cancelling a queue entry writes an audit record naming who and why`() {
-        val audit = RecordingAuditService()
+        val audit = RecordingAuditRows()
         val svc =
-            TseSigningQueueServiceImpl(
-                TseSigningQueueRepositoryImpl(),
-                TseTransactionRepositoryImpl(),
-                DeadProvider(),
-                audit,
-            )
+            db.fiscal.queueService(DeadProvider(), RecordingAuditService(), auditRows = audit)
 
         val entryId =
             runBlocking {
@@ -200,7 +181,7 @@ class CancelEntryAuditTest {
             "abandoning a Vorgang's signature is a deliberate fiscal act and must leave a trace — " +
                 "the SUCCESS path right above it already logs TSE_QUEUE_SIGNED",
         )
-        val (operation, entityId, reason) = audit.entries.single()
+        val (operation, entityId, reason) = audit.entries.single().let { Triple(it.operation, it.entityId, it.reason) }
         assertEquals("TSE_QUEUE_CANCELLED", operation)
         assertEquals("91", entityId, "the record must name the Vorgang that stays unsigned")
         assertTrue(
@@ -212,12 +193,7 @@ class CancelEntryAuditTest {
     @Test
     fun `a blank reason is rejected`() {
         val svc =
-            TseSigningQueueServiceImpl(
-                TseSigningQueueRepositoryImpl(),
-                TseTransactionRepositoryImpl(),
-                DeadProvider(),
-                RecordingAuditService(),
-            )
+            db.fiscal.queueService(DeadProvider(), RecordingAuditService())
         val entryId =
             runBlocking {
                 svc
@@ -253,27 +229,21 @@ class CancelEntryAuditTest {
         val start = LocalDateTime(2026, 7, 1, 0, 0, 0)
         val end = LocalDateTime(2026, 8, 1, 0, 0, 0)
 
-        transaction {
-            val admin = TestData.createAdmin()
-            TestData.createShopInfo()
-            val tws = TestData.createTableWithSession("CANC")
-            val session = TableSession.findById(tws.session.id)!!
-            val mid = LocalDateTime(2026, 7, 15, 12, 0, 0)
-            Bill.new {
-                this.employeeId = admin
-                this.tableSession = session
-                this.billNumber = "CANC-1"
-                this.billAmount = BigDecimal("10.00")
-                this.paidAmount = BigDecimal("10.00")
-                this.tips = BigDecimal.ZERO
-                this.startTime = mid
-                this.endTime = mid
-                // The operator abandoned Nachsignierung: this Beleg carries NO TSE signature.
-                this.tseSigningStatus = TseSigningStatus.CANCELLED
-            }
-        }
+        val admin = db.seed.admin()
+        db.seed.shop()
+        val tws = db.seed.tableWithSession("CANC")
+        val mid = LocalDateTime(2026, 7, 15, 12, 0, 0)
+        db.seed.billRow(
+            employeeId = admin.id,
+            sessionId = tws.sessionId,
+            billNumber = "CANC-1",
+            billAmount = "10.00",
+            startTime = mid,
+            // The operator abandoned Nachsignierung: this Beleg carries NO TSE signature.
+            status = TseSigningStatus.CANCELLED,
+        )
 
-        val item = transaction { runBlocking { UnsignedTseCheck(BillRepositoryImpl()).run(start, end) } }
+        val item = db.seed.write { UnsignedTseCheck(db.fiscal.billRepositories().bills).run(start, end) }
 
         assertEquals(
             MonthlyCloseDto.ChecklistStatus.FAILED,
@@ -283,6 +253,55 @@ class CancelEntryAuditTest {
                 "unsigned Beleg (§146a AO).",
         )
         assertEquals(1, item.affectedCount)
+    }
+
+    /**
+     * Abandonment and record are one act: an audit insert that fails inside the cancel's transaction fails the cancel,
+     * and the entry stays as it was, so the operator sees the error and nothing is committed unrecorded.
+     */
+    @Test
+    fun `a failing cancel audit leaves the entry queued`() {
+        val svc = db.fiscal.queueService(DeadProvider(), RecordingAuditService(), auditRows = FailingAuditRows())
+        val entryId =
+            runBlocking {
+                svc
+                    .enqueue(
+                        referenceId = "95",
+                        entityType = TseEntityType.BILL,
+                        processType = "Kassenbeleg-V1",
+                        processData = "Beleg^10.00_0.00_0.00_0.00_0.00^10.00:Bar",
+                        clientId = "TERM-CANCEL",
+                        reason = TseLateSigningReason.TSE_UNAVAILABLE,
+                        reasonText = "test",
+                    ).id
+            }
+
+        val cancel = runCatching { runBlocking { svc.cancelEntry(entryId, employeeId = "emp-7", reason = "device replaced") } }
+
+        assertTrue(cancel.isFailure, "a cancel whose audit row could not be written must not succeed")
+        val entry = db.seed.write { db.fiscal.queueRepository().findById(entryId)!! }
+        assertEquals(TseSigningStatus.PENDING, entry.signingStatus, "the failed cancel must leave the entry as it was")
+        val abandoned = db.seed.write { TseLateSigningRepositoryImpl(db.engine).noteFor(TseEntityType.BILL, "95") }
+        assertEquals(false, abandoned?.abandoned, "the Nachsignierung record must not be marked abandoned either")
+    }
+
+    /** Captures every transaction-audit row appended. */
+    private class RecordingAuditRows : AuditWriteRepository {
+        val entries = mutableListOf<NewTransactionAudit>()
+
+        override fun insertEntryLog(row: NewEntryLog): Long = throw UnsupportedOperationException()
+
+        override fun insertTransactionAudit(row: NewTransactionAudit): Long {
+            entries += row
+            return entries.size.toLong()
+        }
+    }
+
+    /** An audit append that fails the way a refused INSERT does. */
+    private class FailingAuditRows : AuditWriteRepository {
+        override fun insertEntryLog(row: NewEntryLog): Long = throw UnsupportedOperationException()
+
+        override fun insertTransactionAudit(row: NewTransactionAudit): Long = throw java.sql.SQLException("audit insert refused")
     }
 
     private companion object {
@@ -346,7 +365,6 @@ class CancelEntryAuditTest {
             deviceId: String?,
             ipAddress: String?,
             reason: String?,
-            amountImpact: Double?,
             fiscalRecordId: String?,
             metadata: Map<String, Any>?,
             traceId: String?,

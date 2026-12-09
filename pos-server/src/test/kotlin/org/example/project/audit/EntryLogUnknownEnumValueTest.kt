@@ -6,13 +6,11 @@ import org.example.project.core.domain.dto.setup.EntryLogDto
 import org.example.project.core.domain.enums.setup.LogOperation
 import org.example.project.core.domain.enums.websocket.ChangeEntityType
 import org.example.project.features.audit.data.repository.EntryLogRepositoryImpl
-import org.example.project.features.audit.database.tables.EntryLogTable
-import org.example.project.testutils.TestDatabase
-import org.example.project.utils.dbQuery
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.services.entryLogRow
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -28,59 +26,39 @@ import kotlin.test.assertTrue
  * ChangeEntityType` on a database restored from a pre-V80 backup; the restore reloads the archive's
  * rows *after* migrations have run, so V80's rename cannot reach them.
  *
- * H2 leg (`:pos-server:test`) on purpose: nothing here is dialect-specific — the values are stored
- * as plain `VARCHAR(50)` on both engines — so there is no reason to hide it behind
- * `@Tag("postgres")`.
+ * On TestDb (`:pos-server:testDbTest`, step 5): nothing here is dialect-specific — the values are
+ * stored as plain `VARCHAR(50)` on every engine.
  */
+@Tag("testdb")
 class EntryLogUnknownEnumValueTest {
-    private val repository = EntryLogRepositoryImpl()
+    private lateinit var db: TestDbScope
+    private val repository by lazy { EntryLogRepositoryImpl(db.engine) }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
     }
 
     @AfterEach
-    fun tearDown() = TestDatabase.teardown()
+    fun tearDown() = db.close()
 
-    /** Writes through the column's own `toDb`, i.e. exactly the bytes production stores. */
-    private suspend fun insert(
+    /** A row of a known type, written as production stores it (the enum's name). */
+    private fun insert(
         type: ChangeEntityType,
         id: String,
-    ) = dbQuery {
-        EntryLogTable.insert {
-            it[EntryLogTable.type] = type
-            it[EntryLogTable.operation] = LogOperation.CREATE
-            it[EntryLogTable.entityId] = id
-            it[EntryLogTable.entityName] = "row-$id"
-            it[EntryLogTable.message] = null
-            it[EntryLogTable.createdAt] = LocalDateTime(2026, 6, 1, 10, 0, 0)
-        }
-    }
+    ) = db.entryLogRow(type, LogOperation.CREATE, id, "row-$id", LocalDateTime(2026, 6, 1, 10, 0, 0))
 
     /**
      * Stores a string no enum constant matches — the only way to reach the fallback, since every
-     * value reachable through the typed column is by definition a name this build knows.
+     * value reachable through the typed write is by definition a name this build knows.
      */
     private fun insertRaw(
         type: String,
         operation: String,
         id: String,
-    ) = transaction {
-        // Identifiers come from Exposed's own quoting, never spelled out: it quotes the columns it
-        // treats as keywords (`type`, `operation`) and leaves the rest bare, while H2 folds an
-        // unquoted identifier to upper case. A hand-written `type` therefore looks for TYPE and
-        // misses the quoted lower-case column Exposed created.
-        exec(
-            "INSERT INTO ${EntryLogTable.tableName} " +
-                "(${identity(EntryLogTable.type)}, ${identity(EntryLogTable.operation)}, " +
-                "${identity(EntryLogTable.entityId)}, ${identity(EntryLogTable.entityName)}, " +
-                "${identity(EntryLogTable.createdAt)}) " +
-                "VALUES ('$type', '$operation', '$id', 'row-$id', TIMESTAMP '2026-06-01 10:00:00')",
-        )
-    }
+    ) = db.entryLogRow(type, operation, id, "row-$id", LocalDateTime(2026, 6, 1, 10, 0, 0))
 
-    private suspend fun allRows() = dbQuery { repository.findPaginated(EntryLogDto.EntryLogQueryDto()).second }
+    private fun allRows() = db.seed.read { repository.findPaginated(EntryLogDto.EntryLogQueryDto()).second }
 
     @Test
     fun `a legacy PRINTERLOCATION row does not fail the query and keeps its own label`() =
@@ -157,7 +135,7 @@ class EntryLogUnknownEnumValueTest {
             insertRaw(type = "PRODUCTEXTRAS", operation = "CREATE", id = "pe-1")
             insertRaw(type = "SOME_FUTURE_RENAME", operation = "CREATE", id = "x-1")
 
-            val fed = dbQuery { repository.getChangesSince(sinceSeq = 0L, limit = 100) }.map { it.entityId }
+            val fed = db.seed.read { repository.getChangesSince(sinceSeq = 0L, limit = 100) }.map { it.entityId }
 
             // clientSynced = false on every retired spelling and on UNKNOWN. Marking them synced
             // would newly replay months-old changes to every connected till; this is a read fix.

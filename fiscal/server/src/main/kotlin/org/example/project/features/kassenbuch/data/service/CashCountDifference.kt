@@ -5,7 +5,8 @@ import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchLineKind
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.kassenbuch.domain.service.KassenbuchDocuments
+import org.example.project.core.utils.truncateAtWordBoundary
+import org.example.project.features.kassenbuch.domain.models.EigenbelegContent
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.utils.formatter.formatGerman
 import java.math.BigDecimal
@@ -35,17 +36,16 @@ internal object CashCountDifference {
     fun entryType(difference: BigDecimal): KassenbuchEntryType =
         if (difference.signum() > 0) KassenbuchEntryType.CASH_SURPLUS else KassenbuchEntryType.CASH_SHORTAGE
 
-    /** The Eigenbeleg's document id; persists a Document row, so it needs an ambient transaction. */
-    suspend fun eigenbeleg(
-        documents: KassenbuchDocuments,
+    /** What the count's Eigenbeleg says; the caller renders and records it (or creates it, inside a closing). */
+    fun eigenbeleg(
         belegNr: String,
         belegDatum: String,
         difference: BigDecimal,
         description: String,
         operatorId: UUID,
-    ): Long {
+    ): EigenbelegContent {
         val signPrefix = if (difference.signum() > 0) "+" else "-"
-        return documents.createEigenbeleg(
+        return EigenbelegContent(
             belegNr = belegNr,
             date = belegDatum,
             entryType = entryType(difference).displayName,
@@ -55,11 +55,15 @@ internal object CashCountDifference {
         )
     }
 
+    /**
+     * The entry's request. [documentId] is null when its Eigenbeleg is prerendered and recorded in the entry's locked
+     * transaction (the standalone writer).
+     */
     fun request(
         difference: BigDecimal,
         belegDatum: String,
         description: String,
-        documentId: Long,
+        documentId: Long?,
     ): KassenbuchDto.CreateKassenbuchEntryRequestDto {
         val entryType = entryType(difference)
         return KassenbuchDto.CreateKassenbuchEntryRequestDto(
@@ -79,7 +83,7 @@ internal object CashCountDifference {
                 ),
             belegDatum = belegDatum,
             belegtext = "Kassenzählung: ${entryType.displayName}".take(60),
-            nachricht = description.take(120),
+            nachricht = description.truncateAtWordBoundary(120),
             documentId = documentId,
         )
     }

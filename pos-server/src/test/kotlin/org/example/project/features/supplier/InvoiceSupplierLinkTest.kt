@@ -1,52 +1,45 @@
 package org.example.project.features.supplier
 
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
-import org.example.project.features.document.domain.models.Invoice
-import org.example.project.features.partner.domain.models.BusinessPartner
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.supplier.domain.models.Supplier
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.accounting.AccountingScopeTest
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 
-class InvoiceSupplierLinkTest {
-    private val repo = DocumentRepositoryImpl()
+@Tag("testdb")
+class InvoiceSupplierLinkTest : AccountingScopeTest() {
+    private val repo by lazy { fx }
 
     @Test
     fun `an invoice starts unlinked and can be pointed at a supplier`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            // Written and read in separate transactions on purpose: inside the writing one Exposed's
-            // identity map returns the entity it already holds, so the assertion would hold even if
-            // the FK column never reached the database.
-            val (invoiceId, supplierId) =
-                transaction {
-                    val invoice = repo.createInvoice(sellerName = "Metro AG")
-                    assertNull(invoice.supplier)
+        // Written and read in separate transactions on purpose: inside the writing one the former Exposed
+        // identity map returned the entity it already held, so the assertion would hold even if
+        // the FK column never reached the database.
+        val (invoiceId, supplierId) =
+            tx {
+                val invoice = repo.createInvoice(sellerName = "Metro AG")
+                assertNull(invoice.supplierId)
 
-                    // `partner_id` is non-null, so the role row needs a party even where the
-                    // party is not what the test is about.
-                    val party =
-                        BusinessPartner.new {
-                            this.shop = ShopInfo.all().first()
-                            this.name = "Metro AG"
-                        }
-                    val supplier =
-                        Supplier.new {
-                            this.partner = party
-                        }
-                    invoice.supplier = supplier
-                    invoice.id.value to supplier.id.value
-                }
-
-            transaction {
-                val reloaded = Invoice.findById(invoiceId)!!
-                assertEquals(supplierId, reloaded.supplier?.id?.value)
-                // The asserted snapshot is untouched by the link.
-                assertEquals("Metro AG", reloaded.sellerName)
+                // `partner_id` is non-null, so the role row needs a party even where the
+                // party is not what the test is about.
+                val party =
+                    fx.partners.insert {
+                        this.shopId = seededShopId
+                        this.name = "Metro AG"
+                    }
+                val supplier =
+                    fx.suppliers.insert {
+                        this.partnerId = party.id
+                    }
+                fx.invoices.update(invoice.id) { supplierId = supplier.id }
+                invoice.id to supplier.id
             }
+
+        tx {
+            val reloaded = fx.invoices.findById(invoiceId)!!
+            assertEquals(supplierId, reloaded.supplierId)
+            // The asserted snapshot is untouched by the link.
+            assertEquals("Metro AG", reloaded.sellerName)
         }
     }
 }

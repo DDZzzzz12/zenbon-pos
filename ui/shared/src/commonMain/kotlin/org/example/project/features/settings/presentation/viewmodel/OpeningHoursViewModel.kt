@@ -16,8 +16,11 @@ import kotlinx.datetime.minus
 import kotlinx.datetime.plus
 import kotlinx.datetime.toLocalDateTime
 import org.example.project.core.domain.dto.openinghours.OpeningHoursDto
+import org.example.project.core.error.PosErrorCode
 import org.example.project.core.network.error.onError
 import org.example.project.core.network.error.runCatchingApi
+import org.example.project.core.presentation.error.UiError
+import org.example.project.core.presentation.strings.keys.SettingsKeys
 import org.example.project.features.openinghours.data.remote.OpeningHoursApiClient
 import org.example.project.features.settings.presentation.state.DayScheduleState
 import org.example.project.features.settings.presentation.state.DaySlot
@@ -26,6 +29,8 @@ import org.example.project.features.settings.presentation.state.OpeningHoursStat
 import org.example.project.features.settings.presentation.state.hasInvalidSlot
 import org.example.project.features.settings.presentation.state.overrideHoursAreValid
 import kotlin.time.Clock
+
+private const val HTTP_CONFLICT = 409
 
 class OpeningHoursViewModel(
     private val openingHoursApiClient: OpeningHoursApiClient,
@@ -219,6 +224,12 @@ class OpeningHoursViewModel(
             logger.w { "OpeningHoursViewModel.createOverride: refused, the override opens at or after it closes" }
             return
         }
+        if (_uiState.value.overrides.any { it.overrideDate == request.overrideDate }) {
+            // Client half of the one-override-per-date rule; the server answers 409 with an English sentence.
+            logger.w { "OpeningHoursViewModel.createOverride: refused, ${request.overrideDate} already has an override" }
+            _uiState.update { it.copy(error = overrideExists(request.overrideDate)) }
+            return
+        }
         viewModelScope.launch {
             runCatchingApi { openingHoursApiClient.createOverride(request) }
                 .onSuccess {
@@ -226,7 +237,9 @@ class OpeningHoursViewModel(
                     loadOverrides()
                 }.onError { uiError ->
                     logger.e { "OpeningHoursViewModel.createOverride: failed" }
-                    _uiState.update { it.copy(error = uiError) }
+                    // The 409 for a date that already has an override carries an English detail; state it in the UI language.
+                    val shown = if (uiError.isDuplicateOverride()) overrideExists(request.overrideDate) else uiError
+                    _uiState.update { it.copy(error = shown) }
                 }
         }
     }
@@ -263,6 +276,15 @@ class OpeningHoursViewModel(
                 }
         }
     }
+
+    private fun overrideExists(date: String): UiError =
+        UiError.Unknown(
+            titleKey = SettingsKeys.openingHours,
+            messageKey = SettingsKeys.overrideExistsForDate,
+            messageArgs = listOf(date),
+        )
+
+    private fun UiError.isDuplicateOverride(): Boolean = this is UiError.FromServer && code == PosErrorCode.VALIDATION_FAILED && httpStatus == HTTP_CONFLICT
 
     fun clearError() {
         _uiState.update { it.copy(error = null) }

@@ -8,21 +8,18 @@ import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchLineKind
 import org.example.project.export.dsfinvk.builder.KassenbuchDsfinvkMapping
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testKassenbuchDocuments
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.features.employee.domain.models.EmployeeRecord
+import org.example.project.features.payment.domain.repository.PaymentTypeRepository
+import org.example.project.features.setup.domain.models.ShopInfoRecord
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.dsfinvkEntry
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.kassenbuchEntry
+import org.example.project.testutils.seed.zBonRecord
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 
@@ -36,36 +33,32 @@ import kotlin.test.assertEquals
  * payment-type name (an operator's "BAR"), so payment.csv listed cash twice in a mixed closing and
  * under a different casing in a Kassenbuch-only one. The Kassenbuch row now carries the stored name.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K: one GV_NAME for TrinkgeldAN, one ZAHLART_NAME for cash (F54)")
 class DsfinvkTipAndCashNamingTest {
-    private lateinit var repository: KassenbuchRepositoryImpl
-    private lateinit var shop: ShopInfo
-    private lateinit var employee: Employee
-    private lateinit var zBon: ZBon
-    private val service =
-        DsfinvkExportServiceImpl(
-            json = Json { ignoreUnknownKeys = true },
-            configRepository = ConfigurationRepository(),
-            invoices = SalesInvoiceBillInvoiceLink(),
-        )
+    private lateinit var db: FiscalTestDb
+
+    private lateinit var shop: ShopInfoRecord
+    private lateinit var employee: EmployeeRecord
+    private var zBon = 0L
+    private val service by lazy { db.seed.dsfinvkExportService(json = Json { ignoreUnknownKeys = true }) }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
-        repository = KassenbuchRepositoryImpl(testKassenbuchDocuments())
-        shop = TestData.createShopInfo()
-        employee = TestData.createAdmin()
-        zBon = TestData.createZBonFullDay(shop, employee)
+        db = FiscalTestDb.open()
+        shop = db.seed.shop()
+        employee = db.seed.admin()
+        zBon = db.fiscal.zBonFullDay(shop.shopId, employee.id)
     }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
-    private fun withdrawal(belegNr: String): KassenbuchHeader =
-        repository
-            .createEntry(
-                shop = shop,
-                employee = employee,
+    private fun withdrawal(belegNr: String): Long =
+        db.seed
+            .kassenbuchEntry(
+                shopId = shop.shopId,
+                employeeId = employee.id,
                 headerData =
                     KassenbuchDto.KassenbuchData(
                         entryType = KassenbuchEntryType.CASH_WITHDRAWAL,
@@ -76,13 +69,19 @@ class DsfinvkTipAndCashNamingTest {
                     ),
                 lineItemsData =
                     listOf(KassenbuchDto.LineItemData(vorzBetrag = "-12.50", ustSatz = null, kind = KassenbuchLineKind.EMPLOYEE_TIP)),
-            ).also { it.zBon = zBon }
+            ).also { db.fiscal.update("kassenbuch_header", "id", it, arrayOf("zbon_id" to zBon)) }
 
     private fun kassenbuchCashRow(): DsfinvkExportDto.BonkopfZahlartenRowDto =
-        transaction {
+        run {
             service
-                .generateAvPayments(emptyList(), emptyList(), listOf(withdrawal("2026-10-0101")), listOf(zBon), "K1")
-                .single()
+                .generateAvPayments(
+                    emptyList(),
+                    emptyList(),
+                    listOf(db.seed.dsfinvkEntry(withdrawal("2026-10-0101"))),
+                    listOf(db.seed.zBonRecord(zBon)),
+                    "K1",
+                    db.seed.repository<PaymentTypeRepository>().getAllPaymentTypes(includeInactive = true),
+                ).single()
         }
 
     @Test
@@ -93,7 +92,7 @@ class DsfinvkTipAndCashNamingTest {
 
     @Test
     fun `a Kassenbuch cash tender carries the stored cash payment-type name`() {
-        TestData.createPaymentType(name = "BAR", isCash = true)
+        db.seed.paymentType(name = "BAR", isCash = true)
 
         val row = kassenbuchCashRow()
 
@@ -103,15 +102,15 @@ class DsfinvkTipAndCashNamingTest {
 
     @Test
     fun `an inactive or voucher cash type does not win over the active cash type`() {
-        TestData.createPaymentType(name = "Altes Bargeld", isCash = true, isActive = false)
-        TestData.createPaymentType(name = "Bargeld", isCash = true)
+        db.seed.write { db.seed.repository<PaymentTypeRepository>().createPaymentType("Altes Bargeld", isCash = true, isActive = false) }
+        db.seed.paymentType(name = "Bargeld", isCash = true)
 
         assertEquals("Bargeld", kassenbuchCashRow().zahlartName)
     }
 
     @Test
     fun `without any cash payment type the canonical Bar is used`() {
-        TestData.createPaymentType(name = "EC-KARTE", isCash = false)
+        db.seed.paymentType(name = "EC-KARTE", isCash = false)
 
         assertEquals(DsfinvkExportDto.PaymentTypes.BAR, kassenbuchCashRow().zahlartName)
     }
@@ -119,13 +118,13 @@ class DsfinvkTipAndCashNamingTest {
     /** The visible symptom: a closing with a cash bill and a cash Kassenbuch entry lists cash ONCE. */
     @Test
     fun `payment csv lists cash once when a bill and a Kassenbuch entry share a closing`() {
-        TestData.createPaymentType(name = "BAR", isCash = true)
+        db.seed.paymentType(name = "BAR", isCash = true)
         val kassenbuchRow = kassenbuchCashRow()
         val billRow =
             kassenbuchRow.copy(bonId = "bill-1", zahlartName = "BAR", basiswaehBetrag = "30.00")
 
         val summary =
-            transaction { service.generatePaymentSummaries(listOf(zBon), "K1", listOf(billRow, kassenbuchRow), emptySet()) }
+            service.generatePaymentSummaries(listOf(db.seed.zBonRecord(zBon)), "K1", listOf(billRow, kassenbuchRow), emptySet())
 
         val cash = summary.filter { it.zahlartTyp == DsfinvkExportDto.PaymentTypes.BAR }
         assertEquals(1, cash.size, "one Bar row, not BAR + Bar: $summary")

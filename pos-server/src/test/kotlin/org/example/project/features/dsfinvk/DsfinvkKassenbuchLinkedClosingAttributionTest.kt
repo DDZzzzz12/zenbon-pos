@@ -6,22 +6,17 @@ import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchLineKind
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
-import org.example.project.testutils.testKassenbuchDocuments
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.features.kassenbuch.domain.repository.KassenbuchRecordRepository
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.adminOrNew
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShop
+import org.example.project.testutils.seed.firstShopOrNull
+import org.example.project.testutils.seed.kassenbuchEntry
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -53,25 +48,26 @@ import kotlin.test.assertTrue
  * The two closings here are created on different calendar days precisely so they land in separate
  * export packages, which is the only configuration in which the double-admission is observable.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K Kassenbuch entries are attributed to their LINKED closing (round-5 KABS-1)")
 class DsfinvkKassenbuchLinkedClosingAttributionTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     private fun admin() =
-        transaction {
-            org.example.project.features.employee.domain.models.Employee
-                .find { org.example.project.features.employee.database.tables.EmployeeTable.username eq "admin" }
-                .firstOrNull() ?: TestData.createAdmin()
+        run {
+            db.seed.adminOrNew()
         }
 
     private fun seedZBon(
@@ -79,30 +75,30 @@ class DsfinvkKassenbuchLinkedClosingAttributionTest {
         end: LocalDateTime,
         created: LocalDateTime,
         nummer: Long,
-    ): ZBon =
-        transaction {
+    ): Long =
+        run {
             val adminEmployee = admin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
-            ZBon.new {
-                this.shopInfo = shop
-                this.employee = adminEmployee
-                this.startTime = start
-                this.endTime = end
-                this.cancelledAmount = BigDecimal.ZERO
-                this.totalDiscounts = BigDecimal.ZERO
-                this.totalPosRevenue = BigDecimal.ZERO
-                this.adminTip = BigDecimal.ZERO
-                this.openingBalance = BigDecimal.ZERO
-                this.expenses = BigDecimal.ZERO
-                this.cashRevenue = BigDecimal.ZERO
-                this.closingBalance = BigDecimal.ZERO
-                this.createdAt = created
-                this.trainingRevenue = BigDecimal.ZERO
-                this.trainingBillCount = 0
-                this.refundAmount = BigDecimal.ZERO
-                this.stornoBillCount = 0
-                this.zbonNummer = nummer
-            }
+            val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = adminEmployee.id,
+                startTime = start,
+                endTime = end,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = created,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = nummer,
+            )
         }
 
     /**
@@ -111,16 +107,16 @@ class DsfinvkKassenbuchLinkedClosingAttributionTest {
      * produced on legacy data.
      */
     private fun seedLinkedEntryFrozenAt(
-        linkedTo: ZBon,
+        linkedTo: Long,
         frozenAt: LocalDateTime,
         belegNr: String,
     ): Long =
-        transaction {
-            val shop = ShopInfo.all().first()
+        run {
+            val shop = db.seed.firstShop()
             val entry =
-                KassenbuchRepositoryImpl(testKassenbuchDocuments()).createEntry(
-                    shop = shop,
-                    employee = admin(),
+                db.seed.kassenbuchEntry(
+                    shopId = shop.shopId,
+                    employeeId = admin().id,
                     headerData =
                         KassenbuchDto.KassenbuchData(
                             entryType = KassenbuchEntryType.CASH_SALE,
@@ -134,9 +130,9 @@ class DsfinvkKassenbuchLinkedClosingAttributionTest {
                             KassenbuchDto.LineItemData(vorzBetrag = "2.00", ustSatz = "19", kind = KassenbuchLineKind.STANDARD),
                         ),
                 )
-            entry.zBon = linkedTo
-            entry.createdAt = frozenAt
-            entry.id.value
+            db.fiscal.update("kassenbuch_header", "id", entry, arrayOf("zbon_id" to linkedTo))
+            db.fiscal.update("kassenbuch_header", "id", entry, arrayOf("created_at" to frozenAt))
+            entry
         }
 
     private fun export(date: String): ByteArray =
@@ -258,14 +254,12 @@ class DsfinvkKassenbuchLinkedClosingAttributionTest {
 
         // And the entry really is still linked + frozen — guards the fixture itself against a
         // silent repository change re-stamping createdAt.
-        transaction {
-            val reread = KassenbuchHeader.findById(entryId)!!
-            assertEquals(z12.id.value, reread.zBon?.id?.value, "fixture: entry must stay linked to Z12")
-            assertEquals(
-                LocalDateTime(2026, 7, 13, 12, 0),
-                reread.createdAt,
-                "fixture: entry's createdAt must stay frozen outside Z12's window",
-            )
-        }
+        val reread = db.seed.read { db.seed.repository<KassenbuchRecordRepository>().findHeader(entryId) }!!
+        assertEquals(z12, reread.zBonId, "fixture: entry must stay linked to Z12")
+        assertEquals(
+            LocalDateTime(2026, 7, 13, 12, 0),
+            reread.createdAt,
+            "fixture: entry's createdAt must stay frozen outside Z12's window",
+        )
     }
 }

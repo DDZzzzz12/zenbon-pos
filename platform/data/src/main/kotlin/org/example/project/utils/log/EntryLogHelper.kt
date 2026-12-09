@@ -2,10 +2,6 @@ package org.example.project.utils.log
 
 import org.example.project.core.domain.enums.setup.LogOperation
 import org.example.project.core.domain.enums.websocket.ChangeEntityType
-import org.example.project.features.audit.domain.models.EntryLog
-import org.example.project.features.employee.domain.models.Employee
-import org.jetbrains.exposed.v1.dao.*
-import java.util.UUID
 
 /**
  * Helper utility for logging entity operations to EntryLog table.
@@ -52,7 +48,8 @@ object EntryLogHelper {
     /**
      * Log an entity operation.
      *
-     * Creates a new entry in the EntryLog table to track the operation.
+     * Appends a row to `entry_log` through [AuditBridge.auditor], in the caller's current transaction
+     * (must be called inside the caller's `Transactor.run`).
      * Automatically extracts the current user ID from coroutine context if available.
      * This enables deletion synchronization across multiple clients and
      * provides a complete audit trail of all entity modifications.
@@ -72,19 +69,10 @@ object EntryLogHelper {
         message: String? = null,
         userId: String? = null,
     ) {
-        try {
-            val employee = if (userId != null) Employee.Companion.findById(UUID.fromString(userId)) else null
-
-            EntryLog.Companion.new {
-                this.type = type
-                this.operation = operation
-                this.entityId = entityId
-                this.entityName = entityName.take(50) // Truncate to column limit
-                this.message = message?.take(500) // Truncate to column limit
-                this.userId = employee
-            }
-        } catch (e: Exception) {
-            throw e
-        }
+        // A malformed id throws, as Employee.findById(UUID.fromString(...)) did; an unknown one logs as
+        // the system (the column is a foreign key). Joins the caller's ambient transaction, so the row is
+        // atomic with the mutation. Name and message are
+        // clipped to 50/500 by the repository.
+        AuditBridge.auditor.appendEntryLog(type, operation, entityId, entityName, message, userId)
     }
 }

@@ -9,12 +9,13 @@ import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.config.TimezoneConfig
 import org.example.project.core.domain.dto.monthlyclose.MonthlyCloseDto
 import org.example.project.core.domain.dto.payment.PaymentDto
+import org.example.project.core.domain.enums.employee.EmployeeRole
 import org.example.project.core.domain.enums.setting.DatevAutoCadence
 import org.example.project.core.domain.enums.setting.DatevExportCadence
-import org.example.project.features.bill.database.tables.BillTable
-import org.example.project.features.bill.domain.models.Bill
+import org.example.project.db.Transactor
+import org.example.project.features.bill.domain.models.BillRecord
 import org.example.project.features.bill.domain.repository.BillRepository
-import org.example.project.features.kassenbuch.domain.repository.KassenbuchRepository
+import org.example.project.features.employee.domain.repository.EmployeeRepository
 import org.example.project.features.kassenbuch.domain.service.KassenbuchService
 import org.example.project.features.kassenbuch.mapper.toKassenbuchEntryResponseDto
 import org.example.project.features.monthlyclose.data.service.checks.BillsOutsideZBonCheck
@@ -32,14 +33,14 @@ import org.example.project.features.monthlyclose.domain.model.MonthlyCloseFinanc
 import org.example.project.features.monthlyclose.domain.service.MonthlyCloseDatevStatus
 import org.example.project.features.monthlyclose.domain.service.MonthlyCloseFinancials
 import org.example.project.features.monthlyclose.domain.service.MonthlyCloseService
+import org.example.project.features.payment.domain.repository.PaymentTypeRepository
 import org.example.project.features.zBon.domain.ZBonOwnerTipRule
 import org.example.project.features.zBon.domain.ZBonRevenueRule
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.features.zBon.domain.repository.ZBonRepository
-import org.example.project.features.zBon.domain.service.ZBonService
-import org.example.project.utils.dbQuery
+import org.example.project.features.zBon.domain.models.ZBonRecord
+import org.example.project.features.zBon.domain.repository.ZBonRecordRepository
+import org.example.project.features.zBon.domain.repository.ZBonSummaryRepository
 import org.example.project.utils.formatter.toDecimalString
-import org.jetbrains.exposed.v1.core.inList
+import java.util.UUID
 import kotlin.time.ExperimentalTime
 import kotlin.time.Instant
 
@@ -70,14 +71,22 @@ internal fun computeDeltaPercent(
     return (if (pct.signum() >= 0) "+" else "") + scaled.toPlainString()
 }
 
+/**
+ * The Monatsabschluss. Reads closings, bills and their summaries as records: the Z-Bon roll-up in one `tx.run`, the
+ * five database checks together in another (the default isolation, READ COMMITTED: each statement sees what was
+ * committed when it ran; SQLite: serializable regardless), the possible-double-sign check outside any transaction
+ * (its audit service opens its own).
+ */
 @OptIn(ExperimentalTime::class)
 class MonthlyCloseServiceImpl(
     private val financials: MonthlyCloseFinancials,
-    private val zBonService: ZBonService,
-    private val zBonRepository: ZBonRepository,
+    private val zBons: ZBonRecordRepository,
+    private val summaries: ZBonSummaryRepository,
     private val billRepository: BillRepository,
+    private val employees: EmployeeRepository,
+    private val paymentTypes: PaymentTypeRepository,
+    private val tx: Transactor,
     private val kassenbuchService: KassenbuchService,
-    private val kassenbuchRepository: KassenbuchRepository,
     private val datevStatus: MonthlyCloseDatevStatus,
     private val chainIntegrityCheck: ChainIntegrityCheck,
     private val billsOutsideZBonCheck: BillsOutsideZBonCheck,
@@ -124,18 +133,24 @@ class MonthlyCloseServiceImpl(
         val autoExportLogs = datevStatus.autoExportLogs(startLdt, endLdt)
         val allExportLogs = datevStatus.allExportLogs(startLdt, endLdt)
 
-        // Run all 9 checklist checks
-        // DB-accessing checks (open bills, TSE, cash documented) run inside dbQuery;
-        // pure-data checks run outside since they operate on already-loaded data.
-        val openBillsItem = dbQuery { openBillsCheck.run(startLdt, endLdt) }
-        val unsignedTseItem = dbQuery { unsignedTseCheck.run(startLdt, endLdt) }
-        // 2026-09-18 finding #1: SIGNED status with a simulated signature — invisible to all_tse_signed.
-        val simulatedSignatureItem = dbQuery { simulatedSignatureCheck.run(startLdt, endLdt) }
-        val cashDocumentedItem = dbQuery { cashMovementsDocumentedCheck.run(startLdt, endLdt) }
-        // M7: a lost TSE response may have produced a second signature for a Vorgang.
-        val possibleDoubleSignItem = dbQuery { possibleDoubleSignCheck.run(startLdt, endLdt) }
-        // The TANR register: numbers the device issued that the POS cannot account for.
-        val tanrContinuityItem = dbQuery { tseTanrContinuityCheck.run(startLdt, endLdt) }
+        // The database checks read independent data: one transaction under the default isolation (READ COMMITTED,
+        // so not one snapshot; each check's statements see what was committed when they ran; SQLite: serializable
+        // regardless). The pure-data checks run on the already-loaded roll-up and financials.
+        val (openBillsItem, unsignedTseItem, simulatedSignatureItem, cashDocumentedItem, tanrContinuityItem) =
+            tx.run {
+                listOf(
+                    openBillsCheck.run(startLdt, endLdt),
+                    unsignedTseCheck.run(startLdt, endLdt),
+                    // 2026-09-18 finding #1: SIGNED status with a simulated signature — invisible to all_tse_signed.
+                    simulatedSignatureCheck.run(startLdt, endLdt),
+                    cashMovementsDocumentedCheck.run(startLdt, endLdt),
+                    // The TANR register: numbers the device issued that the POS cannot account for.
+                    tseTanrContinuityCheck.run(startLdt, endLdt),
+                )
+            }
+        // M7: a lost TSE response may have produced a second signature for a Vorgang. Outside any
+        // transaction: the audit service opens its own.
+        val possibleDoubleSignItem = possibleDoubleSignCheck.run(startLdt, endLdt)
 
         val checklist: List<MonthlyCloseDto.ChecklistItemDto> =
             listOf(
@@ -333,120 +348,140 @@ class MonthlyCloseServiceImpl(
         start: LocalDateTime,
         end: LocalDateTime,
     ): MonthlyCloseDto.ZBonRollupDto =
-        dbQuery {
-            val zBons = zBonRepository.findClosedInWindow(start, end)
-            val billsByZBon = billsOf(zBons)
-
-            val rows =
-                zBons.map { z ->
-                    val grossRevenue = z.totalPosRevenue
-                    // The stored Umsatz is the fiscal record and is shown as stored. Beside it, what
-                    // the closing's own bills give under today's rule: a pre-1.1.0 closing kept its
-                    // promotions inside totalPosRevenue (ZBonRevenueRule), so the two differ there by
-                    // exactly those promotions, and the bill-derived Umsatz tile agrees with the
-                    // second figure, not the first (admin18 NOTE-21).
-                    val revenueFromBills = ZBonRevenueRule.posRevenueOf(billsByZBon[z.id.value].orEmpty())
-                    // netRevenue = sum of net amounts across all VAT groups
-                    val netRevenue = z.vatGroups.sumOf { it.netAmount }
-                    val vatTotal = z.vatGroups.sumOf { it.vatAmount }
-                    val paymentTotals =
-                        z.paymentSummaries.map { ps ->
-                            PaymentDto.PaymentSummary(
-                                amount = ps.amount.toDecimalString(),
-                                paymentTypeDE = ps.paymentType.name,
-                            )
-                        }
-
-                    // Every tip of the closing: the employee summaries carry the employee tips and
-                    // adminTip the owner tip. A legacy closing's ADMIN summaries ALSO carried the
-                    // owner tip, so adding adminTip there would count it twice (ZBonOwnerTipRule).
-                    val summaryTips = z.employeeSummaries.sumOf { it.tipAmount }
-                    val totalTips = if (ZBonOwnerTipRule.isLegacyClosing(z)) summaryTips else summaryTips + z.adminTip
-
-                    MonthlyCloseDto.ZBonRollupRowDto(
-                        zBonId = z.id.value,
-                        zBonNumber = z.zbonNummer.toString(),
-                        startTime = z.startTime.toString(),
-                        endTime = z.endTime.toString(),
-                        grossRevenue = grossRevenue.toDecimalString(),
-                        netRevenue = netRevenue.toDecimalString(),
-                        vatTotal = vatTotal.toDecimalString(),
-                        tips = totalTips.toDecimalString(),
-                        refunds = z.refundAmount.toDecimalString(),
-                        cancellations = z.cancelledAmount.toDecimalString(),
-                        paymentMethodTotals = paymentTotals,
-                        rebookStornos = z.rebookStornoAmount.toDecimalString(),
-                        revenueFromBills = revenueFromBills.toDecimalString(),
-                        storedRevenueDifference = (grossRevenue - revenueFromBills).toDecimalString(),
-                    )
-                }
-
-            val totals =
-                MonthlyCloseDto.ZBonRollupRowDto(
-                    zBonId = 0L,
-                    zBonNumber = "TOTAL",
-                    startTime = start.toString(),
-                    endTime = end.toString(),
-                    grossRevenue = rows.sumOf { it.grossRevenue.toBigDecimal() }.toDecimalString(),
-                    netRevenue = rows.sumOf { it.netRevenue.toBigDecimal() }.toDecimalString(),
-                    vatTotal = rows.sumOf { it.vatTotal.toBigDecimal() }.toDecimalString(),
-                    tips = rows.sumOf { it.tips.toBigDecimal() }.toDecimalString(),
-                    refunds = rows.sumOf { it.refunds.toBigDecimal() }.toDecimalString(),
-                    cancellations = rows.sumOf { it.cancellations.toBigDecimal() }.toDecimalString(),
-                    paymentMethodTotals = emptyList(),
-                    rebookStornos = rows.sumOf { it.rebookStornos.toBigDecimal() }.toDecimalString(),
-                    revenueFromBills = rows.sumOf { it.revenueFromBills.toBigDecimal() }.toDecimalString(),
-                    storedRevenueDifference = rows.sumOf { it.storedRevenueDifference.toBigDecimal() }.toDecimalString(),
-                )
-
-            // Chain-gap detection
-            val gaps = mutableListOf<MonthlyCloseDto.ZBonChainGapDto>()
-            val priorZ = zBonRepository.findLastClosedBefore(start)
-            val firstSortedStartTime = zBons.firstOrNull()?.startTime
-
-            // Boundary gap: prior Z-Bon exists but its end < first Z-Bon's start (or period start)
-            val boundaryGapEnd = firstSortedStartTime ?: end
-            if (priorZ == null || priorZ.endTime < boundaryGapEnd) {
-                val gapStart = priorZ?.endTime ?: start
-                if (gapStart < boundaryGapEnd) {
-                    val hasBills = billRepository.existsClosedBillsBetween(gapStart, boundaryGapEnd)
-                    gaps +=
-                        MonthlyCloseDto.ZBonChainGapDto(
-                            afterZBonId = priorZ?.id?.value,
-                            gapStart = gapStart.toString(),
-                            gapEnd = boundaryGapEnd.toString(),
-                            hasBillsInGap = hasBills,
-                        )
-                }
-            }
-
-            // Internal gaps: adjacent Z-Bon pairs where curr.startTime > prev.endTime
-            for (i in 1 until zBons.size) {
-                val prev = zBons[i - 1]
-                val curr = zBons[i]
-                if (curr.startTime > prev.endTime) {
-                    val hasBills = billRepository.existsClosedBillsBetween(prev.endTime, curr.startTime)
-                    gaps +=
-                        MonthlyCloseDto.ZBonChainGapDto(
-                            afterZBonId = prev.id.value,
-                            gapStart = prev.endTime.toString(),
-                            gapEnd = curr.startTime.toString(),
-                            hasBillsInGap = hasBills,
-                        )
-                }
-            }
-
-            MonthlyCloseDto.ZBonRollupDto(rows = rows, totals = totals, chainGaps = gaps)
+        tx.run {
+            val closings = zBons.closedIn(start, end)
+            val billsByZBon = billRepository.byZBons(closings.map { it.id }).groupBy { it.zbonId }
+            // Name by id of every payment type, read once and only when a closing has a payment summary.
+            val names = lazy { paymentTypes.getAllPaymentTypes(includeInactive = true).associate { it.id to it.name } }
+            val roles = mutableMapOf<UUID, EmployeeRole>()
+            val roleOf: (UUID) -> EmployeeRole = { id -> roles.getOrPut(id) { roleOfEmployee(id) } }
+            val rows = closings.map { z -> rollupRow(z, billsByZBon[z.id].orEmpty(), names, roleOf) }
+            MonthlyCloseDto.ZBonRollupDto(rows = rows, totals = rollupTotals(rows, start, end), chainGaps = chainGaps(closings, start, end))
         }
 
-    /** Every bill linked to [zBons], by closing id, in one query. Requires an ambient transaction. */
-    private fun billsOf(zBons: List<ZBon>): Map<Long?, List<Bill>> {
-        if (zBons.isEmpty()) return emptyMap()
-        return Bill
-            .find { BillTable.zBonId inList zBons.map { it.id } }
-            .toList()
-            .groupBy { bill -> bill.readValues[BillTable.zBonId]?.value }
+    /** One closing's roll-up row. Requires the caller's transaction (it reads the closing's summaries). */
+    private fun rollupRow(
+        z: ZBonRecord,
+        bills: List<BillRecord>,
+        paymentTypeNames: Lazy<Map<Long, String>>,
+        roleOf: (UUID) -> EmployeeRole,
+    ): MonthlyCloseDto.ZBonRollupRowDto {
+        val taxGroups = summaries.taxGroupsOf(z.id)
+        val employeeSummaries = summaries.employeeSummariesOf(z.id)
+        val grossRevenue = z.totalPosRevenue
+        // The stored Umsatz is the fiscal record and is shown as stored. Beside it, what
+        // the closing's own bills give under today's rule: a pre-1.1.0 closing kept its
+        // promotions inside totalPosRevenue (ZBonRevenueRule), so the two differ there by
+        // exactly those promotions, and the bill-derived Umsatz tile agrees with the
+        // second figure, not the first (admin18 NOTE-21).
+        val revenueFromBills = ZBonRevenueRule.posRevenueOf(bills)
+        // netRevenue = sum of net amounts across all VAT groups
+        val netRevenue = taxGroups.sumOf { it.netAmount }
+        val vatTotal = taxGroups.sumOf { it.vatAmount }
+        val paymentTotals =
+            summaries.paymentSummariesOf(z.id).map { ps ->
+                PaymentDto.PaymentSummary(
+                    amount = ps.amount.toDecimalString(),
+                    paymentTypeDE = paymentTypeNames.value.getValue(ps.paymentTypeId),
+                )
+            }
+
+        // Every tip of the closing: the employee summaries carry the employee tips and
+        // adminTip the owner tip. A legacy closing's ADMIN summaries ALSO carried the
+        // owner tip, so adding adminTip there would count it twice (ZBonOwnerTipRule).
+        val summaryTips = employeeSummaries.sumOf { it.tips }
+        val legacyClosing = ZBonOwnerTipRule.isLegacyClosing(z, employeeSummaries, roleOf)
+        val totalTips = if (legacyClosing) summaryTips else summaryTips + z.adminTipRevenue
+
+        return MonthlyCloseDto.ZBonRollupRowDto(
+            zBonId = z.id,
+            zBonNumber = z.zbonNummer.toString(),
+            startTime = z.startTime.toString(),
+            endTime = z.endTime.toString(),
+            grossRevenue = grossRevenue.toDecimalString(),
+            netRevenue = netRevenue.toDecimalString(),
+            vatTotal = vatTotal.toDecimalString(),
+            tips = totalTips.toDecimalString(),
+            refunds = z.refundAmount.toDecimalString(),
+            cancellations = z.cancelledAmount.toDecimalString(),
+            paymentMethodTotals = paymentTotals,
+            rebookStornos = z.rebookStornoAmount.toDecimalString(),
+            revenueFromBills = revenueFromBills.toDecimalString(),
+            storedRevenueDifference = (grossRevenue - revenueFromBills).toDecimalString(),
+        )
     }
+
+    private fun rollupTotals(
+        rows: List<MonthlyCloseDto.ZBonRollupRowDto>,
+        start: LocalDateTime,
+        end: LocalDateTime,
+    ): MonthlyCloseDto.ZBonRollupRowDto =
+        MonthlyCloseDto.ZBonRollupRowDto(
+            zBonId = 0L,
+            zBonNumber = "TOTAL",
+            startTime = start.toString(),
+            endTime = end.toString(),
+            grossRevenue = rows.sumOf { it.grossRevenue.toBigDecimal() }.toDecimalString(),
+            netRevenue = rows.sumOf { it.netRevenue.toBigDecimal() }.toDecimalString(),
+            vatTotal = rows.sumOf { it.vatTotal.toBigDecimal() }.toDecimalString(),
+            tips = rows.sumOf { it.tips.toBigDecimal() }.toDecimalString(),
+            refunds = rows.sumOf { it.refunds.toBigDecimal() }.toDecimalString(),
+            cancellations = rows.sumOf { it.cancellations.toBigDecimal() }.toDecimalString(),
+            paymentMethodTotals = emptyList(),
+            rebookStornos = rows.sumOf { it.rebookStornos.toBigDecimal() }.toDecimalString(),
+            revenueFromBills = rows.sumOf { it.revenueFromBills.toBigDecimal() }.toDecimalString(),
+            storedRevenueDifference = rows.sumOf { it.storedRevenueDifference.toBigDecimal() }.toDecimalString(),
+        )
+
+    /**
+     * The boundary gap before the first of [closings] (from the closing that ended last before [start]) and every
+     * internal gap between adjacent closings. Requires the caller's transaction.
+     */
+    private fun chainGaps(
+        closings: List<ZBonRecord>,
+        start: LocalDateTime,
+        end: LocalDateTime,
+    ): List<MonthlyCloseDto.ZBonChainGapDto> {
+        val gaps = mutableListOf<MonthlyCloseDto.ZBonChainGapDto>()
+        val priorZ = zBons.lastClosedBefore(start)
+        val firstSortedStartTime = closings.firstOrNull()?.startTime
+
+        // Boundary gap: prior Z-Bon exists but its end < first Z-Bon's start (or period start)
+        val boundaryGapEnd = firstSortedStartTime ?: end
+        if (priorZ == null || priorZ.endTime < boundaryGapEnd) {
+            val gapStart = priorZ?.endTime ?: start
+            if (gapStart < boundaryGapEnd) {
+                val hasBills = billRepository.existsClosedBillsBetween(gapStart, boundaryGapEnd)
+                gaps +=
+                    MonthlyCloseDto.ZBonChainGapDto(
+                        afterZBonId = priorZ?.id,
+                        gapStart = gapStart.toString(),
+                        gapEnd = boundaryGapEnd.toString(),
+                        hasBillsInGap = hasBills,
+                    )
+            }
+        }
+
+        // Internal gaps: adjacent Z-Bon pairs where curr.startTime > prev.endTime
+        for (i in 1 until closings.size) {
+            val prev = closings[i - 1]
+            val curr = closings[i]
+            if (curr.startTime > prev.endTime) {
+                val hasBills = billRepository.existsClosedBillsBetween(prev.endTime, curr.startTime)
+                gaps +=
+                    MonthlyCloseDto.ZBonChainGapDto(
+                        afterZBonId = prev.id,
+                        gapStart = prev.endTime.toString(),
+                        gapEnd = curr.startTime.toString(),
+                        hasBillsInGap = hasBills,
+                    )
+            }
+        }
+        return gaps
+    }
+
+    /** The role of summary employee [id]; the foreign key makes the row exist, so a miss is a 500. */
+    private fun roleOfEmployee(id: UUID): EmployeeRole = employees.getEmployeeById(id)?.role ?: error("Employee $id of a Z-Bon summary not found")
 
     // ---------------------------------------------------------------------------
     // Task 11 — Kassenbuch roll-up
@@ -462,20 +497,19 @@ class MonthlyCloseServiceImpl(
         val closingBalance = kassenbuchService.getFiscalBookBalanceAt(end)
         val headers = kassenbuchService.findFiscalBookEntriesInWindow(start, end)
 
+        // Pure mapping of the loaded views: no query, so no transaction.
         val groups =
-            dbQuery {
-                headers
-                    .groupBy { it.entryType }
-                    .map { (entryType, headerList) ->
-                        val subtotal = headerList.sumOf { it.totalAmount }
-                        val entryDtos = headerList.map { it.toKassenbuchEntryResponseDto() }
-                        MonthlyCloseDto.KassenbuchRollupGroupDto(
-                            entryType = entryType.name,
-                            subtotal = subtotal.toDecimalString(),
-                            entries = entryDtos,
-                        )
-                    }.sortedBy { it.entryType }
-            }
+            headers
+                .groupBy { it.header.entryType }
+                .map { (entryType, headerList) ->
+                    val subtotal = headerList.sumOf { it.header.totalAmount }
+                    val entryDtos = headerList.map { it.toKassenbuchEntryResponseDto() }
+                    MonthlyCloseDto.KassenbuchRollupGroupDto(
+                        entryType = entryType.name,
+                        subtotal = subtotal.toDecimalString(),
+                        entries = entryDtos,
+                    )
+                }.sortedBy { it.entryType }
 
         return MonthlyCloseDto.KassenbuchRollupDto(
             openingBalance = openingBalance.toDecimalString(),

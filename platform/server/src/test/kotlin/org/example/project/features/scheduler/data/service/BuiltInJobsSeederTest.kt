@@ -7,6 +7,8 @@ import org.example.project.core.domain.enums.backup.BackupCopyStatus
 import org.example.project.core.domain.enums.scheduler.JobFrequency
 import org.example.project.core.domain.enums.scheduler.ScheduledJobType
 import org.example.project.core.domain.enums.setting.DatevAutoCadence
+import org.example.project.db.Isolation
+import org.example.project.db.Transactor
 import org.example.project.features.scheduler.domain.models.ScheduledJob
 import org.example.project.features.scheduler.domain.repository.ScheduledJobRepository
 import org.example.project.features.setup.domain.service.ConfigurationService
@@ -21,6 +23,19 @@ import java.util.UUID
 
 @DisplayName("BuiltInJobsSeeder")
 class BuiltInJobsSeederTest {
+    /** Runs the block in place: the fake repository needs no transaction. */
+    private object DirectTransactor : Transactor {
+        override suspend fun <T> run(
+            write: Boolean,
+            isolation: Isolation,
+            block: () -> T,
+        ): T = block()
+
+        override suspend fun <T> runIndependent(block: () -> T): T = block()
+
+        override fun isInTransaction(): Boolean = false
+    }
+
     /** In-memory fake repository keyed by UUID. */
     private class FakeScheduledJobRepository : ScheduledJobRepository {
         val rows = mutableMapOf<UUID, ScheduledJob>()
@@ -80,6 +95,21 @@ class BuiltInJobsSeederTest {
                 request: ShopConfigurationDto.UpdateDatevXmlConfigRequestDto,
             ) = datev
 
+            override suspend fun getBrowserStations(shopId: Long): kotlinx.serialization.json.JsonElement? = error("not used")
+
+            override suspend fun updateBrowserStations(
+                shopId: Long,
+                employeeId: String,
+                roles: Set<org.example.project.core.domain.enums.terminal.TerminalRole>,
+            ) = error("not used")
+
+            override suspend fun updateWebAccess(
+                shopId: Long,
+                employeeId: String,
+                apiDocsEnabled: Boolean,
+                startPageDefault: org.example.project.core.domain.enums.setup.StartPageTarget,
+            ) = error("not used")
+
             override suspend fun getBackupConfig(shopId: Long) = backup
 
             override suspend fun touchLastBackupAt(
@@ -110,7 +140,7 @@ class BuiltInJobsSeederTest {
                             runHour = 3,
                         ),
                 )
-            val seeder = BuiltInJobsSeeder(repo, cfg, NextRunCalculator())
+            val seeder = BuiltInJobsSeeder(repo, cfg, NextRunCalculator(), DirectTransactor)
 
             seeder.seedBackup()
 
@@ -141,7 +171,7 @@ class BuiltInJobsSeederTest {
                             runHour = 4,
                         ),
                 )
-            val seeder = BuiltInJobsSeeder(repo, cfg, NextRunCalculator())
+            val seeder = BuiltInJobsSeeder(repo, cfg, NextRunCalculator(), DirectTransactor)
 
             seeder.seedDatev()
 
@@ -154,7 +184,7 @@ class BuiltInJobsSeederTest {
     fun `seeds UPDATE_CHECK enabled daily at 03-00, and a disabled row survives a reseed`() =
         runBlocking {
             val repo = FakeScheduledJobRepository()
-            val seeder = BuiltInJobsSeeder(repo, stubConfig(), NextRunCalculator())
+            val seeder = BuiltInJobsSeeder(repo, stubConfig(), NextRunCalculator(), DirectTransactor)
 
             seeder.seedUpdateCheck()
 
@@ -177,7 +207,7 @@ class BuiltInJobsSeederTest {
     fun `seeds ENTRY_LOG_RETENTION disabled on first insert`() =
         runBlocking {
             val repo = FakeScheduledJobRepository()
-            val seeder = BuiltInJobsSeeder(repo, stubConfig(), NextRunCalculator())
+            val seeder = BuiltInJobsSeeder(repo, stubConfig(), NextRunCalculator(), DirectTransactor)
 
             seeder.seedEntryLogRetention()
 
@@ -194,7 +224,7 @@ class BuiltInJobsSeederTest {
     fun `reseed preserves an operator-enabled ENTRY_LOG_RETENTION flag`() =
         runBlocking {
             val repo = FakeScheduledJobRepository()
-            val seeder = BuiltInJobsSeeder(repo, stubConfig(), NextRunCalculator())
+            val seeder = BuiltInJobsSeeder(repo, stubConfig(), NextRunCalculator(), DirectTransactor)
             seeder.seedEntryLogRetention()
 
             // Operator opts in via PUT /api/scheduled-jobs/{id}/enabled
@@ -219,7 +249,7 @@ class BuiltInJobsSeederTest {
     fun `seeds CONTRACT_INSTALMENTS enabled on first insert`() =
         runBlocking {
             val repo = FakeScheduledJobRepository()
-            val seeder = BuiltInJobsSeeder(repo, stubConfig(), NextRunCalculator())
+            val seeder = BuiltInJobsSeeder(repo, stubConfig(), NextRunCalculator(), DirectTransactor)
 
             seeder.seedContractInstalments()
 
@@ -234,7 +264,7 @@ class BuiltInJobsSeederTest {
     fun `reseed preserves an operator-disabled CONTRACT_INSTALMENTS flag`() =
         runBlocking {
             val repo = FakeScheduledJobRepository()
-            val seeder = BuiltInJobsSeeder(repo, stubConfig(), NextRunCalculator())
+            val seeder = BuiltInJobsSeeder(repo, stubConfig(), NextRunCalculator(), DirectTransactor)
             seeder.seedContractInstalments()
 
             val row = repo.findAll().single { it.type == ScheduledJobType.CONTRACT_INSTALMENTS }
@@ -262,7 +292,7 @@ class BuiltInJobsSeederTest {
                             runHour = 3,
                         ),
                 )
-            val seeder = BuiltInJobsSeeder(repo, cfg, NextRunCalculator())
+            val seeder = BuiltInJobsSeeder(repo, cfg, NextRunCalculator(), DirectTransactor)
             seeder.seedBackup()
 
             // Manual DB flip must NOT survive: backup's enabled flag derives from config
@@ -298,7 +328,7 @@ class BuiltInJobsSeederTest {
                                 runHour = 4,
                             ),
                     )
-                val seeder = BuiltInJobsSeeder(repo, cfg, NextRunCalculator())
+                val seeder = BuiltInJobsSeeder(repo, cfg, NextRunCalculator(), DirectTransactor)
                 seeder.seedDatev()
 
                 val row = repo.findAll().single { it.type == ScheduledJobType.DATEV_AUTO_EXPORT }
@@ -324,7 +354,7 @@ class BuiltInJobsSeederTest {
                                 runHour = 4,
                             ),
                     )
-                val seeder = BuiltInJobsSeeder(repo, cfg, NextRunCalculator())
+                val seeder = BuiltInJobsSeeder(repo, cfg, NextRunCalculator(), DirectTransactor)
                 seeder.seedDatev()
 
                 val datevRows = repo.findAll().filter { it.type == ScheduledJobType.DATEV_AUTO_EXPORT }

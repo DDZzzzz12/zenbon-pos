@@ -22,6 +22,7 @@ package org.example.project.core.data.models
 
 import kotlinx.serialization.Serializable
 import org.example.project.core.domain.dto.table.RTableDto
+import org.example.project.core.domain.enums.rTable.TableStatus
 import org.example.project.core.utils.GridConverter
 
 /**
@@ -83,6 +84,13 @@ data class RTable(
     }
 
     fun isCircular(): Boolean = gridWidth == gridHeight
+
+    /**
+     * Whether guests sit at this table, so it cannot be deleted. The server refuses a delete while the table's
+     * session is open (409 `TABLE_HAS_ACTIVE_SESSION`); the screens hide or disable delete on this flag so the
+     * refusal is not the first thing an operator sees.
+     */
+    fun isOccupied(): Boolean = tableStatus == TableStatus.OCCUPIED.name
 
     // ===== COORDINATE CONVERSION HELPERS =====
 

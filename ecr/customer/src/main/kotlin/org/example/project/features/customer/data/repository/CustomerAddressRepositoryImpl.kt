@@ -1,189 +1,98 @@
-/**
- * Implementation of CustomerAddress repository using Exposed ORM.
- *
- * Provides data access operations for CustomerAddress entities.
- * Returns plain entities; exceptions propagate to the service layer.
- *
- * Note: Database transactions are managed by the service layer (dbQuery),
- * repositories perform raw entity operations only.
- */
 package org.example.project.features.customer.data.repository
 
-import org.example.project.core.domain.dto.customer.CustomerAddressDto
-import org.example.project.features.customer.database.tables.CustomerAddressTable
-import org.example.project.features.customer.domain.models.Customer
-import org.example.project.features.customer.domain.models.CustomerAddress
+import kotlinx.datetime.LocalDateTime
+import org.example.project.db.DatabaseEngine
+import org.example.project.ecr.db.Customer_addresses
+import org.example.project.ecr.db.EcrDatabases
+import org.example.project.features.customer.domain.models.CustomerAddressRecord
+import org.example.project.features.customer.domain.models.NewCustomerAddress
 import org.example.project.features.customer.domain.repository.CustomerAddressRepository
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.core.and
-import java.math.BigDecimal
 import java.util.UUID
+import kotlin.uuid.toJavaUuid
+import kotlin.uuid.toKotlinUuid
 
-class CustomerAddressRepositoryImpl : CustomerAddressRepository {
-    override fun createAddress(request: CustomerAddressDto.CreateCustomerAddressRequestDto): CustomerAddress {
-        // Validate request
-        request.validate()
+/**
+ * [CustomerAddressRepository] on any [DatabaseEngine] (SQLite or PostgreSQL): one set of queries (`CustomerAddress.sq`). Never opens a transaction; the calling service owns it.
+ *
+ * [now] supplies `created_at`/`updated_at`; the column adapter truncates it to the microsecond the column keeps.
+ */
+class CustomerAddressRepositoryImpl(
+    engine: DatabaseEngine,
+    private val now: () -> LocalDateTime = ::currentTimeStamp,
+) : CustomerAddressRepository {
+    private val queries = EcrDatabases.create(engine.driver).customerAddressQueries
 
-        // Verify customer exists
-        val customerId = UUID.fromString(request.customerId)
-        val customer =
-            Customer.findById(customerId)
-                ?: throw NoSuchElementException("Customer not found: ${request.customerId}")
-
-        // If this is set as default, unset any existing default for this customer
-        if (request.isDefault) {
-            CustomerAddress
-                .find {
-                    (CustomerAddressTable.customerId eq customerId) and
-                        (CustomerAddressTable.isDefault eq true)
-                }.forEach { it.isDefault = false }
-        }
-
-        // Parse coordinates if provided
-        val latitude = request.latitude?.let { BigDecimal(it) }
-        val longitude = request.longitude?.let { BigDecimal(it) }
-
-        // Create address
-        val now = currentTimeStamp()
-        return CustomerAddress.new {
-            this.customer = customer
-            this.addressType = request.addressType
-            this.isDefault = request.isDefault
-            this.street = request.street
-            this.houseNumber = request.houseNumber
-            this.apartment = request.apartment
-            this.postalCode = request.postalCode
-            this.city = request.city
-            this.state = request.state
-            this.country = request.country
-            this.additionalInfo = request.additionalInfo
-            this.latitude = latitude
-            this.longitude = longitude
-            this.createdAt = now
-            this.updatedAt = now
+    override fun create(new: NewCustomerAddress): CustomerAddressRecord {
+        val id = UUID.randomUUID()
+        val stamp = now()
+        queries.insert(
+            address_id = id.toKotlinUuid(),
+            customer_id = new.customerId.toKotlinUuid(),
+            address_type = new.addressType,
+            is_default = new.isDefault,
+            street = new.street,
+            house_number = new.houseNumber,
+            apartment = new.apartment,
+            postal_code = new.postalCode,
+            city = new.city,
+            state = new.state,
+            country = new.country,
+            additional_info = new.additionalInfo,
+            latitude = new.latitude,
+            longitude = new.longitude,
+            created_at = stamp,
+            updated_at = stamp,
+        )
+        return checkNotNull(queries.selectById(id.toKotlinUuid()).executeAsOneOrNull()?.toRecord()) {
+            "Customer address $id vanished after its insert"
         }
     }
 
-    override fun getAddressById(addressId: UUID): CustomerAddress? = CustomerAddress.findById(addressId)
+    override fun findById(id: UUID): CustomerAddressRecord? = queries.selectById(id.toKotlinUuid()).executeAsOneOrNull()?.toRecord()
 
-    override fun getAddressesByCustomerId(
+    override fun findByIds(ids: Collection<UUID>): List<CustomerAddressRecord> =
+        ids
+            .distinct()
+            .chunked(ID_CHUNK)
+            .flatMap { chunk -> queries.selectByIds(chunk.map { it.toKotlinUuid() }).executeAsList() }
+            .map { it.toRecord() }
+            .sortedWith(compareBy({ it.createdAt }, { it.id }))
+
+    override fun listByCustomer(
         customerId: UUID,
         addressType: String?,
-    ): List<CustomerAddress> {
-        // Verify customer exists
-        Customer.findById(customerId)
-            ?: throw NoSuchElementException("Customer not found: $customerId")
+    ): List<CustomerAddressRecord> = queries.selectByCustomer(customerId.toKotlinUuid(), addressType).executeAsList().map { it.toRecord() }
 
-        return CustomerAddress
-            .find {
-                var condition = CustomerAddressTable.customerId eq customerId
-
-                addressType?.let {
-                    condition = condition and (CustomerAddressTable.addressType eq it)
-                }
-
-                condition
-            }.toList()
-    }
-
-    override fun getDefaultAddress(customerId: UUID): CustomerAddress? {
-        // Verify customer exists
-        Customer.findById(customerId)
-            ?: throw NoSuchElementException("Customer not found: $customerId")
-
-        return CustomerAddress
-            .find {
-                (CustomerAddressTable.customerId eq customerId) and
-                    (CustomerAddressTable.isDefault eq true)
-            }.firstOrNull()
-    }
-
-    override fun getAllAddresses(
+    override fun listAll(
         limit: Int,
         offset: Int,
-    ): List<CustomerAddress> =
-        CustomerAddress
-            .all()
-            .limit(limit)
-            .offset(offset.toLong())
-            .toList()
+    ): List<CustomerAddressRecord> = queries.selectAll(limit.toLong(), offset.toLong()).executeAsList().map { it.toRecord() }
 
-    override fun updateAddress(
-        addressId: UUID,
-        request: CustomerAddressDto.UpdateCustomerAddressRequestDto,
-    ): CustomerAddress? {
-        // Validate request
-        request.validate()
+    override fun clearDefaults(customerId: UUID): Int = queries.clearDefaults(customerId.toKotlinUuid()).value.toInt()
 
-        // Find address
-        val address = CustomerAddress.findById(addressId) ?: return null
+    private fun Customer_addresses.toRecord() =
+        CustomerAddressRecord(
+            id = address_id.toJavaUuid(),
+            customerId = customer_id.toJavaUuid(),
+            addressType = address_type,
+            isDefault = is_default,
+            street = street,
+            houseNumber = house_number,
+            apartment = apartment,
+            postalCode = postal_code,
+            city = city,
+            state = state,
+            country = country,
+            additionalInfo = additional_info,
+            latitude = latitude,
+            longitude = longitude,
+            createdAt = created_at,
+            updatedAt = updated_at,
+        )
 
-        // If setting as default, unset other defaults for this customer
-        if (request.isDefault == true) {
-            CustomerAddress
-                .find {
-                    (CustomerAddressTable.customerId eq address.customer.id) and
-                        (CustomerAddressTable.isDefault eq true) and
-                        (CustomerAddressTable.id neq addressId)
-                }.forEach { it.isDefault = false }
-        }
-
-        // Update fields
-        request.addressType?.let { address.addressType = it }
-        request.isDefault?.let { address.isDefault = it }
-        request.street?.let { address.street = it }
-        request.houseNumber?.let { address.houseNumber = it }
-        request.apartment?.let { address.apartment = it }
-        request.postalCode?.let { address.postalCode = it }
-        request.city?.let { address.city = it }
-        request.state?.let { address.state = it }
-        request.country?.let { address.country = it }
-        request.additionalInfo?.let { address.additionalInfo = it }
-        request.latitude?.let { address.latitude = BigDecimal(it) }
-        request.longitude?.let { address.longitude = BigDecimal(it) }
-
-        address.updatedAt = currentTimeStamp()
-
-        return address
-    }
-
-    override fun deleteAddress(addressId: UUID) {
-        val address =
-            CustomerAddress.findById(addressId)
-                ?: throw NoSuchElementException("Address not found: $addressId")
-
-        // Hard delete
-        address.delete()
-    }
-
-    override fun setDefaultAddress(addressId: UUID) {
-        val address =
-            CustomerAddress.findById(addressId)
-                ?: throw NoSuchElementException("Address not found: $addressId")
-
-        // Unset all other defaults for this customer
-        CustomerAddress
-            .find {
-                (CustomerAddressTable.customerId eq address.customer.id) and
-                    (CustomerAddressTable.isDefault eq true) and
-                    (CustomerAddressTable.id neq addressId)
-            }.forEach { it.isDefault = false }
-
-        // Set this address as default
-        address.isDefault = true
-        address.updatedAt = currentTimeStamp()
-    }
-
-    override fun countAddressesByCustomerId(customerId: UUID): Int {
-        // Verify customer exists
-        Customer.findById(customerId)
-            ?: throw NoSuchElementException("Customer not found: $customerId")
-
-        return CustomerAddress
-            .find {
-                CustomerAddressTable.customerId eq customerId
-            }.count()
-            .toInt()
+    private companion object {
+        /** Ids per `IN` list, well below every engine's bind-parameter limit. */
+        const val ID_CHUNK = 500
     }
 }

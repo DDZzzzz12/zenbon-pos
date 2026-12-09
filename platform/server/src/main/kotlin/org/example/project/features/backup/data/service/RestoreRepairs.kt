@@ -20,26 +20,120 @@ import java.sql.Connection
 object RestoreRepairs {
     private val logger = LoggerFactory.getLogger(RestoreRepairs::class.java)
 
-    /** Applies every repair. Call inside the restore transaction, before the integrity check. */
-    fun apply(conn: Connection) {
+    /**
+     * Applies every repair. Call inside the restore transaction, before the integrity check. [archiveVersion] is the
+     * Flyway version the archive was written at (null when unknown); the version-gated repairs replay a migration's
+     * data step only for an archive older than that migration, which a restore loads straight into the current
+     * schema without running it (see `docs/superpowers/plans/2026-11-20-step3-restore-version-gap-analysis.md`).
+     * Data steps that the boot reconcile heals (system groups, release markers) are left to
+     * `BootReconcilePostRestoreHook`.
+     */
+    fun apply(
+        conn: Connection,
+        archiveVersion: Int? = null,
+    ) {
         repairLocationTypes(conn)
         repairSystemFlags(conn)
         repairCashBooks(conn)
         repairPermissionGroups(conn)
+        if (archiveVersion != null && archiveVersion < UNBIND_INACTIVE_CHOICE_GROUPS) repairUnboundInactiveChoiceGroups(conn)
+        if (archiveVersion != null && archiveVersion < REVIEW_CANCELLED_ORIGINALS) repairReviewedCancelledOriginals(conn)
+        if (archiveVersion != null && archiveVersion < CLOSE_FAILED_LATE_SIGNINGS) repairFailedLateSignings(conn)
+    }
+
+    /** The migrations whose data step a version-gated repair replays. `MigrationDataStepCoverageTest` lists them. */
+    const val UNBIND_INACTIVE_CHOICE_GROUPS = 94
+    const val REVIEW_CANCELLED_ORIGINALS = 132
+    const val CLOSE_FAILED_LATE_SIGNINGS = 140
+
+    /**
+     * V94's data step, verbatim: products no longer list soft-deleted (inactive) choice groups. Since V94 a delete
+     * removes its links in the same transaction, so only an archive older than V94 brings such links back.
+     * Idempotent: a second run deletes nothing.
+     */
+    private fun repairUnboundInactiveChoiceGroups(conn: Connection) {
+        if (!tableExists(conn, "product_choice_group") || !tableExists(conn, "choice_group")) return
+        val removed =
+            conn.createStatement().use { st ->
+                st.executeUpdate("DELETE FROM product_choice_group WHERE group_id IN (SELECT id FROM choice_group WHERE is_active = FALSE)")
+            }
+        logger.info("RestoreRepairs: V94 replay unbound {} link(s) to inactive choice groups", removed)
+    }
+
+    /**
+     * V132's data step, verbatim: the original of a cancelled (Storno) incoming invoice is stamped reviewed, so it
+     * leaves "Zu prüfen". Idempotent: only rows still unreviewed are touched.
+     */
+    private fun repairReviewedCancelledOriginals(conn: Connection) {
+        if (!tableExists(conn, "invoice")) return
+        val stamped =
+            conn.createStatement().use { st ->
+                st.executeUpdate(
+                    """
+                    UPDATE invoice
+                    SET reviewed_at = CURRENT_TIMESTAMP
+                    WHERE reviewed_at IS NULL
+                      AND extraction_source <> 'STORNO'
+                      AND EXISTS (
+                          SELECT 1
+                          FROM invoice c
+                          WHERE c.extraction_source = 'STORNO'
+                            AND c.source_document_id = invoice.source_document_id
+                            AND c.id > invoice.id
+                            AND (c.preceding_invoice_reference = invoice.invoice_number
+                                 OR (c.preceding_invoice_reference IS NULL AND invoice.invoice_number IS NULL))
+                      )
+                    """.trimIndent(),
+                )
+            }
+        logger.info("RestoreRepairs: V132 replay marked {} cancelled original(s) reviewed", stamped)
+    }
+
+    /**
+     * V140's data step, verbatim: a Nachsignierung whose queue entry is FAILED closes its `tse_late_signing` record
+     * (`failed_at` = the entry's last attempt), so the record no longer reads as pending. Idempotent: only records
+     * still open (not signed, abandoned or failed) are touched.
+     */
+    private fun repairFailedLateSignings(conn: Connection) {
+        if (!tableExists(conn, "tse_late_signing") || !tableExists(conn, "tse_signing_queue")) return
+        val closed =
+            conn.createStatement().use { st ->
+                st.executeUpdate(
+                    """
+                    UPDATE tse_late_signing
+                    SET failed_at = (
+                        SELECT MAX(q.last_attempt_at) FROM tse_signing_queue q
+                        WHERE q.entity_type = tse_late_signing.entity_type
+                          AND q.reference_id = tse_late_signing.reference_id
+                          AND q.signing_status = 'FAILED'
+                    )
+                    WHERE signed_at IS NULL
+                      AND abandoned_at IS NULL
+                      AND failed_at IS NULL
+                      AND EXISTS (
+                        SELECT 1 FROM tse_signing_queue q
+                        WHERE q.entity_type = tse_late_signing.entity_type
+                          AND q.reference_id = tse_late_signing.reference_id
+                          AND q.signing_status = 'FAILED'
+                      )
+                    """.trimIndent(),
+                )
+            }
+        logger.info("RestoreRepairs: V140 replay closed {} failed Nachsignierung record(s)", closed)
     }
 
     /**
      * Re-seeds the five location types for an archive that does not carry them.
      *
      * `location_types` is reference data: V54 created and seeded it, and a fresh install gets the
-     * same rows from `SchemaManager`. No backup taken before V54 has a CSV for it, and the
+     * same rows from `BootSeeds`. No backup taken before V54 has a CSV for it, and the
      * restore's TRUNCATE covers every table — so after the load it is empty while every
      * `r_table.location_type_id` and `room_element.location_type_id` holds a real id (mapped from
      * the legacy `location_type` string by `BackupRestoreServiceImpl.restoreFillOverrides`).
      * Without this the FK check aborts a restore that is otherwise entirely sound.
      *
      * The timestamps are set explicitly rather than left to a column default: V54 declares them
-     * with `DEFAULT CURRENT_TIMESTAMP`, but the Exposed table a fresh install builds does not, so
+     * with `DEFAULT CURRENT_TIMESTAMP`, but a fresh install's table may not carry that default, so
      * omitting them fails the NOT NULL on exactly the installs this repair exists for.
      *
      * The ids are V54's fixed ids, not sequence-assigned, because the mapping that produced the
@@ -369,7 +463,7 @@ object RestoreRepairs {
      * Step 2 — seeds every group and its capabilities, driven by [CapabilityBundles.definitions].
      *
      * Generated from the bundles rather than written out as literals on purpose: V85 and
-     * `SchemaManager` are both generated from that same list, and a third hand-kept copy would be
+     * `BootSeeds` are both generated from that same list, and a third hand-kept copy would be
      * free to drift from both while `SeededGroupsMatchBundlesTest`, which only holds those two
      * together, stayed green.
      *
@@ -377,7 +471,7 @@ object RestoreRepairs {
      * must refuse to edit or delete a seeded group.
      *
      * The timestamps are set explicitly rather than left to a column default: V85 declares
-     * `created_at`/`updated_at` NOT NULL with **no** default (Exposed supplies a `clientDefault`),
+     * `created_at`/`updated_at` NOT NULL with **no** default (the former Exposed table supplied a `clientDefault`),
      * so omitting them fails the NOT NULL on exactly the installs this repair exists for. The same
      * trap `repairLocationTypes` records.
      *
@@ -419,10 +513,10 @@ object RestoreRepairs {
 
     /**
      * Step 3 — ensures the shared login-less device account exists, mirroring V79 steps 6a/6b and
-     * `SchemaManager.adoptOrCreateTerminalDeviceEmployee` in that order.
+     * `BootSeeds.adoptOrCreateTerminalDeviceEmployee` in that order.
      *
      * **Adopt before create.** A pre-V79 archive carries a terminal-role employee under some other
-     * username, and `SchemaManager` resolves the device principal by *role*; a blind insert would
+     * username, and `BootSeeds` resolves the device principal by *role*; a blind insert would
      * leave two `TERMINAL_DEVICE` rows, which is precisely the duplicate V79's `NOT EXISTS` guard
      * exists to prevent. Step 1 must already have run, or a row still spelled `TERMINAL` is passed
      * over here and then duplicated.

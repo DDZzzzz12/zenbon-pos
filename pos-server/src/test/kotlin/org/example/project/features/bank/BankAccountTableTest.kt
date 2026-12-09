@@ -1,66 +1,45 @@
 package org.example.project.features.bank
 
-import org.example.project.features.bank.domain.models.BankAccount
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.exceptions.ExposedSQLException
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.features.bank.domain.repository.BankAccountRepository
+import org.example.project.testutils.seed.accounting.AccountingScopeTest
+import org.example.project.utils.formatter.currentTimeStamp
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
+import java.sql.SQLException
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
-class BankAccountTableTest {
+/** The `bank_account` table's own shape: rows written column by column, read back through the repository. */
+@Tag("testdb")
+class BankAccountTableTest : AccountingScopeTest() {
+    private fun accountRow(
+        iban: String,
+        vararg extra: Pair<String, Any?>,
+    ): Long = seed.rows.insert("bank_account", "shop_id" to shopId, "iban" to iban, "created_at" to currentTimeStamp(), *extra)
+
     @Test
     fun `an account persists against its shop`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            transaction {
-                val shop = ShopInfo.all().first()
-                val account =
-                    BankAccount.new {
-                        this.shop = shop
-                        iban = "DE89370400440532013000"
-                        bic = "COBADEFFXXX"
-                        bankName = "Commerzbank"
-                        accountHolder = "Zenbon GmbH"
-                        ledgerAccount = "1200"
-                    }
+        val id =
+            accountRow(
+                "DE89370400440532013000",
+                "bic" to "COBADEFFXXX",
+                "bank_name" to "Commerzbank",
+                "account_holder" to "Zenbon GmbH",
+                "ledger_account" to "1200",
+            )
 
-                val reloaded = BankAccount.findById(account.id.value)!!
-                assertEquals("DE89370400440532013000", reloaded.iban)
-                assertEquals("1200", reloaded.ledgerAccount)
-                assertEquals("EUR", reloaded.currency)
-                assertTrue(reloaded.isActive)
-            }
-        }
+        val reloaded = checkNotNull(tx { repository<BankAccountRepository>().findById(id) })
+        assertEquals("DE89370400440532013000", reloaded.iban)
+        assertEquals("1200", reloaded.ledgerAccount)
+        assertEquals("EUR", reloaded.currency)
+        assertTrue(reloaded.isActive)
     }
 
-    /**
-     * The two `BankAccount.new` calls are in **separate** transactions on purpose: within one,
-     * Exposed's entity cache can defer the insert past the assertion, so the constraint would not
-     * fire where you expect.
-     */
+    /** The two inserts are separate transactions, so the second one meets the committed first row on the index. */
     @Test
     fun `iban is unique`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            transaction {
-                val shop = ShopInfo.all().first()
-                BankAccount.new {
-                    this.shop = shop
-                    iban = "DE89370400440532013000"
-                }
-            }
-            assertFailsWith<ExposedSQLException> {
-                transaction {
-                    val shop = ShopInfo.all().first()
-                    BankAccount.new {
-                        this.shop = shop
-                        iban = "DE89370400440532013000"
-                    }
-                }
-            }
-            Unit
-        }
+        accountRow("DE89370400440532013000")
+        assertFailsWith<SQLException> { accountRow("DE89370400440532013000") }
     }
 }

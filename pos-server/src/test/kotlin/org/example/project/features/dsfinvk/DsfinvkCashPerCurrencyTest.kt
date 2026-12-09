@@ -2,17 +2,12 @@ package org.example.project.features.dsfinvk
 
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.zBon.domain.models.ZBonPaymentSummary
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.dsfinvkExportService
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -24,43 +19,44 @@ import kotlin.test.assertEquals
  * Bargeldbestand als Summe" per currency — the Kassensturz figure — NOT a tender total
  * (Tz. 3.3.3; Anhang E Nr. 10 ZAHLART_BETRAG_WAEH „Summe des Bargeldbestandes").
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K cash_per_currency = closing cash balance (C2)")
 class DsfinvkCashPerCurrencyTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
     fun `reports the closing cash balance, never the sum of all tenders`() {
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            val cash = TestData.createPaymentType("Cash", isCash = true)
-            val card = TestData.createPaymentType("Card", isCash = false)
-            val zBon = TestData.createZBonFullDay(shop, admin, nummer = 1L)
-            // Drawer: 100 opening + 200 cash sales = 300; card sales must never count.
-            zBon.closingBalance = BigDecimal("300.00")
-            ZBonPaymentSummary.new {
-                this.zBon = zBon
-                this.currency = "EUR"
-                this.paymentType = cash
-                this.amount = BigDecimal("200.00")
-            }
-            ZBonPaymentSummary.new {
-                this.zBon = zBon
-                this.currency = "EUR"
-                this.paymentType = card
-                this.amount = BigDecimal("500.00")
-            }
-        }
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val cash = db.seed.paymentType("Cash", isCash = true)
+        val card = db.seed.paymentType("Card", isCash = false)
+        val zBon = db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
+        // Drawer: 100 opening + 200 cash sales = 300; card sales must never count.
+        db.fiscal.updateZBon(zBon, "closing_balance" to BigDecimal("300.00"))
+        db.fiscal.zBonPaymentSummary(
+            zBonId = zBon,
+            currency = "EUR",
+            paymentTypeId = cash.id,
+            amount = BigDecimal("200.00"),
+        )
+        db.fiscal.zBonPaymentSummary(
+            zBonId = zBon,
+            currency = "EUR",
+            paymentTypeId = card.id,
+            amount = BigDecimal("500.00"),
+        )
 
         val zip =
             runBlocking {

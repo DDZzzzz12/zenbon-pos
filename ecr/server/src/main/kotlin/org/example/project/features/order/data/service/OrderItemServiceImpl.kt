@@ -1,6 +1,7 @@
 package org.example.project.features.order.data.service
 
 import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.CancellationException
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.domain.dto.order.ItemTransferHistoryDto
@@ -8,53 +9,54 @@ import org.example.project.core.domain.dto.order.OrderItemDto
 import org.example.project.core.domain.dto.websocket.NotificationDto
 import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.rTable.TableStatus
+import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.domain.enums.tse.ProcessType
 import org.example.project.core.domain.enums.tse.TseEntityType
 import org.example.project.core.domain.enums.tse.TseSigningStatus
 import org.example.project.core.domain.enums.voucher.VoucherInvalidationSource
-import org.example.project.core.domain.enums.voucher.VoucherStatus
 import org.example.project.core.error.PosErrorCode
-import org.example.project.core.mapper.websocket.createTableStatusUpdateDto
 import org.example.project.core.websocket.NotificationService
+import org.example.project.db.Isolation
+import org.example.project.db.Transactor
 import org.example.project.features.bill.domain.service.SaleSigningGateway
 import org.example.project.features.bill.domain.service.SaleSigningKind
 import org.example.project.features.bill.domain.service.SaleSigningRequest
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.order.database.tables.CancellationTable
-import org.example.project.features.order.database.tables.OrderItemTable
-import org.example.project.features.order.domain.models.Cancellation
-import org.example.project.features.order.domain.models.ItemExtras
-import org.example.project.features.order.domain.models.OrderItem
+import org.example.project.features.employee.domain.repository.EmployeeRepository
+import org.example.project.features.order.domain.models.ItemTransferRecord
+import org.example.project.features.order.domain.models.NewCancellation
+import org.example.project.features.order.domain.models.OrderItemRecord
 import org.example.project.features.order.domain.repository.CancellationRepository
 import org.example.project.features.order.domain.repository.ItemTransferRepository
+import org.example.project.features.order.domain.repository.OrderItemRepository
 import org.example.project.features.order.domain.service.OrderItemService
+import org.example.project.features.order.mapper.OrderLineView
 import org.example.project.features.order.mapper.negativeItemQuantity
 import org.example.project.features.order.mapper.toGroupedOrderItemResponseDto
+import org.example.project.features.order.mapper.toLineView
 import org.example.project.features.order.mapper.toOrderItemResponseDto
-import org.example.project.features.table.domain.models.RTable
-import org.example.project.features.table.domain.models.TableSession
+import org.example.project.features.table.data.service.TableSessionLifecycle
+import org.example.project.features.table.domain.models.TableSessionRecord
 import org.example.project.features.table.domain.repository.RTableRepository
 import org.example.project.features.table.domain.repository.TableSessionRepository
 import org.example.project.features.table.domain.service.TableSessionOwnerPolicy
+import org.example.project.features.table.mapper.SessionCardRef
+import org.example.project.features.table.mapper.TableStatusCards
+import org.example.project.features.table.mapper.toCardRef
 import org.example.project.features.terminal.domain.repository.TerminalRepository
 import org.example.project.features.terminal.domain.requireSigningTerminal
-import org.example.project.features.voucher.database.tables.VoucherTable
-import org.example.project.features.voucher.domain.models.Voucher
+import org.example.project.features.voucher.domain.service.VoucherLedger
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.TrainingFilter
 import org.example.project.utils.builder.ProcessDataBuilder
-import org.example.project.utils.dbQuery
-import org.example.project.utils.errorHandling.ExceptionConverter
+import org.example.project.utils.errorHandling.AuditSpec
+import org.example.project.utils.errorHandling.OperationAuditor
 import org.example.project.utils.errorHandling.RetryConfig
 import org.example.project.utils.errorHandling.withRetryThrows
-import org.example.project.utils.formatter.currentTimeStamp
 import org.example.project.utils.formatter.formatDecimal
 import org.example.project.utils.formatter.toDecimalString
 import org.example.project.utils.log.AuditEntityRef
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.dao.with
+import org.example.project.utils.toBigDecimal
 import org.slf4j.LoggerFactory
-import java.sql.Connection
+import java.math.BigDecimal
 import java.util.UUID
 
 /**
@@ -66,184 +68,175 @@ import java.util.UUID
 class OrderItemServiceImpl(
     private val cancellationRepository: CancellationRepository,
     private val transferRepository: ItemTransferRepository,
-    private val tableSessionRepository: TableSessionRepository,
-    private val tableRepository: RTableRepository,
     private val saleSigning: SaleSigningGateway,
     private val terminalRepository: TerminalRepository,
     private val configManager: IShopConfigurationManager,
     private val ownerPolicy: TableSessionOwnerPolicy,
+    private val voucherLedger: VoucherLedger,
+    private val tx: Transactor,
+    private val orderItems: OrderItemRepository,
+    private val sessions: TableSessionRepository,
+    private val employees: EmployeeRepository,
+    private val tables: RTableRepository,
+    private val lifecycle: TableSessionLifecycle,
+    private val auditor: OperationAuditor,
 ) : OrderItemService {
     private val logger = LoggerFactory.getLogger(OrderItemServiceImpl::class.java)
+
+    private val cards = TableStatusCards(tables, employees)
 
     override suspend fun getItemForTableSession(
         sessionId: Long,
         itemStatus: String?,
-    ): List<OrderItemDto.OrderItemResponseDto> =
-        dbQuery {
-            val items =
-                if (itemStatus != null) {
-                    val status =
-                        try {
-                            ItemStatus.valueOf(itemStatus.uppercase())
-                        } catch (e: IllegalArgumentException) {
-                            throw PosException(
-                                PosErrorCode.VALIDATION_FAILED,
-                                HttpStatusCode.BadRequest,
-                                "Invalid itemStatus value: $itemStatus",
-                            )
-                        }
-                    OrderItem
-                        .find {
-                            (OrderItemTable.sessionId eq sessionId) and (OrderItemTable.itemStatus eq status)
-                        }.toList()
-                } else {
-                    OrderItem.find { OrderItemTable.sessionId eq sessionId }.toList()
+    ): List<OrderItemDto.OrderItemResponseDto> {
+        val status =
+            itemStatus?.let {
+                try {
+                    ItemStatus.valueOf(it.uppercase())
+                } catch (e: IllegalArgumentException) {
+                    throw PosException(
+                        PosErrorCode.VALIDATION_FAILED,
+                        HttpStatusCode.BadRequest,
+                        "Invalid itemStatus value: $itemStatus",
+                    )
                 }
-            items.toGroupedOrderItemResponseDto()
-        }
+            }
+        return tx.run { lineViews(orderItems.bySession(sessionId, status)).toGroupedOrderItemResponseDto() }
+    }
 
     override suspend fun getCancellations(
         startDate: String,
         endDate: String,
-    ): List<OrderItemDto.CancellationResponseDto> =
-        dbQuery {
-            val startDateTime =
-                try {
-                    LocalDateTime.parse(startDate)
-                } catch (e: IllegalArgumentException) {
-                    throw validationFailed("Invalid startDate: $startDate")
-                }
-            val endDateTime =
-                try {
-                    LocalDateTime.parse(endDate)
-                } catch (e: IllegalArgumentException) {
-                    throw validationFailed("Invalid endDate: $endDate")
-                }
-
-            val query =
-                (CancellationTable.createdAt greaterEq startDateTime) and
-                    (CancellationTable.createdAt lessEq endDateTime) and
-                    TrainingFilter.cancellationNotTraining()
-
-            // Eager-load the relation graph touched by the mapping below so a large date
-            // range returns in a handful of queries instead of N+1 per cancellation row.
-            Cancellation
-                .find { query }
-                .with(
-                    Cancellation::orderItem,
-                    Cancellation::employeeId,
-                    OrderItem::order,
-                    OrderItem::product,
-                    OrderItem::vat,
-                    OrderItem::session,
-                    OrderItem::itemExtras,
-                    TableSession::table,
-                    ItemExtras::productExtras,
-                ).map { cancellation ->
-                    val orderItem = cancellation.orderItem
-                    val employee = cancellation.employeeId
-                    OrderItemDto.CancellationResponseDto(
-                        cancellationId = cancellation.id.value,
-                        orderItemId = orderItem.toOrderItemResponseDto(),
-                        canceledAmount = orderItem.finalPrice.toDecimalString(),
-                        reason = cancellation.reason,
-                        employeeNumber = employee.employeeNumber,
-                        createdAt = cancellation.createdAt.toString(),
-                        sessionId = orderItem.session.id.value,
-                        tableNumber = orderItem.session.table.tableNumber,
-                    )
-                }
+    ): List<OrderItemDto.CancellationResponseDto> {
+        val startDateTime = parseDateTime(startDate, "startDate")
+        val endDateTime = parseDateTime(endDate, "endDate")
+        return tx.run {
+            val cancellations = cancellationRepository.createdBetween(startDateTime, endDateTime)
+            val records = orderItems.findByIds(cancellations.map { it.orderItemId })
+            val lines = lineViews(records).associateBy { it.id }
+            val items = records.associateBy { it.id }
+            val tableNumbers = tableNumbersOf(items.values.map { it.sessionId })
+            val numbers = employeeNumbers(cancellations.map { it.employeeId })
+            cancellations.map { cancellation ->
+                val item = items.getValue(cancellation.orderItemId)
+                OrderItemDto.CancellationResponseDto(
+                    cancellationId = cancellation.id,
+                    orderItemId = lines.getValue(item.id).toOrderItemResponseDto(),
+                    canceledAmount = item.finalPrice.toBigDecimal().toDecimalString(),
+                    reason = cancellation.reason,
+                    employeeNumber = numbers.getValue(cancellation.employeeId),
+                    createdAt = cancellation.createdAt.toString(),
+                    sessionId = item.sessionId,
+                    tableNumber = tableNumbers.getValue(item.sessionId),
+                )
+            }
         }
+    }
 
     override suspend fun getTransferHistory(tableSessionId: Long): List<ItemTransferHistoryDto.ItemTransferHistoryResponseDto> =
-        dbQuery {
-            val transfers = transferRepository.getTransfersByTableSessionId(tableSessionId)
-            transfers
-                .map { transfer ->
-                    val isIncoming = transfer.toTableSession.id.value == tableSessionId
-                    val itemIds = transfer.transferredItemIds()
-                    val items =
-                        if (itemIds.isNotEmpty()) {
-                            OrderItem.find { OrderItemTable.id inList itemIds }.toList()
-                        } else {
-                            emptyList()
-                        }
-                    val totalAmount = items.sumOf { it.finalPrice }
-
-                    ItemTransferHistoryDto.ItemTransferHistoryResponseDto(
-                        transferId = transfer.id.value,
-                        direction = if (isIncoming) "IN" else "OUT",
-                        fromTableNumber = transfer.fromTableSession.table.tableNumber,
-                        toTableNumber = transfer.toTableSession.table.tableNumber,
-                        employeeName = transfer.employee.employeeNumber,
-                        transferTime = transfer.transferTime.toString(),
-                        items = items.toGroupedOrderItemResponseDto(),
-                        totalAmount = formatDecimal(totalAmount),
-                    )
-                }.sortedBy { it.transferTime }
+        tx.run {
+            transferResponses(transferRepository.bySession(tableSessionId)) { transfer ->
+                if (transfer.toSessionId == tableSessionId) "IN" else "OUT"
+            }
         }
 
     override suspend fun getTransfers(
         startDate: String,
         endDate: String,
-    ): List<ItemTransferHistoryDto.ItemTransferHistoryResponseDto> =
-        dbQuery {
-            val startDateTime =
-                try {
-                    LocalDateTime.parse(startDate)
-                } catch (e: IllegalArgumentException) {
-                    throw validationFailed("Invalid startDate: $startDate")
+    ): List<ItemTransferHistoryDto.ItemTransferHistoryResponseDto> {
+        val startDateTime = parseDateTime(startDate, "startDate")
+        val endDateTime = parseDateTime(endDate, "endDate")
+        return tx.run {
+            val transfers = transferRepository.between(startDateTime, endDateTime)
+            val sessionsById = sessionsOf(transfers.flatMap { listOf(it.fromSessionId, it.toSessionId) })
+            // Exclude transfers where either session is training
+            val real =
+                transfers.filter { transfer ->
+                    !sessionsById.getValue(transfer.fromSessionId).isTraining && !sessionsById.getValue(transfer.toSessionId).isTraining
                 }
-            val endDateTime =
-                try {
-                    LocalDateTime.parse(endDate)
-                } catch (e: IllegalArgumentException) {
-                    throw validationFailed("Invalid endDate: $endDate")
-                }
+            transferResponses(real) { transfer -> if (transfer.fromSessionId == transfer.toSessionId) "IN" else "OUT" }
+        }
+    }
 
-            val transfers =
-                transferRepository
-                    .getTransfersBetween(startDateTime, endDateTime)
-                    // Exclude transfers where either session is training
-                    .filter { !it.fromTableSession.isTraining && !it.toTableSession.isTraining }
+    /**
+     * [transfers] as history entries, in their order, with [direction] per transfer: the moved lines (one
+     * `findByIds` and one `extrasOf` for all), their total in `BigDecimal`, the sessions' table numbers and the
+     * employee numbers. Runs inside the caller's transaction.
+     */
+    private fun transferResponses(
+        transfers: List<ItemTransferRecord>,
+        direction: (ItemTransferRecord) -> String,
+    ): List<ItemTransferHistoryDto.ItemTransferHistoryResponseDto> {
+        if (transfers.isEmpty()) return emptyList()
+        val lines = lineViewsById(transfers.flatMap { it.itemIds })
+        val tableNumbers = tableNumbersOf(transfers.flatMap { listOf(it.fromSessionId, it.toSessionId) })
+        val numbers = employeeNumbers(transfers.map { it.employeeId })
+        return transfers.map { transfer ->
+            val items =
+                transfer.itemIds
+                    .distinct()
+                    .sorted()
+                    .mapNotNull(lines::get)
+            ItemTransferHistoryDto.ItemTransferHistoryResponseDto(
+                transferId = transfer.id,
+                direction = direction(transfer),
+                fromTableNumber = tableNumbers.getValue(transfer.fromSessionId),
+                toTableNumber = tableNumbers.getValue(transfer.toSessionId),
+                employeeName = numbers.getValue(transfer.employeeId),
+                transferTime = transfer.transferTime.toString(),
+                items = items.toGroupedOrderItemResponseDto(),
+                totalAmount = formatDecimal(items.fold(BigDecimal.ZERO) { sum, line -> sum + line.finalPrice }),
+            )
+        }
+    }
 
-            transfers
-                .map { transfer ->
-                    val itemIds = transfer.transferredItemIds()
-                    val items =
-                        if (itemIds.isNotEmpty()) {
-                            OrderItem.find { OrderItemTable.id inList itemIds }.toList()
-                        } else {
-                            emptyList()
-                        }
-                    val totalAmount = items.sumOf { it.finalPrice }
+    /** [records] as line views with their options (one `extrasOf`), in their order. */
+    private fun lineViews(records: List<OrderItemRecord>): List<OrderLineView> {
+        val extras = orderItems.extrasOf(records.map { it.id })
+        return records.map { it.toLineView(extras[it.id].orEmpty()) }
+    }
 
-                    ItemTransferHistoryDto.ItemTransferHistoryResponseDto(
-                        transferId = transfer.id.value,
-                        direction = if (transfer.fromTableSession.id.value == transfer.toTableSession.id.value) "IN" else "OUT",
-                        fromTableNumber = transfer.fromTableSession.table.tableNumber,
-                        toTableNumber = transfer.toTableSession.table.tableNumber,
-                        employeeName = transfer.employee.employeeNumber,
-                        transferTime = transfer.transferTime.toString(),
-                        items = items.toGroupedOrderItemResponseDto(),
-                        totalAmount = formatDecimal(totalAmount),
-                    )
-                }.sortedBy { it.transferTime }
+    /** The lines among [ids] that exist, as line views keyed by id (one `findByIds`, one `extrasOf`). */
+    private fun lineViewsById(ids: Collection<Long>): Map<Long, OrderLineView> = lineViews(orderItems.findByIds(ids)).associateBy { it.id }
+
+    /** The sessions among [ids], keyed by id; each must exist (a foreign key holds it). */
+    private fun sessionsOf(ids: Collection<Long>): Map<Long, TableSessionRecord> =
+        ids.distinct().associateWith { id -> checkNotNull(sessions.findById(id)) { "table session $id is missing" } }
+
+    /** The table number of each session among [ids]. */
+    private fun tableNumbersOf(ids: Collection<Long>): Map<Long, String> = sessionsOf(ids).mapValues { it.value.tableNumber }
+
+    /** The employee number of each of [ids]; each must exist (a foreign key holds it). */
+    private fun employeeNumbers(ids: Collection<UUID>): Map<UUID, String> {
+        val distinct = ids.distinct()
+        val numbers = employees.employeeNumbersByIds(distinct)
+        distinct.forEach { id -> checkNotNull(numbers[id]) { "employee $id is missing" } }
+        return numbers
+    }
+
+    private fun parseDateTime(
+        value: String,
+        name: String,
+    ): LocalDateTime =
+        try {
+            LocalDateTime.parse(value)
+        } catch (e: IllegalArgumentException) {
+            throw validationFailed("Invalid $name: $value")
         }
 
     /**
-     * `CANCEL_ORDER_ITEMS` has always been in [ExceptionConverter.shouldAuditOperation]'s critical
-     * list and `OrderItemRoutes` documents that the cancellation "is recorded on the TSE and in the
-     * audit trail" — but nothing in this package ever called the wrapper that consults that list,
-     * so a Storno left `transaction_audit_log` untouched (E2E-2026-09-20 #4). The `operation`
-     * string in the route is the *approval-request* name for `requirePermissionOrDefer`, not an
-     * audit write.
+     * `CANCEL_ORDER_ITEMS` has always been in [OperationAuditor]'s critical list and `OrderItemRoutes` documents
+     * that the cancellation "is recorded on the TSE and in the audit trail" (E2E-2026-09-20 #4). The audit row is
+     * written by the wrapper, which also stamps `authorization_type` from any elevation in force, or
+     * `APPROVAL_REQUEST` with the approving manager when this runs as a deferred action — `DeferredActionExecutor`
+     * puts an `ApprovalAuthorization` on the coroutine context, because the route has already answered 202 and no
+     * `AuthorizationResult` reaches this layer (E2E-2026-09-20 round 2, R2-1). It wraps the retries, so a conflict a
+     * retry resolves leaves no FAILED row, and the signing, so a FAIL-mode revert is audited as the failure it is.
      *
-     * The audit row is written by the wrapper, which also stamps `authorization_type` from any
-     * elevation in force, or `APPROVAL_REQUEST` with the approving manager when this runs as a
-     * deferred action — `DeferredActionExecutor` puts an `ApprovalAuthorization` on the coroutine
-     * context, because the route has already answered 202 and no `AuthorizationResult` reaches
-     * this layer (E2E-2026-09-20 round 2, R2-1).
+     * Three steps: [cancelInTransaction] writes everything in one REPEATABLE_READ write transaction, retried on a
+     * serialization failure; then, after the commit and outside every transaction, the table card is sent and the
+     * batch is signed once ([completeCancelled]). Nothing external runs inside a transaction or a retry, so a
+     * rolled-back attempt announces nothing and the batch is never signed twice.
      */
     override suspend fun cancelOrderItems(
         item: List<Long>,
@@ -252,295 +245,228 @@ class OrderItemServiceImpl(
         reason: String?,
         sourceTableId: Long,
     ): OrderItemDto.OrderItemOperationResultDto =
-        ExceptionConverter.catchingThrows(
-            context = "cancelOrderItems(items=${item.size}, sourceTableId=$sourceTableId)",
-            employeeId = employeeId,
-            entityType = "OrderItem",
-            operation = "CANCEL_ORDER_ITEMS",
-            deviceId = deviceId,
-            auditEntity = { AuditEntityRef(id = sourceTableId.toString(), name = it.message) },
+        auditor.audited(
+            AuditSpec(
+                context = "cancelOrderItems(items=${item.size}, sourceTableId=$sourceTableId)",
+                employeeId = employeeId,
+                operation = "CANCEL_ORDER_ITEMS",
+                entityType = "OrderItem",
+                deviceId = deviceId,
+                auditEntity = { AuditEntityRef(id = sourceTableId.toString(), name = it.message) },
+            ),
         ) {
-            cancelOrderItemsInternal(item, employeeId, deviceId, reason, sourceTableId)
+            val prepared =
+                withRetryThrows(operationName = "cancelOrderItems(table=$sourceTableId, items=${item.size})", config = RetryConfig.AGGRESSIVE) {
+                    val mode = configManager.getTseMode()
+                    tx.run(write = true, isolation = Isolation.REPEATABLE_READ) {
+                        cancelInTransaction(item, employeeId, deviceId, reason, sourceTableId, mode)
+                    }
+                }
+            completeCancelled(prepared)
         }
 
-    private suspend fun cancelOrderItemsInternal(
+    /**
+     * The writes of [cancelOrderItems], on the caller's write transaction, in today's order of checks and
+     * exceptions. Reads and writes go through records and shared SQL only, so nothing
+     * here reads a row through a cache that missed one of these writes.
+     */
+    @Suppress("LongParameterList")
+    private fun cancelInTransaction(
         item: List<Long>,
         employeeId: String,
         deviceId: String,
         reason: String?,
         sourceTableId: Long,
-    ): OrderItemDto.OrderItemOperationResultDto {
-        data class TseSigningData(
-            /**
-             * M2: ONE payload covering every item in this cancel action, signed ONCE — exactly as
-             * an order of N items is signed once over all its lines. The N `Cancellation` rows are
-             * stamped with [batchId] so the export emits them as ONE Vorgang carrying N Bonpos
-             * lines, which is what makes a single signature verifiable against it.
-             */
-            val processData: String,
-            val clientId: String,
-            val referenceId: String,
-            val batchId: String,
-            val cancelledItemIds: List<Long>,
-        )
+        mode: TseMode,
+    ): PreparedCancellation {
+        // The terminal resolution and the fiscal-signing guard run FAIL-FAST, before any cancellation row exists, so
+        // a rejection rolls back nothing. requireSigningTerminal rejects non-terminal (admin-web) clients from fiscal
+        // ops and standardizes the not-found code to CARD_TERMINAL_NOT_FOUND (TerminalSigningGuard).
+        val terminal = requireSigningTerminal(terminalRepository, deviceId, mode)
 
-        data class CancellationResult(
-            val operationResult: OrderItemDto.OrderItemOperationResultDto,
-            val tseSigningData: TseSigningData,
-        )
-
-        // Phase 1: DB transaction (retryable) — cancel items, collect TSE data
-        val phase1 =
-            withRetryThrows(
-                operationName = "cancelOrderItems(table=$sourceTableId, items=${item.size})",
-                config = RetryConfig.AGGRESSIVE,
-            ) {
-                dbQuery(transactionIsolation = Connection.TRANSACTION_REPEATABLE_READ) {
-                    // Hoisted, along with the terminal resolution + signing guard right below, so a
-                    // fiscal-safety rejection fires BEFORE any Cancellation row is ever created — a
-                    // throw here rolls back nothing because nothing has been written yet.
-                    val mode = configManager.getTseMode()
-
-                    // Resolve the terminal and enforce the fiscal-signing guard FAIL-FAST, before any
-                    // cancellation entity exists. Previously this ran late (right before signing,
-                    // after the cancellation rows + item-status updates were already made), so a
-                    // rejection had to roll back an already-committed cancellation. See
-                    // TransactionSigningGuard for the rule.
-                    // requireSigningTerminal rejects non-terminal (admin-web) clients from fiscal ops
-                    // and standardizes the not-found code to CARD_TERMINAL_NOT_FOUND (TerminalSigningGuard).
-                    val terminal = requireSigningTerminal(terminalRepository, deviceId, mode)
-
-                    // 1. Find required entities
-                    val employee =
-                        Employee.findById(UUID.fromString(employeeId))
-                            ?: throw employeeNotFound(employeeId)
-
-                    val table =
-                        RTable.findById(sourceTableId)
-                            ?: throw tableNotFound(sourceTableId)
-
-                    val session =
-                        table.currentSession
-                            ?: throw validationFailed("No active session for table: $sourceTableId")
-
-                    if (session.completed) {
-                        throw PosException(
-                            PosErrorCode.SESSION_ALREADY_CLOSED,
-                            HttpStatusCode.Conflict,
-                            "Cannot cancel items: session ${session.id.value} is already completed",
-                        )
-                    }
-
-                    // 1b. Validate training mode
-                    if (session.isTraining != employee.trainingMode) {
-                        throw PosException(
-                            PosErrorCode.TRAINING_MODE_MISMATCH,
-                            HttpStatusCode.Conflict,
-                            "Cannot cancel items: employee training mode (${employee.trainingMode}) " +
-                                "does not match session training mode (${session.isTraining})",
-                        )
-                    }
-
-                    // 2. Validate items
-                    val orderItems =
-                        session.orderItems.filter {
-                            item.contains(it.id.value) && it.itemStatus == ItemStatus.OPEN
-                        }
-                    if (orderItems.isEmpty() || orderItems.size != item.size) {
-                        throw validationFailed(
-                            "Invalid item IDs: expected ${item.size}, found ${orderItems.size}",
-                        )
-                    }
-
-                    // 3. Collect TSE signing data — ONE payload for the whole cancel action (M2).
-                    //
-                    // Anhang I p.113/117: the reversal sign lives in MENGE only; the Preis stays the
-                    // Brutto-Einzelpreis. Negating both signed a semantically positive order, and
-                    // string-prefixing an already-negative deposit price produced the malformed
-                    // "--0.25" (round-3 TSER-7).
-                    //
-                    // One payload, one signature, one Vorgang — mirroring createOrder, which signs once
-                    // over all of an order's lines. The batch id below is what lets the export emit
-                    // these N rows as that single Vorgang instead of N separate Belege.
-                    val processData =
-                        ProcessDataBuilder.build(
-                            processType = ProcessType.BESTELLUNG_V1,
-                            items =
-                                orderItems
-                                    .toGroupedOrderItemResponseDto()
-                                    .negativeItemQuantity(),
-                        )
-                    val batchId = UUID.randomUUID().toString()
-
-                    val clientId = terminal.clientId
-
-                    // 4. Create cancellation records and update item status
-                    orderItems.forEach { orderItem ->
-                        cancellationRepository
-                            .createCancellation(
-                                employee = employee,
-                                orderItem = orderItem,
-                                reason = reason,
-                                transaction = null,
-                                isTraining = employee.trainingMode,
-                                // M2: every row from this ONE cancel action carries the same batch id, so the
-                                // export emits them as ONE Vorgang with N Bonpos lines — the shape the single
-                                // signature actually covers.
-                            ).also { it.batchId = batchId }
-                        orderItem.itemStatus = ItemStatus.CANCELLED
-                    }
-
-                    // 4b. Invalidate vouchers linked to cancelled items
-                    orderItems
-                        .filter { it.product.productNumber == "VOU" }
-                        .forEach { orderItem ->
-                            val voucher = Voucher.find { VoucherTable.orderItem eq orderItem.id }.firstOrNull()
-                            if (voucher != null &&
-                                voucher.status == VoucherStatus.ACTIVE &&
-                                voucher.remainingValue.compareTo(voucher.originalValue) == 0
-                            ) {
-                                voucher.invalidate(
-                                    reason = "Order cancelled${reason?.let { ": $it" } ?: ""}",
-                                    source = VoucherInvalidationSource.ORDER_CANCELLED,
-                                )
-                                logger.info(
-                                    "OrderItemServiceImpl.cancelOrderItems: invalidated voucher " +
-                                        "${voucher.voucherNumber} for cancelled order item ${orderItem.id.value}",
-                                )
-                            }
-                        }
-
-                    val cancelledTotal = orderItems.sumOf { it.finalPrice }.toDecimalString()
-                    val operationResult =
-                        OrderItemDto.OrderItemOperationResultDto.forCancellation(
-                            itemIds = orderItems.map { it.id.value },
-                            totalAmount = cancelledTotal,
-                        )
-
-                    // 5. Complete session if no remaining open items (the one closing rule)
-                    val completedSession = tableSessionRepository.completeIfNoOpenItems(session.id.value)
-                    if (completedSession != null) {
-                        val statusUpdate =
-                            createTableStatusUpdateDto(
-                                table = completedSession.table,
-                                status = completedSession.table.tableStatus,
-                                sessionId = completedSession.id.value,
-                                sessionStartTime = completedSession.startTime.toString(),
-                                // The session's OWNER, not the acting employee — the same
-                                // distinction `openedTableCard` draws for transfers. Sending the
-                                // canceller relabelled the table on every device that took the
-                                // push, until someone forced an authoritative fetch
-                                // (E2E-2026-09-20 #5).
-                                employee = completedSession.employeeId,
-                            )
-                        NotificationService.notifyTableStatusUpdate(statusUpdate)
-                    } else {
-                        // Items remain open — table stays OCCUPIED; emit so the live open amount refreshes.
-                        // Emitted in-transaction to mirror the adjacent completion branch; SSE is a hint, corrected by the next event / authoritative fetch.
-                        val statusUpdate =
-                            createTableStatusUpdateDto(
-                                table = session.table,
-                                status = TableStatus.OCCUPIED,
-                                // See the completed branch above: the card names the session's
-                                // waiter, who may not be the employee cancelling.
-                                employee = session.employeeId,
-                                sessionId = session.id.value,
-                                sessionStartTime = session.startTime.toString(),
-                                isTraining = session.isTraining,
-                            )
-                        NotificationService.notifyTableStatusUpdate(statusUpdate)
-                    }
-
-                    CancellationResult(
-                        operationResult = operationResult,
-                        tseSigningData =
-                            TseSigningData(
-                                processData = processData,
-                                clientId = clientId,
-                                referenceId = batchId,
-                                batchId = batchId,
-                                cancelledItemIds = orderItems.map { it.id.value },
-                            ),
-                    )
-                }
-            }
-
-        val (operationResult, tseSigningData) = phase1
-
-        // Phase 2: TSE signing via shared resolver — ONE transaction for the whole cancel action,
-        // matching the ONE Vorgang the export emits for this batch (M2).
-        // The gateway reads the mode, then the failure behaviour, then signs.
-        //
-        // Fiscal/registration guard now enforced FAIL-FAST at the top of Phase 1 (pre-commit,
-        // before any cancellation row was created) — see TransactionSigningGuard.assertMaySign
-        // above. A post-commit check here could no longer roll back an already-committed
-        // cancellation.
-        val signingRequest =
-            SaleSigningRequest(
-                kind = SaleSigningKind.ORDER,
-                processData = tseSigningData.processData,
-                referenceId = tseSigningData.referenceId,
-                clientId = tseSigningData.clientId,
-                entityType = TseEntityType.CANCELLATION,
+        // 1. The employee, the table and its active session
+        val employee = employees.getEmployeeById(UUID.fromString(employeeId)) ?: throw employeeNotFound(employeeId)
+        val table = tables.findById(sourceTableId) ?: throw tableNotFound(sourceTableId)
+        val current = table.currentSession ?: throw validationFailed("No active session for table: $sourceTableId")
+        val session = checkNotNull(sessions.findById(current.id)) { "table $sourceTableId points at missing session ${current.id}" }
+        if (session.completed) {
+            throw PosException(
+                PosErrorCode.SESSION_ALREADY_CLOSED,
+                HttpStatusCode.Conflict,
+                "Cannot cancel items: session ${session.id} is already completed",
             )
-        val decision = saleSigning.attempt(signingRequest)
-        val signedTx = decision.transaction
-
-        dbQuery {
-            tseSigningData.cancelledItemIds.forEach { itemId ->
-                val cancellation = Cancellation.find { CancellationTable.orderItemId eq itemId }.firstOrNull()
-                if (cancellation != null) {
-                    if (signedTx != null) cancellation.tseTransaction = signedTx
-                    cancellation.tseSigningStatus = decision.status
-                }
-            }
         }
 
+        // 1b. Training mode
+        if (session.isTraining != employee.trainingMode) {
+            throw PosException(
+                PosErrorCode.TRAINING_MODE_MISMATCH,
+                HttpStatusCode.Conflict,
+                "Cannot cancel items: employee training mode (${employee.trainingMode}) " +
+                    "does not match session training mode (${session.isTraining})",
+            )
+        }
+
+        // 2. The lines: each named one must be an OPEN line of this session. Read here, at the column scales.
+        val lines = lineViews(orderItems.bySession(session.id, ItemStatus.OPEN).filter { it.id in item })
+        if (lines.isEmpty() || lines.size != item.size) {
+            throw validationFailed("Invalid item IDs: expected ${item.size}, found ${lines.size}")
+        }
+        val lineIds = lines.map { it.id }
+
+        // 3. ONE payload for the whole cancel action (M2), from the lines as read.
+        //
+        // Anhang I p.113/117: the reversal sign lives in MENGE only; the Preis stays the Brutto-Einzelpreis.
+        // Negating both signed a semantically positive order, and string-prefixing an already-negative deposit
+        // price produced the malformed "--0.25" (round-3 TSER-7).
+        //
+        // One payload, one signature, one Vorgang — mirroring createOrder, which signs once over all of an order's
+        // lines. The batch id below is what lets the export emit these N rows as that single Vorgang instead of N
+        // separate Belege.
+        val processData =
+            ProcessDataBuilder.build(
+                processType = ProcessType.BESTELLUNG_V1,
+                items = lines.toGroupedOrderItemResponseDto().negativeItemQuantity(),
+            )
+        val batchId = UUID.randomUUID().toString()
+
+        // 4. The cancellation rows, all carrying the batch id (M2), and the lines CANCELLED
+        cancellationRepository.insertBatch(lines.map { NewCancellation(it.id, reason, employee.id, employee.trainingMode, batchId) })
+        // Only lines still OPEN change; a count short of the batch means one was closed after the read above (by a bill
+        // or another cancel on an engine whose isolation let it through), so the whole cancel rolls back with the
+        // pre-check's refusal.
+        val cancelled = orderItems.cancelOpen(lineIds)
+        if (cancelled != lineIds.size) {
+            throw validationFailed("Invalid item IDs: expected ${item.size}, found $cancelled")
+        }
+
+        // 4b. Invalidate the unused vouchers sold on cancelled items (one conditional UPDATE each)
+        invalidateSoldVouchers(lines.filter { it.productNumber == "VOU" }.map { it.id }, reason)
+
+        val cancelledTotal = lines.fold(BigDecimal.ZERO) { sum, line -> sum + line.finalPrice }.toDecimalString()
+
+        // 5. Complete the session if no line remains open (the one closing rule), and the card of the table after it
+        val completed = lifecycle.completeIfNoOpenItems(session.id)
+        val card =
+            if (completed != null) {
+                // The session's OWNER, not the acting employee: sending the canceller relabelled the table on every
+                // device that took the push, until someone forced an authoritative fetch (E2E-2026-09-20 #5).
+                // isTraining false, as the entity card always sent it for a closed session.
+                cards.card(
+                    completed.tableId,
+                    tableStatusOf(completed.tableId),
+                    owner = completed.employeeId,
+                    session = SessionCardRef(id = completed.id, startTime = completed.startTime, isTraining = false),
+                )
+            } else {
+                // Lines remain open: the table stays OCCUPIED; the card carries the live open amount and names the
+                // session's waiter, who may not be the employee cancelling.
+                cards.card(table.id, TableStatus.OCCUPIED, owner = session.employeeId, session = session.toCardRef())
+            }
+
+        return PreparedCancellation(
+            result = OrderItemDto.OrderItemOperationResultDto.forCancellation(itemIds = lineIds, totalAmount = cancelledTotal),
+            signing =
+                SaleSigningRequest(
+                    kind = SaleSigningKind.ORDER,
+                    processData = processData,
+                    referenceId = batchId,
+                    clientId = terminal.clientId,
+                    entityType = TseEntityType.CANCELLATION,
+                ),
+            batchId = batchId,
+            itemIds = lineIds,
+            card = card,
+        )
+    }
+
+    /** Invalidates the vouchers sold on the cancelled lines [voucherItemIds] that are still unused. */
+    private fun invalidateSoldVouchers(
+        voucherItemIds: List<Long>,
+        reason: String?,
+    ) {
+        val vouchersByItemId = voucherLedger.vouchersForItems(voucherItemIds)
+        voucherItemIds.forEach { itemId ->
+            val voucher = vouchersByItemId[itemId] ?: return@forEach
+            val reasonText = "Order cancelled${reason?.let { ": $it" } ?: ""}"
+            if (voucherLedger.invalidateIfUnused(voucher.id, reasonText, VoucherInvalidationSource.ORDER_CANCELLED)) {
+                logger.info(
+                    "OrderItemServiceImpl.cancelOrderItems: invalidated voucher " +
+                        "${voucher.voucherNumber} for cancelled order item $itemId",
+                )
+            }
+        }
+    }
+
+    /** Table [tableId]'s status as this transaction sees it now. Needs the caller's transaction. */
+    private fun tableStatusOf(tableId: Long): TableStatus = checkNotNull(tables.findById(tableId)) { "table $tableId vanished" }.tableStatus
+
+    /**
+     * The work after a cancel committed: the table card, then the ONE signing of the batch through the sale-signing
+     * gateway, outside every transaction. The fiscal guard ran before anything was written ([cancelInTransaction]),
+     * so a post-commit check could no longer roll anything back. The attempt and every write after it run to
+     * completion under `NonCancellable` ([signToCompletion]) and address the batch by its id: nothing re-drives a
+     * cancellation batch, so a caller cancelled even during the TSE call still gets every row signed and linked, or
+     * queued, and a FAIL-mode outcome reverts the whole batch (one Vorgang, unsigned).
+     */
+    private suspend fun completeCancelled(prepared: PreparedCancellation): OrderItemDto.OrderItemOperationResultDto {
+        // The live table status, now that the cancellation committed. SSE is a hint, corrected by the next event or
+        // an authoritative fetch.
+        NotificationService.notifyTableStatusUpdate(prepared.card)
+
+        signToCompletion { signAndRecord(prepared) }
+        return prepared.result
+    }
+
+    /**
+     * Signs the committed batch [prepared] and records the outcome on every row: the TSE transaction and status, and
+     * in QUEUE mode its one Nachsignierung entry (`PENDING` when the enqueue fails). In FAIL mode the batch is
+     * reverted and the 503 `TSE_SIGNING_FAILED` returned for [signToCompletion] to throw.
+     */
+    private suspend fun signAndRecord(prepared: PreparedCancellation): PosException? {
+        val decision = saleSigning.attempt(prepared.signing)
+        tx.run(write = true) {
+            cancellationRepository.recordSigning(prepared.batchId, decision.transaction?.id, decision.status)
+        }
         if (decision.enqueue) {
-            // referenceId is the batch id — one queue entry re-drives the whole Vorgang. It used to
-            // be `item.joinToString(";")`, which overflows TseSigningQueueTable.referenceId
-            // (varchar(100)) at ~12 items; and the call was unguarded, so the resulting 22001
-            // escaped as a 500 AFTER the cancellation had committed, stranding it unsigned with no
-            // queue row at all.
+            // referenceId is the batch id: one queue entry re-drives the whole Vorgang. An unguarded failure here
+            // (it was a 22001 on a joined item list once) escaped as a 500 AFTER the cancellation had committed,
+            // stranding it unsigned with no queue row at all.
             try {
-                saleSigning.enqueue(signingRequest.copy(referenceId = tseSigningData.batchId), decision)
+                saleSigning.enqueue(prepared.signing, decision)
+            } catch (e: CancellationException) {
+                throw e
             } catch (eq: Exception) {
                 logger.error(
                     "OrderItemServiceImpl.cancelOrderItems: failed to queue cancellation batch " +
-                        "${tseSigningData.batchId} — it stays PENDING for the sweeper",
+                        "${prepared.batchId} — it stays PENDING with no queue entry and no sweeper re-drives it",
                     eq,
                 )
-                dbQuery {
-                    tseSigningData.cancelledItemIds.forEach { itemId ->
-                        Cancellation
-                            .find { CancellationTable.orderItemId eq itemId }
-                            .firstOrNull()
-                            ?.tseSigningStatus = TseSigningStatus.PENDING
-                    }
-                }
+                tx.run(write = true) { cancellationRepository.setSigningStatus(prepared.batchId, TseSigningStatus.PENDING) }
             }
         }
-
-        decision.rethrow?.let {
-            // FAIL mode: the whole batch is one Vorgang and it went unsigned, so revert all of it.
-            logger.error("OrderItemServiceImpl.cancelOrderItems: TSE signing failed, FAIL mode — reverting cancellation", it)
-            dbQuery {
-                tseSigningData.cancelledItemIds.forEach { itemId ->
-                    OrderItem.findById(itemId)?.itemStatus = ItemStatus.OPEN
-                    Cancellation.find { CancellationTable.orderItemId eq itemId }.forEach { it.delete() }
-                }
-            }
-            throw PosException(
-                PosErrorCode.TSE_SIGNING_FAILED,
-                HttpStatusCode.ServiceUnavailable,
-                "TSE signing failed for cancellation of items ${tseSigningData.cancelledItemIds}",
-            )
+        val failure = decision.rethrow ?: return null
+        // FAIL mode: the whole batch is one Vorgang and it went unsigned, so revert all of it.
+        logger.error("OrderItemServiceImpl.cancelOrderItems: TSE signing failed, FAIL mode — reverting cancellation", failure)
+        tx.run(write = true) {
+            orderItems.setStatus(prepared.itemIds, ItemStatus.OPEN)
+            cancellationRepository.deleteBatch(prepared.batchId)
         }
-
-        return operationResult
+        return PosException(
+            PosErrorCode.TSE_SIGNING_FAILED,
+            HttpStatusCode.ServiceUnavailable,
+            "TSE signing failed for cancellation of items ${prepared.itemIds}",
+        )
     }
 
-    /** Audited for the same reason as [cancelOrderItems] — see its KDoc. */
+    /**
+     * Audited for the same reason as [cancelOrderItems] — see its KDoc. The audit wraps the retries, so a conflict a
+     * retry resolves leaves no FAILED row.
+     *
+     * [transferInTransaction] writes everything in one REPEATABLE_READ write transaction, retried on a
+     * serialization failure; the table cards it built are sent, and a rotation it advanced is published, only after
+     * the commit. A retried attempt can pick a different rotated owner, and a rolled-back one announces nothing.
+     */
     override suspend fun transferOrderItems(
         item: List<Long>,
         employeeId: String,
@@ -550,85 +476,72 @@ class OrderItemServiceImpl(
         reason: String?,
         ownerBasisEmployeeId: String,
     ): OrderItemDto.OrderItemOperationResultDto =
-        ExceptionConverter.catchingThrows(
-            context = "transferOrderItems(from=$currentTableId, to=$targetTableId, items=${item.size})",
-            employeeId = employeeId,
-            entityType = "OrderItem",
-            operation = "TRANSFER_ORDER_ITEMS",
-            deviceId = deviceId,
-            auditEntity = { AuditEntityRef(id = targetTableId.toString(), name = "${it.message} | Grund: $reason") },
+        auditor.audited(
+            AuditSpec(
+                context = "transferOrderItems(from=$currentTableId, to=$targetTableId, items=${item.size})",
+                employeeId = employeeId,
+                operation = "TRANSFER_ORDER_ITEMS",
+                entityType = "OrderItem",
+                deviceId = deviceId,
+                auditEntity = { AuditEntityRef(id = targetTableId.toString(), name = "${it.message} | Grund: $reason") },
+            ),
         ) {
-            transferOrderItemsInternal(item, employeeId, deviceId, targetTableId, currentTableId, reason, ownerBasisEmployeeId)
+            val request = ItemTransferRequest(item, employeeId, targetTableId, currentTableId, reason, ownerBasisEmployeeId)
+            val (transferResult, tableCards, rotated) =
+                withRetryThrows(
+                    operationName = "transferOrderItems(from=$currentTableId, to=$targetTableId, items=${item.size})",
+                    config = RetryConfig.AGGRESSIVE,
+                ) {
+                    // Read before the transaction: the owner policy is non-suspend and runs inside it.
+                    val roundRobin = configManager.isRoundRobinAssignment()
+                    tx.run(write = true, isolation = Isolation.REPEATABLE_READ) { transferInTransaction(request, roundRobin) }
+                }
+            tableCards.forEach { NotificationService.notifyTableStatusUpdate(it) }
+            // A station's transfer onto a free table advanced the rotation cursor. The transaction has committed
+            // and no table/rotation/config lock is held any more, which publishCurrent requires. A rolled-back
+            // attempt never gets here; a retried one publishes once.
+            if (rotated) RotationNextNotifier.publishCurrent()
+            transferResult
         }
 
-    private suspend fun transferOrderItemsInternal(
-        item: List<Long>,
-        employeeId: String,
-        deviceId: String,
-        targetTableId: Long,
-        currentTableId: Long,
-        reason: String?,
-        ownerBasisEmployeeId: String,
-    ): OrderItemDto.OrderItemOperationResultDto {
-        // Table cards are built inside the transaction (lazy loading) but sent only after it commits:
-        // a retried attempt can pick a different rotated owner, and a rolled-back one announces nothing.
-        val (transferResult, tableCards, rotated) =
-            withRetryThrows(
-                operationName = "transferOrderItems(from=$currentTableId, to=$targetTableId, items=${item.size})",
-                config = RetryConfig.AGGRESSIVE,
-            ) {
-                dbQuery(transactionIsolation = Connection.TRANSACTION_REPEATABLE_READ) {
-                    transferInTransaction(item, employeeId, targetTableId, currentTableId, reason, ownerBasisEmployeeId)
-                }
-            }
-        tableCards.forEach { NotificationService.notifyTableStatusUpdate(it) }
-        // A station's transfer onto a free table advanced the rotation cursor. The transaction has committed
-        // and no table/rotation/config lock is held any more, which publishCurrent requires. A rolled-back
-        // attempt never gets here; a retried one publishes once.
-        if (rotated) RotationNextNotifier.publishCurrent()
-        return transferResult
-    }
-
     /**
-     * The body of [transferOrderItems], run inside its REPEATABLE_READ transaction.
+     * The body of [transferOrderItems], on its REPEATABLE_READ write transaction, in today's order of checks:
+     * employee (404) → both tables locked ascending → source active session (400) → training (409) → target (404)
+     * → every locked table written → items (400) → owner basis (404) → owner decision → owner training (409) →
+     * target session → transfer row → item moves → source close → cards. Reads and writes go through records and
+     * shared SQL only, so nothing here reads a row through a cache that missed one of
+     * these writes.
      *
-     * Lock order: `r_table FOR UPDATE` on the source AND target rows, ascending by id → session rows
-     * (written by getOrCreateSession, the item moves and completeSession) → `rotationMutex` →
-     * `configMutex` (both inside the owner policy's rotation pick). Tables come first, in one global
-     * order, so opposite transfers cannot deadlock each other, and neither can a concurrent
-     * `createOrder`, which holds its table lock while it waits for `rotationMutex`. Postgres cannot
-     * detect a cycle that runs through that in-process mutex.
+     * Lock order: the `r_table` rows of the source AND target, ascending by id (`RTableRepository.lockRow`) → the
+     * rotation lock → `ORDER_ROTATION_CURSOR` (1003) → `CONFIG_ROW_INSERT` (1004) (inside the owner policy's
+     * rotation pick) → session rows. Tables come first, in one global order, so opposite transfers cannot deadlock
+     * each other, and neither can a concurrent `createOrder`, which holds its table lock while it waits for the
+     * rotation lock. Postgres cannot detect a cycle that runs through that in-process lock.
      *
-     * Under REPEATABLE_READ, the `FOR UPDATE` locks above give mutual exclusion but do NOT by
-     * themselves refresh a concurrent transaction's snapshot — a transfer into an already-open
-     * target writes no table or session row of its own, so a bill that snapshotted the target
-     * table earlier would otherwise wait on the lock and then complete the session without ever
-     * seeing the moved-in OPEN items. The write to every locked table's `updateAt` right after the
-     * target lookup below forces that bill to retry against a fresh snapshot instead.
+     * Under REPEATABLE_READ the row locks give mutual exclusion but do NOT by themselves refresh a concurrent
+     * transaction's snapshot: a transfer into an already-open target writes no table or session row of its own, so
+     * a bill that snapshotted the target table earlier would otherwise wait on the lock and then complete the
+     * session without ever seeing the moved-in OPEN items. Writing every locked table row ([RTableRepository.touch])
+     * right after the target lookup forces that bill to retry against a fresh snapshot instead.
      */
-    private suspend fun transferInTransaction(
-        item: List<Long>,
-        employeeId: String,
-        targetTableId: Long,
-        currentTableId: Long,
-        reason: String?,
-        ownerBasisEmployeeId: String,
+    private fun transferInTransaction(
+        request: ItemTransferRequest,
+        roundRobin: Boolean,
     ): Triple<OrderItemDto.OrderItemOperationResultDto, List<NotificationDto.TableStatusUpdateDto>, Boolean> {
-        val tableCards = mutableListOf<NotificationDto.TableStatusUpdateDto>()
+        val employeeId = request.employeeId
+        val currentTableId = request.currentTableId
+        val targetTableId = request.targetTableId
 
-        // 1. Find required entities
-        val employee =
-            Employee.findById(UUID.fromString(employeeId))
-                ?: throw employeeNotFound(employeeId)
-
+        // 1. The employee, then both table rows locked ascending (an unknown id locks nothing and is refused below)
+        val employee = employees.getEmployeeById(UUID.fromString(employeeId)) ?: throw employeeNotFound(employeeId)
         val lockedTables =
             listOf(currentTableId, targetTableId)
                 .distinct()
                 .sorted()
-                .associateWith { tableRepository.getTableByIdForUpdate(it) }
+                .filter { tables.lockRow(it) }
 
         val currentSession =
-            tableSessionRepository.getActiveSessionByTableId(currentTableId)
+            sessions.activeByTable(currentTableId)
                 ?: throw validationFailed("No active session for table: $currentTableId")
 
         // 1b. Validate training mode
@@ -641,49 +554,46 @@ class OrderItemServiceImpl(
             )
         }
 
-        val targetTable = lockedTables[targetTableId] ?: throw tableNotFound(targetTableId)
+        val targetTable = (if (targetTableId in lockedTables) tables.findById(targetTableId) else null) ?: throw tableNotFound(targetTableId)
 
-        // 1c-lock. Write every locked table row so a bill that took its REPEATABLE_READ snapshot
-        // before this transfer started has a genuine write-write conflict, not just an overlapping
-        // FOR UPDATE lock. Under REPEATABLE_READ a plain row lock gives mutual exclusion but does
-        // NOT refresh the other transaction's snapshot: a transfer into an already-open target
-        // writes no table or session row of its own, so without this write a bill could complete
-        // the session on a stale snapshot that never saw the moved-in OPEN items
-        // (BillServiceImpl.kt ~1891) — the same corruption OrderServiceImpl guards against at its
-        // 2b-lock. The write makes the loser take a serialization error and retry with a fresh
-        // snapshot. Do NOT remove this line; the FOR UPDATE locks alone do not close the race.
-        lockedTables.values.forEach { it?.updateAt = currentTimeStamp() }
+        // 1c-lock. Write every locked table row so a bill that took its REPEATABLE_READ snapshot before this transfer
+        // started has a genuine write-write conflict, not just an overlapping row lock: without this write a bill
+        // could complete the target session on a stale snapshot that never saw the moved-in OPEN items — the same
+        // corruption OrderServiceImpl guards against at its 2b-lock. The loser takes a serialization error and
+        // retries with a fresh snapshot. Do NOT remove this; the row locks alone do not close the race.
+        lockedTables.forEach { tables.touch(it) }
 
-        // 2. Validate items — before the owner/session resolution below, so an invalid item list
-        // never advances the in-memory rotation cursor on an attempt that is about to roll back.
-        val orderItems = currentSession.orderItems.filter { item.contains(it.id.value) }
-        if (orderItems.isEmpty() || orderItems.size != item.size) {
-            throw validationFailed(
-                "Invalid item IDs: expected ${item.size}, found ${orderItems.size}",
-            )
+        // 2. Validate items (any status, as the session's lines always were read) — before the owner/session
+        // resolution below, so an invalid item list never advances the rotation cursor on an attempt that is about
+        // to roll back.
+        val lines = lineViews(orderItems.bySession(currentSession.id, status = null).filter { it.id in request.item })
+        if (lines.isEmpty() || lines.size != request.item.size) {
+            throw validationFailed("Invalid item IDs: expected ${request.item.size}, found ${lines.size}")
         }
+        val lineIds = lines.map { it.id }
 
-        // If the transfer OPENS the target table, an order station never owns that session; a
-        // person still does (spec 2026-09-14 §4.1, §8). Resolved only when no session is active.
-        // The owner follows whoever ASKED (the station, or the cashier at a till), not a manager lent to
-        // that device to authorise it: [employee] is the actor on the records, never the table's owner.
+        // If the transfer OPENS the target table, an order station never owns that session; a person still does
+        // (spec 2026-09-14 §4.1, §8). Resolved only when no session is active. The owner follows whoever ASKED (the
+        // station, or the cashier at a till), not a manager lent to that device to authorise it: [employee] is the
+        // actor on the records, never the table's owner.
         val ownerBasis =
-            if (ownerBasisEmployeeId == employeeId) {
+            if (request.ownerBasisEmployeeId == employeeId) {
                 employee
             } else {
-                Employee.findById(UUID.fromString(ownerBasisEmployeeId)) ?: throw employeeNotFound(ownerBasisEmployeeId)
+                employees.getEmployeeById(UUID.fromString(request.ownerBasisEmployeeId))
+                    ?: throw employeeNotFound(request.ownerBasisEmployeeId)
             }
         val ownerDecision =
-            if (tableSessionRepository.getActiveSessionByTableId(targetTableId) == null) {
-                ownerPolicy.ownerDecisionForBookingOpen(targetTable, ownerBasis)
+            if (sessions.activeByTable(targetTableId) == null) {
+                ownerPolicy.ownerDecisionForBookingOpen(targetTable, ownerBasis, roundRobin)
             } else {
                 null
             }
         val targetOwner = ownerDecision?.employee ?: employee
         val rotated = ownerDecision?.rotated == true
-        // startSession takes the session's training flag from its OWNER, and a rotated owner is not the
-        // acting employee. Refuse before the session exists, so real items never move into a training
-        // session (and a trainee's never into a real one).
+        // A new session takes its training flag from its OWNER, and a rotated owner is not the acting employee.
+        // Refuse before the session exists, so real items never move into a training session (and a trainee's
+        // never into a real one).
         if (targetOwner.trainingMode != employee.trainingMode) {
             throw PosException(
                 PosErrorCode.TRAINING_MODE_MISMATCH,
@@ -693,80 +603,61 @@ class OrderItemServiceImpl(
                     "employee training mode is (${employee.trainingMode})",
             )
         }
-        val targetSession =
-            tableSessionRepository.getOrCreateSession(
-                employee = targetOwner,
-                table = targetTable,
-            )
+        val (_, targetSession) = lifecycle.getOrCreate(targetTable, targetOwner)
 
-        // 3. Record one transfer event covering all items, then update each item.
-        // Validation above guarantees every item belongs to currentSession,
-        // so a single fromTable is correct.
-        transferRepository.createTransferBatch(
-            itemIds = orderItems.map { it.id.value },
-            fromTable = currentSession,
-            toTable = targetSession.second,
-            employee = employee,
-            reason = reason,
-        )
-        orderItems.forEach { orderItem ->
-            orderItem.session = targetSession.second
-            orderItem.transferred = true
-        }
+        // 3. Record one transfer event covering all items, then move them. Validation above guarantees every item
+        // belongs to currentSession, so a single from-session is correct.
+        transferRepository.insert(lineIds, currentSession.id, targetSession.id, employee.id, request.reason)
+        orderItems.moveToSession(lineIds, targetSession.id, transferred = true)
 
-        val transferredTotal = orderItems.sumOf { it.finalPrice }.toDecimalString()
+        val transferredTotal = lines.fold(BigDecimal.ZERO) { sum, line -> sum + line.finalPrice }.toDecimalString()
         val operationResult =
             OrderItemDto.OrderItemOperationResultDto.forTransfer(
-                itemIds = orderItems.map { it.id.value },
+                itemIds = lineIds,
                 targetTableId = targetTableId,
                 totalAmount = transferredTotal,
             )
 
         // 4. Complete the current session when nothing OPEN is left on it (the one closing rule).
-        val completedSession = tableSessionRepository.completeIfNoOpenItems(currentSession.id.value)
+        val completedSession = lifecycle.completeIfNoOpenItems(currentSession.id)
 
-        if (completedSession == null) {
-            // BOTH cards go out on BOTH exits of this function. Here the source session survives
-            // with fewer items, so its openAmount changed: without its card every floor plan keeps
-            // the pre-transfer total until someone taps refresh (E2E-2026-09-15 N6). The target's
-            // amount changed as well — whether this transfer opened it or it was already occupied —
-            // so its card is never conditional on a new session having been created.
-            tableCards += openedTableCard(currentSession)
-            tableCards += openedTableCard(targetSession.second)
-            return Triple(operationResult, tableCards, rotated)
-        }
-
-        // 5. The source session was completed as all its open items were transferred.
-        tableCards +=
-            createTableStatusUpdateDto(
-                table = completedSession.table,
-                status = completedSession.table.tableStatus,
-                sessionId = completedSession.id.value,
-                sessionStartTime = completedSession.startTime.toString(),
-                employee = employee,
-            )
-        // The target card, unconditionally — the same rule as the early exit above. Guarding it
-        // on `targetSession.first` (which means getOrCreateSession CREATED a session, i.e. the
-        // target was free) left an already-occupied target showing its pre-transfer total on
-        // every other device whenever the source emptied out (E2E-2026-09-16 F14). The early
-        // return above makes the two exits mutually exclusive, so this cannot double-emit.
-        tableCards += openedTableCard(targetSession.second)
-        return Triple(operationResult, tableCards, rotated)
+        // BOTH cards go out on BOTH exits. When the source session survives with fewer items its openAmount changed:
+        // without its card every floor plan keeps the pre-transfer total until someone taps refresh (E2E-2026-09-15
+        // N6). The target's amount changed as well — whether this transfer opened it or it was already occupied — so
+        // its card is never conditional on a new session having been created: guarding it on "getOrCreate CREATED a
+        // session" left an already-occupied target showing its pre-transfer total whenever the source emptied out
+        // (E2E-2026-09-16 F14). Both are built here, after the writes, and sent only after commit.
+        val sourceCard =
+            if (completedSession == null) {
+                openedTableCard(currentSession.id)
+            } else {
+                // 5. The source session was completed as all its open items were transferred: the card names the
+                // acting employee and the closed session.
+                cards.card(
+                    completedSession.tableId,
+                    tableStatusOf(completedSession.tableId),
+                    owner = employee.id,
+                    session = SessionCardRef(id = completedSession.id, startTime = completedSession.startTime, isTraining = false),
+                )
+            }
+        return Triple(operationResult, listOf(sourceCard, openedTableCard(targetSession.id)), rotated)
     }
 
     /**
-     * Card for a table whose session is open — the transfer's target, whether this transfer opened
-     * that session or joined one that already existed, or the source while it survives the move.
-     * It names the session's owner, who may not be the acting employee.
+     * Card for a table whose session [sessionId] is open — the transfer's target, whether this transfer opened that
+     * session or joined one that already existed, or the source while it survives the move. It names the session's
+     * owner, who may not be the acting employee, and `isTraining` false, as the entity card always sent it.
+     * Needs the caller's transaction.
      */
-    private fun openedTableCard(session: TableSession) =
-        createTableStatusUpdateDto(
-            table = session.table,
-            status = session.table.tableStatus,
-            sessionId = session.id.value,
-            sessionStartTime = session.startTime.toString(),
-            employee = session.employeeId,
+    private fun openedTableCard(sessionId: Long): NotificationDto.TableStatusUpdateDto {
+        val session = checkNotNull(sessions.findById(sessionId)) { "session $sessionId vanished before its card" }
+        return cards.card(
+            session.tableId,
+            tableStatusOf(session.tableId),
+            owner = session.employeeId,
+            session = SessionCardRef(id = session.id, startTime = session.startTime, isTraining = false),
         )
+    }
 
     // --- PosException helpers ---
 

@@ -13,30 +13,24 @@ import org.example.project.core.domain.enums.bill.TipRecipient
 import org.example.project.core.domain.enums.salesinvoice.SalesInvoiceStatus
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.error.ProblemDetail
-import org.example.project.features.bill.RebookFixture
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.database.tables.BillTable
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.salesinvoice.data.repository.ArNumberSequenceRepositoryImpl
-import org.example.project.features.salesinvoice.data.repository.SalesInvoiceRepositoryImpl
-import org.example.project.features.salesinvoice.data.service.BillInvoiceFactsGatherer
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceServiceImpl
-import org.example.project.features.salesinvoice.database.tables.SalesInvoiceTable
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
 import org.example.project.features.salesinvoice.domain.service.InvoiceBuyer
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscal.billRow
+import org.example.project.testutils.seed.invoicing.appSalesInvoiceService
+import org.example.project.testutils.seed.invoicing.invoicingTestApp
+import org.example.project.testutils.seed.invoicing.salesInvoices
+import org.example.project.testutils.seed.invoicing.updateSalesInvoice
+import org.example.project.testutils.seed.sales.SeededRebookFixture
+import org.example.project.testutils.seed.stornoOf
 import org.example.project.testutils.testJson
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.dao.id.EntityID
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
 import java.util.UUID
 import kotlin.test.assertEquals
@@ -48,42 +42,36 @@ import kotlin.test.assertNull
  * Storno bill, a cancelled original and a receivable clearing are refused with 409
  * `BILL_NOT_A_STANDING_SALE`, on create and again on issue.
  *
- * Every bill goes through the REAL bill service (`createBill` → `deleteBill`, [RebookFixture]) under
+ * Every bill goes through the REAL bill service (`createBill` → `deleteBill`, [SeededRebookFixture]) under
  * TseMode.SIMULATION.
+ *
+ * On TestDb since step 5 S4j: the sales through `SeededRebookFixture` (the TestDb twin of `RebookFixture`), the
+ * hand-built clearing bill a row, reads plain SQL, the archive in a temp storage directory.
  */
+@Tag("testdb")
 @DisplayName("Sales invoice only from a standing sale")
 class SalesInvoiceStandingSaleTest {
-    private val fixture = RebookFixture("si-standing-sale-device")
+    private lateinit var db: TestDbScope
+    private val fixture by lazy { SeededRebookFixture(db.seed, "si-standing-sale-device") }
+
+    private fun scenario(block: () -> Unit) =
+        invoicingTestApp { _, scope ->
+            db = scope
+            block()
+        }
 
     @AfterEach
     fun resetBillNumberTracker() = BillNumberTracker.clearAll()
 
-    private fun service() =
-        SalesInvoiceServiceImpl(
-            repository = SalesInvoiceRepositoryImpl(),
-            numbers = ArNumberSequenceRepositoryImpl(),
-            facts = BillInvoiceFactsGatherer(),
-            pdf = GlobalContext.get().get(),
-            billRepository = GlobalContext.get().get(),
-            terminalRepository = GlobalContext.get().get(),
-            saleSigning = GlobalContext.get().get(),
-            configManager = GlobalContext.get().get(),
-            allocationWriter = GlobalContext.get().get(),
-        )
+    private fun service() = appSalesInvoiceService()
 
     private val buyer = InvoiceBuyer(name = "Musterfirma GmbH", street = "Industriestr. 5", zip = "10117", city = "Berlin")
 
-    private fun issuer(): UUID = transaction { TestData.createAdmin(employeeNumber = "SSI_I", username = "ssi_issuer").id.value }
+    private fun issuer(): UUID = db.seed.admin(employeeNumber = "SSI_I", username = "ssi_issuer").id
 
-    private fun stornoOf(billId: Long): Long =
-        transaction {
-            Bill
-                .find { BillTable.deletedBillId eq billId }
-                .single()
-                .id.value
-        }
+    private fun stornoOf(billId: Long): Long = db.seed.stornoOf(billId)
 
-    private fun invoicesFor(billId: Long): Long = transaction { SalesInvoice.find { SalesInvoiceTable.billId eq billId }.count() }
+    private fun invoicesFor(billId: Long): Long = db.sql.long("SELECT count(*) FROM sales_invoice WHERE bill_id = ?", billId)
 
     private fun assertMoney(
         expected: String,
@@ -110,23 +98,20 @@ class SalesInvoiceStandingSaleTest {
     private fun handBuiltClearingOf(
         originalBillId: Long,
         invoiceId: Long,
-    ): Long =
-        transaction {
-            val original = Bill.findById(originalBillId)!!
-            Bill
-                .new {
-                    this.employeeId = original.employeeId
-                    this.tableSession = original.tableSession
-                    this.billNumber = "RE-CLEAR-1"
-                    this.billAmount = BigDecimal.ZERO
-                    this.paidAmount = BigDecimal("23.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = currentTimeStamp()
-                    this.endTime = currentTimeStamp()
-                    this.isTraining = false
-                    this.clearsSalesInvoiceId = SalesInvoice.findById(invoiceId)?.id?.value
-                }.id.value
-        }
+    ): Long {
+        val original = db.sql.rows("SELECT employee_id, table_session FROM bill WHERE id = ?", originalBillId).single()
+        val now = currentTimeStamp()
+        return db.seed.billRow(
+            employeeId = original["employee_id"] as UUID,
+            sessionId = (original["table_session"] as Number).toLong(),
+            billNumber = "RE-CLEAR-1",
+            billAmount = "0",
+            paidAmount = "23.00",
+            startTime = now,
+            endTime = now,
+            extra = listOf("clears_sales_invoice_id" to db.salesInvoices.findById(invoiceId)?.id),
+        )
+    }
 
     // ------------------------------------------------------------------------------------------
     // Refused kinds
@@ -134,7 +119,7 @@ class SalesInvoiceStandingSaleTest {
 
     @Test
     fun `a Storno bill and the cancelled original cannot be invoiced`() =
-        testApp { _ ->
+        scenario {
             fixture.withSimulationTse {
                 val sale = fixture.closeSale(TipRecipient.EMPLOYEE)
                 fixture.storno(sale)
@@ -146,10 +131,10 @@ class SalesInvoiceStandingSaleTest {
 
     @Test
     fun `a receivable clearing cannot be invoiced`() =
-        testApp { _ ->
+        scenario {
             fixture.withSimulationTse {
                 val sale = fixture.closeSale(TipRecipient.EMPLOYEE)
-                val invoiceId = runBlocking { service().createFromBill(sale.billId, buyer, null) }.let { transaction { it.id.value } }
+                val invoiceId = runBlocking { service().createFromBill(sale.billId, buyer, null) }.id
                 runBlocking { service().issue(invoiceId, issuer()) }
 
                 assertCreateRefused(handBuiltClearingOf(sale.billId, invoiceId), "receivable clearing")
@@ -158,21 +143,21 @@ class SalesInvoiceStandingSaleTest {
 
     @Test
     fun `issue re-asserts it - a draft whose bill is no longer a standing sale is refused before a number is taken`() =
-        testApp { _ ->
+        scenario {
             fixture.withSimulationTse {
                 val sale = fixture.closeSale(TipRecipient.EMPLOYEE)
-                val draftId = runBlocking { service().createFromBill(sale.billId, buyer, null) }.let { transaction { it.id.value } }
+                val draftId = runBlocking { service().createFromBill(sale.billId, buyer, null) }.id
                 val other = fixture.closeSale(TipRecipient.EMPLOYEE)
                 fixture.storno(other)
                 val stornoId = stornoOf(other.billId)
                 // No API repoints a draft; this stands in for any future path that could.
-                transaction { SalesInvoice.findById(draftId)!!.billId = EntityID(stornoId, BillTable) }
+                db.seed.updateSalesInvoice(draftId, "bill_id" to stornoId)
 
                 val error = assertFailsWith<PosException> { runBlocking { service().issue(draftId, issuer()) } }
 
                 assertEquals(PosErrorCode.BILL_NOT_A_STANDING_SALE, error.code)
-                transaction {
-                    val draft = SalesInvoice.findById(draftId)!!
+                run {
+                    val draft = db.salesInvoices.findById(draftId)!!
                     assertEquals(SalesInvoiceStatus.DRAFT, draft.status)
                     assertNull(draft.invoiceNumber, "a refused issue consumes no number")
                 }
@@ -181,7 +166,8 @@ class SalesInvoiceStandingSaleTest {
 
     @Test
     fun `POST from-bill for a Storno bill is a 409 BILL_NOT_A_STANDING_SALE over HTTP`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        invoicingTestApp(setupData = { it.seed.admin() }) { client, scope ->
+            db = scope
             fixture.withSimulationTse {
                 val sale = fixture.closeSale(TipRecipient.EMPLOYEE)
                 fixture.storno(sale)
@@ -218,15 +204,15 @@ class SalesInvoiceStandingSaleTest {
 
     @Test
     fun `the original of a sale is invoiceable`() =
-        testApp { _ ->
+        scenario {
             fixture.withSimulationTse {
                 val sale = fixture.closeSale(TipRecipient.EMPLOYEE)
 
-                val draftId = runBlocking { service().createFromBill(sale.billId, buyer, null) }.let { transaction { it.id.value } }
+                val draftId = runBlocking { service().createFromBill(sale.billId, buyer, null) }.id
                 runBlocking { service().issue(draftId, issuer()) }
 
-                transaction {
-                    val issued = SalesInvoice.findById(draftId)!!
+                run {
+                    val issued = db.salesInvoices.findById(draftId)!!
                     assertEquals(SalesInvoiceStatus.ISSUED, issued.status)
                     assertMoney("23.00", issued.taxInclusiveTotal, "invoice total")
                 }

@@ -207,7 +207,7 @@ fun TablesScreen(
                             viewModel.loadCombinablePartners(table.id)
                             dialogTarget = TableDialogTarget.Edit(table.id)
                         },
-                        onDelete = { pendingDeleteTable = it },
+                        onDelete = { table -> if (!table.isOccupied()) pendingDeleteTable = table },
                         onOpenCombine = { table ->
                             viewModel.loadCombinablePartners(table.id)
                             combineTargetId = table.id
@@ -244,7 +244,7 @@ fun TablesScreen(
             dialogTarget = null
         },
         onOpenCombine = { table -> combineTargetId = table.id },
-        onDelete = { pendingDeleteTable = it },
+        onDelete = { table -> if (!table.isOccupied()) pendingDeleteTable = table },
     )
 
     // Focused combinable-partner picker for a single table (from a row, or from the edit dialog).

@@ -6,25 +6,15 @@ import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.promotion.DiscountType
 import org.example.project.core.domain.enums.promotion.PromotionScope
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.bill.domain.models.BillVatDetail
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.promotion.domain.models.BillPromotion
-import org.example.project.features.promotion.domain.models.Promotion
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -53,146 +43,149 @@ import kotlin.test.assertTrue
  * So this test exists to stop a well-meaning refactor toward one-line-per-promotion: it buys
  * nothing the spec wants and reopens a proven arithmetic hazard.
  */
+@Tag("testdb")
 @DisplayName("BILL_WIDE promotions aggregate to one Rabatt line per VAT rate (H11 / §4.2.4)")
 class DsfinvkBillWidePromotionAggregationTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
-    fun setup() = TestDatabase.setup()
+    fun setup() {
+        db = FiscalTestDb.open()
+    }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
     private var billId = 0L
 
     /** One bill, two VAT rates, TWO bill-wide promotions totalling 10.00. */
     private fun seed() {
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            val vats = TestData.createDefaultVatRates() // [0]=19%, [1]=7%
-            val cash = TestData.createPaymentType("Cash", isCash = true, isVoucher = false)
-            val tws = TestData.createTableWithSession("BWP1")
-            val category = TestData.createCategory("BillWide Promo Cat")
-            val p19 = TestData.createProduct(category.id.value, "Food19", "BWP19")
-            val p7 = TestData.createProduct(category.id.value, "Food7", "BWP07")
-            val now = currentTimeStamp()
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val vats = db.seed.defaultVatRates() // [0]=19%, [1]=7%
+        val cash = db.seed.paymentType("Cash", isCash = true, isVoucher = false)
+        val tws = db.seed.tableSession("BWP1")
+        val category = db.seed.category("BillWide Promo Cat")
+        val p19 = db.seed.createProduct(category.id, "Food19", "BWP19")
+        val p7 = db.seed.createProduct(category.id, "Food7", "BWP07")
+        val now = currentTimeStamp()
 
-            val zBon =
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = 1L
-                }
+        val zBon =
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = now,
+                endTime = now,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = now,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = 1L,
+            )
 
-            val session = TableSession.findById(tws.session.id)!!
-            val vat19 = vats[0]
-            val vat7 = vats[1]
+        val session = tws.sessionId
+        val vat19 = vats[0]
+        val vat7 = vats[1]
 
-            // 60.00 @19% + 40.00 @7% = 100.00 gross, minus 10.00 of bill-wide promotions = 90.00.
-            val bill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "BWP-1001"
-                    this.billAmount = BigDecimal("100.00")
-                    this.promotionAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("90.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
-            billId = bill.id.value
+        // 60.00 @19% + 40.00 @7% = 100.00 gross, minus 10.00 of bill-wide promotions = 90.00.
+        val bill =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "BWP-1001",
+                billAmount = BigDecimal("100.00"),
+                promotionAmount = BigDecimal("10.00"),
+                paidAmount = BigDecimal("90.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
+        billId = bill
 
-            OrderItem.new {
-                this.session = session
-                this.product = p19
-                this.bill = bill
-                this.unitPrice = BigDecimal("60.00")
-                this.finalPrice = BigDecimal("60.00")
-                this.itemStatus = ItemStatus.PAID
-                this.vat = vat19
-                this.takeAway = false
-            }
-            OrderItem.new {
-                this.session = session
-                this.product = p7
-                this.bill = bill
-                this.unitPrice = BigDecimal("40.00")
-                this.finalPrice = BigDecimal("40.00")
-                this.itemStatus = ItemStatus.PAID
-                this.vat = vat7
-                this.takeAway = false
-            }
+        db.fiscal.orderItem(
+            sessionId = session,
+            productId = p19.id,
+            billId = bill,
+            unitPrice = BigDecimal("60.00"),
+            finalPrice = BigDecimal("60.00"),
+            itemStatus = ItemStatus.PAID,
+            vatId = vat19,
+            takeAway = false,
+        )
+        db.fiscal.orderItem(
+            sessionId = session,
+            productId = p7.id,
+            billId = bill,
+            unitPrice = BigDecimal("40.00"),
+            finalPrice = BigDecimal("40.00"),
+            itemStatus = ItemStatus.PAID,
+            vatId = vat7,
+            takeAway = false,
+        )
 
-            // TWO bill-wide promotions — the whole point of the fixture.
-            listOf("Happy Hour" to "6.00", "Stammkunde" to "4.00").forEach { (name, amount) ->
-                val promo =
-                    Promotion.new {
-                        this.name = name
-                        this.description = null
-                        this.discountType = DiscountType.FIXED_AMOUNT
-                        this.discountValue = BigDecimal(amount)
-                        this.scope = PromotionScope.BILL_WIDE
-                        this.targetProduct = null
-                        this.isMultiUse = false
-                        this.validFrom = now
-                        this.validUntil = null
-                        this.isActive = true
-                        this.createdBy = admin
-                        this.createdAt = now
-                    }
-                BillPromotion.new {
-                    this.bill = bill
-                    this.promotion = promo
-                    this.orderItem = null
-                    this.deductedAmount = BigDecimal(amount)
-                    this.appliedBy = admin
-                    this.appliedAt = now
-                }
-            }
-
-            // Post-promotion per-rate breakdown: 60 − 6 = 54 @19%, 40 − 4 = 36 @7%.
-            BillVatDetail.new {
-                this.bill = bill
-                this.vat = vat19
-                this.netAmount = BigDecimal("45.38")
-                this.vatAmount = BigDecimal("8.62")
-                this.totalAmount = BigDecimal("54.00")
-            }
-            BillVatDetail.new {
-                this.bill = bill
-                this.vat = vat7
-                this.netAmount = BigDecimal("33.64")
-                this.vatAmount = BigDecimal("2.36")
-                this.totalAmount = BigDecimal("36.00")
-            }
-
-            Payment.new {
-                this.bill = bill
-                this.paymentType = cash
-                this.amount = BigDecimal("90.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
+        // TWO bill-wide promotions — the whole point of the fixture.
+        listOf("Happy Hour" to "6.00", "Stammkunde" to "4.00").forEach { (name, amount) ->
+            val promo =
+                db.fiscal.promotion(
+                    name = name,
+                    description = null,
+                    discountType = DiscountType.FIXED_AMOUNT,
+                    discountValue = BigDecimal(amount),
+                    scope = PromotionScope.BILL_WIDE,
+                    targetProductId = null,
+                    isMultiUse = false,
+                    validFrom = now,
+                    validUntil = null,
+                    isActive = true,
+                    createdBy = admin.id,
+                    createdAt = now,
+                )
+            db.fiscal.billPromotion(
+                billId = bill,
+                promotionId = promo,
+                orderItemId = null,
+                deductedAmount = BigDecimal(amount),
+                appliedBy = admin.id,
+                appliedAt = now,
+            )
         }
+
+        // Post-promotion per-rate breakdown: 60 − 6 = 54 @19%, 40 − 4 = 36 @7%.
+        db.fiscal.billVatDetail(
+            billId = bill,
+            vatId = vat19,
+            netAmount = BigDecimal("45.38"),
+            vatAmount = BigDecimal("8.62"),
+            totalAmount = BigDecimal("54.00"),
+        )
+        db.fiscal.billVatDetail(
+            billId = bill,
+            vatId = vat7,
+            netAmount = BigDecimal("33.64"),
+            vatAmount = BigDecimal("2.36"),
+            totalAmount = BigDecimal("36.00"),
+        )
+
+        db.fiscal.payment(
+            billId = bill,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("90.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
     }
 
     @Test

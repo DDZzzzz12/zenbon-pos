@@ -1,0 +1,2 @@
+id|zbon_id|employee_id|kassenbuch_header_id|method|amount|created_by_employee_id|created_at|reverses_payout_id
+1|1|<uuid#2>|20|CASH|3.0000|<uuid#5>|2026-03-03 09:10:00|∅

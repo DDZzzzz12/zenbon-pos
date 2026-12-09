@@ -66,11 +66,7 @@ class EmbeddedDatabaseManager(
      * @return Resolved data directory as a [File]
      */
     private fun resolveDataDirectory(): File {
-        val path =
-            dataDirectory.ifBlank {
-                "${OsUtils.getAppDataDirectory()}${File.separator}.data${File.separator}postgresql"
-            }
-        val dir = File(path)
+        val dir = EngineSwitchGuard.postgresDataDirectory(dataDirectory, OsUtils.getAppDataDirectory())
         // On Windows, dot-prefix doesn't hide directories — set the hidden attribute explicitly
         if (OsUtils.detectOS() == OSType.WINDOWS) {
             val dotDataDir = dir.parentFile // .data directory
@@ -118,6 +114,7 @@ class EmbeddedDatabaseManager(
                 .setPort(port)
                 .setDataDirectory(dataDir)
                 .setCleanDataDirectory(false) // Preserve data across restarts
+                .apply { DURABLE_SERVER_CONFIG.forEach { (key, value) -> setServerConfig(key, value) } }
                 .start()
 
         logger.info("Embedded PostgreSQL started successfully on port $port")
@@ -206,33 +203,34 @@ class EmbeddedDatabaseManager(
     fun createHikariConfig(poolConfig: HikariConfig? = null): HikariConfig {
         val jdbcUrl = "jdbc:postgresql://localhost:$port/$databaseName"
 
-        return HikariConfig().apply {
-            this.jdbcUrl = jdbcUrl
-            this.username = this@EmbeddedDatabaseManager.username
-            this.password = this@EmbeddedDatabaseManager.password
-            driverClassName = "org.postgresql.Driver"
+        return HikariConfig()
+            .apply {
+                this.jdbcUrl = jdbcUrl
+                this.username = this@EmbeddedDatabaseManager.username
+                this.password = this@EmbeddedDatabaseManager.password
+                driverClassName = "org.postgresql.Driver"
 
-            // Apply pool settings from config or use defaults
-            if (poolConfig != null) {
-                maximumPoolSize = poolConfig.maximumPoolSize
-                connectionTimeout = poolConfig.connectionTimeout
-                idleTimeout = poolConfig.idleTimeout
-                maxLifetime = poolConfig.maxLifetime
-                isAutoCommit = poolConfig.isAutoCommit
-            } else {
-                maximumPoolSize = 10
-                connectionTimeout = 30_000
-                idleTimeout = 600_000
-                maxLifetime = 1_000_000
-                isAutoCommit = false
-            }
+                // Apply pool settings from config or use defaults
+                if (poolConfig != null) {
+                    maximumPoolSize = poolConfig.maximumPoolSize
+                    connectionTimeout = poolConfig.connectionTimeout
+                    idleTimeout = poolConfig.idleTimeout
+                    maxLifetime = poolConfig.maxLifetime
+                    isAutoCommit = poolConfig.isAutoCommit
+                } else {
+                    maximumPoolSize = 10
+                    connectionTimeout = 30_000
+                    idleTimeout = 600_000
+                    maxLifetime = 1_000_000
+                    isAutoCommit = true
+                }
 
-            minimumIdle = 5
-            transactionIsolation = "TRANSACTION_READ_COMMITTED"
-            validationTimeout = 3000
-            leakDetectionThreshold = 60_000
-            poolName = "PosServer-Embedded-HikariCP"
-        }
+                minimumIdle = 5
+                transactionIsolation = "TRANSACTION_READ_COMMITTED"
+                validationTimeout = 3000
+                leakDetectionThreshold = 60_000
+                poolName = "PosServer-Embedded-HikariCP"
+            }.let { DatabasePool.configure(it) }
     }
 
     /**
@@ -452,6 +450,17 @@ class EmbeddedDatabaseManager(
     }
 
     companion object {
+        /**
+         * Server settings that override the embedded-Postgres library's test-oriented defaults. zonky starts every
+         * instance with `-F` (fsync off: a power cut or OS crash can corrupt the whole database) and
+         * `synchronous_commit=off` (a commit is acknowledged before its WAL reaches the disk, so the last committed
+         * transactions can be lost, a TSE-signed bill among them). Both are set back to the PostgreSQL defaults, which is
+         * what a fiscal store needs. zonky appends these `-c` options after its own `-F`, and PostgreSQL applies
+         * command-line options in order, so they win. Passed as start options, they apply to existing data directories
+         * on their next start as well.
+         */
+        val DURABLE_SERVER_CONFIG: Map<String, String> = mapOf("fsync" to "on", "synchronous_commit" to "on")
+
         /** Delay before first watchdog check (let startup complete) */
         private const val WATCHDOG_INITIAL_DELAY_MS = 30_000L
 

@@ -1,14 +1,13 @@
 package org.example.project.features.supplier
 
 import kotlinx.datetime.LocalDateTime
-import org.example.project.features.document.domain.models.Invoice
-import org.example.project.features.supplier.data.repository.SupplierRepositoryImpl
-import org.example.project.features.supplier.domain.models.Supplier
+import org.example.project.features.supplier.domain.models.SupplierRecord
+import org.example.project.features.supplier.domain.repository.SupplierRepository
 import org.example.project.features.supplier.domain.repository.SupplierSort
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.accounting.AccountingScopeTest
+import org.example.project.testutils.seed.accounting.createSupplier
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -23,17 +22,18 @@ private val YEAR_START = LocalDateTime(2026, 1, 1, 0, 0)
  * has to happen in the query — sorting the fetched page would order one page and claim to have
  * ordered the list, which is the same defect the search and the other sorts avoid.
  */
-class SupplierAggregateSortTest {
-    private val repo = SupplierRepositoryImpl()
+@Tag("testdb")
+class SupplierAggregateSortTest : AccountingScopeTest() {
+    private val repo by lazy { repository<SupplierRepository>() }
 
     private fun supplierWithOpenInvoice(
         name: String,
         open: String?,
-    ): Supplier {
-        val supplier = repo.create(name = name, vatId = null)
+    ): SupplierRecord {
+        val supplier = repo.createSupplier(name = name, vatId = null)
         if (open != null) {
-            Invoice.new {
-                this.supplier = supplier
+            fx.invoices.insert {
+                this.supplierId = supplierEntity(supplier).id
                 invoiceNumber = "RE-$name"
                 openAmount = BigDecimal(open)
                 createdAt = currentTimeStamp()
@@ -44,21 +44,19 @@ class SupplierAggregateSortTest {
 
     @Test
     fun `open total orders ascending and descending`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            transaction {
-                supplierWithOpenInvoice("Aldi", open = "300.00")
-                supplierWithOpenInvoice("Metro", open = "100.00")
-                supplierWithOpenInvoice("Zeta", open = "200.00")
+        tx {
+            supplierWithOpenInvoice("Aldi", open = "300.00")
+            supplierWithOpenInvoice("Metro", open = "100.00")
+            supplierWithOpenInvoice("Zeta", open = "200.00")
 
-                assertEquals(
-                    listOf("Metro", "Zeta", "Aldi"),
-                    repo.list(sort = SupplierSort.OPEN_TOTAL, ascending = true, ytdSince = YEAR_START).map { it.partner.name },
-                )
-                assertEquals(
-                    listOf("Aldi", "Zeta", "Metro"),
-                    repo.list(sort = SupplierSort.OPEN_TOTAL, ascending = false, ytdSince = YEAR_START).map { it.partner.name },
-                )
-            }
+            assertEquals(
+                listOf("Metro", "Zeta", "Aldi"),
+                repo.list(sort = SupplierSort.OPEN_TOTAL, ascending = true, ytdSince = YEAR_START).map { it.party.name },
+            )
+            assertEquals(
+                listOf("Aldi", "Zeta", "Metro"),
+                repo.list(sort = SupplierSort.OPEN_TOTAL, ascending = false, ytdSince = YEAR_START).map { it.party.name },
+            )
         }
     }
 
@@ -70,45 +68,41 @@ class SupplierAggregateSortTest {
      */
     @Test
     fun `a supplier with no open invoice counts as zero rather than sorting arbitrarily`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            transaction {
-                supplierWithOpenInvoice("Hat offen", open = "50.00")
-                supplierWithOpenInvoice("Nichts offen", open = null)
+        tx {
+            supplierWithOpenInvoice("Hat offen", open = "50.00")
+            supplierWithOpenInvoice("Nichts offen", open = null)
 
-                assertEquals(
-                    listOf("Nichts offen", "Hat offen"),
-                    repo.list(sort = SupplierSort.OPEN_TOTAL, ascending = true, ytdSince = YEAR_START).map { it.partner.name },
-                )
-                assertEquals(
-                    listOf("Hat offen", "Nichts offen"),
-                    repo.list(sort = SupplierSort.OPEN_TOTAL, ascending = false, ytdSince = YEAR_START).map { it.partner.name },
-                )
-            }
+            assertEquals(
+                listOf("Nichts offen", "Hat offen"),
+                repo.list(sort = SupplierSort.OPEN_TOTAL, ascending = true, ytdSince = YEAR_START).map { it.party.name },
+            )
+            assertEquals(
+                listOf("Hat offen", "Nichts offen"),
+                repo.list(sort = SupplierSort.OPEN_TOTAL, ascending = false, ytdSince = YEAR_START).map { it.party.name },
+            )
         }
     }
 
     /** The sum is over the supplier's invoices, so several invoices add up rather than competing. */
     @Test
     fun `several open invoices sum into one ordering key`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            transaction {
-                val many = repo.create(name = "Viele", vatId = null)
-                listOf("30.00", "40.00").forEachIndexed { index, amount ->
-                    Invoice.new {
-                        this.supplier = many
-                        invoiceNumber = "RE-viele-$index"
-                        openAmount = BigDecimal(amount)
-                        createdAt = currentTimeStamp()
-                    }
+        tx {
+            val many = repo.createSupplier(name = "Viele", vatId = null)
+            listOf("30.00", "40.00").forEachIndexed { index, amount ->
+                fx.invoices.insert {
+                    this.supplierId = supplierEntity(many).id
+                    invoiceNumber = "RE-viele-$index"
+                    openAmount = BigDecimal(amount)
+                    createdAt = currentTimeStamp()
                 }
-                supplierWithOpenInvoice("Einer", open = "50.00")
-
-                assertEquals(
-                    listOf("Einer", "Viele"),
-                    repo.list(sort = SupplierSort.OPEN_TOTAL, ascending = true, ytdSince = YEAR_START).map { it.partner.name },
-                    "70 total beats a single 50",
-                )
             }
+            supplierWithOpenInvoice("Einer", open = "50.00")
+
+            assertEquals(
+                listOf("Einer", "Viele"),
+                repo.list(sort = SupplierSort.OPEN_TOTAL, ascending = true, ytdSince = YEAR_START).map { it.party.name },
+                "70 total beats a single 50",
+            )
         }
     }
 
@@ -122,83 +116,75 @@ class SupplierAggregateSortTest {
      */
     @Test
     fun `the order holds for parsed invoices, which state only a gross`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            transaction {
-                listOf("Aldi" to "345.80", "Metro" to "2380.00", "Zeta" to "1190.00").forEach { (name, gross) ->
-                    val supplier = repo.create(name = name, vatId = null)
-                    Invoice.new {
-                        this.supplier = supplier
-                        invoiceNumber = "RE-$name"
-                        taxInclusiveTotal = BigDecimal(gross)
-                        createdAt = currentTimeStamp()
-                    }
+        tx {
+            listOf("Aldi" to "345.80", "Metro" to "2380.00", "Zeta" to "1190.00").forEach { (name, gross) ->
+                val supplier = repo.createSupplier(name = name, vatId = null)
+                fx.invoices.insert {
+                    this.supplierId = supplierEntity(supplier).id
+                    invoiceNumber = "RE-$name"
+                    taxInclusiveTotal = BigDecimal(gross)
+                    createdAt = currentTimeStamp()
                 }
-
-                assertEquals(
-                    listOf("Aldi", "Zeta", "Metro"),
-                    repo.list(sort = SupplierSort.OPEN_TOTAL, ascending = true, ytdSince = YEAR_START).map { it.partner.name },
-                    "ordered by what is owed, not alphabetically",
-                )
             }
+
+            assertEquals(
+                listOf("Aldi", "Zeta", "Metro"),
+                repo.list(sort = SupplierSort.OPEN_TOTAL, ascending = true, ytdSince = YEAR_START).map { it.party.name },
+                "ordered by what is owed, not alphabetically",
+            )
         }
     }
 
     /** Ordering must not change which rows come back — it is a sort, not a filter. */
     @Test
     fun `sorting by an aggregate returns every supplier, including those with no invoices at all`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            transaction {
-                supplierWithOpenInvoice("Mit", open = "10.00")
-                repo.create(name = "Ohne", vatId = null)
+        tx {
+            supplierWithOpenInvoice("Mit", open = "10.00")
+            repo.createSupplier(name = "Ohne", vatId = null)
 
-                assertEquals(2, repo.list(sort = SupplierSort.OPEN_TOTAL, ytdSince = YEAR_START).size)
-                assertEquals(2, repo.list(sort = SupplierSort.YTD_SPEND, ytdSince = YEAR_START).size)
-            }
+            assertEquals(2, repo.list(sort = SupplierSort.OPEN_TOTAL, ytdSince = YEAR_START).size)
+            assertEquals(2, repo.list(sort = SupplierSort.YTD_SPEND, ytdSince = YEAR_START).size)
         }
     }
 
     @Test
     fun `the aggregate sorts still honour the search and the provisional filter`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            transaction {
-                supplierWithOpenInvoice("Metro AG", open = "10.00")
-                supplierWithOpenInvoice("Metro Klein", open = "20.00")
-                supplierWithOpenInvoice("Aldi", open = "30.00")
+        tx {
+            supplierWithOpenInvoice("Metro AG", open = "10.00")
+            supplierWithOpenInvoice("Metro Klein", open = "20.00")
+            supplierWithOpenInvoice("Aldi", open = "30.00")
 
-                val hits =
-                    repo.list(
-                        search = "metro",
-                        sort = SupplierSort.OPEN_TOTAL,
-                        ascending = false,
-                        ytdSince = YEAR_START,
-                    )
-                assertEquals(listOf("Metro Klein", "Metro AG"), hits.map { it.partner.name })
-            }
+            val hits =
+                repo.list(
+                    search = "metro",
+                    sort = SupplierSort.OPEN_TOTAL,
+                    ascending = false,
+                    ytdSince = YEAR_START,
+                )
+            assertEquals(listOf("Metro Klein", "Metro AG"), hits.map { it.party.name })
         }
     }
 
     /** Paging over an aggregate order must not repeat or skip a row. */
     @Test
     fun `paging an aggregate order walks the list once`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            transaction {
-                supplierWithOpenInvoice("A", open = "100.00")
-                supplierWithOpenInvoice("B", open = "200.00")
-                supplierWithOpenInvoice("C", open = "300.00")
+        tx {
+            supplierWithOpenInvoice("A", open = "100.00")
+            supplierWithOpenInvoice("B", open = "200.00")
+            supplierWithOpenInvoice("C", open = "300.00")
 
-                val first = repo.list(sort = SupplierSort.OPEN_TOTAL, ascending = true, ytdSince = YEAR_START, limit = 2)
-                val second =
-                    repo.list(
-                        sort = SupplierSort.OPEN_TOTAL,
-                        ascending = true,
-                        ytdSince = YEAR_START,
-                        limit = 2,
-                        offset = 2,
-                    )
+            val first = repo.list(sort = SupplierSort.OPEN_TOTAL, ascending = true, ytdSince = YEAR_START, limit = 2)
+            val second =
+                repo.list(
+                    sort = SupplierSort.OPEN_TOTAL,
+                    ascending = true,
+                    ytdSince = YEAR_START,
+                    limit = 2,
+                    offset = 2,
+                )
 
-                assertEquals(listOf("A", "B"), first.map { it.partner.name })
-                assertEquals(listOf("C"), second.map { it.partner.name })
-            }
+            assertEquals(listOf("A", "B"), first.map { it.party.name })
+            assertEquals(listOf("C"), second.map { it.party.name })
         }
     }
 

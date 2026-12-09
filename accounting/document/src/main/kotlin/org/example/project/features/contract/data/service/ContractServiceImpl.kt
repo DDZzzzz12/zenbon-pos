@@ -8,26 +8,24 @@ import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.domain.dto.contract.ContractAlertDto
 import org.example.project.core.domain.dto.contract.ContractDto
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.allocation.domain.repository.AllocationRepository
-import org.example.project.features.contract.database.tables.ContractInstalmentTable
-import org.example.project.features.contract.domain.models.Contract
-import org.example.project.features.contract.domain.models.ContractInstalment
+import org.example.project.db.Transactor
+import org.example.project.features.contract.domain.models.ContractInstalmentRecord
 import org.example.project.features.contract.domain.models.ContractInstalmentStatus
 import org.example.project.features.contract.domain.models.ContractInterval
+import org.example.project.features.contract.domain.models.ContractRecord
 import org.example.project.features.contract.domain.repository.ContractRepository
 import org.example.project.features.contract.domain.repository.ContractValues
 import org.example.project.features.contract.domain.service.ContractService
-import org.example.project.features.document.domain.models.Document
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.supplier.domain.models.Supplier
+import org.example.project.features.setup.domain.repository.ShopInfoRepository
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 import org.example.project.utils.formatter.currentTimeStamp
 import org.example.project.utils.formatter.toExactDecimalString
 import java.math.BigDecimal
 
 /**
- * See [ContractService]. Every method maps inside its own [dbQuery].
+ * See [ContractService]. Every method maps inside one [Transactor.run]; the repository opens none and
+ * returns records, so the mapping runs no query of its own. The currency and `today` are read once,
+ * before the transaction, so statuses, alerts and dates of one response agree.
  *
  * Money is parsed with `toBigDecimalOrNull` and written back with `toExactDecimalString`, never
  * `toDecimalString`, which pins scale 2 and would round a `DECIMAL(19,4)` amount on its way out.
@@ -38,30 +36,37 @@ import java.math.BigDecimal
  */
 class ContractServiceImpl(
     private val repository: ContractRepository,
-    private val allocationRepository: AllocationRepository,
+    private val shops: ShopInfoRepository,
     private val configManager: IShopConfigurationManager,
+    private val tx: Transactor,
 ) : ContractService {
+    /** What every contract row of one response is rendered against. */
+    private data class Rendering(
+        val today: LocalDate,
+        val currency: String,
+        val supplierNames: Map<Long, String>,
+    )
+
     override suspend fun list(
         includeInactive: Boolean,
         search: String?,
     ): ContractDto.ListResponseDto {
-        // Resolved before dbQuery: it reads the shop configuration through its own transaction, and
-        // pos-server/CLAUDE.md forbids nesting one inside another.
+        // Resolved before the transaction: it reads the shop configuration through its own one.
         val currency = configManager.getDefaultCurrency()
-        return dbQuery {
+        val today = currentTimeStamp().date
+        return tx.run {
             val contracts = repository.list(includeInactive, search)
             // One lookup for the whole page rather than one per contract: both derived dates need
             // every instalment, and asking per row is an N+1 that grows with the contract count.
-            val instalments = repository.instalmentsForContracts(contracts.map { it.id.value })
-            val today = currentTimeStamp().date
+            val instalments = repository.instalmentsForContracts(contracts.map { it.id })
             val alerts = alertsByContract(contracts, instalments, today)
+            val rendering = Rendering(today, currency, repository.supplierNamesFor(contracts.mapNotNull { it.supplierId }))
             val items =
                 contracts.map {
                     it.toDto(
-                        instalments = instalments[it.id.value].orEmpty(),
-                        today = today,
-                        currency = currency,
-                        alertCount = alerts[it.id.value].orEmpty().size,
+                        instalments = instalments[it.id].orEmpty(),
+                        alertCount = alerts[it.id].orEmpty().size,
+                        rendering = rendering,
                     )
                 }
             ContractDto.ListResponseDto(items = items, total = items.size.toLong())
@@ -70,55 +75,64 @@ class ContractServiceImpl(
 
     override suspend fun get(id: Long): ContractDto.ResponseDto {
         val currency = configManager.getDefaultCurrency()
-        return dbQuery { requireContract(id).toDtoWithInstalments(currency) }
+        val today = currentTimeStamp().date
+        return tx.run { requireContract(id).toDtoWithInstalments(today, currency) }
     }
 
     override suspend fun create(request: ContractDto.CreateRequestDto): ContractDto.ResponseDto {
         rejectInvalid(request.validate())
         val currency = configManager.getDefaultCurrency()
-        return dbQuery { repository.create(requireShopId(), request.toValues()).toDtoWithInstalments(currency) }
+        val today = currentTimeStamp().date
+        return tx.run(write = true) {
+            repository.create(requireShopId(), request.toValues()).toDtoWithInstalments(today, currency)
+        }
     }
 
+    /** The response renders the stored row, re-read after the write, so its money carries the stored scale. */
     override suspend fun update(
         id: Long,
         request: ContractDto.UpdateRequestDto,
     ): ContractDto.ResponseDto {
         rejectInvalid(request.validate())
         val currency = configManager.getDefaultCurrency()
-        return dbQuery {
-            val contract = requireContract(id)
-            repository.update(contract, request.toValues())
-            contract.toDtoWithInstalments(currency)
+        val today = currentTimeStamp().date
+        return tx.run(write = true) {
+            // 404 before the request's references are checked: an unknown contract is the first answer.
+            requireContract(id)
+            repository.update(id, request.toValues())
+            requireContract(id).toDtoWithInstalments(today, currency)
         }
     }
 
     override suspend fun instalments(contractId: Long): ContractDto.InstalmentListDto {
         val currency = configManager.getDefaultCurrency()
-        return dbQuery {
+        val today = currentTimeStamp().date
+        return tx.run {
             requireContract(contractId)
-            val today = currentTimeStamp().date
-            val items = repository.instalmentsFor(contractId).map { it.toDto(today, currency) }
+            val instalments = repository.instalmentsFor(contractId)
+            val invoiceNumbers = repository.invoiceNumbersFor(instalments.mapNotNull { it.invoiceId })
+            val items = instalments.map { it.toDto(today, currency, invoiceNumbers) }
             ContractDto.InstalmentListDto(items = items, total = items.size.toLong())
         }
     }
 
     /**
-     * **Four queries, whatever the number of contracts or instalments**, and it must stay that way:
-     * the contracts, their instalments in one `inList`, every linked invoice's total in one join,
-     * and every allocated amount in one `inList`. Reading `instalment.invoice` or asking for one
-     * instalment's allocations per row would each put back an N+1 — this branch has already had to
-     * remove two of exactly that shape.
+     * **Four batched reads, whatever the number of contracts or instalments**, and it must stay that
+     * way: the contracts, their instalments in one `IN` list, every linked invoice's total in one join,
+     * and every allocated amount in one `IN` list (each list is chunked at 500 ids, one query per chunk).
+     * Asking per instalment would put back an N+1 — this branch has already had to remove two of exactly
+     * that shape.
      */
     override suspend fun alerts(): ContractAlertDto.ListResponseDto {
         val currency = configManager.getDefaultCurrency()
-        return dbQuery {
+        val today = currentTimeStamp().date
+        return tx.run {
             val contracts = repository.list(includeInactive = false)
-            val instalments = repository.instalmentsForContracts(contracts.map { it.id.value })
-            val today = currentTimeStamp().date
+            val instalments = repository.instalmentsForContracts(contracts.map { it.id })
             val alerts = alertsByContract(contracts, instalments, today)
             val items =
                 contracts.flatMap { contract ->
-                    alerts[contract.id.value].orEmpty().map { it.toDto(contract, currency) }
+                    alerts[contract.id].orEmpty().map { it.toDto(contract, currency) }
                 }
             ContractAlertDto.ListResponseDto(items = items, total = items.size.toLong())
         }
@@ -132,47 +146,44 @@ class ContractServiceImpl(
      * alerts endpoint deliberately omits would be two answers to one question.
      */
     private fun alertsByContract(
-        contracts: List<Contract>,
-        instalments: Map<Long, List<ContractInstalment>>,
+        contracts: List<ContractRecord>,
+        instalments: Map<Long, List<ContractInstalmentRecord>>,
         today: LocalDate,
     ): Map<Long, List<ContractAlert>> {
         val active = contracts.filter { it.isActive }
         if (active.isEmpty()) return emptyMap()
-        val facts = factsByInstalment(active.flatMap { instalments[it.id.value].orEmpty() })
+        val facts = factsByInstalment(active.flatMap { instalments[it.id].orEmpty() })
         return active.associate { contract ->
-            contract.id.value to
+            contract.id to
                 deriveAlerts(
                     rules = contract.alertRules(),
-                    instalments = instalments[contract.id.value].orEmpty().mapNotNull { facts[it.id.value] },
+                    instalments = instalments[contract.id].orEmpty().mapNotNull { facts[it.id] },
                     asOf = today,
                 )
         }
     }
 
     /** The two batched lookups the derivation needs, resolved once for every instalment on the page. */
-    private fun factsByInstalment(instalments: List<ContractInstalment>): Map<Long, InstalmentFacts> {
-        val ids = instalments.map { it.id.value }
+    private fun factsByInstalment(instalments: List<ContractInstalmentRecord>): Map<Long, InstalmentFacts> {
+        val ids = instalments.map { it.id }
         val invoiceTotals = repository.invoiceTotalsForInstalments(ids)
-        val allocated = allocationRepository.allocatedAmountsForInstalments(ids)
+        val allocated = repository.allocatedAmountsForInstalments(ids)
         return instalments.associate { instalment ->
-            val id = instalment.id.value
-            id to
+            instalment.id to
                 InstalmentFacts(
-                    id = id,
+                    id = instalment.id,
                     dueDate = instalment.dueDate.date,
                     storedStatus = instalment.status,
                     expectedAmount = instalment.expectedAmount,
                     openAmount = instalment.openAmount,
-                    // Read off the column, not the accessor: this only needs to know whether a row
-                    // is linked, and touching `instalment.invoice` would load an Invoice per row.
-                    hasInvoice = instalment.readValues[ContractInstalmentTable.invoiceId] != null,
-                    invoiceTotal = invoiceTotals[id],
-                    allocatedTotal = allocated[id]?.reduce(BigDecimal::add),
+                    hasInvoice = instalment.invoiceId != null,
+                    invoiceTotal = invoiceTotals[instalment.id],
+                    allocatedTotal = allocated[instalment.id]?.reduce(BigDecimal::add),
                 )
         }
     }
 
-    private fun Contract.alertRules(): ContractAlertRules =
+    private fun ContractRecord.alertRules(): ContractAlertRules =
         ContractAlertRules(
             expectsInvoice = expectsInvoice,
             expectedAmount = expectedAmount,
@@ -182,12 +193,12 @@ class ContractServiceImpl(
 
     /** The derivation knows nothing about which contract it ran for, so the identity is added here. */
     private fun ContractAlert.toDto(
-        contract: Contract,
+        contract: ContractRecord,
         currency: String,
     ): ContractAlertDto.AlertDto =
         ContractAlertDto.AlertDto(
             kind = kind.name,
-            contractId = contract.id.value,
+            contractId = contract.id,
             contractName = contract.name,
             instalmentId = instalmentId,
             dueDate = dueDate.toString(),
@@ -204,7 +215,7 @@ class ContractServiceImpl(
             dueWeekday = dueWeekday,
             startDate = parseDate(startDate, "startDate"),
             description = description,
-            supplier = resolveSupplier(supplierId),
+            supplierId = resolveSupplier(supplierId),
             expectedAmount = parseMoney(expectedAmount, "expectedAmount"),
             tolerancePct = parseMoney(tolerancePct, "tolerancePct"),
             toleranceAbs = parseMoney(toleranceAbs, "toleranceAbs"),
@@ -215,7 +226,7 @@ class ContractServiceImpl(
             defaultAccountNo = defaultAccountNo,
             defaultBuCode = defaultBuCode,
             defaultCostCenter = defaultCostCenter,
-            document = resolveDocument(documentId),
+            documentId = resolveDocument(documentId),
             isActive = true,
         )
 
@@ -227,7 +238,7 @@ class ContractServiceImpl(
             dueWeekday = dueWeekday,
             startDate = parseDate(startDate, "startDate"),
             description = description,
-            supplier = resolveSupplier(supplierId),
+            supplierId = resolveSupplier(supplierId),
             expectedAmount = parseMoney(expectedAmount, "expectedAmount"),
             tolerancePct = parseMoney(tolerancePct, "tolerancePct"),
             toleranceAbs = parseMoney(toleranceAbs, "toleranceAbs"),
@@ -238,7 +249,7 @@ class ContractServiceImpl(
             defaultAccountNo = defaultAccountNo,
             defaultBuCode = defaultBuCode,
             defaultCostCenter = defaultCostCenter,
-            document = resolveDocument(documentId),
+            documentId = resolveDocument(documentId),
             isActive = isActive,
         )
 
@@ -248,32 +259,33 @@ class ContractServiceImpl(
      * The count is derived here too, so the detail and the list agree — the same batched lookups,
      * over one contract.
      */
-    private fun Contract.toDtoWithInstalments(currency: String): ContractDto.ResponseDto {
-        val instalments = repository.instalmentsFor(id.value)
-        val today = currentTimeStamp().date
-        val alerts = alertsByContract(listOf(this), mapOf(id.value to instalments), today)
+    private fun ContractRecord.toDtoWithInstalments(
+        today: LocalDate,
+        currency: String,
+    ): ContractDto.ResponseDto {
+        val instalments = repository.instalmentsFor(id)
+        val alerts = alertsByContract(listOf(this), mapOf(id to instalments), today)
+        val supplierNames = supplierId?.let { repository.supplierNamesFor(listOf(it)) }.orEmpty()
         return toDto(
             instalments = instalments,
-            today = today,
-            currency = currency,
-            alertCount = alerts[id.value].orEmpty().size,
+            alertCount = alerts[id].orEmpty().size,
+            rendering = Rendering(today, currency, supplierNames),
         )
     }
 
-    private fun Contract.toDto(
-        instalments: List<ContractInstalment>,
-        today: LocalDate,
-        currency: String,
+    private fun ContractRecord.toDto(
+        instalments: List<ContractInstalmentRecord>,
         alertCount: Int,
+        rendering: Rendering,
     ): ContractDto.ResponseDto {
-        val derived = instalments.map { it.dueDate.date to it.derivedStatus(today) }
+        val derived = instalments.map { it.dueDate.date to it.derivedStatus(rendering.today) }
         return ContractDto.ResponseDto(
-            id = id.value,
+            id = id,
             name = name,
             description = description,
-            supplierId = supplier?.id?.value,
+            supplierId = supplierId,
             // Through the party: the creditor role no longer carries a name of its own.
-            supplierName = supplier?.partner?.name,
+            supplierName = supplierId?.let { rendering.supplierNames[it] },
             expectedAmount = expectedAmount?.toExactDecimalString(),
             tolerancePct = tolerancePct?.toExactDecimalString(),
             toleranceAbs = toleranceAbs?.toExactDecimalString(),
@@ -288,11 +300,11 @@ class ContractServiceImpl(
             defaultAccountNo = defaultAccountNo,
             defaultBuCode = defaultBuCode,
             defaultCostCenter = defaultCostCenter,
-            documentId = document?.id?.value,
+            documentId = documentId,
             isActive = isActive,
             nextDueDate = derived.earliestUnsettled()?.toString(),
             lastPaymentDate = derived.latestPaid()?.toString(),
-            currency = currency,
+            currency = rendering.currency,
             alertCount = alertCount,
         )
     }
@@ -314,7 +326,7 @@ class ContractServiceImpl(
      * [deriveInstalmentStatus] is the only place a status is decided — the instalment list, the next
      * due date and the last payment all read it, so none of the three can drift from the others.
      */
-    private fun ContractInstalment.derivedStatus(today: LocalDate): ContractInstalmentStatus =
+    private fun ContractInstalmentRecord.derivedStatus(today: LocalDate): ContractInstalmentStatus =
         deriveInstalmentStatus(
             stored = status,
             dueDate = dueDate.date,
@@ -324,23 +336,24 @@ class ContractServiceImpl(
         )
 
     /** The stored column is not reported; see [derivedStatus]. */
-    private fun ContractInstalment.toDto(
+    private fun ContractInstalmentRecord.toDto(
         today: LocalDate,
         currency: String,
+        invoiceNumbers: Map<Long, String>,
     ): ContractDto.InstalmentDto =
         ContractDto.InstalmentDto(
-            id = id.value,
-            contractId = contract.id.value,
+            id = id,
+            contractId = contractId,
             dueDate = dueDate.date.toString(),
             expectedAmount = expectedAmount?.toExactDecimalString(),
             openAmount = openAmount?.toExactDecimalString(),
             status = derivedStatus(today).name,
-            invoiceId = invoice?.id?.value,
-            invoiceNumber = invoice?.invoiceNumber,
+            invoiceId = invoiceId,
+            invoiceNumber = invoiceId?.let { invoiceNumbers[it] },
             currency = currency,
         )
 
-    private fun requireContract(id: Long): Contract =
+    private fun requireContract(id: Long): ContractRecord =
         repository.findById(id)
             ?: throw PosException(
                 PosErrorCode.RESOURCE_NOT_FOUND,
@@ -349,21 +362,20 @@ class ContractServiceImpl(
             )
 
     private fun requireShopId(): Long =
-        ShopInfo
-            .all()
-            .firstOrNull()
-            ?.id
-            ?.value
+        shops.first()?.shopId
             ?: throw PosException(PosErrorCode.SHOP_NOT_FOUND, HttpStatusCode.NotFound, "No shop configured")
 
-    private fun resolveSupplier(supplierId: Long?): Supplier? {
+    /** Validated through the batched name read the list uses; a supplier always has a named party. */
+    private fun resolveSupplier(supplierId: Long?): Long? {
         val key = supplierId ?: return null
-        return Supplier.findById(key) ?: throw badRequest("Unknown supplierId $key")
+        if (key !in repository.supplierNamesFor(listOf(key))) throw badRequest("Unknown supplierId $key")
+        return key
     }
 
-    private fun resolveDocument(documentId: Long?): Document? {
+    private fun resolveDocument(documentId: Long?): Long? {
         val key = documentId ?: return null
-        return Document.findById(key) ?: throw badRequest("Unknown documentId $key")
+        if (!repository.documentExists(key)) throw badRequest("Unknown documentId $key")
+        return key
     }
 
     /** Stored as the constant's name, so an unknown one must never reach the column. */

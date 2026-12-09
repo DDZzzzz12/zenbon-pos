@@ -58,7 +58,7 @@ class AuditCallSiteCoverageTest {
      */
     private val knownUnnamedSites =
         setOf(
-            // catchingThrows<Unit>: the block returns Unit. The only identifier in scope is the
+            // audited with a Unit block: it returns nothing. The only identifier in scope is the
             // tableId parameter, and that is a TABLE id under an entityType of TABLE_SESSION — it
             // would collide numerically with an unrelated real session.
             "ecr/server/src/main/kotlin/org/example/project/features/table/data/service/RTableServiceImpl.kt: DELETE_TABLE_SESSION",
@@ -278,7 +278,7 @@ class AuditCallSiteCoverageTest {
     }
 
     /**
-     * Visits every `ExceptionConverter.catchingThrows` call under [serverSourceRoots], handing the
+     * Visits every `ExceptionConverter.catchingThrows` and `AuditSpec` call under [serverSourceRoots], handing the
      * visitor its repo-relative location and its TOP-LEVEL arguments.
      *
      * Two separate narrowings, and the guard was wrong without either. Comments are stripped from
@@ -297,10 +297,12 @@ class AuditCallSiteCoverageTest {
         files.forEach { file ->
             val code = stripComments(file.readText())
             val where = file.canonicalFile.relativeTo(repoRoot).path
-            var index = code.indexOf(CALL)
-            while (index >= 0) {
-                visit(where, topLevelArguments(code, code.indexOf('(', index)))
-                index = code.indexOf(CALL, index + CALL.length)
+            CALLS.forEach { call ->
+                var index = code.indexOf(call)
+                while (index >= 0) {
+                    visit(where, topLevelArguments(code, code.indexOf('(', index)))
+                    index = code.indexOf(call, index + call.length)
+                }
             }
         }
     }
@@ -318,15 +320,15 @@ class AuditCallSiteCoverageTest {
     private fun serverSourceRoots(): List<File> = SourceRoots.allModuleMainRoots()
 
     /**
-     * The operations [ExceptionConverter] actually audits, read from its own declaration rather than
+     * The operations `OperationAuditor` actually audits (for `catchingThrows` too), read from its own declaration rather than
      * copied, so an operation added to the whitelist is covered the moment it is added.
      */
     private fun auditedOperations(): Set<String> {
         val source =
-            SourceRoots.fileUnder(SourceRoots.platformDataMainRoots(), "org/example/project/utils/errorHandling/ExceptionConverter.kt")
+            SourceRoots.fileUnder(SourceRoots.platformDataMainRoots(), "org/example/project/utils/errorHandling/OperationAuditor.kt")
         val code = stripComments(source.readText())
         val declaration = code.indexOf("criticalOperations")
-        assertTrue(declaration > 0, "shouldAuditOperation no longer declares `criticalOperations` — re-point this guard")
+        assertTrue(declaration > 0, "OperationAuditor.shouldAuditOperation no longer declares `criticalOperations` — re-point this guard")
         val literal = topLevelArguments(code, code.indexOf('(', code.indexOf("setOf", declaration)))
         // The SAME character class the call sites are read with. A narrower one here would drop an
         // audited operation carrying a digit out of this set, and every call site naming it would
@@ -440,7 +442,13 @@ class AuditCallSiteCoverageTest {
     }
 
     private companion object {
-        const val CALL = "ExceptionConverter.catchingThrows"
+        /**
+         * The audited call shapes: the legacy `ExceptionConverter.catchingThrows(...)`, and the
+         * `AuditSpec(...)` an `OperationAuditor.audited`/`mutate` call names its operation and entity in.
+         * A positional `AuditSpec(...)` without an `operation = "..."` literal (the one `catchingThrows`
+         * builds) is skipped like any call without an operation.
+         */
+        val CALLS = listOf("ExceptionConverter.catchingThrows", "AuditSpec(")
 
         /**
          * Hyphens and digits are matched so the scan READS what the source says rather than skipping

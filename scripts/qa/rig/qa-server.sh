@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Starts one isolated pos-server for a QA pass from a SNAPSHOTTED classpath (see snapcp.sh).
 #
-#   usage: qa-server.sh <name> <pg-port> <http-port> [v1|v2|none]
+#   usage: qa-server.sh <name> <pg-port|-> <http-port> [v1|v2|none]
+#   QA_ENGINE=sqlite (+ QA_SQLITE_PATH inside QA_DIR): DATABASE_ENGINE=sqlite, no Postgres; pass - as <pg-port>
 #
 # Isolation it gives you:
 #   - its own embedded Postgres:  $QA_DIR/data-<name> on <pg-port> (port must be free)
@@ -37,7 +38,8 @@ CP_FILE=${QA_CP_FILE:-$QA_DIR/cp.snap.txt}
 [[ -f $CP_FILE ]] || { echo "classpath file $CP_FILE missing - run snapcp.sh first" >&2; exit 2; }
 
 busy() { lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1; }
-if busy "$PG"; then
+ENGINE=${QA_ENGINE:-postgres}
+if [[ $ENGINE == postgres ]] && busy "$PG"; then
   echo "PG port $PG is busy. Another session's Postgres would be MIGRATED by this server. Free ports:" >&2
   for p in $(seq 5432 5499); do busy "$p" || printf '%s ' "$p"; done; echo >&2
   exit 3
@@ -51,8 +53,18 @@ mkdir -p "$QA_DIR/home-$NAME"
 export JWT_SECRET=${QA_JWT_SECRET:-$(openssl rand -hex 32)}
 export JWT_DEVELOPMENT_MODE=false
 export DATABASE_MODE=embedded
-export EMBEDDED_PG_PORT=$PG
-export EMBEDDED_PG_DATA_DIR=$QA_DIR/data-$NAME
+if [[ $ENGINE == sqlite ]]; then
+  : "${QA_SQLITE_PATH:?QA_SQLITE_PATH is required with QA_ENGINE=sqlite}"
+  case "$QA_SQLITE_PATH" in "$QA_DIR"/*) ;; *) echo "QA_SQLITE_PATH ($QA_SQLITE_PATH) is outside QA_DIR ($QA_DIR)" >&2; exit 2;; esac
+  mkdir -p "$(dirname "$QA_SQLITE_PATH")"
+  export DATABASE_ENGINE=sqlite
+  export SQLITE_PATH=$QA_SQLITE_PATH
+  # the (absent) Postgres data dir is what EngineSwitchGuard looks at: keep it inside the pass dir too
+  export EMBEDDED_PG_DATA_DIR=$QA_DIR/data-$NAME
+else
+  export EMBEDDED_PG_PORT=$PG
+  export EMBEDDED_PG_DATA_DIR=$QA_DIR/data-$NAME
+fi
 export QA_SERVER_PORT=$HTTP
 
 JAVA_ARGS=(-Duser.home="$QA_DIR/home-$NAME")
@@ -63,7 +75,7 @@ JAVA_ARGS+=(-cp "$(head -1 "$CP_FILE")" org.example.project.ApplicationKt)
 
 cd "$QA_DIR/home-$NAME"
 LOG=$QA_DIR/server-$NAME.log
-echo "starting $NAME: pg=$PG data=$EMBEDDED_PG_DATA_DIR home=$QA_DIR/home-$NAME tse=$GEN log=$LOG"
+echo "starting $NAME: engine=$ENGINE pg=$PG data=$EMBEDDED_PG_DATA_DIR sqlite=${QA_SQLITE_PATH:-} home=$QA_DIR/home-$NAME tse=$GEN log=$LOG"
 if [[ ${QA_SANDBOX:-1} == 1 ]] && command -v sandbox-exec >/dev/null; then
   SBX="(version 1)(allow default)(deny file-write* (subpath \"$DENY\"))"
   exec sandbox-exec -p "$SBX" java "${JAVA_ARGS[@]}" >"$LOG" 2>&1

@@ -1,8 +1,8 @@
 # PostgreSQL-backed migration tests
 
-The default `:pos-server:test` suite runs against **H2** with `initDB(runMigrations = false)`, so the
+The default `:pos-server:test` suite does not boot a real server database with Flyway (the `testdb` classes use a baseline-built embedded Postgres), so the
 real Flyway migration SQL never executes there. Two opt-in, PostgreSQL-backed layers close that gap.
-Both are gated behind JUnit tags and their own Gradle tasks — the default suite stays H2-only, so a
+Both are gated behind JUnit tags and their own Gradle tasks — the default suite never needs either, so a
 missing PG binary or a missing backup can never turn it red.
 
 | Layer | Task | Tag | DB | Data | Runs in CI? |
@@ -23,8 +23,8 @@ Each assertion fails if its migration is reverted. Synthetic data only — no PI
 ./gradlew :pos-server:postgresTest --rerun-tasks
 ```
 
-The migrations on disk are **V33..V79** and are incremental `ALTER`/`UPDATE`s on an Exposed-created
-base schema (no migration `CREATE`s the fiscal base tables), so a from-empty V1→V79 run is not
+The migrations on disk are **V33..V79** and are incremental `ALTER`/`UPDATE`s on a base schema
+created outside the migrations (no migration `CREATE`s the fiscal base tables), so a from-empty V1→V79 run is not
 possible; the test materialises the touched slice and applies V78..V79 on top of a V77 baseline.
 
 ### arm64 / binary note
@@ -45,11 +45,11 @@ replays the **fiscal consolidation V78** (formerly V94..V97) over the real rows 
 **DSFinV-K export** over the real closings, asserting it completes.
 
 > **It does NOT run a full V77→Vmax replay — and cannot.** The restore is *data only*
-> (`jdbc-copy-csv`, no DDL) into the schema Exposed already built at the current version, so the
+> (`jdbc-copy-csv`, no DDL) into the schema the baseline already built at the current version, so the
 > historical rows land in an **already-current** schema. A Flyway replay from the backup's own
 > version (V76) dies at the first additive migration, **V77**
 > (`ALTER TABLE product_extras ADD COLUMN linked_product_id` → SQLSTATE `42701 duplicate_column`),
-> because the column already exists. Production upgrades run Flyway *before* Exposed on a genuine V76
+> because the column already exists. Production upgrades run Flyway on a genuine V76
 > DB, so the additive DDL applies cleanly there; only this harness pre-materialises the current
 > schema. What it *can* replay is the **fiscal consolidation V78** (formerly V94..V97): it was
 > written to be re-runnable (`IF NOT EXISTS` / idempotent DDL that no-ops against the current

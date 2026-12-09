@@ -1,0 +1,27 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- from_table_id/to_table_id hold session ids. order_item_ids is JSON text (JSONB on PostgreSQL, which reads
+-- back with spaces: [1, 2]); order_item_id is the legacy single line of rows written before it. Rows come by
+-- transfer_time, then id; the transfer_time window is inclusive on both ends.
+
+selectBySession:
+SELECT item_transfer.id, item_transfer.order_item_id, item_transfer.order_item_ids, item_transfer.employee_id,
+       item_transfer.from_table_id, item_transfer.to_table_id, item_transfer.transfer_time, item_transfer.reason
+FROM item_transfer
+WHERE item_transfer.from_table_id = :sessionId OR item_transfer.to_table_id = :sessionId
+ORDER BY item_transfer.transfer_time, item_transfer.id;
+
+selectBetween:
+SELECT item_transfer.id, item_transfer.order_item_id, item_transfer.order_item_ids, item_transfer.employee_id,
+       item_transfer.from_table_id, item_transfer.to_table_id, item_transfer.transfer_time, item_transfer.reason
+FROM item_transfer
+WHERE item_transfer.transfer_time >= :start
+  AND item_transfer.transfer_time <= :end
+ORDER BY item_transfer.transfer_time, item_transfer.id;
+
+-- One transfer event covering every moved line: order_item_ids holds them, the legacy order_item_id stays NULL.
+-- The generated id is read back with EngineSql.lastInsertId().
+insert:
+INSERT INTO item_transfer(order_item_id, order_item_ids, employee_id, from_table_id, to_table_id, transfer_time, reason)
+VALUES (NULL, :itemIds, :employeeId, :fromSessionId, :toSessionId, :transferTime, :reason);

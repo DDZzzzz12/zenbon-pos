@@ -3,14 +3,16 @@ package org.example.project.features.finance
 import kotlinx.coroutines.runBlocking
 import kotlinx.datetime.LocalDate
 import org.example.project.features.finance.data.service.BookkeepingStartServiceImpl
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
@@ -23,18 +25,40 @@ import kotlin.test.assertTrue
  * acknowledgement rather than by a one-shot flag on whichever response happened to do the write:
  * `get()` is therefore idempotent, and the banner survives a reload.
  */
+@Tag("testdb")
 @DisplayName("Buchungsbeginn setting")
 class BookkeepingStartServiceTest {
-    private val service = BookkeepingStartServiceImpl(ConfigurationRepository())
+    private lateinit var db: TestDbScope
+
+    private val service by lazy { BookkeepingStartServiceImpl(db.seed.repository(), db.seed.repository(), db.seed.repository()) }
+
+    @BeforeEach
+    fun open() {
+        db = TestDbScope.open()
+    }
+
+    @AfterEach
+    fun close() {
+        db.close()
+    }
 
     private fun setup() {
-        TestData.createShopInfo()
-        TestData.createManager()
+        db.seed.shop()
+        db.seed.manager()
+    }
+
+    /** The old tests ran inside `testApp`; the service needs only its repositories, so [block] runs on the scope. */
+    private fun withService(
+        setupData: () -> Unit = {},
+        block: () -> Unit,
+    ) {
+        setupData()
+        block()
     }
 
     @Test
     fun `the first read writes the first day of the current month`() {
-        testApp(setupData = { setup() }) { _ ->
+        withService(setupData = { setup() }) {
             val first = runBlocking { service.get() }
 
             assertTrue(first.needsAcknowledgement, "nobody has confirmed the date yet")
@@ -50,7 +74,7 @@ class BookkeepingStartServiceTest {
      */
     @Test
     fun `the cut-off creates the setting when there is none`() {
-        testApp(setupData = { setup() }) { _ ->
+        withService(setupData = { setup() }) {
             val cutoff = runBlocking { service.cutoff() }
 
             assertNotNull(cutoff, "reading the cut-off must establish it, not skip filtering")
@@ -60,8 +84,20 @@ class BookkeepingStartServiceTest {
     }
 
     @Test
+    fun `the cut-off without a shop writes nothing`() {
+        withService {
+            assertNull(runBlocking { service.cutoff() }, "no shop, nothing to cut off")
+            assertEquals(
+                0L,
+                db.sql.long("SELECT COUNT(*) FROM shop_configuration"),
+                "shop_configuration must stay empty when there is no shop",
+            )
+        }
+    }
+
+    @Test
     fun `reading it twice is idempotent`() {
-        testApp(setupData = { setup() }) { _ ->
+        withService(setupData = { setup() }) {
             val first = runBlocking { service.get() }
             val second = runBlocking { service.get() }
 
@@ -75,7 +111,7 @@ class BookkeepingStartServiceTest {
 
     @Test
     fun `acknowledging it is durable`() {
-        testApp(setupData = { setup() }) { _ ->
+        withService(setupData = { setup() }) {
             runBlocking { service.get() }
 
             val acknowledged = runBlocking { service.acknowledge() }
@@ -90,7 +126,7 @@ class BookkeepingStartServiceTest {
 
     @Test
     fun `choosing a date acknowledges it too`() {
-        testApp(setupData = { setup() }) { _ ->
+        withService(setupData = { setup() }) {
             runBlocking { service.get() }
 
             val updated = runBlocking { service.update("2025-01-01") }
@@ -105,7 +141,7 @@ class BookkeepingStartServiceTest {
 
     @Test
     fun `a malformed date is rejected rather than stored`() {
-        testApp(setupData = { setup() }) { _ ->
+        withService(setupData = { setup() }) {
             runBlocking { service.get() }
 
             for (bad in listOf("", "  ", "01.09.2026", "2026-13-01", "nicht-ein-datum")) {

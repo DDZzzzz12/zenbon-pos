@@ -1,44 +1,71 @@
 package org.example.project.features.bank.data.repository
 
-import org.example.project.features.bank.database.tables.BankAccountTable
-import org.example.project.features.bank.domain.models.BankAccount
+import kotlinx.datetime.LocalDateTime
+import org.example.project.accounting.db.AccountingDatabases
+import org.example.project.db.DatabaseEngine
+import org.example.project.db.UniqueKey
+import org.example.project.features.bank.domain.models.BankAccountRecord
+import org.example.project.features.bank.domain.models.NewBankAccount
 import org.example.project.features.bank.domain.repository.BankAccountRepository
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.jetbrains.exposed.v1.core.*
+import org.example.project.features.bank.domain.repository.DuplicateBankAccountIbanException
 
-/** Exposed implementation of [BankAccountRepository]. Requires an ambient transaction. */
-class BankAccountRepositoryImpl : BankAccountRepository {
-    override fun create(
-        shop: ShopInfo,
+/** The unique index that makes IBAN → account resolution total. */
+val BANK_ACCOUNT_IBAN_KEY = UniqueKey("bank_account", listOf("iban"), "bank_account_iban_unique")
+
+/**
+ * [BankAccountRepository] on any [DatabaseEngine] (SQLite or PostgreSQL). Never opens a transaction.
+ * `created_at` is stamped from [clock] and the stored row is read back.
+ */
+class BankAccountRepositoryImpl(
+    private val engine: DatabaseEngine,
+    private val clock: () -> LocalDateTime,
+) : BankAccountRepository {
+    private val queries = AccountingDatabases.create(engine.driver).bankAccountQueries
+
+    override fun create(account: NewBankAccount): BankAccountRecord {
+        try {
+            queries.insertAccount(
+                shopId = account.shopId,
+                iban = canonicalIban(account.iban),
+                bic = account.bic.blankToNull(),
+                bankName = account.bankName.blankToNull(),
+                accountHolder = account.accountHolder.blankToNull(),
+                ledgerAccount = account.ledgerAccount.blankToNull(),
+                currency = account.currency,
+                createdAt = clock(),
+            )
+        } catch (e: Exception) {
+            if (engine.errors.violates(e, BANK_ACCOUNT_IBAN_KEY)) throw DuplicateBankAccountIbanException(e)
+            throw e
+        }
+        return checkNotNull(findById(engine.sql.lastInsertId())) { "Inserted bank account not found" }
+    }
+
+    override fun findById(id: Long): BankAccountRecord? = queries.selectById(id, ::toRecord).executeAsOneOrNull()
+
+    override fun findByIban(iban: String?): BankAccountRecord? {
+        val key = iban?.let { canonicalIban(it) }?.takeIf { it.isNotBlank() } ?: return null
+        return queries.selectByIban(key, ::toRecord).executeAsOneOrNull()
+    }
+
+    override fun listActive(): List<BankAccountRecord> = queries.selectActive(::toRecord).executeAsList()
+
+    override fun countAll(): Long = queries.countAll().executeAsOne()
+
+    private fun String?.blankToNull(): String? = this?.takeIf { it.isNotBlank() }
+
+    @Suppress("LongParameterList")
+    private fun toRecord(
+        id: Long,
+        shopId: Long,
         iban: String,
         bic: String?,
         bankName: String?,
         accountHolder: String?,
         ledgerAccount: String?,
         currency: String,
-    ): BankAccount =
-        BankAccount.new {
-            this.shop = shop
-            this.iban = canonicalIban(iban)
-            this.bic = bic?.takeIf { it.isNotBlank() }
-            this.bankName = bankName?.takeIf { it.isNotBlank() }
-            this.accountHolder = accountHolder?.takeIf { it.isNotBlank() }
-            this.ledgerAccount = ledgerAccount?.takeIf { it.isNotBlank() }
-            this.currency = currency
-        }
-
-    override fun findById(id: Long): BankAccount? = BankAccount.findById(id)
-
-    override fun findByIban(iban: String?): BankAccount? {
-        val key = iban?.let { canonicalIban(it) }?.takeIf { it.isNotBlank() } ?: return null
-        return BankAccount.find { BankAccountTable.iban eq key }.firstOrNull()
-    }
-
-    override fun listActive(): List<BankAccount> =
-        BankAccount
-            .find { BankAccountTable.isActive eq true }
-            .orderBy(BankAccountTable.bankName to SortOrder.ASC)
-            .toList()
-
-    override fun countAll(): Long = BankAccount.all().count()
+        isActive: Boolean,
+        createdAt: LocalDateTime,
+        updatedAt: LocalDateTime?,
+    ) = BankAccountRecord(id, shopId, iban, bic, bankName, accountHolder, ledgerAccount, currency, isActive, createdAt, updatedAt)
 }

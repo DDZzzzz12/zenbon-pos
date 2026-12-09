@@ -1,0 +1,46 @@
+-- tse_late_signing: the permanent Nachsignierung record of a Vorgang, one row per (entity_type, reference_id).
+-- Rows are never deleted. entity_type is bound as the TseEntityType name; reason_text arrives already cut to
+-- the column's 500 characters. The first queueing wins: the repository selects before it inserts, and
+-- uq_tse_late_signing_ref still refuses a concurrent duplicate.
+
+selectByRef:
+SELECT tse_late_signing.reason_code, tse_late_signing.reason_text, tse_late_signing.queued_at,
+       tse_late_signing.signed_at, tse_late_signing.abandoned_at, tse_late_signing.failed_at
+FROM tse_late_signing
+WHERE tse_late_signing.entity_type = :entityType AND tse_late_signing.reference_id = :referenceId;
+
+-- At most 500 reference ids per call (the repository chunks). No ORDER BY: (entity_type, reference_id) is unique and
+-- the caller keys the rows by reference id, so their order cannot matter.
+selectByRefs:
+SELECT tse_late_signing.reference_id, tse_late_signing.reason_code, tse_late_signing.reason_text,
+       tse_late_signing.queued_at, tse_late_signing.signed_at, tse_late_signing.abandoned_at, tse_late_signing.failed_at
+FROM tse_late_signing
+WHERE tse_late_signing.entity_type = :entityType AND tse_late_signing.reference_id IN :referenceIds;
+
+insert:
+INSERT INTO tse_late_signing (entity_type, reference_id, queued_at, reason_code, reason_text)
+VALUES (:entityType, :referenceId, :queuedAt, :reasonCode, :reasonText);
+
+-- Stamps the late signature and leaves tse_transaction_id as it is.
+markSigned:
+UPDATE tse_late_signing SET signed_at = :signedAt
+WHERE entity_type = :entityType AND reference_id = :referenceId;
+
+-- Stamps the late signature and links the transaction that carries it.
+markSignedWithTransaction:
+UPDATE tse_late_signing SET signed_at = :signedAt, tse_transaction_id = :tseTransactionId
+WHERE entity_type = :entityType AND reference_id = :referenceId;
+
+markAbandoned:
+UPDATE tse_late_signing SET abandoned_at = :abandonedAt
+WHERE entity_type = :entityType AND reference_id = :referenceId;
+
+-- The Nachsignierung ended FAILED (retries exhausted); follow-up 6(b).
+markFailed:
+UPDATE tse_late_signing SET failed_at = :failedAt
+WHERE entity_type = :entityType AND reference_id = :referenceId;
+
+-- A manual retry reopens a FAILED Nachsignierung.
+clearFailed:
+UPDATE tse_late_signing SET failed_at = NULL
+WHERE entity_type = :entityType AND reference_id = :referenceId;

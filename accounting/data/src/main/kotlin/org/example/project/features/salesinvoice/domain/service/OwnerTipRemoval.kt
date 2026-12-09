@@ -24,7 +24,7 @@ import java.math.RoundingMode
  * [PosErrorCode.SALES_INVOICE_OWNER_TIP_NOT_SEPARABLE] rather than issued with a wrong breakdown.
  *
  * The weights are the bill's POST-promotion gross per key ([PromotionGroupApportionment], rebuilt from
- * the stored promotions by [BillInvoiceReconciliation]) — exactly what `createBillInternal` fed
+ * the stored promotions by [BillInvoiceReconciliation]) — exactly what `BillServiceImpl.writeSale` fed
  * [OwnerTipApportionment] — with the charged line gross as the fallback rung.
  */
 object OwnerTipRemoval {

@@ -39,6 +39,15 @@ class BackupArchiveNamesTest {
     }
 
     @Test
+    fun `pre-restore safety backups in the same second get distinct names and none is overwritten`() {
+        val first = BackupArchiveNames.reserveSafety(dir, "20260515_122452").also { it.writeText("one") }
+        val second = BackupArchiveNames.reserveSafety(dir, "20260515_122452").also { it.writeText("two") }
+
+        assertEquals(listOf("pre-restore_20260515_122452.zip", "pre-restore_20260515_122452_2.zip"), listOf(first, second).map { it.name })
+        assertEquals(listOf("one", "two"), listOf(first, second).map { it.readText() })
+    }
+
+    @Test
     fun `every name keeps the shape the retention pruning and the copy target look for`() {
         repeat(3) { BackupArchiveNames.reserve(dir, "20260515_122452") }
 

@@ -27,8 +27,6 @@ import kotlinx.io.readByteArray
 import org.example.project.core.domain.dto.table.RTableDto
 import org.example.project.core.domain.dto.table.TableSessionDto
 import org.example.project.core.domain.enums.rTable.TableStatus
-import org.example.project.core.domain.enums.setup.LogOperation
-import org.example.project.core.domain.enums.websocket.ChangeEntityType
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.utils.requireValidReason
 import org.example.project.features.auth.data.overrideActorId
@@ -39,8 +37,6 @@ import org.example.project.features.terminal.data.service.TerminalCapabilityReso
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.infrastructure.plugins.getEmployeeIdFromJwt
 import org.example.project.infrastructure.plugins.getTokenClaims
-import org.example.project.utils.dbQuery
-import org.example.project.utils.log.EntryLogHelper
 import org.koin.ktor.ext.inject
 import org.slf4j.LoggerFactory
 import kotlin.time.ExperimentalTime
@@ -133,7 +129,7 @@ fun Routing.rTableRoutes() {
             /**
              * Search tables.
              *
-             * Description: Type-ahead lookup by table number or name. The search term comes from the required `q` query parameter. `limit` is clamped to 1–20 (default 5), and `includeInactive=true` widens the search to deactivated tables.
+             * Description: Type-ahead lookup by table number. The search term comes from the required `q` query parameter and matches as a literal, case-sensitive substring of the number (`%` and `_` are plain characters); exact matches come first, then prefixes, then the rest, and virtual tables are never returned. `limit` is clamped to 1–20 (default 5), and `includeInactive=true` widens the search to deactivated tables.
              *
              * Tag: tables
              * Response: 400 The q query parameter is missing or blank.
@@ -714,17 +710,7 @@ fun Routing.rTableRoutes() {
 
                 logger.info("Processing CSV import for tables: $fileName (${bytes.size} bytes) by user $userId, overwrite=$overwrite")
 
-                val result = rTableService.importTablesCsv(bytes, overwrite)
-                dbQuery {
-                    EntryLogHelper.logOperation(
-                        type = ChangeEntityType.RTABLE,
-                        operation = LogOperation.CREATE,
-                        entityId = "bulk-import",
-                        entityName = "CSV Import: ${result.successCount} tables imported",
-                        message = "Bulk imported ${result.successCount} tables from CSV (${result.errorCount} failed)",
-                        userId = userId,
-                    )
-                }
+                val result = rTableService.importTablesCsv(bytes, overwrite, userId)
                 logger.info("CSV import completed: ${result.successCount} tables imported, ${result.errorCount} failed")
                 call.respond(HttpStatusCode.OK, result)
             }

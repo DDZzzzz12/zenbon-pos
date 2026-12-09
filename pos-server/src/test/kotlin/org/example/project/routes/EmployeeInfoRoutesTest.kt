@@ -5,15 +5,16 @@ import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.http.content.*
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
 import org.example.project.testutils.assertStatus
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
+@Tag("testdb")
 @DisplayName("EmployeeInfo Routes")
 class EmployeeInfoRoutesTest {
     /** Id of the employee created by `setupData`, read back when building request bodies. */
@@ -24,7 +25,7 @@ class EmployeeInfoRoutesTest {
     inner class CreateEmployeeInfo {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/employee/info") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -34,9 +35,9 @@ class EmployeeInfoRoutesTest {
 
         @Test
         fun `returns 400 for invalid request body`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/employee/info") {
@@ -48,18 +49,18 @@ class EmployeeInfoRoutesTest {
 
         @Test
         fun `returns 201 for valid creation`() =
-            testApp(
-                setupData = {
+            testDbApp(
+                setupData = { db ->
                     // The service resolves employeeId against a real employee row and 404s if it is
                     // unknown, so the request body must carry the id of an employee that exists.
                     // A hardcoded placeholder UUID never matches the generated admin id.
                     createdEmployeeId =
-                        TestData
-                            .createAdmin()
-                            .id.value
+                        db.seed
+                            .admin()
+                            .id
                             .toString()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val body =
                     """
@@ -83,16 +84,16 @@ class EmployeeInfoRoutesTest {
     inner class GetMyInfo {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/employee/info/me")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns response with auth`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/employee/info/me") { bearerAuth(token) }
                 // May return 404 if no employee info exists yet
@@ -108,7 +109,7 @@ class EmployeeInfoRoutesTest {
     inner class UpdateMyInfo {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.put("/api/employee/info/me") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -118,9 +119,9 @@ class EmployeeInfoRoutesTest {
 
         @Test
         fun `returns 400 for invalid body`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.put("/api/employee/info/me") {
@@ -150,15 +151,15 @@ class EmployeeInfoRoutesTest {
 
         @Test
         fun `contact details can be changed by the employee`() =
-            testApp(
-                setupData = {
+            testDbApp(
+                setupData = { db ->
                     createdEmployeeId =
-                        TestData
-                            .createAdmin()
-                            .id.value
+                        db.seed
+                            .admin()
+                            .id
                             .toString()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 createOwnRecord(client, token)
 
@@ -178,15 +179,15 @@ class EmployeeInfoRoutesTest {
          */
         @Test
         fun `pay and employment terms are refused with 403 and nothing is written`() =
-            testApp(
-                setupData = {
+            testDbApp(
+                setupData = { db ->
                     createdEmployeeId =
-                        TestData
-                            .createAdmin()
-                            .id.value
+                        db.seed
+                            .admin()
+                            .id
                             .toString()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 createOwnRecord(client, token)
 
@@ -220,16 +221,16 @@ class EmployeeInfoRoutesTest {
     inner class GetByEmployeeId {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/employee/info/by-employee/00000000-0000-0000-0000-000000000001")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 for invalid UUID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/employee/info/by-employee/invalid-uuid") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -241,7 +242,7 @@ class EmployeeInfoRoutesTest {
     inner class UpdateByEmployeeId {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.put("/api/employee/info/by-employee/00000000-0000-0000-0000-000000000001") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -251,9 +252,9 @@ class EmployeeInfoRoutesTest {
 
         @Test
         fun `returns 400 for invalid UUID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.put("/api/employee/info/by-employee/invalid-uuid") {
@@ -269,16 +270,16 @@ class EmployeeInfoRoutesTest {
     inner class DeleteByEmployeeId {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.delete("/api/employee/info/by-employee/00000000-0000-0000-0000-000000000001")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 for invalid UUID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.delete("/api/employee/info/by-employee/invalid-uuid") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -294,15 +295,15 @@ class EmployeeInfoRoutesTest {
          */
         @Test
         fun `returns 200 and removes the record`() =
-            testApp(
-                setupData = {
+            testDbApp(
+                setupData = { db ->
                     createdEmployeeId =
-                        TestData
-                            .createAdmin()
-                            .id.value
+                        db.seed
+                            .admin()
+                            .id
                             .toString()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val created =
                     client.post("/api/employee/info") {
@@ -332,15 +333,15 @@ class EmployeeInfoRoutesTest {
          */
         @Test
         fun `leaves the login account intact`() =
-            testApp(
-                setupData = {
+            testDbApp(
+                setupData = { db ->
                     createdEmployeeId =
-                        TestData
-                            .createAdmin()
-                            .id.value
+                        db.seed
+                            .admin()
+                            .id
                             .toString()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 client.post("/api/employee/info") {
                     bearerAuth(token)
@@ -361,15 +362,15 @@ class EmployeeInfoRoutesTest {
         /** Absence is a supported state, so it is a 404 — not the bare 500 the raw exception gave. */
         @Test
         fun `returns 404 when the employee has no info record`() =
-            testApp(
-                setupData = {
+            testDbApp(
+                setupData = { db ->
                     createdEmployeeId =
-                        TestData
-                            .createAdmin()
-                            .id.value
+                        db.seed
+                            .admin()
+                            .id
                             .toString()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.delete("/api/employee/info/by-employee/$createdEmployeeId") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.NotFound, response.status)
@@ -381,16 +382,16 @@ class EmployeeInfoRoutesTest {
     inner class GetAll {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/employee/info")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 200 with auth`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/employee/info") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -398,9 +399,9 @@ class EmployeeInfoRoutesTest {
 
         @Test
         fun `supports pagination params`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/employee/info?limit=10&offset=0") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)

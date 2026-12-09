@@ -5,13 +5,14 @@ import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.http.content.*
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 
+@Tag("testdb")
 @DisplayName("Temporary Session Routes")
 class TemporarySessionRoutesTest {
     @Nested
@@ -19,7 +20,7 @@ class TemporarySessionRoutesTest {
     inner class CreateSession {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val body =
                     """
                     {
@@ -37,9 +38,9 @@ class TemporarySessionRoutesTest {
 
         @Test
         fun `returns 400 for invalid request body`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/auth/temporary-session") {
@@ -51,12 +52,12 @@ class TemporarySessionRoutesTest {
 
         @Test
         fun `returns error for invalid manager credentials`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createCashier()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.cashier()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val body =
                     """
@@ -84,7 +85,7 @@ class TemporarySessionRoutesTest {
     inner class GetActiveSession {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.get("/api/auth/temporary-session/active") {
                         header("X-Device-ID", "POS-001")
@@ -94,9 +95,9 @@ class TemporarySessionRoutesTest {
 
         @Test
         fun `returns 400 when X-Device-ID header missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/auth/temporary-session/active") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -104,9 +105,9 @@ class TemporarySessionRoutesTest {
 
         @Test
         fun `returns 204 when no active session`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/auth/temporary-session/active") {

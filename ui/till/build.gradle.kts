@@ -223,12 +223,6 @@ kotlin {
                 implementation(libs.kotlin.test.junit5)
                 implementation(libs.junit.jupiter)
                 implementation(compose.desktop.currentOs)
-                implementation(libs.h2)
-                implementation(libs.hikaricp)
-                implementation(libs.exposed.core)
-                implementation(libs.exposed.dao)
-                implementation(libs.exposed.jdbc)
-                implementation(libs.exposed.kotlinDatetime)
                 implementation(libs.ktor.clientMock)
 
                 // Koin graph verification (KoinModuleGraphTest). JVM-only on purpose: it is a

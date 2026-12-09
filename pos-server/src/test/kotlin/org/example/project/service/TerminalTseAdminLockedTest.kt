@@ -5,17 +5,16 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.terminal.data.repository.TerminalPairingCodeRepositoryImpl
-import org.example.project.features.terminal.data.repository.TerminalRepositoryImpl
-import org.example.project.features.terminal.data.service.BrowserStationPolicy
-import org.example.project.features.terminal.data.service.TerminalCapabilityResolver
 import org.example.project.features.terminal.data.service.TerminalServiceImpl
-import org.example.project.features.tse.data.service.TseTerminalFiscalGateway
 import org.example.project.features.tse.domain.provider.TseAdminProvider
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.services.closeAudited
+import org.example.project.testutils.seed.services.openAuditedScope
+import org.example.project.testutils.seed.services.terminalService
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Proxy
 import kotlin.test.assertEquals
@@ -29,14 +28,19 @@ import kotlin.test.assertTrue
  *
  * `registerTerminalWithTse`, 65 lines above the offending catch in the same file, already carries
  * the rule: "let it propagate unchanged so the client can prompt for the Admin PIN. Do NOT wrap
- * into 500." This is its sibling finally following it.
+ * into 500." This is its sibling finally following it. On TestDb.
  */
+@Tag("testdb")
 class TerminalTseAdminLockedTest {
+    private lateinit var db: TestDbScope
+
     @BeforeEach
-    fun setup() = TestDatabase.setup()
+    fun setup() {
+        db = openAuditedScope()
+    }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.closeAudited()
 
     /** The locked TSE: `getAdminPin()` throws before any device I/O happens. */
     private fun lockedAdminProvider(): TseAdminProvider =
@@ -73,17 +77,7 @@ class TerminalTseAdminLockedTest {
             }
         } as IShopConfigurationManager
 
-    private fun serviceWithLockedTse(): TerminalServiceImpl {
-        val repository = TerminalRepositoryImpl()
-        return TerminalServiceImpl(
-            repository = repository,
-            pairingCodeRepository = TerminalPairingCodeRepositoryImpl(),
-            fiscalGateway = TseTerminalFiscalGateway(lockedAdminProvider()),
-            configManager = operationalTseConfig(),
-            capabilityResolver = TerminalCapabilityResolver(repository),
-            browserStationPolicy = BrowserStationPolicy(operationalTseConfig()),
-        )
-    }
+    private fun serviceWithLockedTse(): TerminalServiceImpl = db.terminalService(lockedAdminProvider(), operationalTseConfig())
 
     @Test
     fun `syncing terminals against a locked TSE keeps the provider's 423`() {

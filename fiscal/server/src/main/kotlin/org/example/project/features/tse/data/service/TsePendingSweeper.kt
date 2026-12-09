@@ -14,7 +14,8 @@
  *
  * This sweeper reconciles PENDING entities against the queue and enqueues the orphans, rebuilding
  * the SAME processData the original signing path would have produced (via the shared
- * [ProcessDataBuilder.buildForBill]) so the re-enqueue signs byte-identical data.
+ * [ProcessDataBuilder.buildKassenbeleg] of `KassenbelegInput.forSale`, the live sale's own build) so the re-enqueue
+ * signs byte-identical data.
  *
  * Scope (round-3): BILL forward sales only — the highest-volume fiscal entity, and the only one
  * whose processData is a pure function of the persisted entity plus a stored terminal/clientId.
@@ -31,29 +32,29 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.datetime.DateTimeUnit
+import kotlinx.datetime.minus
+import kotlinx.datetime.toInstant
 import kotlinx.datetime.toLocalDateTime
 import org.example.project.core.domain.enums.tse.TseEntityType
 import org.example.project.core.domain.enums.tse.TseLateSigningReason
 import org.example.project.core.domain.enums.tse.TseSigningStatus
-import org.example.project.features.bill.database.tables.BillTable
-import org.example.project.features.bill.domain.models.Bill
+import org.example.project.db.Transactor
+import org.example.project.features.bill.mapper.forSale
+import org.example.project.features.tse.domain.models.TseEnqueueRequest
 import org.example.project.features.tse.domain.repository.TseSigningQueueRepository
 import org.example.project.features.tse.domain.service.TseSigningQueueService
 import org.example.project.features.tse.domain.service.TseTransactionService
 import org.example.project.utils.TestOnlyApi
+import org.example.project.utils.builder.KassenbelegInput
 import org.example.project.utils.builder.ProcessDataBuilder
-import org.example.project.utils.dbQuery
-import org.example.project.utils.formatter.currentInstant
+import org.example.project.utils.formatter.currentTimeStamp
 import org.example.project.utils.formatter.getTimeZone
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.core.and
 import org.slf4j.LoggerFactory
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
-import kotlin.time.Duration.Companion.minutes
-import kotlin.time.ExperimentalTime
 
 /**
  * Scheduled background service that re-enqueues PENDING Vorgänge orphaned without a queue row.
@@ -62,10 +63,14 @@ import kotlin.time.ExperimentalTime
  *
  * @property queueRepository Used to check whether a queue row already owns an entity.
  * @property queueService Used to enqueue the stranded entity for Nachsignieren.
+ * @property tx Runs the scan and each bill's enqueue, one transaction per bill.
+ * @property sources The bill, VAT, payment and terminal rows a stranded sale is rebuilt from.
  */
 class TsePendingSweeper(
     private val queueRepository: TseSigningQueueRepository,
     private val queueService: TseSigningQueueService,
+    private val tx: Transactor,
+    private val sources: PendingSweepSources,
 ) {
     private val logger = LoggerFactory.getLogger(TsePendingSweeper::class.java)
 
@@ -185,24 +190,14 @@ class TsePendingSweeper(
      * A bill qualifies when it is PENDING, unsigned (`tseTransactionId == null`), a forward sale
      * (`deletedBillId == null`), older than the grace period,
      * and has NO existing queue row. The processData is rebuilt via the SHARED
-     * [ProcessDataBuilder.buildForBill] so the enqueue is byte-identical to the original attempt.
+     * [ProcessDataBuilder.buildKassenbeleg] of `KassenbelegInput.forSale` so the enqueue is byte-identical to the
+     * original attempt.
      *
      * @return the number of bills enqueued this cycle.
      */
-    @OptIn(ExperimentalTime::class)
     @TestOnlyApi
     suspend fun sweep(): Int {
-        val cutoff = currentInstant().minus(GRACE_PERIOD_MINUTES.minutes).toLocalDateTime(getTimeZone())
-        val strandedIds =
-            dbQuery {
-                Bill
-                    .find {
-                        (BillTable.tseSigningStatus eq TseSigningStatus.PENDING) and
-                            BillTable.tseTransactionId.isNull() and
-                            BillTable.deletedBillId.isNull() and
-                            (BillTable.endTime less cutoff)
-                    }.map { it.id.value }
-            }
+        val strandedIds = strandedBillIds()
 
         // One transaction PER BILL, and the catch OUTSIDE it. The whole cycle used to be one
         // transaction with the catch inside: on Postgres a failed enqueue aborts the transaction,
@@ -211,13 +206,7 @@ class TsePendingSweeper(
         // them enqueued. Now a failure rolls back that bill alone, and the others stay queued.
         var enqueued = 0
         for (billId in strandedIds) {
-            try {
-                if (dbQuery { enqueueIfStranded(billId) }) enqueued++
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                logger.error("TsePendingSweeper: failed to enqueue stranded bill id=$billId: ${e.message}", e)
-            }
+            if (sweepBill(billId)) enqueued++
         }
 
         if (enqueued > 0) {
@@ -232,25 +221,56 @@ class TsePendingSweeper(
         // DTO mapping; the KassenbuchHeader carries no clientId and its build branches on entryType;
         // non-forward bills sign reversed buckets and refund payments), so a naive
         // rebuild here would risk signing DIVERGENT data. Extend once each build is cleanly
-        // extractable into a shared entity->processData helper like buildForBill.
+        // extractable into a shared stored-rows->processData helper like KassenbelegInput.forSale.
         return enqueued
     }
 
     /**
-     * Enqueues one stranded bill; true when it was queued, false when it was skipped. Requires an
-     * ambient transaction. Re-checks the queue inside that transaction, so a bill the live signing
-     * path queued since the scan is left alone.
+     * The ids, ascending, of the forward sales PENDING and unsigned since before the grace period. The cutoff is read
+     * from the shop clock ([currentTimeStamp], in the shop's zone), the clock that stamps the bill's `end_time`.
      */
-    private suspend fun enqueueIfStranded(billId: Long): Boolean {
-        val bill = Bill.findById(billId) ?: return false
+    @TestOnlyApi
+    suspend fun strandedBillIds(): List<Long> {
+        val zone = getTimeZone()
+        val cutoff =
+            currentTimeStamp()
+                .toInstant(zone)
+                .minus(GRACE_PERIOD_MINUTES, DateTimeUnit.MINUTE)
+                .toLocalDateTime(zone)
+        return tx.run { sources.bills.strandedPendingSales(cutoff) }
+    }
+
+    /**
+     * Enqueues the stranded bill [billId] in its own write transaction; true when it was queued. A failure rolls back
+     * that bill alone and is logged, never rethrown, except a cancellation. No `NonCancellable`: the sweep makes no
+     * device call, so a cancelled sweep loses nothing the next sweep does not redo.
+     */
+    @TestOnlyApi
+    suspend fun sweepBill(billId: Long): Boolean =
+        try {
+            tx.run(write = true) { enqueueIfStranded(billId) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.error("TsePendingSweeper: failed to enqueue stranded bill id=$billId: ${e.message}", e)
+            false
+        }
+
+    /**
+     * Enqueues one stranded bill; true when it was queued, false when it was skipped. Runs on the caller's
+     * transaction. Re-checks the bill and the queue inside that transaction, so a bill the live signing
+     * path signed or queued since the scan is left alone.
+     */
+    private fun enqueueIfStranded(billId: Long): Boolean {
+        val bill = sources.bills.findRecord(billId) ?: return false
         // Signed (or otherwise settled) by the live path since the scan above.
-        if (bill.tseSigningStatus != TseSigningStatus.PENDING || bill.tseTransaction != null) return false
+        if (bill.tseSigningStatus != TseSigningStatus.PENDING || bill.tseTransactionId != null) return false
         val referenceId = billId.toString()
 
         // A queue row (ANY status) means the worker path already owns this Vorgang.
         if (queueRepository.existsForReference(referenceId, TseEntityType.BILL)) return false
 
-        val clientId = bill.terminal?.clientId
+        val clientId = bill.terminalId?.let(sources.terminals::findById)?.clientId
         if (clientId == null) {
             logger.warn(
                 "TsePendingSweeper: bill ${bill.billNumber} (id=$referenceId) is PENDING with no " +
@@ -265,14 +285,20 @@ class TsePendingSweeper(
         // Nachsigniert, not silently and permanently dropped. clientId == null above is the
         // only case where re-signing is truly impossible (no client to sign under at all).
 
-        queueService.enqueue(
-            referenceId = referenceId,
-            entityType = TseEntityType.BILL,
-            processType = TseTransactionService.PROCESS_TYPE_RECEIPT,
-            processData = ProcessDataBuilder.buildForBill(bill),
-            clientId = clientId,
-            reason = TseLateSigningReason.PENDING_SWEEP,
-            reasonText = "Unsigniert vorgefunden (PENDING, keine Warteschlange) – vom Sweeper eingereiht",
+        val processData =
+            ProcessDataBuilder.buildKassenbeleg(
+                KassenbelegInput.forSale(bill, sources.vatDetails.byBill(billId), sources.payments.byBill(billId)),
+            )
+        queueService.enqueueInTransaction(
+            TseEnqueueRequest(
+                referenceId = referenceId,
+                entityType = TseEntityType.BILL,
+                processType = TseTransactionService.PROCESS_TYPE_RECEIPT,
+                processData = processData,
+                clientId = clientId,
+                reason = TseLateSigningReason.PENDING_SWEEP,
+                reasonText = "Unsigniert vorgefunden (PENDING, keine Warteschlange) – vom Sweeper eingereiht",
+            ),
         )
         logger.info("TsePendingSweeper: enqueued stranded PENDING bill ${bill.billNumber} (id=$referenceId) for Nachsignierung")
         return true

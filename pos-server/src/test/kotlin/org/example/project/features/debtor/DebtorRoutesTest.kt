@@ -7,19 +7,18 @@ import io.ktor.http.*
 import org.example.project.core.domain.dto.debtor.DebtorDto
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.error.ProblemDetail
-import org.example.project.features.debtor.domain.models.Debtor
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.documents.salesInvoiceRow
+import org.example.project.testutils.seed.firstShop
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
-import org.jetbrains.exposed.v1.core.dao.id.EntityID
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertNotNull
 
+@Tag("testdb")
 @DisplayName("Debtor Routes")
 class DebtorRoutesTest {
     private fun createRequest(
@@ -35,10 +34,10 @@ class DebtorRoutesTest {
 
     @Test
     fun `POST creates a debtor and GET lists it`() =
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { client ->
+        testDbApp(setupData = { db ->
+            db.seed.shop()
+            db.seed.admin()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
 
             val created =
@@ -65,10 +64,10 @@ class DebtorRoutesTest {
 
     @Test
     fun `GET by id returns the debtor and PUT replaces its fields`() =
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { client ->
+        testDbApp(setupData = { db ->
+            db.seed.shop()
+            db.seed.admin()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val created =
                 client
@@ -101,10 +100,10 @@ class DebtorRoutesTest {
 
     @Test
     fun `POST with a taken debtor number returns 409`() =
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { client ->
+        testDbApp(setupData = { db ->
+            db.seed.shop()
+            db.seed.admin()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             client.post("/api/debtors") {
                 bearerAuth(token)
@@ -124,10 +123,10 @@ class DebtorRoutesTest {
 
     @Test
     fun `DELETE removes an unused debtor but refuses an invoiced one`() =
-        testApp(setupData = {
-            TestData.createSettledBillForInvoicing()
-            TestData.createAdmin()
-        }) { client ->
+        testDbApp(setupData = { db ->
+            db.seed.shop()
+            db.seed.admin()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val unused =
                 client
@@ -153,13 +152,13 @@ class DebtorRoutesTest {
                         contentType(ContentType.Application.Json)
                         setBody(createRequest(name = "Rechnungsempfänger GmbH"))
                     }.body<DebtorDto.ResponseDto>()
-            attachAnInvoiceTo(invoiced.id)
+            attachAnInvoiceTo(db, invoiced.id)
 
             assertEquals(
                 HttpStatusCode.Conflict,
                 client.delete("/api/debtors/${invoiced.id}") { bearerAuth(token) }.status,
             )
-            transaction { assertNotNull(Debtor.findById(invoiced.id), "a refused delete leaves the row") }
+            assertEquals(1L, db.sql.long("SELECT COUNT(*) FROM debtor WHERE id = ?", invoiced.id), "a refused delete leaves the row")
         }
 
     /**
@@ -170,10 +169,10 @@ class DebtorRoutesTest {
      */
     @Test
     fun `a malformed e-mail is refused with 400 and a field error, a blank one is accepted`() =
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { client ->
+        testDbApp(setupData = { db ->
+            db.seed.shop()
+            db.seed.admin()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
 
             val refused =
@@ -186,7 +185,7 @@ class DebtorRoutesTest {
             val problem = testJson.decodeFromString(ProblemDetail.serializer(), refused.bodyAsText())
             assertEquals(PosErrorCode.VALIDATION_FAILED.name, problem.code)
             assertEquals(listOf("email" to "INVALID_FORMAT"), problem.errors?.map { it.field to it.code })
-            transaction { assertEquals(0L, Debtor.all().count(), "nothing was written") }
+            assertEquals(0L, db.sql.long("SELECT COUNT(*) FROM debtor"), "nothing was written")
 
             val created =
                 client
@@ -218,46 +217,31 @@ class DebtorRoutesTest {
 
     @Test
     fun `an unauthenticated request is rejected`() =
-        testApp(setupData = { TestData.createShopInfo() }) { client ->
+        testDbApp(setupData = { db -> db.seed.shop() }) { client, db ->
             assertEquals(HttpStatusCode.Unauthorized, client.get("/api/debtors").status)
         }
 
-    /** Points the seeded bill's draft invoice at [debtorId] so the delete guard has something to see. */
-    private fun attachAnInvoiceTo(debtorId: Long) {
-        transaction {
-            val bill =
-                org.example.project.features.bill.domain.models.Bill
-                    .all()
-                    .first()
-            val invoice =
-                SalesInvoice.new {
-                    this.shop =
-                        org.example.project.features.setup.domain.models.ShopInfo
-                            .all()
-                            .first()
-                    this.revenueOrigin = org.example.project.core.domain.enums.salesinvoice.RevenueOrigin.POS_SETTLED
-                    this.buyerName = "Rechnungsempfänger GmbH"
-                    this.issueDate =
-                        org.example.project.utils.formatter
-                            .currentTimeStamp()
-                    this.serviceDate =
-                        org.example.project.utils.formatter
-                            .currentTimeStamp()
-                    this.billId = EntityID(bill.id.value, org.example.project.features.bill.database.tables.BillTable)
-                }
-            invoice.debtor = Debtor.findById(debtorId)
-            assertNotNull(invoice.debtor, "the guard has something to see only if the link stuck")
-        }
+    /** Points a draft sales invoice of the shop at [debtorId] so the delete guard has something to see. */
+    private fun attachAnInvoiceTo(
+        db: TestDbScope,
+        debtorId: Long,
+    ) {
+        db.seed.salesInvoiceRow(db.seed.firstShop().shopId, invoiceNumber = null, status = "DRAFT", debtorId = debtorId, buyerName = "Rechnungsempfänger GmbH")
+        assertEquals(
+            1L,
+            db.sql.long("SELECT COUNT(*) FROM sales_invoice WHERE debtor_id = ?", debtorId),
+            "the guard has something to see only if the link stuck",
+        )
     }
 
     // FO-03: the adminApp hides debtor create/save/delete below DEBTOR_WRITE; the routes must refuse too.
     @Test
     fun `a cashier cannot create, update or delete a debtor`() =
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-            TestData.createCashier()
-        }) { client ->
+        testDbApp(setupData = { db ->
+            db.seed.shop()
+            db.seed.admin()
+            db.seed.cashier()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsCashier(client)
 
             val create =

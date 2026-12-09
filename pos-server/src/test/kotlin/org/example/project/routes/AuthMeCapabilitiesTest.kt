@@ -15,14 +15,12 @@ import org.example.project.core.auth.CapabilityBundles
 import org.example.project.core.domain.dto.employee.EmployeeInfoDto
 import org.example.project.core.domain.enums.auth.Capability
 import org.example.project.core.domain.enums.employee.EmployeeRole
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -43,6 +41,7 @@ import kotlin.test.assertTrue
  * wired to the real answer directly and the shim skipped.
  */
 @DisplayName("GET /api/auth/me capabilities")
+@Tag("testdb")
 class AuthMeCapabilitiesTest {
     private val json =
         Json {
@@ -50,27 +49,26 @@ class AuthMeCapabilitiesTest {
             isLenient = true
         }
 
-    private fun idOf(username: String) =
-        transaction {
-            Employee
-                .find { EmployeeTable.username eq username }
-                .first()
-                .id.value
-                .toString()
-        }
+    private fun idOf(
+        db: TestDbScope,
+        username: String,
+    ) = db.seed
+        .employeeByUsername(username)
+        .id
+        .toString()
 
     private fun parse(body: String): EmployeeInfoDto.EmployeeInfo = json.decodeFromString(body)
 
     @Test
     fun `reports the capabilities of the caller's group, not of their role`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createManager(employeeNumber = "ACC900", username = "bookkeeper")
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.manager(employeeNumber = "ACC900", username = "bookkeeper")
             },
-        ) { client ->
+        ) { client, db ->
             val adminToken = TestAuthHelper.loginAsAdmin(client)
-            val target = idOf("bookkeeper")
+            val target = idOf(db, "bookkeeper")
 
             client.put("/api/employees/$target/permission-group") {
                 bearerAuth(adminToken)
@@ -99,14 +97,14 @@ class AuthMeCapabilitiesTest {
     // nothing a low-privilege caller could read reported the group. /me and login now carry it.
     @Test
     fun `me and login report the caller's permission group, not only their role`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createCashier(employeeNumber = "AUD900", username = "auditor")
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.cashier(employeeNumber = "AUD900", username = "auditor")
             },
-        ) { client ->
+        ) { client, db ->
             val adminToken = TestAuthHelper.loginAsAdmin(client)
-            client.put("/api/employees/${idOf("auditor")}/permission-group") {
+            client.put("/api/employees/${idOf(db, "auditor")}/permission-group") {
                 bearerAuth(adminToken)
                 setBody(TextContent("""{"groupCode":"AUDITOR"}""", ContentType.Application.Json))
             }
@@ -122,7 +120,7 @@ class AuthMeCapabilitiesTest {
                     .post("/api/auth/login") {
                         setBody(
                             TextContent(
-                                """{"identifier":"auditor","secret":"${TestData.DEFAULT_PASSWORD}"}""",
+                                """{"identifier":"auditor","secret":"${TestSeed.DEFAULT_PASSWORD}"}""",
                                 ContentType.Application.Json,
                             ),
                         )
@@ -134,7 +132,7 @@ class AuthMeCapabilitiesTest {
 
     @Test
     fun `a manager gets the manager group`() =
-        testApp(setupData = { TestData.createManager() }) { client ->
+        testDbApp(setupData = { db -> db.seed.manager() }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val me = parse(client.get("/api/auth/me") { bearerAuth(token) }.bodyAsText())
 
@@ -146,7 +144,7 @@ class AuthMeCapabilitiesTest {
 
     @Test
     fun `every reported name maps to a real capability`() =
-        testApp(setupData = { TestData.createCashier() }) { client ->
+        testDbApp(setupData = { db -> db.seed.cashier() }) { client, db ->
             val token = TestAuthHelper.loginAsCashier(client)
             val me = parse(client.get("/api/auth/me") { bearerAuth(token) }.bodyAsText())
 
@@ -157,13 +155,13 @@ class AuthMeCapabilitiesTest {
 
     @Test
     fun `the login response carries them too, so there is no blind window`() =
-        testApp(setupData = { TestData.createManager() }) { client ->
+        testDbApp(setupData = { db -> db.seed.manager() }) { client, db ->
             val body =
                 client
                     .post("/api/auth/login") {
                         setBody(
                             TextContent(
-                                """{"identifier":"manager","secret":"${TestData.DEFAULT_PASSWORD}"}""",
+                                """{"identifier":"manager","secret":"${TestSeed.DEFAULT_PASSWORD}"}""",
                                 ContentType.Application.Json,
                             ),
                         )
@@ -179,7 +177,7 @@ class AuthMeCapabilitiesTest {
 
     @Test
     fun `the endpoint still requires authentication`() =
-        testApp(setupData = { TestData.createCashier() }) { client ->
+        testDbApp(setupData = { db -> db.seed.cashier() }) { client, db ->
             assertEquals(HttpStatusCode.Unauthorized, client.get("/api/auth/me").status)
         }
 

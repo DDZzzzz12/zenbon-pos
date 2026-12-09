@@ -1,0 +1,477 @@
+import kotlin.Boolean;
+import kotlinx.datetime.LocalDate;
+import kotlinx.datetime.LocalDateTime;
+import org.example.project.money.Decimal;
+
+-- SQLite schema of the 17 fiscal tables; the Kotlin code is generated against it. Its PostgreSQL twin is
+-- fiscal/pgcheck/sql/postgres-schema/.../FiscalSchema.sq (what Exposed creates in production); FiscalSchemaParityTest
+-- proves the three agree.
+--
+-- Storage: decimals are exact TEXT at the column's scale (DecimalTextAdapter, scales in FiscalDecimalScales);
+-- timestamps fixed-width ISO-8601 TEXT with microseconds (LocalDateTimeTextAdapter); dates yyyy-MM-dd TEXT
+-- (LocalDateTextAdapter); uuids lower-case canonical TEXT; booleans 0/1 INTEGER.
+--
+-- AS types: booleans everywhere (native, no adapter); every other AS type only on the tables a query uses.
+-- So far only tse_transaction, tse_signing_queue, tse_late_signing, tse_explanation, tse_export_archive,
+-- kassenbuch_header, kassenbuch_line_item, cash_book, cash_book_close, employee_tip_payout, zbon (its timestamps
+-- and amounts), the five Z-Bon summary tables (their amounts and created_at) and the window columns of the bill,
+-- t_order and cancellation stubs have them
+-- (kassenbuch_header.employee_id, zbon.employee_id, employee_zbon_summary.employee_id, cash_book_close.closed_by and the two
+-- employee_tip_payout uuids stay bare TEXT, parsed by the repository;
+-- cash_book.close_interval is bare TEXT holding the enum name); every other column is bare and gets its AS type
+-- with the query that first uses it, so this schema commits no later work to an adapter.
+--
+-- Quoted: exactly the columns Exposed quotes on H2 (FiscalQuotedIdentifiersTest): cash_book."name",
+-- employee_tip_payout."method", tse_explanation."source" and tse_transaction."state" (H2 keeps them lower-case).
+-- Shared queries quote them too, table-qualified inside expressions (cash_book."name"); every other column,
+-- including tse_explanation.text and tse_transaction.signature, is unquoted (H2 stores it upper-case; a quoted
+-- lower-case name is "column not found" there). A partial-index predicate names even a quoted column unquoted:
+-- the Postgres dialect reads a double-quoted name there as a string literal. Columns Exposed fills client-side
+-- (clientDefault timestamps) have no default.
+--
+-- The nine STUB tables stand in for tables other areas own (shop_info, employees, terminals: platform; vat,
+-- payment_type, bill, t_order, cancellation: ecr; documents: accounting). The first five and documents carry only the key column the fiscal tables
+-- reference; bill, t_order and cancellation carry their key and the three columns SimulatedSignature.sq reads (the
+-- window column, tse_transaction_id and tse_signing_status; no foreign key). Because every area's
+-- SQLite schema carries its own stubs, the area schemas cannot yet be created into one shared database file;
+-- one combined schema per installation is step 4's concern.
+--
+-- kassenbuch_header.beleg_nr is varchar — never MAX/ORDER BY it as text.
+--
+-- Tables come in reference order (a referenced table first). Non-unique indexes carry Exposed's names; the
+-- parity tool does not compare them. The four PostgreSQL-only indexes of production (Exposed skips them on H2:
+-- tse_transaction_one_live_per_vorgang, tse_explanation_one_correction_per_entry, idx_cash_book_one_fiscal_per_shop,
+-- idx_cash_book_close_book) exist on SQLite and PostgreSQL here; FiscalSchemaParityTest compares their definitions.
+-- This is a fresh install's schema. Since V142 an upgraded install has the same shape: V82's NON-unique
+-- tse_transaction_one_live_per_vorgang and idx_tse_tx_serial_hex_tanr are made unique (V142 refuses the update
+-- while duplicates exist), the foreign keys get the fresh ON DELETE rules and only the kept CHECKs remain.
+
+-- STUB (ShopInfoTable, platform): only the key zbon, cash_book and kassenbuch_header reference. Production has many more columns.
+CREATE TABLE shop_info (
+    shop_id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT
+);
+
+-- STUB (EmployeeTable, platform): only the key zbon, employee_zbon_summary, kassenbuch_header, employee_tip_payout and cash_book_close reference. Production has many more columns.
+CREATE TABLE employees (
+    employee_id TEXT NOT NULL PRIMARY KEY
+);
+
+-- STUB (TerminalTable, platform): only the key cash_book (signing_terminal_id) reference. Production has many more columns.
+CREATE TABLE terminals (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT
+);
+
+-- STUB (VatTable, ecr): only the key tax_group reference. Production has many more columns.
+CREATE TABLE vat (
+    id TEXT NOT NULL PRIMARY KEY
+);
+
+-- STUB (PaymentTypeTable, ecr): only the key zbon_payment_summary, employee_zbon_payment_breakdown and kassenbuch_line_item reference. Production has many more columns.
+CREATE TABLE payment_type (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT
+);
+
+-- STUB (DocumentTable, accounting): only the key kassenbuch_header.linked_document_id references. Production has many more columns.
+CREATE TABLE documents (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT
+);
+
+-- STUB (BillTable, ecr): the key and the three columns SimulatedSignature.sq reads. Production has many more columns.
+CREATE TABLE bill (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    end_time TEXT AS LocalDateTime NOT NULL,
+    tse_transaction_id INTEGER,
+    tse_signing_status TEXT NOT NULL DEFAULT 'PENDING'
+);
+
+-- STUB (OrdersTable, ecr): the key and the three columns SimulatedSignature.sq reads. Production has many more columns.
+CREATE TABLE t_order (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    order_time TEXT AS LocalDateTime NOT NULL,
+    tse_transaction_id INTEGER,
+    tse_signing_status TEXT NOT NULL DEFAULT 'PENDING'
+);
+
+-- STUB (CancellationTable, ecr): the key and the three columns SimulatedSignature.sq reads. Production has many more columns.
+CREATE TABLE cancellation (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT AS LocalDateTime NOT NULL,
+    tse_transaction_id INTEGER,
+    tse_signing_status TEXT NOT NULL DEFAULT 'PENDING'
+);
+
+-- tse_transaction (TseTransactionTable): one TSE transaction and its signature. superseded_by_id is a bare BIGINT,
+-- not a foreign key. tse_transaction_one_live_per_vorgang is partial: at most one live (not SUPERSEDED) transaction
+-- per Vorgang; rows without a reference never collide. The predicate names state unquoted: the Postgres dialect
+-- reads a double-quoted name in an index predicate as a string literal.
+CREATE TABLE tse_transaction (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    tse_serial_number TEXT,
+    transaction_number INTEGER,
+    process_type TEXT,
+    process_data_hash TEXT,
+    signature TEXT,
+    start_time TEXT AS LocalDateTime,
+    end_time TEXT AS LocalDateTime,
+    client_id TEXT,
+    tse_mode TEXT NOT NULL DEFAULT 'SIMULATION',
+    reference_id TEXT,
+    entity_type TEXT,
+    exported_file_reference TEXT,
+    tse_timestamp INTEGER,
+    tse_start_timestamp INTEGER,
+    signature_counter INTEGER,
+    signature_algorithm TEXT,
+    log_time_format TEXT,
+    public_key TEXT,
+    certificate TEXT,
+    "state" TEXT NOT NULL DEFAULT 'FINISHED',
+    superseded_by_id INTEGER,
+    tse_serial_hex TEXT,
+    CONSTRAINT tse_transaction_serial_number_unique UNIQUE (tse_serial_number, transaction_number),
+    CONSTRAINT idx_tse_tx_serial_hex_tanr UNIQUE (tse_serial_hex, transaction_number)
+);
+
+CREATE UNIQUE INDEX tse_transaction_one_live_per_vorgang ON tse_transaction (reference_id, entity_type) WHERE state <> 'SUPERSEDED' AND reference_id IS NOT NULL AND entity_type IS NOT NULL;
+CREATE INDEX idx_tse_transaction_reference ON tse_transaction (reference_id, entity_type);
+CREATE INDEX idx_tse_tx_start_time ON tse_transaction (start_time);
+
+-- tse_signing_queue (TseSigningQueueTable): Vorgänge waiting for a (re)try against the TSE.
+CREATE TABLE tse_signing_queue (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    reference_id TEXT NOT NULL,
+    open_tse_transaction_number INTEGER,
+    entity_type TEXT NOT NULL,
+    process_type TEXT NOT NULL,
+    process_data TEXT NOT NULL,
+    client_id TEXT NOT NULL,
+    signing_status TEXT NOT NULL DEFAULT 'PENDING',
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    max_retries INTEGER NOT NULL DEFAULT 10,
+    last_error TEXT,
+    last_error_code TEXT,
+    created_at TEXT AS LocalDateTime NOT NULL,
+    last_attempt_at TEXT AS LocalDateTime,
+    signed_at TEXT AS LocalDateTime,
+    next_retry_at TEXT AS LocalDateTime,
+    priority INTEGER NOT NULL DEFAULT 5,
+    tse_transaction_id INTEGER,
+    CONSTRAINT fk_tse_signing_queue_tse_transaction_id__id FOREIGN KEY (tse_transaction_id) REFERENCES tse_transaction(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_tse_queue_status_retry ON tse_signing_queue (signing_status, next_retry_at);
+
+-- tse_late_signing (TseLateSigningTable): why a Vorgang was signed late; one row per (entity_type, reference_id).
+CREATE TABLE tse_late_signing (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    entity_type TEXT NOT NULL,
+    reference_id TEXT NOT NULL,
+    queued_at TEXT AS LocalDateTime NOT NULL,
+    reason_code TEXT NOT NULL,
+    reason_text TEXT NOT NULL,
+    signed_at TEXT AS LocalDateTime,
+    tse_transaction_id INTEGER,
+    abandoned_at TEXT AS LocalDateTime,
+    failed_at TEXT AS LocalDateTime,
+    CONSTRAINT uq_tse_late_signing_ref UNIQUE (entity_type, reference_id),
+    CONSTRAINT fk_tse_late_signing_tse_transaction_id__id FOREIGN KEY (tse_transaction_id) REFERENCES tse_transaction(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+-- tse_explanation (TseExplanationTable): append-only explanations of TANRs without a POS record. The column is
+-- "source" (the Kotlin property is explanationSource); created_by_employee_id and supersedes_id are not foreign keys.
+-- tse_explanation_one_correction_per_entry is partial: at most one correction per superseded entry.
+CREATE TABLE tse_explanation (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    tse_serial_hex TEXT NOT NULL,
+    tanr_from INTEGER NOT NULL,
+    tanr_to INTEGER NOT NULL,
+    category TEXT NOT NULL,
+    text TEXT NOT NULL,
+    "source" TEXT NOT NULL,
+    created_at TEXT AS LocalDateTime NOT NULL,
+    created_by_employee_id TEXT,
+    supersedes_id INTEGER
+);
+
+CREATE INDEX idx_tse_explanation_serial_range ON tse_explanation (tse_serial_hex, tanr_from, tanr_to);
+CREATE UNIQUE INDEX tse_explanation_one_correction_per_entry ON tse_explanation (supersedes_id) WHERE supersedes_id IS NOT NULL;
+
+-- tse_export_archive (TseExportArchiveTable): the register of TSE TAR archives; sha256 is unique.
+CREATE TABLE tse_export_archive (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    file_name TEXT NOT NULL,
+    file_path TEXT NOT NULL,
+    tse_serial_hex TEXT NOT NULL,
+    tanr_from INTEGER,
+    tanr_to INTEGER,
+    signature_counter_from INTEGER,
+    signature_counter_to INTEGER,
+    log_time_from INTEGER,
+    log_time_to INTEGER,
+    size_bytes INTEGER NOT NULL,
+    sha256 TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    created_at TEXT AS LocalDateTime NOT NULL,
+    created_by_employee_id TEXT,
+    CONSTRAINT tse_export_archive_sha256_unique UNIQUE (sha256)
+);
+
+CREATE INDEX idx_tse_export_archive_serial_tanr ON tse_export_archive (tse_serial_hex, tanr_from, tanr_to);
+
+-- zbon (ZBonTable): the daily closing. Its primary key is zbon_id, not id; Stammdaten are snapshotted at closing.
+CREATE TABLE zbon (
+    zbon_id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    shop_info_id INTEGER NOT NULL,
+    employee_id TEXT NOT NULL,
+    start_time TEXT AS LocalDateTime NOT NULL,
+    end_time TEXT AS LocalDateTime NOT NULL,
+    cancelled_amount TEXT AS Decimal NOT NULL,
+    total_discounts TEXT AS Decimal NOT NULL DEFAULT '0.0000',
+    total_promotions TEXT AS Decimal NOT NULL DEFAULT '0.0000',
+    total_pos_revenue TEXT AS Decimal NOT NULL,
+    total_receivable_cleared TEXT AS Decimal NOT NULL DEFAULT '0.0000',
+    admin_tip_revenue TEXT AS Decimal NOT NULL DEFAULT '0.0000',
+    opening_balance TEXT AS Decimal NOT NULL,
+    expenses TEXT AS Decimal NOT NULL,
+    cash_revenue TEXT AS Decimal NOT NULL,
+    closing_balance TEXT AS Decimal NOT NULL,
+    created_at TEXT AS LocalDateTime NOT NULL,
+    training_revenue TEXT AS Decimal NOT NULL DEFAULT '0.0000',
+    training_bill_count INTEGER NOT NULL DEFAULT 0,
+    refund_amount TEXT AS Decimal NOT NULL DEFAULT '0.0000',
+    storno_bill_count INTEGER NOT NULL DEFAULT 0,
+    rebook_storno_count INTEGER NOT NULL DEFAULT 0,
+    rebook_storno_amount TEXT AS Decimal NOT NULL DEFAULT '0.0000',
+    zbon_nummer INTEGER NOT NULL DEFAULT 0,
+    stamm_name TEXT,
+    stamm_strasse TEXT,
+    stamm_plz TEXT,
+    stamm_ort TEXT,
+    stamm_land TEXT,
+    stamm_stnr TEXT,
+    stamm_ustid TEXT,
+    stamm_kasse_snapshot_at TEXT AS LocalDateTime,
+    stamm_kasse_brand TEXT,
+    stamm_kasse_modell TEXT,
+    stamm_kasse_sw_brand TEXT,
+    stamm_kasse_sw_version TEXT,
+    CONSTRAINT uq_zbon_shop_nummer UNIQUE (shop_info_id, zbon_nummer),
+    CONSTRAINT fk_zbon_shop_info_id__shop_id FOREIGN KEY (shop_info_id) REFERENCES shop_info(shop_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_zbon_employee_id__employee_id FOREIGN KEY (employee_id) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+-- zbon_stamm_terminals (ZBonStammTerminalTable): the terminal Stammdaten snapshot of a Z-Bon; deleted with it (CASCADE).
+CREATE TABLE zbon_stamm_terminals (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    zbon_id INTEGER NOT NULL,
+    terminal_id TEXT NOT NULL,
+    terminal_brand TEXT,
+    terminal_modell TEXT,
+    terminal_seriennr TEXT,
+    terminal_sw_brand TEXT NOT NULL,
+    terminal_sw_version TEXT,
+    CONSTRAINT fk_zbon_stamm_terminals_zbon_id__zbon_id FOREIGN KEY (zbon_id) REFERENCES zbon(zbon_id) ON DELETE CASCADE ON UPDATE RESTRICT
+);
+
+CREATE INDEX zbon_stamm_terminals_zbon_id ON zbon_stamm_terminals (zbon_id);
+
+-- zbon_payment_summary (ZBonPaymentSummaryTable): payment_type_name holds a payment_type id, despite its name.
+CREATE TABLE zbon_payment_summary (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    zbon_id INTEGER NOT NULL,
+    payment_type_name INTEGER NOT NULL,
+    currency TEXT NOT NULL,
+    amount TEXT AS Decimal NOT NULL,
+    CONSTRAINT fk_zbon_payment_summary_zbon_id__zbon_id FOREIGN KEY (zbon_id) REFERENCES zbon(zbon_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_zbon_payment_summary_payment_type_name__id FOREIGN KEY (payment_type_name) REFERENCES payment_type(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+-- zbon_promotion_summary (ZBonPromotionSummaryTable): promotion_id is a bare BIGINT, not a foreign key.
+CREATE TABLE zbon_promotion_summary (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    zbon_id INTEGER NOT NULL,
+    promotion_id INTEGER NOT NULL,
+    promotion_name TEXT NOT NULL,
+    discount_type TEXT NOT NULL,
+    times_applied INTEGER NOT NULL DEFAULT 0,
+    total_deducted TEXT AS Decimal NOT NULL DEFAULT '0.0000',
+    created_at TEXT AS LocalDateTime NOT NULL,
+    CONSTRAINT fk_zbon_promotion_summary_zbon_id__zbon_id FOREIGN KEY (zbon_id) REFERENCES zbon(zbon_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_zbon_promotion_zbon_id ON zbon_promotion_summary (zbon_id);
+
+-- tax_group (VatGroupTable): the VAT totals of a Z-Bon.
+CREATE TABLE tax_group (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    vat_id TEXT NOT NULL,
+    net_amount TEXT AS Decimal NOT NULL,
+    tax_amount TEXT AS Decimal NOT NULL,
+    gross_amount TEXT AS Decimal NOT NULL,
+    zbon_id INTEGER NOT NULL,
+    CONSTRAINT fk_tax_group_vat_id__id FOREIGN KEY (vat_id) REFERENCES vat(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_tax_group_zbon_id__zbon_id FOREIGN KEY (zbon_id) REFERENCES zbon(zbon_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+-- employee_zbon_summary (EmployeeZBonSummaryTable): the Z-Bon column is z_bon_id, not zbon_id.
+CREATE TABLE employee_zbon_summary (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    z_bon_id INTEGER NOT NULL,
+    employee_id TEXT NOT NULL,
+    tips TEXT AS Decimal NOT NULL,
+    total_revenue TEXT AS Decimal NOT NULL,
+    created_at TEXT AS LocalDateTime NOT NULL,
+    CONSTRAINT fk_employee_zbon_summary_z_bon_id__zbon_id FOREIGN KEY (z_bon_id) REFERENCES zbon(zbon_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_employee_zbon_summary_employee_id__employee_id FOREIGN KEY (employee_id) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+-- employee_zbon_payment_breakdown (EmployeeZBonPaymentBreakdownTable).
+CREATE TABLE employee_zbon_payment_breakdown (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    employee_zbon_summary_id INTEGER NOT NULL,
+    payment_type_id INTEGER NOT NULL,
+    currency TEXT NOT NULL,
+    amount TEXT AS Decimal NOT NULL,
+    CONSTRAINT fk_employee_zbon_payment_breakdown_employee_zbon_summary_id__id FOREIGN KEY (employee_zbon_summary_id) REFERENCES employee_zbon_summary(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_employee_zbon_payment_breakdown_payment_type_id__id FOREIGN KEY (payment_type_id) REFERENCES payment_type(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+-- cash_book (CashBookTable): created_at is client-stamped (clientDefault): no default. idx_cash_book_one_fiscal_per_shop
+-- is partial with a bare boolean predicate (WHERE is_fiscal): at most one fiscal book per shop.
+CREATE TABLE cash_book (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    shop_id INTEGER NOT NULL,
+    "name" TEXT NOT NULL,
+    is_fiscal INTEGER AS Boolean NOT NULL,
+    datev_account TEXT NOT NULL,
+    kost1 TEXT,
+    kost2 TEXT,
+    close_interval TEXT NOT NULL DEFAULT 'MANUAL',
+    is_active INTEGER AS Boolean NOT NULL DEFAULT 1,
+    sort_order INTEGER NOT NULL DEFAULT 0,
+    signing_terminal_id INTEGER,
+    created_at TEXT AS LocalDateTime NOT NULL,
+    CONSTRAINT fk_cash_book_shop_id__shop_id FOREIGN KEY (shop_id) REFERENCES shop_info(shop_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_cash_book_signing_terminal FOREIGN KEY (signing_terminal_id) REFERENCES terminals(id) ON DELETE SET NULL ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_cash_book_shop ON cash_book (shop_id);
+CREATE UNIQUE INDEX idx_cash_book_one_fiscal_per_shop ON cash_book (shop_id) WHERE is_fiscal;
+
+-- kassenbuch_header (KassenbuchHeaderTable): beleg_nr is varchar — never MAX/ORDER BY it as text. linked_document_id
+-- is unique and references documents (a stub here). created_at is client-stamped (clientDefault): no default.
+CREATE TABLE kassenbuch_header (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    shop_id INTEGER NOT NULL,
+    cash_book_id INTEGER NOT NULL,
+    counterparty_book_id INTEGER,
+    transfer_id TEXT,
+    employee_id TEXT NOT NULL,
+    entry_type TEXT NOT NULL,
+    beleg_nr TEXT NOT NULL,
+    beleg_datum TEXT NOT NULL,
+    belegtext TEXT NOT NULL,
+    waehrung TEXT NOT NULL DEFAULT 'EUR',
+    bu TEXT,
+    gegenkonto TEXT,
+    kost1 TEXT,
+    kost2 TEXT,
+    nachricht TEXT,
+    late_booking_reason TEXT,
+    total_amount TEXT AS Decimal NOT NULL,
+    current_balance TEXT AS Decimal NOT NULL,
+    tse_transaction_id INTEGER,
+    zbon_id INTEGER,
+    tse_signing_status TEXT NOT NULL DEFAULT 'PENDING',
+    linked_document_id INTEGER,
+    corrects_header_id INTEGER,
+    correction_role TEXT,
+    is_locked INTEGER AS Boolean NOT NULL DEFAULT 0,
+    is_zbon_aggregate INTEGER AS Boolean NOT NULL DEFAULT 0,
+    created_at TEXT AS LocalDateTime NOT NULL,
+    CONSTRAINT kassenbuch_header_linked_document_id_unique UNIQUE (linked_document_id),
+    CONSTRAINT fk_kassenbuch_header_shop_id__shop_id FOREIGN KEY (shop_id) REFERENCES shop_info(shop_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_kassenbuch_header_cash_book_id__id FOREIGN KEY (cash_book_id) REFERENCES cash_book(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_kassenbuch_header_counterparty_book_id__id FOREIGN KEY (counterparty_book_id) REFERENCES cash_book(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_kassenbuch_header_employee_id__employee_id FOREIGN KEY (employee_id) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_kassenbuch_header_tse_transaction_id__id FOREIGN KEY (tse_transaction_id) REFERENCES tse_transaction(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_kassenbuch_header_linked_document_id__id FOREIGN KEY (linked_document_id) REFERENCES documents(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_kassenbuch_header_zbon_id__zbon_id FOREIGN KEY (zbon_id) REFERENCES zbon(zbon_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_kassenbuch_header_corrects_header_id__id FOREIGN KEY (corrects_header_id) REFERENCES kassenbuch_header(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE INDEX kassenbuch_header_shop_id ON kassenbuch_header (shop_id);
+CREATE INDEX kassenbuch_header_beleg_nr ON kassenbuch_header (beleg_nr);
+-- One Beleg-Nr per cash book (V139).
+CREATE UNIQUE INDEX uq_kassenbuch_header_cash_book_beleg_nr ON kassenbuch_header (cash_book_id, beleg_nr);
+CREATE INDEX kassenbuch_header_created_at ON kassenbuch_header (created_at);
+CREATE INDEX kassenbuch_header_employee_id ON kassenbuch_header (employee_id);
+CREATE INDEX idx_kassenbuch_header_cash_book ON kassenbuch_header (cash_book_id);
+CREATE INDEX idx_kassenbuch_header_transfer ON kassenbuch_header (transfer_id);
+CREATE INDEX idx_kassenbuch_header_corrects_header_id ON kassenbuch_header (corrects_header_id);
+
+-- kassenbuch_line_item (KassenbuchLineItemTable): vorz_betrag is DECIMAL(12,2), skonto DECIMAL(10,2), kostmenge
+-- DECIMAL(16,4); deleted with the header (CASCADE).
+CREATE TABLE kassenbuch_line_item (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    header_id INTEGER NOT NULL,
+    line_number INTEGER NOT NULL,
+    vorz_betrag TEXT AS Decimal NOT NULL,
+    ust_satz TEXT,
+    belegtext TEXT,
+    kostmenge TEXT AS Decimal,
+    skonto TEXT AS Decimal,
+    sub_balance TEXT AS Decimal NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'STANDARD',
+    payment_type_id INTEGER,
+    CONSTRAINT kassenbuch_line_item_header_id_line_number_unique UNIQUE (header_id, line_number),
+    CONSTRAINT fk_kassenbuch_line_item_header_id__id FOREIGN KEY (header_id) REFERENCES kassenbuch_header(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_kassenbuch_line_item_payment_type_id__id FOREIGN KEY (payment_type_id) REFERENCES payment_type(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE INDEX kassenbuch_line_item_header_id ON kassenbuch_line_item (header_id);
+
+-- employee_tip_payout (EmployeeTipPayoutTable): kassenbuch_header_id and reverses_payout_id are each unique.
+-- Of V82's three CHECK constraints only employee_tip_payout_method_entry is kept (V142, decision D6).
+CREATE TABLE employee_tip_payout (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    zbon_id INTEGER NOT NULL,
+    employee_id TEXT NOT NULL,
+    kassenbuch_header_id INTEGER,
+    "method" TEXT NOT NULL DEFAULT 'CASH',
+    amount TEXT AS Decimal NOT NULL,
+    created_by_employee_id TEXT NOT NULL,
+    created_at TEXT AS LocalDateTime NOT NULL,
+    reverses_payout_id INTEGER,
+    CONSTRAINT employee_tip_payout_kassenbuch_header_id_unique UNIQUE (kassenbuch_header_id),
+    CONSTRAINT employee_tip_payout_reverses_payout_id_unique UNIQUE (reverses_payout_id),
+    CONSTRAINT employee_tip_payout_method_entry CHECK ((method = 'CASH') = (kassenbuch_header_id IS NOT NULL)),
+    CONSTRAINT fk_employee_tip_payout_zbon_id__zbon_id FOREIGN KEY (zbon_id) REFERENCES zbon(zbon_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_employee_tip_payout_employee_id__employee_id FOREIGN KEY (employee_id) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_employee_tip_payout_kassenbuch_header_id__id FOREIGN KEY (kassenbuch_header_id) REFERENCES kassenbuch_header(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_employee_tip_payout_created_by_employee_id__employee_id FOREIGN KEY (created_by_employee_id) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_employee_tip_payout_reverses_payout_id__id FOREIGN KEY (reverses_payout_id) REFERENCES employee_tip_payout(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE INDEX employee_tip_payout_zbon_id_employee_id ON employee_tip_payout (zbon_id, employee_id);
+
+-- cash_book_close (CashBookCloseTable): closed_at is client-stamped (clientDefault): no default.
+-- idx_cash_book_close_book is the latest-close index, period_end descending.
+CREATE TABLE cash_book_close (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    cash_book_id INTEGER NOT NULL,
+    period_start TEXT AS LocalDate NOT NULL,
+    period_end TEXT AS LocalDate NOT NULL,
+    book_balance TEXT AS Decimal NOT NULL,
+    counted_balance TEXT AS Decimal NOT NULL,
+    difference TEXT AS Decimal NOT NULL,
+    difference_header_id INTEGER,
+    closed_by TEXT NOT NULL,
+    closed_at TEXT AS LocalDateTime NOT NULL,
+    notes TEXT,
+    CONSTRAINT fk_cash_book_close_cash_book_id__id FOREIGN KEY (cash_book_id) REFERENCES cash_book(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_cash_book_close_difference_header_id__id FOREIGN KEY (difference_header_id) REFERENCES kassenbuch_header(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_cash_book_close_closed_by__employee_id FOREIGN KEY (closed_by) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_cash_book_close_book ON cash_book_close (cash_book_id, period_end DESC);

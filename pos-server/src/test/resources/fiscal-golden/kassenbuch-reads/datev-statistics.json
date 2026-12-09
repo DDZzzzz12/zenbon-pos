@@ -1,0 +1,14 @@
+{
+    "all books": {
+        "totalEntries": 30,
+        "totalDays": 2,
+        "totalAmountFormatted": "432,05",
+        "dateRange": "2026-03-01 – 2026-03-31"
+    },
+    "book 1": {
+        "totalEntries": 2,
+        "totalDays": 1,
+        "totalAmountFormatted": "385,05",
+        "dateRange": "2026-03-01 – 2026-03-31"
+    }
+}

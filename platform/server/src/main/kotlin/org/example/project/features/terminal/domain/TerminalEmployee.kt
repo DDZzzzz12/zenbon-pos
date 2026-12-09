@@ -2,12 +2,9 @@ package org.example.project.features.terminal.domain
 
 import io.ktor.http.HttpStatusCode
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
+import org.example.project.features.employee.domain.models.EmployeeRecord
+import org.example.project.features.employee.domain.repository.EmployeeRepository
 import org.example.project.infrastructure.errors.PosException
-import org.jetbrains.exposed.v1.core.Op
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.core.neq
 
 /**
  * The single shared, login-less employee every device-token request is attributed to.
@@ -28,7 +25,7 @@ object TerminalEmployee {
      * Employee number of the shared login-less employee.
      *
      * Same literal `V79__release_tse_audit_terminal.sql` step 6a/6b writes, so the migration path
-     * and the fresh-install seeding in `SchemaManager` produce the identical row.
+     * and the fresh-install seeding in `BootSeeds` produce the identical row.
      */
     const val EMPLOYEE_NUMBER = "TERMINAL-DEVICE"
 
@@ -83,38 +80,32 @@ object TerminalEmployee {
      *    it, and nothing breaks if the account carries a different one.
      *
      * There is exactly one such row by construction: the username column is unique, and both the
-     * migration and [org.example.project.database.SchemaManager] adopt-or-create against it.
+     * migration and [org.example.project.database.BootSeeds] adopt-or-create against it.
      */
     fun isDeviceAccount(username: String): Boolean = username == USERNAME
 
     /**
-     * The same test as [isDeviceAccount], as a SQL predicate over [EmployeeTable].
-     *
-     * Belongs in the query rather than in a filter over the results: a roster read is paged, so
-     * dropping the row afterwards would silently shorten one page, and the custom-export runner
-     * builds SQL and counts what the database returned.
-     */
-    fun isNotDeviceAccount(): Op<Boolean> = EmployeeTable.username neq USERNAME
-
-    /**
      * The shared employee row, or null when the install has not provisioned it.
      *
-     * The one place the row is looked up. Seeding needs "is it there?" while the request paths need
-     * "it must be there", and two lookups written separately are exactly how the username literal
-     * would drift apart again — so [requireRow] is this function plus a throw.
+     * The one lookup by [USERNAME] for the request paths (the device-token claims and the station
+     * session), so the two cannot drift apart; [requireRow] is this function plus a throw. The boot
+     * seeding in `BootSeeds` asks `EmployeeRepository.getEmployeeByUsername(USERNAME)` directly. A query that must leave
+     * the row out filters on [USERNAME] in its own SQL (`EmployeeRepository`'s roster reads, the
+     * custom-export staff subject): a roster read is paged, so dropping the row afterwards would
+     * silently shorten one page.
      *
-     * Requires an ambient Exposed transaction.
+     * Runs in the caller's transaction (`tx.run`); [employees] opens none.
      */
-    fun findRow(): Employee? = Employee.find { EmployeeTable.username eq USERNAME }.firstOrNull()
+    fun findRow(employees: EmployeeRepository): EmployeeRecord? = employees.getEmployeeByUsername(USERNAME)
 
     /**
      * The shared employee row, or a 500 if it is not provisioned.
      *
-     * Requires an ambient Exposed transaction — both call sites already open one via `dbQuery`,
-     * so the query stays non-suspending and each keeps its own transaction semantics.
+     * Runs in the caller's transaction, like [findRow]: both call sites open one with `tx.run`, so the
+     * lookup stays non-suspending and each keeps its own transaction semantics.
      */
-    fun requireRow(): Employee =
-        findRow()
+    fun requireRow(employees: EmployeeRepository): EmployeeRecord =
+        findRow(employees)
             ?: throw PosException(
                 PosErrorCode.INTERNAL_ERROR,
                 HttpStatusCode.InternalServerError,

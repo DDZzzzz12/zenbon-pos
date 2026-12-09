@@ -18,28 +18,33 @@ import org.example.project.core.domain.dto.reservation.ReservationDto
 import org.example.project.core.domain.enums.reservation.ReservationRuleType
 import org.example.project.core.domain.enums.reservation.ReservationStatus
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
+import org.example.project.features.customer.domain.models.NewCustomer
 import org.example.project.features.customer.domain.repository.CustomerRepository
+import org.example.project.features.employee.domain.repository.EmployeeRepository
 import org.example.project.features.openinghours.domain.service.OpeningHoursService
+import org.example.project.features.reservation.domain.models.NewReservation
+import org.example.project.features.reservation.domain.models.ReservationChange
+import org.example.project.features.reservation.domain.models.ReservationRecord
 import org.example.project.features.reservation.domain.repository.ReservationRepository
 import org.example.project.features.reservation.domain.repository.ReservationRuleRepository
 import org.example.project.features.reservation.domain.repository.ReservationTableAssignmentRepository
 import org.example.project.features.reservation.domain.service.ReservationService
+import org.example.project.features.reservation.mapper.toAssignmentDto
 import org.example.project.features.reservation.mapper.toResponse
-import org.example.project.features.table.database.tables.LocationTypeTable
-import org.example.project.features.table.database.tables.RTableTable
-import org.example.project.features.table.domain.models.LocationType
-import org.example.project.features.table.domain.models.RTable
+import org.example.project.features.table.domain.models.ReservableTableRecord
 import org.example.project.features.table.domain.repository.CombinableTablesRepository
+import org.example.project.features.table.domain.repository.RTableRepository
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.core.isNotNull
-import org.jetbrains.exposed.v1.core.or
 import org.slf4j.LoggerFactory
 import java.util.UUID
 import kotlin.time.Clock
 
+/**
+ * Each operation is one [Transactor.run] (a write for create, update, status change and delete). Tables are read
+ * through [RTableRepository]'s record methods; the response lists load their assignments, tables, customers and
+ * employee names once per list.
+ */
 class ReservationServiceImpl(
     private val repository: ReservationRepository,
     private val ruleRepository: ReservationRuleRepository,
@@ -47,13 +52,17 @@ class ReservationServiceImpl(
     private val openingHoursService: OpeningHoursService,
     private val assignmentRepository: ReservationTableAssignmentRepository,
     private val combinableTablesRepository: CombinableTablesRepository,
+    private val tables: RTableRepository,
+    private val employees: EmployeeRepository,
+    private val names: ReservationEmployeeNames,
+    private val tx: Transactor,
 ) : ReservationService {
     private val logger = LoggerFactory.getLogger(ReservationServiceImpl::class.java)
 
     override suspend fun getById(id: Long): ReservationDto.ResponseDto =
-        dbQuery {
-            val reservation = repository.getById(id) ?: throw reservationNotFound(id)
-            reservation.toResponse()
+        tx.run {
+            val reservation = repository.findById(id) ?: throw reservationNotFound(id)
+            responseOf(reservation)
         }
 
     override suspend fun getByDate(
@@ -69,8 +78,8 @@ class ReservationServiceImpl(
             } catch (e: IllegalArgumentException) {
                 throw validationFailed("Invalid date '$date' (expected ISO yyyy-MM-dd)")
             }
-        return dbQuery {
-            repository.getByDate(localDate, status, limit, offset).map { it.toResponse() }
+        return tx.run {
+            responsesOf(repository.listByDate(localDate, status, limit, offset))
         }
     }
 
@@ -103,7 +112,7 @@ class ReservationServiceImpl(
                 throw validationFailed("Invalid employeeId")
             }
 
-        return dbQuery {
+        return tx.run(write = true) {
             // Validate reservation time is within opening hours
             val hours = openingHoursService.resolveForDate(localDate)
             if (hours != null && !hours.isOpen) {
@@ -121,7 +130,7 @@ class ReservationServiceImpl(
             }
 
             // Validate against reservation rules
-            val rule = ruleRepository.getByDate(localDate)
+            val rule = ruleRepository.findByDate(localDate)
             if (rule != null) {
                 when (rule.ruleType) {
                     ReservationRuleType.FIXED_DURATION -> {
@@ -151,36 +160,54 @@ class ReservationServiceImpl(
             // Auto-resolve or create customer if customerId not provided but phone is
             val resolvedCustomerId =
                 if (request.customerId != null) {
-                    try {
-                        UUID.fromString(request.customerId)
-                    } catch (e: IllegalArgumentException) {
-                        throw validationFailed("Invalid customerId")
-                    }
+                    val requested =
+                        try {
+                            UUID.fromString(request.customerId)
+                        } catch (e: IllegalArgumentException) {
+                            throw validationFailed("Invalid customerId")
+                        }
+                    // As before: a customerId naming no customer stores no link.
+                    customerRepository.findById(requested)?.id
                 } else if (!request.guestPhone.isNullOrBlank()) {
-                    val existingCustomer = customerRepository.getCustomerByPhone(request.guestPhone!!)
+                    val existingCustomer = customerRepository.findByPhone(request.guestPhone!!)
                     if (existingCustomer != null) {
                         logger.info(
-                            "create: found existing customer by phone=${request.guestPhone}, customerId=${existingCustomer.id.value}",
+                            "create: found existing customer by phone=${request.guestPhone}, customerId=${existingCustomer.id}",
                         )
-                        existingCustomer.id.value
+                        existingCustomer.id
                     } else {
                         val nameParts = request.guestName.trim().split("\\s+".toRegex())
                         val firstName = nameParts.first()
                         val lastName = if (nameParts.size > 1) nameParts.drop(1).joinToString(" ") else firstName
                         val customerNumber = "RES-${System.currentTimeMillis()}"
+                        val guest =
+                            CustomerDto.CreateCustomerRequestDto(
+                                customerNumber = customerNumber,
+                                firstName = firstName,
+                                lastName = lastName,
+                                phone = request.guestPhone,
+                            )
+                        guest.validate()
+                        if (customerRepository.existsByCustomerNumber(customerNumber)) {
+                            throw IllegalArgumentException("Customer number already exists: $customerNumber")
+                        }
                         val newCustomer =
-                            customerRepository.createCustomer(
-                                CustomerDto.CreateCustomerRequestDto(
+                            customerRepository.create(
+                                NewCustomer(
                                     customerNumber = customerNumber,
                                     firstName = firstName,
                                     lastName = lastName,
+                                    email = null,
                                     phone = request.guestPhone,
+                                    notes = null,
+                                    marketingConsent = guest.marketingConsent,
+                                    dataProcessingConsent = guest.dataProcessingConsent,
                                 ),
                             )
                         logger.info(
-                            "create: auto-created customer '$customerNumber' for guest=${request.guestName}, customerId=${newCustomer.id.value}",
+                            "create: auto-created customer '$customerNumber' for guest=${request.guestName}, customerId=${newCustomer.id}",
                         )
-                        newCustomer.id.value
+                        newCustomer.id
                     }
                 } else {
                     null
@@ -188,20 +215,22 @@ class ReservationServiceImpl(
 
             val reservation =
                 repository.create(
-                    customerId = resolvedCustomerId,
-                    guestName = request.guestName,
-                    guestPhone = request.guestPhone,
-                    partySize = request.partySize,
-                    reservationDate = localDate,
-                    reservationTime = localTime,
-                    durationMinutes = request.durationMinutes ?: rule?.durationMinutes,
-                    notes = request.notes,
-                    createdBy = empId,
+                    NewReservation(
+                        customerId = resolvedCustomerId,
+                        guestName = request.guestName,
+                        guestPhone = request.guestPhone,
+                        partySize = request.partySize,
+                        reservationDate = localDate,
+                        reservationTime = localTime,
+                        durationMinutes = request.durationMinutes ?: rule?.durationMinutes,
+                        notes = request.notes,
+                        createdBy = empId,
+                        tableGroups = request.tableGroups ?: 1,
+                        maxTablesPerGroup = request.maxTablesPerGroup,
+                        locationPreference = request.locationPreference,
+                    ),
                 )
-            request.tableGroups?.let { reservation.tableGroups = it }
-            request.maxTablesPerGroup?.let { reservation.maxTablesPerGroup = it }
-            request.locationPreference?.let { reservation.locationPreference = it }
-            reservation.toResponse()
+            responseOf(reservation)
         }
     }
 
@@ -223,8 +252,8 @@ class ReservationServiceImpl(
                 throw validationFailed("Invalid employeeId")
             }
 
-        return dbQuery {
-            val reservation = repository.getById(id) ?: throw reservationNotFound(id)
+        return tx.run(write = true) {
+            val reservation = repository.findById(id) ?: throw reservationNotFound(id)
 
             val terminalStatuses =
                 listOf(
@@ -238,32 +267,8 @@ class ReservationServiceImpl(
                 )
             }
 
-            request.guestName?.let { reservation.guestName = it }
-            request.guestPhone?.let { reservation.guestPhone = it }
-            request.partySize?.let { reservation.partySize = it }
-            try {
-                request.reservationDate?.let { reservation.reservationDate = LocalDate.parse(it) }
-                request.reservationTime?.let { reservation.reservationTime = LocalTime.parse(it) }
-            } catch (e: IllegalArgumentException) {
-                throw validationFailed(e.message ?: "Invalid date/time format")
-            }
-            request.durationMinutes?.let { reservation.durationMinutes = it }
-            request.notes?.let { reservation.notes = it }
-            request.customerId?.let {
-                reservation.customer =
-                    org.example.project.features.customer.domain.models.Customer.findById(
-                        UUID.fromString(it),
-                    )
-            }
-            request.tableGroups?.let { reservation.tableGroups = it }
-            request.maxTablesPerGroup?.let { reservation.maxTablesPerGroup = it }
-            request.locationPreference?.let { reservation.locationPreference = it }
-            reservation.updatedByEmployee =
-                org.example.project.features.employee.domain.models.Employee
-                    .findById(empId)
-
-            val updated = repository.update(reservation)
-            updated.toResponse()
+            val updated = repository.update(id, mergeChange(reservation, request, knownEmployee(empId))) ?: throw reservationNotFound(id)
+            responseOf(updated)
         }
     }
 
@@ -280,17 +285,13 @@ class ReservationServiceImpl(
                 throw validationFailed("Invalid employeeId")
             }
 
-        return dbQuery {
-            val reservation = repository.getById(id) ?: throw reservationNotFound(id)
+        return tx.run(write = true) {
+            val reservation = repository.findById(id) ?: throw reservationNotFound(id)
 
             validateStatusTransition(reservation.status, request.status)
 
-            reservation.status = request.status
-            reservation.updatedByEmployee =
-                org.example.project.features.employee.domain.models.Employee
-                    .findById(empId)
-
-            val updated = repository.update(reservation)
+            val change = reservation.toChange().copy(status = request.status, updatedBy = knownEmployee(empId))
+            val updated = repository.update(id, change) ?: throw reservationNotFound(id)
 
             // Release assignments on terminal status (same transaction)
             val terminalStatuses =
@@ -300,23 +301,23 @@ class ReservationServiceImpl(
                     ReservationStatus.COMPLETED,
                 )
             if (request.status in terminalStatuses) {
-                assignmentRepository.deleteByReservationId(id)
+                assignmentRepository.deleteByReservation(id)
             }
 
-            updated.toResponse()
+            responseOf(updated)
         }
     }
 
     override suspend fun delete(id: Long) {
         logger.info("delete: id=$id")
-        dbQuery {
-            val reservation = repository.getById(id) ?: throw reservationNotFound(id)
+        tx.run(write = true) {
+            val reservation = repository.findById(id) ?: throw reservationNotFound(id)
 
             if (reservation.status == ReservationStatus.SEATED) {
                 throw reservationConflict("Cannot delete a reservation that is currently SEATED")
             }
 
-            assignmentRepository.deleteByReservationId(id)
+            assignmentRepository.deleteByReservation(id)
             repository.delete(id)
         }
     }
@@ -334,11 +335,11 @@ class ReservationServiceImpl(
                 throw validationFailed("Invalid date '$date' (expected ISO yyyy-MM-dd)")
             }
 
-        return dbQuery {
+        return tx.run {
             // Step 1: Resolve opening hours
             val hours = openingHoursService.resolveForDate(localDate)
             if (hours != null && !hours.isOpen) {
-                return@dbQuery ReservationDto.AvailabilityResponseDto(
+                return@run ReservationDto.AvailabilityResponseDto(
                     date = date,
                     time = time,
                     isOpen = false,
@@ -355,7 +356,7 @@ class ReservationServiceImpl(
             val closeTime = hours?.closeTime
 
             // Step 2: Determine time window
-            val rule = ruleRepository.getByDate(localDate)
+            val rule = ruleRepository.findByDate(localDate)
             val defaultDuration = rule?.durationMinutes ?: 120
             val startTime =
                 try {
@@ -374,10 +375,6 @@ class ReservationServiceImpl(
                 }
 
             // Step 3: Find occupied tables
-            val excludedTypeIds =
-                LocationType
-                    .find { (LocationTypeTable.isVirtual eq true) or (LocationTypeTable.isTakeaway eq true) }
-                    .map { it.id.value }
             val occupiedTableIds =
                 assignmentRepository
                     .getOccupiedTableIds(
@@ -394,26 +391,15 @@ class ReservationServiceImpl(
                     .toLocalDateTime(TimeZone.currentSystemDefault())
                     .date
             if (localDate == today) {
-                val activeSessions =
-                    RTable
-                        .find {
-                            RTableTable.currentSessionId neq null
-                        }.map { it.id.value }
-                occupiedTableIds.addAll(activeSessions)
+                occupiedTableIds.addAll(tables.tableIdsWithCurrentSession())
             }
 
-            // Step 4: Build available table set
-            val allActiveTables =
-                RTable
-                    .find {
-                        (RTableTable.isActive eq true) and
-                            (RTableTable.seats.isNotNull()) and
-                            (RTableTable.locationTypeId notInList excludedTypeIds)
-                    }.toList()
+            // Step 4: Build available table set (table_id order)
+            val allActiveTables = tables.reservableTables()
 
             val totalTables = allActiveTables.size
-            val availableTables = allActiveTables.filter { it.id.value !in occupiedTableIds }
-            val availableIds = availableTables.map { it.id.value }.toSet()
+            val availableTables = allActiveTables.filter { it.id !in occupiedTableIds }
+            val availableIds = availableTables.map { it.id }.toSet()
 
             // Load combinable pairs for available tables
             val combinablePairs = combinableTablesRepository.getPairsForTables(availableIds)
@@ -426,11 +412,11 @@ class ReservationServiceImpl(
             val availableTableDetails =
                 availableTables.map { table ->
                     ReservationDto.AvailableTableDto(
-                        tableId = table.id.value.toString(),
+                        tableId = table.id.toString(),
                         tableNumber = table.tableNumber,
                         seats = table.seats ?: 0,
-                        locationType = table.locationTypeRef.name,
-                        combinableWith = combinableMap[table.id.value] ?: emptyList(),
+                        locationType = table.locationTypeName,
+                        combinableWith = combinableMap[table.id] ?: emptyList(),
                     )
                 }
 
@@ -441,7 +427,7 @@ class ReservationServiceImpl(
                     if (singleFit) return@let true
 
                     if (combinablePairs.isNotEmpty()) {
-                        val availableTableMap = availableTables.associateBy { it.id.value }
+                        val availableTableMap = availableTables.associateBy { it.id }
                         val adjacency = mutableMapOf<Long, MutableSet<Long>>()
                         combinablePairs.forEach { (a, b) ->
                             adjacency.getOrPut(a) { mutableSetOf() }.add(b)
@@ -499,7 +485,7 @@ class ReservationServiceImpl(
         targetSeats: Int,
         maxTables: Int,
         adjacency: Map<Long, Set<Long>>,
-        tableMap: Map<Long, RTable>,
+        tableMap: Map<Long, ReservableTableRecord>,
     ): Boolean {
         if (startSeats >= targetSeats) return true
         if (maxTables <= 1) return false
@@ -513,7 +499,7 @@ class ReservationServiceImpl(
         targetSeats: Int,
         maxTables: Int,
         adjacency: Map<Long, Set<Long>>,
-        tableMap: Map<Long, RTable>,
+        tableMap: Map<Long, ReservableTableRecord>,
     ): Boolean {
         if (currentSeats >= targetSeats) return true
         if (visited.size >= maxTables) return false
@@ -546,9 +532,93 @@ class ReservationServiceImpl(
         limit: Int?,
         offset: Int,
     ): List<ReservationDto.ResponseDto> =
-        dbQuery {
-            repository.search(query, limit, offset).map { it.toResponse() }
+        tx.run {
+            responsesOf(repository.search(query, limit, offset))
         }
+
+    /**
+     * The request laid over the stored reservation: a null request field keeps the stored value. A request
+     * `customerId` naming no customer clears the link; [updatedBy] is the editing employee, or null when unknown.
+     */
+    private fun mergeChange(
+        reservation: ReservationRecord,
+        request: ReservationDto.UpdateRequestDto,
+        updatedBy: UUID?,
+    ): ReservationChange {
+        val date: LocalDate
+        val time: LocalTime
+        try {
+            date = request.reservationDate?.let { LocalDate.parse(it) } ?: reservation.reservationDate
+            time = request.reservationTime?.let { LocalTime.parse(it) } ?: reservation.reservationTime
+        } catch (e: IllegalArgumentException) {
+            throw validationFailed(e.message ?: "Invalid date/time format")
+        }
+        // As before: a given customerId that names no customer clears the link (and an unparsable one throws).
+        val customerId =
+            if (request.customerId != null) {
+                customerRepository.findById(UUID.fromString(request.customerId))?.id
+            } else {
+                reservation.customerId
+            }
+        return ReservationChange(
+            customerId = customerId,
+            guestName = request.guestName ?: reservation.guestName,
+            guestPhone = request.guestPhone ?: reservation.guestPhone,
+            partySize = request.partySize ?: reservation.partySize,
+            reservationDate = date,
+            reservationTime = time,
+            durationMinutes = request.durationMinutes ?: reservation.durationMinutes,
+            notes = request.notes ?: reservation.notes,
+            status = reservation.status,
+            updatedBy = updatedBy,
+            tableGroups = request.tableGroups ?: reservation.tableGroups,
+            maxTablesPerGroup = request.maxTablesPerGroup ?: reservation.maxTablesPerGroup,
+            locationPreference = request.locationPreference ?: reservation.locationPreference,
+        )
+    }
+
+    /** The stored values of [this] reservation as a change that rewrites them unchanged. */
+    private fun ReservationRecord.toChange() =
+        ReservationChange(
+            customerId = customerId,
+            guestName = guestName,
+            guestPhone = guestPhone,
+            partySize = partySize,
+            reservationDate = reservationDate,
+            reservationTime = reservationTime,
+            durationMinutes = durationMinutes,
+            notes = notes,
+            status = status,
+            updatedBy = updatedBy,
+            tableGroups = tableGroups,
+            maxTablesPerGroup = maxTablesPerGroup,
+            locationPreference = locationPreference,
+        )
+
+    /** [id] when it names an employee, else null: `updated_by` was always written that way. */
+    private fun knownEmployee(id: UUID): UUID? = employees.getEmployeeById(id)?.id
+
+    private fun responseOf(reservation: ReservationRecord): ReservationDto.ResponseDto = responsesOf(listOf(reservation)).single()
+
+    /**
+     * The responses of [reservations], in their order. Assignments (id order), their tables, the customers and
+     * the creators' names are each loaded once for the whole list.
+     */
+    private fun responsesOf(reservations: List<ReservationRecord>): List<ReservationDto.ResponseDto> {
+        if (reservations.isEmpty()) return emptyList()
+        val assignments = assignmentRepository.listByReservations(reservations.map { it.id })
+        val tablesById = tables.reservableTablesByIds(assignments.values.flatten().map { it.tableId })
+        val customers = customerRepository.findByIds(reservations.mapNotNull { it.customerId }).associateBy { it.id }
+        val creatorNames = names.namesOf(reservations.map { it.createdBy })
+        return reservations.map { reservation ->
+            reservation.toResponse(
+                customer = reservation.customerId?.let(customers::get),
+                createdByName = creatorNames.getValue(reservation.createdBy),
+                tableAssignments =
+                    assignments[reservation.id].orEmpty().map { it.toAssignmentDto(tablesById.getValue(it.tableId)) },
+            )
+        }
+    }
 
     private fun validateStatusTransition(
         current: ReservationStatus,

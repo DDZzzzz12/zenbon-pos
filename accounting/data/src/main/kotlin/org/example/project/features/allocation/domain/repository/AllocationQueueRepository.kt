@@ -1,19 +1,20 @@
 package org.example.project.features.allocation.domain.repository
 
 import kotlinx.datetime.LocalDateTime
-import org.example.project.features.allocation.domain.models.PaymentAllocation
-import org.example.project.features.contract.domain.models.ContractInstalment
-import org.example.project.features.document.domain.models.BankStatementTransaction
-import org.example.project.features.document.domain.models.Invoice
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
+import org.example.project.features.allocation.domain.models.PaymentAllocationRecord
+import org.example.project.features.contract.domain.models.ContractInstalmentRecord
+import org.example.project.features.document.domain.models.BankStatementTransactionRecord
+import org.example.project.features.document.domain.models.InvoiceRecord
+import org.example.project.features.salesinvoice.domain.models.SalesInvoiceRecord
 import java.math.BigDecimal
 
 /**
  * The read side of Zuordnung: what still needs assigning, and what it can be assigned to.
  *
- * **Every method requires an ambient transaction**, like every other repository here — the returned
- * Exposed entities are lazy and throw once the transaction has closed, so the caller must map inside
- * the same `dbQuery`.
+ * Returns records and **never opens a transaction**: the caller's transaction is where the reads run. The
+ * predicates are the shared queries of `AllocationQueue.sq`; every page is ordered with an `id` tie-break,
+ * so paging is deterministic on every engine. The two bucket sums read detail rows and add them in Kotlin
+ * (money is never summed in SQL).
  *
  * Separate from `AllocationRepository` because that one is the write path's data access, guarded by
  * `AllocationWriter`. These are plain queries with no invariant to keep.
@@ -24,7 +25,8 @@ import java.math.BigDecimal
  */
 interface AllocationQueueRepository {
     /**
-     * Transactions on statements **resolved to one of our accounts**, newest value date first.
+     * Transactions on statements **resolved to one of our accounts**, newest value date first, ties by id
+     * (newest first).
      *
      * An unresolved statement's entries are excluded entirely: with no account there is no shop, so
      * the cross-shop guard could not be evaluated even in principle. That is a Bank-tab work item,
@@ -39,7 +41,7 @@ interface AllocationQueueRepository {
         bookedFrom: LocalDateTime?,
         limit: Int,
         offset: Long,
-    ): List<BankStatementTransaction>
+    ): List<BankStatementTransactionRecord>
 
     fun countQueue(
         unassignedOnly: Boolean,
@@ -72,7 +74,7 @@ interface AllocationQueueRepository {
         bookedFrom: LocalDateTime?,
         limit: Int,
         offset: Long,
-    ): List<Invoice>
+    ): List<InvoiceRecord>
 
     fun countOpenInvoices(
         supplierId: Long?,
@@ -105,7 +107,7 @@ interface AllocationQueueRepository {
         bookedFrom: LocalDateTime?,
         limit: Int,
         offset: Long,
-    ): List<SalesInvoice>
+    ): List<SalesInvoiceRecord>
 
     fun countOpenSalesInvoices(
         debtorId: Long?,
@@ -133,7 +135,7 @@ interface AllocationQueueRepository {
         bookedFrom: LocalDateTime?,
         limit: Int,
         offset: Long,
-    ): List<Invoice>
+    ): List<InvoiceRecord>
 
     fun countOverpaidInvoices(bookedFrom: LocalDateTime?): Long
 
@@ -181,10 +183,10 @@ interface AllocationQueueRepository {
         bookedFrom: LocalDateTime?,
         limit: Int,
         offset: Long,
-    ): List<ContractInstalment>
+    ): List<ContractInstalmentRecord>
 
     fun countOpenInstalments(bookedFrom: LocalDateTime?): Long
 
     /** One query for a whole page of queue rows, rather than one per row. */
-    fun allocationsForTransactions(transactionIds: List<Long>): Map<Long, List<PaymentAllocation>>
+    fun allocationsForTransactions(transactionIds: List<Long>): Map<Long, List<PaymentAllocationRecord>>
 }

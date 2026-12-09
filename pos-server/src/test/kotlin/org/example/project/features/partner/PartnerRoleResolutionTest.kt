@@ -1,15 +1,12 @@
 package org.example.project.features.partner
 
-import org.example.project.features.debtor.data.repository.DebtorRepositoryImpl
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
-import org.example.project.features.partner.domain.models.BusinessPartner
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.supplier.data.repository.SupplierRepositoryImpl
-import org.example.project.features.supplier.data.service.SupplierResolver
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.features.debtor.domain.repository.DebtorRepository
+import org.example.project.features.document.domain.repository.InvoiceRecordRepository
+import org.example.project.features.supplier.domain.repository.SupplierRepository
+import org.example.project.testutils.seed.accounting.AccountingScopeTest
+import org.example.project.testutils.seed.accounting.createDebtor
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -25,35 +22,41 @@ import kotlin.test.assertTrue
  * comparison key the resolver can find. A hand-built party with a hand-written `normalized_name`
  * would prove nothing — that exact mismatch was a live bug earlier in this work.
  */
+@Tag("testdb")
 @DisplayName("Resolver attaches a role to an existing party")
-class PartnerRoleResolutionTest {
-    private val suppliers = SupplierRepositoryImpl()
-    private val debtors = DebtorRepositoryImpl()
-    private val documents = DocumentRepositoryImpl()
-    private val resolver = SupplierResolver(suppliers)
+class PartnerRoleResolutionTest : AccountingScopeTest() {
+    private val suppliers by lazy { repository<SupplierRepository>() }
+    private val debtors by lazy { repository<DebtorRepository>() }
+    private val documents by lazy { fx }
+    private val resolver by lazy { testSupplierAssignment(suppliers) }
 
     @Test
     fun `an invoice from an existing customer creates a creditor role, not a new party`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            transaction {
-                // Metro exists only as a customer today.
-                val debtor =
-                    debtors.create(
-                        shop = ShopInfo.all().first(),
-                        name = "Metro AG",
-                        vatId = "DE123456789",
-                    )
-                val party = debtor.partner
+        tx {
+            // Metro exists only as a customer today.
+            val debtor =
+                debtors.createDebtor(
+                    seededShopId,
+                    name = "Metro AG",
+                    vatId = "DE123456789",
+                )
+            val party = debtor.party
 
-                val invoice =
-                    documents.createInvoice(sellerName = "Metro AG", sellerVatId = "DE123456789")
+            val invoice =
+                documents.createInvoice(sellerName = "Metro AG", sellerVatId = "DE123456789")
 
-                val resolution = resolver.resolveAndLink(invoice)
+            val resolution = resolver.assign(repository<InvoiceRecordRepository>().findById(invoice.id)!!)
 
-                assertEquals(party.id, resolution.supplier!!.partner.id, "the role must join the existing party")
-                assertEquals(1, BusinessPartner.all().count().toInt(), "no second company may be created")
-                assertTrue(resolution.created, "the creditor role itself is new")
-            }
+            assertEquals(party.id, resolution.supplier!!.partnerId, "the role must join the existing party")
+            assertEquals(
+                1,
+                fx.partners
+                    .all()
+                    .count()
+                    .toInt(),
+                "no second company may be created",
+            )
+            assertTrue(resolution.created, "the creditor role itself is new")
         }
     }
 
@@ -66,24 +69,29 @@ class PartnerRoleResolutionTest {
      */
     @Test
     fun `an invoice naming an existing customer with no VAT id still finds the party`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            transaction {
-                val debtor =
-                    debtors.create(
-                        shop = ShopInfo.all().first(),
-                        name = "Getränke Müller GmbH",
-                    )
-                val party = debtor.partner
+        tx {
+            val debtor =
+                debtors.createDebtor(
+                    seededShopId,
+                    name = "Getränke Müller GmbH",
+                )
+            val party = debtor.party
 
-                // No VAT id and no tax number: only the name rung can match.
-                val invoice = documents.createInvoice(sellerName = "getränke müller")
+            // No VAT id and no tax number: only the name rung can match.
+            val invoice = documents.createInvoice(sellerName = "getränke müller")
 
-                val resolution = resolver.resolveAndLink(invoice)
+            val resolution = resolver.assign(repository<InvoiceRecordRepository>().findById(invoice.id)!!)
 
-                assertEquals(party.id, resolution.supplier!!.partner.id, "the name rung must reach the party")
-                assertEquals(1, BusinessPartner.all().count().toInt(), "no second company may be created")
-                assertTrue(resolution.created, "the creditor role itself is new")
-            }
+            assertEquals(party.id, resolution.supplier!!.partnerId, "the name rung must reach the party")
+            assertEquals(
+                1,
+                fx.partners
+                    .all()
+                    .count()
+                    .toInt(),
+                "no second company may be created",
+            )
+            assertTrue(resolution.created, "the creditor role itself is new")
         }
     }
 }

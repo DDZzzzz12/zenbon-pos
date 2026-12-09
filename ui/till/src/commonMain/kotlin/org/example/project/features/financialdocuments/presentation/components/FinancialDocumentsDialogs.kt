@@ -121,6 +121,7 @@ fun FinancialDocumentsDialogs(
             books = kassenbuchState.cashBooks,
             language = language,
             isSubmitting = kassenbuchState.isTransferring,
+            fiscalAvailableCash = kassenbuchState.availableCash,
             onSubmit = { request -> kassenbuchViewModel.createTransfer(request) },
             onDismiss = { kassenbuchViewModel.hideTransferDialog() },
         )

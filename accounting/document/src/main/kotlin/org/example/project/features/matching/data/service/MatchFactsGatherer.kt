@@ -2,51 +2,46 @@ package org.example.project.features.matching.data.service
 
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.atTime
-import org.example.project.features.allocation.domain.repository.AllocationQueueRepository
-import org.example.project.features.contract.database.tables.ContractInstalmentTable
-import org.example.project.features.contract.database.tables.ContractTable
-import org.example.project.features.debtor.database.tables.DebtorTable
-import org.example.project.features.document.database.tables.BankStatementTable
-import org.example.project.features.document.database.tables.BankStatementTransactionTable
-import org.example.project.features.document.database.tables.InvoiceTable
-import org.example.project.features.document.domain.models.Invoice
-import org.example.project.features.partner.database.tables.BusinessPartnerTable
-import org.example.project.features.salesinvoice.database.tables.SalesInvoiceTable
+import org.example.project.features.document.domain.models.BankTransactionOnAccount
+import org.example.project.features.document.domain.repository.BankStatementRecordRepository
+import org.example.project.features.matching.domain.models.OpenInvoiceRow
+import org.example.project.features.matching.domain.models.OpenSalesInvoiceRow
+import org.example.project.features.matching.domain.models.SettleableInstalmentRow
+import org.example.project.features.matching.domain.repository.MatchCandidateRepository
 import org.example.project.features.supplier.data.service.normalizeSupplierName
-import org.example.project.features.supplier.database.tables.SupplierBankAccountTable
-import org.example.project.features.supplier.database.tables.SupplierTable
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.jdbc.select
-import org.jetbrains.exposed.v1.jdbc.selectAll
 import java.math.BigDecimal
 
 /**
  * Turns one bank transaction id into the facts and candidates the pure rankers consume.
  *
- * This is the only part of the match ladder that touches the database. Everything below it —
- * [InvoiceMatchRanker], [ContractMatchRanker], [supplierNameSuggestions], [isEligible] — is a
- * function over values, and stays that way because the loading happens here.
+ * This is the only part of the match ladder that reads the database, through [MatchCandidateRepository] and
+ * [BankStatementRecordRepository]. Everything below it — [InvoiceMatchRanker], [ContractMatchRanker],
+ * [supplierNameSuggestions], [isEligible] — is a function over values, and stays that way because the loading
+ * happens here.
  *
- * **Requires an ambient transaction** and never opens one, like every repository in this feature;
- * the service opens it. The Buchungsbeginn must be resolved *before* that transaction is opened —
- * `BookkeepingStartService.cutoff()` opens one of its own, and nesting is forbidden — which is why
- * [gather] takes it as a parameter rather than reaching for the service.
+ * **Requires an ambient transaction** and never opens one; the service opens it. The Buchungsbeginn is
+ * resolved before the caller's `tx.run`, because `BookkeepingStartService.cutoff()` is `suspend` (its own read
+ * `tx.run`), and a suspend call
+ * cannot sit inside a non-suspend transaction block — which is why [gather] takes it as a parameter rather than
+ * reaching for the service.
  *
- * ## Six queries, whatever the row counts
+ * ## Eight queries, whatever the row counts
  *
- * 1. the transaction joined to its statement (the statement is where `bank_account_id` lives),
+ * 1. the transaction with its statement's account ([BankStatementRecordRepository.transactionOnAccount]),
  * 2. the counterparty IBAN's supplier — skipped when the transaction carries no IBAN,
  * 3. the supplier whose recorded `sepa_creditor_id` is the transaction's — skipped when there is none,
- * 4. the open invoices, through [AllocationQueueRepository],
- * 5. those invoices' suppliers' normalised names — skipped when no candidate names a supplier,
- * 6. the settleable instalments joined to their contracts.
+ * 4. the open invoices,
+ * 5. the open sales invoices,
+ * 6. the settleable instalments with their contracts,
+ * 7. the invoice candidates' suppliers' normalised names — skipped when no candidate names a supplier,
+ * 8. the sales-invoice candidates' debtors' names — skipped when no candidate names a debtor.
  *
- * Not one of them is per row. Ids come off `readValues` rather than through an `optionalReferencedOn`
- * accessor, which would materialise the whole referenced entity once per candidate and turn this
- * into the N+1 this branch has already fixed three times.
+ * Not one of them is per row: 7 and 8 are one batched `IN` read each (chunked at 500 ids, so one query up to
+ * the 500-candidate bound).
  */
 class MatchFactsGatherer(
-    private val queueRepository: AllocationQueueRepository,
+    private val candidates: MatchCandidateRepository,
+    private val statements: BankStatementRecordRepository,
 ) {
     /**
      * The facts for [transactionId], or null when no such transaction exists — which the endpoint
@@ -61,99 +56,69 @@ class MatchFactsGatherer(
         transactionId: Long,
         bookedFrom: LocalDate?,
     ): MatchFacts? {
-        val row = transactionRow(transactionId) ?: return null
+        val row = statements.transactionOnAccount(transactionId) ?: return null
         val transaction = row.toTransactionFacts()
 
         val invoiceCandidates = eligibleCandidates(openInvoiceCandidates(bookedFrom), bookedFrom)
         val salesInvoiceCandidates = openSalesInvoiceCandidates(bookedFrom)
-        val contractRows = settleableInstalmentRows()
+        val contractRows = candidates.settleableInstalments(INSTALMENT_LIMIT)
 
         return MatchFacts(
             transaction = transaction,
-            currency = row[BankStatementTransactionTable.currency],
+            currency = row.transaction.currency,
             counterpartySupplierId = supplierForIban(transaction.counterpartyIban),
             sepaCreditorSupplierId = supplierForCreditorId(transaction.creditorId),
             invoiceCandidates = invoiceCandidates,
             contractCandidates = contractRows.map { it.toContractCandidate() },
             supplierNormalizedNames = normalizedNamesFor(invoiceCandidates.mapNotNull { it.supplierId }),
-            contractNames = contractRows.associate { it[ContractTable.id].value to it[ContractTable.name] },
+            contractNames = contractRows.associate { it.contractId to it.contractName },
             salesInvoiceCandidates = salesInvoiceCandidates,
             debtorNormalizedNames = debtorNormalizedNamesFor(salesInvoiceCandidates),
         )
     }
 
-    private fun transactionRow(transactionId: Long): ResultRow? =
-        BankStatementTransactionTable
-            .innerJoin(BankStatementTable)
-            .selectAll()
-            .where { BankStatementTransactionTable.id eq transactionId }
-            .firstOrNull()
-
-    /**
-     * `hasBankAccount` is read off the joined statement rather than through the `bankAccount`
-     * accessor: only its presence matters, and the accessor would load the whole account row.
-     */
-    private fun ResultRow.toTransactionFacts(): TransactionFacts =
+    /** `hasBankAccount` is the statement's account assignment: only its presence matters. */
+    private fun BankTransactionOnAccount.toTransactionFacts(): TransactionFacts =
         TransactionFacts(
-            id = this[BankStatementTransactionTable.id].value,
-            valueDate = this[BankStatementTransactionTable.valueDate].date,
-            amount = this[BankStatementTransactionTable.amount],
-            creditDebit = this[BankStatementTransactionTable.creditDebit],
-            counterpartyName = this[BankStatementTransactionTable.counterpartyName],
-            counterpartyIban = this[BankStatementTransactionTable.counterpartyIban],
-            remittanceUnstructured = this[BankStatementTransactionTable.remittanceUnstructured],
-            remittanceStructuredRef = this[BankStatementTransactionTable.remittanceStructuredRef],
-            endToEndId = this[BankStatementTransactionTable.endToEndId],
-            accountServicerReference = this[BankStatementTransactionTable.accountServicerReference],
-            mandateId = this[BankStatementTransactionTable.mandateId],
-            creditorId = this[BankStatementTransactionTable.creditorId],
-            reversalIndicator = this[BankStatementTransactionTable.reversalIndicator],
-            hasBankAccount = this[BankStatementTable.bankAccountId] != null,
+            id = transaction.id,
+            valueDate = transaction.valueDate.date,
+            amount = transaction.amount,
+            creditDebit = transaction.creditDebit,
+            counterpartyName = transaction.counterpartyName,
+            counterpartyIban = transaction.counterpartyIban,
+            remittanceUnstructured = transaction.remittanceUnstructured,
+            remittanceStructuredRef = transaction.remittanceStructuredRef,
+            endToEndId = transaction.endToEndId,
+            accountServicerReference = transaction.accountServicerReference,
+            mandateId = transaction.mandateId,
+            creditorId = transaction.creditorId,
+            reversalIndicator = transaction.reversalIndicator,
+            hasBankAccount = bankAccountId != null,
             // V91's `duplicate_of_transaction_id`, written by StatementDuplicateMarker whenever an
             // overlapping statement re-delivers a transaction we already hold. Hardcoded `false`
             // until the banking merge landed the column, which left MatchEligibility's duplicate
             // guard as dead code and let a re-imported payment be suggested against — and paid
             // onto — an invoice it had already settled.
-            isDuplicate = this[BankStatementTransactionTable.duplicateOfTransactionId] != null,
+            isDuplicate = transaction.duplicateOfTransactionId != null,
         )
 
     /**
      * Who was paid. Matched exactly, as `SupplierRepository.findPartnerByIban` does — one query,
-     * id only.
+     * id only; when two parties hold the IBAN, the lowest `supplier_bank_account.id` wins.
      *
      * The account is resolved to its **party** and the party to its creditor role: an IBAN belongs
      * to the company, not to the creditor role, so `supplier_bank_account` hangs off the party.
      * There is no `supplier_bank_account.supplier_id` to read instead — the join through
      * `supplier.partner_id` is the only route from an IBAN to a creditor.
      */
-    private fun supplierForIban(iban: String?): Long? {
-        val key = iban?.takeIf { it.isNotBlank() } ?: return null
-        return SupplierTable
-            .innerJoin(
-                SupplierBankAccountTable,
-                { SupplierTable.partnerId },
-                { SupplierBankAccountTable.partnerId },
-            ).select(SupplierTable.id)
-            .where { SupplierBankAccountTable.iban eq key }
-            .firstOrNull()
-            ?.get(SupplierTable.id)
-            ?.value
-    }
+    private fun supplierForIban(iban: String?): Long? = candidates.supplierIdForIban(iban)
 
     /**
      * Who is collecting under a mandate — a **different** question from [supplierForIban], answered
      * from what an operator recorded rather than from where the money went. Null on every
      * installation until somebody fills the column in, and signal 3 is correctly silent until then.
      */
-    private fun supplierForCreditorId(creditorId: String?): Long? {
-        val key = creditorId?.takeIf { it.isNotBlank() } ?: return null
-        return SupplierTable
-            .select(SupplierTable.id)
-            .where { SupplierTable.sepaCreditorId eq key }
-            .firstOrNull()
-            ?.get(SupplierTable.id)
-            ?.value
-    }
+    private fun supplierForCreditorId(creditorId: String?): Long? = candidates.supplierIdForCreditorId(creditorId)
 
     /**
      * The open invoices, mapped to values.
@@ -163,26 +128,21 @@ class MatchFactsGatherer(
      * and reading it as zero would drop every invoice imported since the last back-fill.
      */
     private fun openInvoiceCandidates(bookedFrom: LocalDate?): List<InvoiceCandidate> =
-        queueRepository
-            .openInvoices(
-                supplierId = null,
-                overdueAsOf = null,
-                bookedFrom = bookedFrom?.atTime(0, 0),
-                limit = OPEN_INVOICE_LIMIT,
-                offset = 0,
-            ).map { invoice ->
+        candidates
+            .openInvoices(bookedFrom = bookedFrom?.atTime(0, 0), limit = OPEN_INVOICE_LIMIT)
+            .map { invoice ->
                 InvoiceCandidate(
-                    id = invoice.id.value,
+                    id = invoice.id,
                     invoiceNumber = invoice.invoiceNumber,
                     paymentReference = invoice.paymentReference,
-                    supplierId = invoice.readValues[InvoiceTable.supplierId]?.value,
+                    supplierId = invoice.supplierId,
                     issueDate = invoice.issueDate?.date,
                     openAmount = invoice.effectiveOpenAmount(),
                     dueDate = invoice.dueDate?.date,
                 )
             }
 
-    private fun Invoice.effectiveOpenAmount(): BigDecimal? = openAmount ?: amountDue ?: taxInclusiveTotal
+    private fun OpenInvoiceRow.effectiveOpenAmount(): BigDecimal? = openAmount ?: amountDue ?: taxInclusiveTotal
 
     /**
      * The open case-C invoices, mapped to values — the CREDIT ladder's candidates.
@@ -191,24 +151,21 @@ class MatchFactsGatherer(
      * STANDALONE invoice means nobody has computed a residual yet, not that nothing is owed.
      */
     private fun openSalesInvoiceCandidates(bookedFrom: LocalDate?): List<SalesInvoiceCandidate> =
-        queueRepository
-            .openSalesInvoices(
-                debtorId = null,
-                overdueAsOf = null,
-                bookedFrom = bookedFrom?.atTime(0, 0),
-                limit = OPEN_INVOICE_LIMIT,
-                offset = 0,
-            ).map { invoice ->
+        candidates
+            .openSalesInvoices(bookedFrom = bookedFrom?.atTime(0, 0), limit = OPEN_INVOICE_LIMIT)
+            .map { invoice ->
                 SalesInvoiceCandidate(
-                    id = invoice.id.value,
+                    id = invoice.id,
                     invoiceNumber = invoice.invoiceNumber,
                     paymentReference = invoice.paymentReference,
-                    debtorId = invoice.readValues[SalesInvoiceTable.debtorId]?.value,
+                    debtorId = invoice.debtorId,
                     issueDate = invoice.issueDate.date,
-                    openAmount = invoice.openAmount ?: invoice.amountDue ?: invoice.taxInclusiveTotal,
+                    openAmount = invoice.effectiveOpenAmount(),
                     dueDate = invoice.dueDate?.date,
                 )
             }
+
+    private fun OpenSalesInvoiceRow.effectiveOpenAmount(): BigDecimal? = openAmount ?: amountDue ?: taxInclusiveTotal
 
     /**
      * Each candidate debtor's name, normalised on the fly for signal 6′.
@@ -220,54 +177,33 @@ class MatchFactsGatherer(
      * what an operator compares against.
      *
      * A candidate with no debtor id (a one-off guest) is absent from the map and skipped by that
-     * signal, which is correct: there is no record to agree with.
+     * signal, which is correct: there is no record to agree with. So is a debtor whose name normalises
+     * to blank. One batched read for every candidate debtor, not one per debtor.
      */
-    private fun debtorNormalizedNamesFor(candidates: List<SalesInvoiceCandidate>): Map<Long, String> =
+    private fun debtorNormalizedNamesFor(salesInvoiceCandidates: List<SalesInvoiceCandidate>): Map<Long, String> =
         candidates
-            .mapNotNull { it.debtorId }
-            .distinct()
-            .associateWith { debtorId ->
-                DebtorTable
-                    .innerJoin(BusinessPartnerTable)
-                    .select(BusinessPartnerTable.name)
-                    .where { DebtorTable.id eq debtorId }
-                    .firstOrNull()
-                    ?.get(BusinessPartnerTable.name)
-                    .orEmpty()
-                    .let { normalizeSupplierName(it) }
-            }.filterValues { it.isNotBlank() }
+            .debtorNames(salesInvoiceCandidates.mapNotNull { it.debtorId })
+            .mapValues { (_, name) -> normalizeSupplierName(name) }
+            .filterValues { it.isNotBlank() }
 
     /**
-     * The instalments of contracts an operator has left switched on, newest due date first.
+     * An instalment of a contract an operator has left switched on, as the contract signals read it.
      *
-     * A null `open_amount` is kept: nothing writes one until an allocation is made, so treating it
-     * as settled would silence the contract signals entirely. [ContractMatchRanker] reads it the
-     * same way.
+     * A null `open_amount` is kept by the repository: nothing writes one until an allocation is made, so
+     * treating it as settled would silence the contract signals entirely. [ContractMatchRanker] reads it the
+     * same way. The expected amount is the instalment's own, else the contract's.
      */
-    private fun settleableInstalmentRows(): List<ResultRow> {
-        val settleable =
-            ContractInstalmentTable.openAmount.isNull() or
-                (ContractInstalmentTable.openAmount greater BigDecimal.ZERO)
-        return ContractInstalmentTable
-            .innerJoin(ContractTable)
-            .selectAll()
-            .where { (ContractTable.isActive eq true) and settleable }
-            .orderBy(ContractInstalmentTable.dueDate to SortOrder.DESC, ContractInstalmentTable.id to SortOrder.DESC)
-            .limit(INSTALMENT_LIMIT)
-            .toList()
-    }
-
-    private fun ResultRow.toContractCandidate(): ContractCandidate =
+    private fun SettleableInstalmentRow.toContractCandidate(): ContractCandidate =
         ContractCandidate(
-            instalmentId = this[ContractInstalmentTable.id].value,
-            contractId = this[ContractTable.id].value,
-            supplierId = this[ContractTable.supplierId]?.value,
-            sepaMandateId = this[ContractTable.sepaMandateId],
-            expectedAmount = this[ContractInstalmentTable.expectedAmount] ?: this[ContractTable.expectedAmount],
-            tolerancePct = this[ContractTable.tolerancePct],
-            toleranceAbs = this[ContractTable.toleranceAbs],
-            dueDate = this[ContractInstalmentTable.dueDate].date,
-            openAmount = this[ContractInstalmentTable.openAmount],
+            instalmentId = instalmentId,
+            contractId = contractId,
+            supplierId = supplierId,
+            sepaMandateId = sepaMandateId,
+            expectedAmount = expectedAmount ?: contractExpectedAmount,
+            tolerancePct = tolerancePct,
+            toleranceAbs = toleranceAbs,
+            dueDate = dueDate.date,
+            openAmount = openAmount,
         )
 
     /**
@@ -278,13 +214,8 @@ class MatchFactsGatherer(
      * the only one left, and reaching it costs the join to `business_partner`.
      */
     private fun normalizedNamesFor(supplierIds: List<Long>): Map<Long, String> {
-        val ids = supplierIds.distinct()
-        if (ids.isEmpty()) return emptyMap()
-        return SupplierTable
-            .innerJoin(BusinessPartnerTable)
-            .select(SupplierTable.id, BusinessPartnerTable.normalizedName)
-            .where { SupplierTable.id inList ids }
-            .associate { it[SupplierTable.id].value to it[BusinessPartnerTable.normalizedName] }
+        if (supplierIds.isEmpty()) return emptyMap()
+        return candidates.supplierNormalizedNames(supplierIds)
     }
 
     private companion object {

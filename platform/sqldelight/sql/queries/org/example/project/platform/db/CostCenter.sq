@@ -1,0 +1,32 @@
+-- cost_center (CostCenterTable). Explicit column lists in schema order. `name` is quoted: Exposed quotes it
+-- (NAME is on its SQL:2003 keyword list), so H2 holds the column as the quoted lowercase `name`.
+
+selectAll:
+SELECT cost_center.id, cost_center.code, cost_center."name", cost_center.is_active
+FROM cost_center
+ORDER BY cost_center.code ASC;
+
+selectActive:
+SELECT cost_center.id, cost_center.code, cost_center."name", cost_center.is_active
+FROM cost_center
+WHERE cost_center.is_active = TRUE
+ORDER BY cost_center.code ASC;
+
+selectById:
+SELECT cost_center.id, cost_center.code, cost_center."name", cost_center.is_active
+FROM cost_center
+WHERE cost_center.id = :id;
+
+selectByCode:
+SELECT cost_center.id, cost_center.code, cost_center."name", cost_center.is_active
+FROM cost_center
+WHERE cost_center.code = :code;
+
+insert:
+INSERT INTO cost_center (id, code, "name", is_active) VALUES (:id, :code, :name, :isActive);
+
+updateById:
+UPDATE cost_center SET code = :code, "name" = :name, is_active = :isActive WHERE cost_center.id = :id;
+
+deleteById:
+DELETE FROM cost_center WHERE cost_center.id = :id;

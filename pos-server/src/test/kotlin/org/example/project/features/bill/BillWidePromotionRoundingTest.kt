@@ -4,28 +4,23 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.bill.BillDto
 import org.example.project.core.domain.dto.payment.PaymentDto
 import org.example.project.core.domain.dto.promotion.PromotionDto
-import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.promotion.DiscountType
 import org.example.project.core.domain.enums.promotion.PromotionScope
-import org.example.project.core.domain.enums.tse.BonType
-import org.example.project.core.domain.enums.tse.ProcessType
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.domain.models.Bill
 import org.example.project.features.bill.domain.service.BillService
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.promotion.database.tables.BillPromotionTable
-import org.example.project.features.promotion.domain.models.BillPromotion
-import org.example.project.features.promotion.domain.models.Promotion
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.features.bill.mapper.forSale
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.decimal
+import org.example.project.testutils.seed.sales.billRepositories
+import org.example.project.testutils.seed.sales.orderLine
+import org.example.project.testutils.seed.sales.promotion
+import org.example.project.testutils.seed.terminal
+import org.example.project.testutils.seed.testDbApp
+import org.example.project.utils.builder.KassenbelegInput
 import org.example.project.utils.builder.ProcessDataBuilder
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
@@ -39,7 +34,11 @@ import kotlin.test.assertTrue
  * It used to stay at scale 4, so 10 % of 29.68 gave 2.9680 and a bill total of 26.7120 that no
  * cent-rounded tender could ever equal: `PAYMENT_TOTAL_MISMATCH`, an unpayable bill. Found while
  * seeding a QA server (2026-10-13).
+ *
+ * On TestDb (step 5 S4e): the bill is read with plain SQL and its Kassenbeleg built from the records
+ * (`KassenbelegInput.forSale`, the path the bill signer uses) instead of the entity overload of `ProcessDataBuilder.build`.
  */
+@Tag("testdb")
 @DisplayName("BILL_WIDE percentage promotion rounds to the cent")
 class BillWidePromotionRoundingTest {
     private val deviceId = "bill-wide-rounding-device"
@@ -47,119 +46,92 @@ class BillWidePromotionRoundingTest {
     @AfterEach
     fun resetBillNumberTracker() = BillNumberTracker.clearAll()
 
-    private fun createTerminal() =
-        transaction {
-            val now = currentTimeStamp()
-            Terminal.new {
-                this.deviceId = this@BillWidePromotionRoundingTest.deviceId
-                this.clientId = "TERM-BILLWIDE-ROUND"
-                this.registeredAt = now
-                this.lastSeenAt = now
+    /** What the checks read of the stored bill. */
+    private class StoredBill(
+        val promotionAmount: BigDecimal,
+        val deductions: List<BigDecimal>,
+        val vatTotals: List<BigDecimal>,
+        val kassenbeleg: String,
+    )
+
+    private fun TestDbScope.stored(billId: Long): StoredBill {
+        val promotionAmount = sql.rows("SELECT promotion_amount FROM bill WHERE id = ?", billId).single().decimal("promotion_amount")
+        val deductions =
+            sql
+                .rows(
+                    "SELECT deducted_amount FROM bill_promotion WHERE bill_id = ? ORDER BY id",
+                    billId,
+                ).map { it.decimal("deducted_amount") }
+        val vatTotals = sql.rows("SELECT total_amount FROM bill_vat_detail WHERE bill_id = ? ORDER BY id", billId).map { it.decimal("total_amount") }
+        val repositories = seed.billRepositories()
+        val kassenbeleg =
+            seed.read {
+                ProcessDataBuilder.buildKassenbeleg(
+                    KassenbelegInput.forSale(
+                        bill = repositories.bills.findRecord(billId)!!,
+                        vat = repositories.vatDetails.byBill(billId),
+                        payments = repositories.payments.byBill(billId),
+                    ),
+                )
             }
-        }
+        return StoredBill(promotionAmount, deductions, vatTotals, kassenbeleg)
+    }
 
-    private fun item(
-        session: TableSession,
-        product: org.example.project.features.product.domain.models.Product,
-        price: String,
-        vat: org.example.project.features.payment.domain.models.Vat,
-    ) = OrderItem
-        .new {
-            this.session = session
-            this.product = product
-            this.unitPrice = BigDecimal(price)
-            this.finalPrice = BigDecimal(price)
-            this.itemStatus = ItemStatus.OPEN
-            this.vat = vat
-            this.discount = BigDecimal.ONE
-            this.customPrice = false
-            this.takeAway = false
-            this.transferred = false
-            this.sideNotes = null
-        }.id.value
-
-    /** Bills one 19 % item and one 7 % item with a bill-wide 10 % promotion; returns the created bill. */
+    /** Bills one 19 % item and one 7 % item with a bill-wide 10 % promotion; hands the stored bill to [check]. */
     private fun billWithTenPercent(
         price19: String,
         price7: String,
         billAmount: String,
         payment: String,
-        check: (Bill) -> Unit,
-    ) = testApp(
-        setupData = {
-            val admin = TestData.createAdmin(employeeNumber = "BWR_ADM", username = "bwr_adm")
-            val vats = TestData.createDefaultVatRates()
-            val cash = TestData.createPaymentType("Cash_BWR", isCash = true)
-            val tws = TestData.createTableWithSession("BWRPROMO")
-            val category = TestData.createCategory("BWR Cat")
-            val productA = TestData.createProduct(category.id.value, "BWR A", "BWR_A", BigDecimal(price19))
-            val productB = TestData.createProduct(category.id.value, "BWR B", "BWR_B", BigDecimal(price7))
-            createTerminal()
+        check: (StoredBill) -> Unit,
+    ) = testDbApp(
+        setupData = { db ->
+            val seed = db.seed
+            val admin = seed.admin(employeeNumber = "BWR_ADM", username = "bwr_adm")
+            val vats = seed.defaultVatRates()
+            val cash = seed.paymentType("Cash_BWR", isCash = true)
+            val tws = seed.tableWithSession("BWRPROMO", owner = admin.id)
+            val category = seed.category("BWR Cat")
+            val productA = seed.product(category.id, "BWR A", "BWR_A", price19)
+            val productB = seed.product(category.id, "BWR B", "BWR_B", price7)
+            seed.terminal(deviceId, "TERM-BILLWIDE-ROUND")
 
-            val ids =
-                transaction {
-                    val session = TableSession.findById(tws.session.id)!!
-                    session.employeeId = admin
-                    val now = currentTimeStamp()
-                    val promotionId =
-                        Promotion
-                            .new {
-                                this.name = "Happy Hour 10 %"
-                                this.description = null
-                                this.discountType = DiscountType.PERCENTAGE
-                                this.discountValue = BigDecimal("10")
-                                this.scope = PromotionScope.BILL_WIDE
-                                this.targetProduct = null
-                                this.isMultiUse = false
-                                this.validFrom = now
-                                this.validUntil = null
-                                this.isActive = true
-                                this.createdBy = admin
-                                this.createdAt = now
-                            }.id.value
-                    listOf(item(session, productA, price19, vats[0]), item(session, productB, price7, vats[1]), promotionId)
-                }
+            val promotionId = seed.promotion("Happy Hour 10 %", DiscountType.PERCENTAGE, "10", PromotionScope.BILL_WIDE, admin.id)
+            val itemA = seed.orderLine(tws.sessionId, productA.id, vats[0], price19)
+            val itemB = seed.orderLine(tws.sessionId, productB.id, vats[1], price7)
 
             val response =
                 runBlocking {
                     GlobalContext.get().get<BillService>().createBill(
-                        employeeId = admin.id.value.toString(),
+                        employeeId = admin.id.toString(),
                         deviceId = deviceId,
                         request =
                             BillDto.CreateBillRequestDto(
-                                tableSessionId = tws.session.id.value,
-                                orderItems = listOf(ids[0], ids[1]),
+                                tableSessionId = tws.sessionId,
+                                orderItems = listOf(itemA, itemB),
                                 billAmount = billAmount,
                                 tips = "0.00",
-                                payments = listOf(PaymentDto.PaymentRequest(amount = payment, paymentTypeId = cash.id.value)),
-                                promotions = listOf(PromotionDto.PromotionApplyRequestDto(promotionId = ids[2])),
+                                payments = listOf(PaymentDto.PaymentRequest(amount = payment, paymentTypeId = cash.id)),
+                                promotions = listOf(PromotionDto.PromotionApplyRequestDto(promotionId = promotionId)),
                             ),
                     )
                 }
-            transaction { check(Bill.findById(response.billId)!!) }
+            check(db.stored(response.billId))
         },
-    ) { _ -> }
+    ) { _, _ -> }
 
     @Test
     fun `10 percent of 29_68 is 2_97 and the bill is payable at 26_71`() =
         billWithTenPercent("10.12", "19.56", "29.68", "26.71") { bill ->
             assertEquals(0, bill.promotionAmount.compareTo(BigDecimal("2.97")), "promotionAmount ${bill.promotionAmount.toPlainString()}")
-            BillPromotion.find { BillPromotionTable.billId eq bill.id }.forEach {
-                assertEquals(0, it.deductedAmount.compareTo(BigDecimal("2.97")), "deductedAmount ${it.deductedAmount.toPlainString()}")
+            bill.deductions.forEach {
+                assertEquals(0, it.compareTo(BigDecimal("2.97")), "deductedAmount ${it.toPlainString()}")
             }
-            bill.vatDetails.forEach {
-                assertTrue(it.totalAmount.stripTrailingZeros().scale() <= 2, "sub-cent bucket ${it.totalAmount.toPlainString()}")
+            bill.vatTotals.forEach {
+                assertTrue(it.stripTrailingZeros().scale() <= 2, "sub-cent bucket ${it.toPlainString()}")
             }
             // Σ signed Umsatz == Σ Zahlung: the cent left over by the apportionment goes to the 7 % group.
-            assertEquals(
-                "Beleg^9.11_17.60_0.00_0.00_0.00^26.71:Bar",
-                ProcessDataBuilder.build(
-                    processType = ProcessType.KASSENBELEG_V1,
-                    bonType = BonType.BELEG,
-                    vatDetail = bill.vatDetails.toList(),
-                    payments = bill.payments.toList(),
-                ),
-            )
+            assertEquals("Beleg^9.11_17.60_0.00_0.00_0.00^26.71:Bar", bill.kassenbeleg)
         }
 
     @Test

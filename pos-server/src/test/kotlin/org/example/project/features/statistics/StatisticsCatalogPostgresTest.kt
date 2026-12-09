@@ -1,23 +1,15 @@
 package org.example.project.features.statistics
 
-import com.zaxxer.hikari.HikariConfig
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.atTime
 import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.order.ItemStatus
-import org.example.project.database.DatabaseFactory
-import org.example.project.features.bill.data.service.MapperBillSummaries
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.order.database.tables.ItemExtrasTable
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.database.tables.PaymentTable
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.statistics.data.repository.StatisticsRepositoryImpl
-import org.example.project.infrastructure.plugins.initDB
-import org.example.project.testutils.PostgresTestDatabase
-import org.example.project.testutils.TestData
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.billRow
+import org.example.project.testutils.seed.platform.row
+import org.example.project.testutils.seed.platform.statisticsRepository
+import org.example.project.testutils.seed.platform.tableWithSessionRef
+import org.example.project.testutils.seed.platform.zBonRef
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.DisplayName
@@ -30,20 +22,20 @@ import kotlin.test.assertEquals
 
 /**
  * Runs the three Katalog grouped queries — `getBestSellers`, `getCategoryPerformance`,
- * `getExtrasBreakdown` — against a real PostgreSQL (zonky embedded PG), not H2.
+ * `getExtrasBreakdown` — against a real PostgreSQL (zonky embedded PG).
  *
  * Each groups by `COALESCE(zbon.end_time, now)`. Postgres enforces that a grouped SELECT expression
  * match the GROUP BY expression exactly, so if the `now` fallback were a bound parameter (a fresh
  * `$N` per occurrence) the COALESCEs would read as different expressions and Postgres would throw
- * "end_time must appear in the GROUP BY clause". H2 tolerates it. This test pins the catalog
+ * "end_time must appear in the GROUP BY clause". H2 tolerated it. This test pins the catalog
  * aggregations on the real dialect: the assertion that matters is that each query *executes*.
  */
-@Tag("postgres")
+@Tag("testdb")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @DisplayName("Catalog grouped queries run on real PostgreSQL")
 class StatisticsCatalogPostgresTest {
-    private lateinit var pg: PostgresTestDatabase
-    private val repo = StatisticsRepositoryImpl(MapperBillSummaries(SalesInvoiceBillInvoiceLink()))
+    private lateinit var db: TestDbScope
+    private val repo by lazy { db.statisticsRepository() }
 
     private val day = LocalDate(2026, 6, 10)
     private val windowStart = LocalDate(2026, 6, 1).atTime(0, 0, 0)
@@ -51,113 +43,105 @@ class StatisticsCatalogPostgresTest {
 
     @BeforeAll
     fun startDatabase() {
-        pg = PostgresTestDatabase.start()
         stopKoin()
-        if (DatabaseFactory.isInitialized()) DatabaseFactory.close()
-        initDB(
-            HikariConfig().apply {
-                jdbcUrl = pg.jdbcUrl
-                driverClassName = "org.postgresql.Driver"
-                username = "postgres"
-                password = "postgres"
-                maximumPoolSize = 4
-                isAutoCommit = false
-            },
-            runMigrations = false,
-        )
+        db = TestDbScope.open()
 
-        val admin = TestData.createAdmin()
-        val shop = TestData.createShopInfo()
-        val category = TestData.createCategory(name = "Drinks")
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val category = db.seed.category(name = "Drinks")
         val cola =
-            TestData.createProduct(
-                categoryId = category.id.value,
-                productName = "Cola",
+            db.seed.product(
+                categoryId = category.id,
+                name = "Cola",
                 productNumber = "PGCAT-COLA",
-                price = BigDecimal("12.0000"),
+                price = "12.0000",
             )
-        val vat = TestData.createDefaultVatRates().first { it.vatRate == BigDecimal("0.1900") }
-        val cash = TestData.createPaymentType(name = "Cash")
-        val tws = TestData.createTableWithSession("PGCAT")
+        val vat = db.seed.defaultVatRates()[0]
+        val cash = db.seed.paymentType(name = "Cash")
+        val tws = db.seed.tableWithSessionRef("PGCAT")
         val zbon =
-            TestData.createZBon(
+            db.seed.zBonRef(
                 shop = shop,
                 employee = admin,
                 start = day.atTime(0, 0, 0),
                 end = day.atTime(23, 59, 59),
                 nummer = 1L,
             )
-        transaction {
+        run {
             val session = tws.session
             val bill =
-                Bill.new {
-                    this.employeeId = session.employeeId
-                    this.tableSession = session
-                    this.billNumber = "PGCAT-1"
-                    this.billAmount = BigDecimal("24.0000")
-                    this.paidAmount = BigDecimal("24.0000")
-                    this.startTime = day.atTime(12, 0, 0)
-                    this.endTime = day.atTime(12, 0, 0)
-                    this.isTraining = false
-                    this.zBon = zbon
-                }
-            PaymentTable.insert {
-                it[billId] = bill.id
-                it[paymentTypeId] = cash.id
-                it[amount] = BigDecimal("24.0000")
-                it[paymentStatus] = PaymentStatus.COMPLETED
-                it[paymentTime] = day.atTime(12, 0, 0)
-                it[currency] = "EUR"
-            }
+                db.seed.billRow(
+                    "employee_id" to session.employeeId,
+                    "table_session" to session.id,
+                    "bill_number" to "PGCAT-1",
+                    "bill_amount" to BigDecimal("24.0000"),
+                    "paid_amount" to BigDecimal("24.0000"),
+                    "start_time" to day.atTime(12, 0, 0),
+                    "end_time" to day.atTime(12, 0, 0),
+                    "is_training" to false,
+                    "zbon_id" to zbon.id,
+                )
+            db.seed.row(
+                "payment",
+                "bill_id" to bill.id,
+                "payment_type_id" to cash.id,
+                "amount" to BigDecimal("24.0000"),
+                "payment_status" to PaymentStatus.COMPLETED,
+                "payment_time" to day.atTime(12, 0, 0),
+                "currency" to "EUR",
+            )
             val item1 =
-                OrderItem.new {
-                    this.session = session
-                    this.bill = bill
-                    this.product = cola
-                    this.unitPrice = BigDecimal("12.0000")
-                    this.finalPrice = BigDecimal("12.0000")
-                    this.itemStatus = ItemStatus.PAID
-                    this.vat = vat
-                    this.takeAway = false
-                }
+                db.seed.row(
+                    "t_order_item",
+                    "table_session_id" to session.id,
+                    "bill_id" to bill.id,
+                    "product_id" to cola.id,
+                    "unit_price" to BigDecimal("12.0000"),
+                    "final_price" to BigDecimal("12.0000"),
+                    "item_status" to ItemStatus.PAID,
+                    "vat_id" to vat,
+                    "take_away" to false,
+                )
             val item2 =
-                OrderItem.new {
-                    this.session = session
-                    this.bill = bill
-                    this.product = cola
-                    this.unitPrice = BigDecimal("12.0000")
-                    this.finalPrice = BigDecimal("12.0000")
-                    this.itemStatus = ItemStatus.PAID
-                    this.vat = vat
-                    this.takeAway = false
-                }
-            ItemExtrasTable.insert {
-                it[orderItemId] = item1.id
-                it[optionNameSnapshot] = "Extra shot"
-                it[groupNameSnapshot] = "Coffee"
-                it[quantity] = 2
-                it[priceDeltaSnapshot] = BigDecimal("1.5000")
-            }
-            ItemExtrasTable.insert {
-                it[orderItemId] = item2.id
-                it[optionNameSnapshot] = "Extra shot"
-                it[groupNameSnapshot] = "Coffee"
-                it[quantity] = 3
-                it[priceDeltaSnapshot] = BigDecimal("1.5000")
-            }
+                db.seed.row(
+                    "t_order_item",
+                    "table_session_id" to session.id,
+                    "bill_id" to bill.id,
+                    "product_id" to cola.id,
+                    "unit_price" to BigDecimal("12.0000"),
+                    "final_price" to BigDecimal("12.0000"),
+                    "item_status" to ItemStatus.PAID,
+                    "vat_id" to vat,
+                    "take_away" to false,
+                )
+            db.seed.row(
+                "item_extras",
+                "order_item_id" to item1.id,
+                "option_name_snapshot" to "Extra shot",
+                "group_name_snapshot" to "Coffee",
+                "quantity" to 2,
+                "price_delta_snapshot" to BigDecimal("1.5000"),
+            )
+            db.seed.row(
+                "item_extras",
+                "order_item_id" to item2.id,
+                "option_name_snapshot" to "Extra shot",
+                "group_name_snapshot" to "Coffee",
+                "quantity" to 3,
+                "price_delta_snapshot" to BigDecimal("1.5000"),
+            )
         }
     }
 
     @AfterAll
     fun stopDatabase() {
-        DatabaseFactory.close()
-        pg.close()
+        db.close()
     }
 
     @Test
     fun `getBestSellers grouped query executes and attributes by the Z-Bon day`() {
         val best =
-            transaction {
+            db.seed.read {
                 repo.getBestSellers(windowStart, windowEnd, "EUR", trainingOnly = false)
             }
         val cola = best.topProductsByRevenue.single()
@@ -168,7 +152,7 @@ class StatisticsCatalogPostgresTest {
     @Test
     fun `getCategoryPerformance grouped query executes and attributes by the Z-Bon day`() {
         val categories =
-            transaction {
+            db.seed.read {
                 repo.getCategoryPerformance(windowStart, windowEnd, "EUR", trainingOnly = false)
             }
         assertEquals("Drinks", categories.categoryMetrics.single().categoryName)
@@ -177,7 +161,7 @@ class StatisticsCatalogPostgresTest {
     @Test
     fun `getExtrasBreakdown grouped query executes and attributes by the Z-Bon day`() {
         val extras =
-            transaction {
+            db.seed.read {
                 repo.getExtrasBreakdown(windowStart, windowEnd, "EUR", trainingOnly = false)
             }
         val extraShot = extras.single { it.optionName == "Extra shot" }

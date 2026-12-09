@@ -4,7 +4,7 @@ import io.ktor.http.HttpStatusCode
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.error.PosErrorCode
 import org.example.project.features.terminal.domain.SigningDefect
-import org.example.project.features.terminal.domain.models.Terminal
+import org.example.project.features.terminal.domain.models.TerminalRecord
 import org.example.project.infrastructure.errors.PosException
 
 /**
@@ -19,28 +19,34 @@ import org.example.project.infrastructure.errors.PosException
  */
 object TransactionSigningGuard {
     fun assertMaySign(
-        terminal: Terminal,
+        terminal: TerminalRecord,
         mode: TseMode,
+    ) = refuse(terminal.clientId, SigningDefect.of(terminal, mode))
+
+    /** The one place the historic refusal for each [SigningDefect] is raised. */
+    private fun refuse(
+        clientId: String,
+        defect: SigningDefect?,
     ) {
-        when (SigningDefect.of(terminal, mode)) {
+        when (defect) {
             null -> Unit
             SigningDefect.INACTIVE ->
                 throw PosException(
                     PosErrorCode.VALIDATION_FAILED,
                     HttpStatusCode.Forbidden,
-                    "Terminal ${terminal.clientId} is deactivated",
+                    "Terminal $clientId is deactivated",
                 )
             SigningDefect.NOT_FISCAL ->
                 throw PosException(
                     PosErrorCode.VALIDATION_FAILED,
                     HttpStatusCode.Forbidden,
-                    "Non-fiscal terminal ${terminal.clientId} cannot sign transactions",
+                    "Non-fiscal terminal $clientId cannot sign transactions",
                 )
             SigningDefect.NOT_REGISTERED ->
                 throw PosException(
                     PosErrorCode.TERMINAL_NOT_TSE_REGISTERED,
                     HttpStatusCode.FailedDependency,
-                    "Terminal ${terminal.clientId} has no registered TSE client",
+                    "Terminal $clientId has no registered TSE client",
                 )
         }
     }

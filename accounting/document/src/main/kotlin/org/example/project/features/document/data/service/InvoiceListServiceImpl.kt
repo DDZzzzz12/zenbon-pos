@@ -4,57 +4,58 @@ import io.ktor.http.HttpStatusCode
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.document.InvoiceListDto
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
 import org.example.project.features.allocation.domain.repository.AllocationQueueRepository
-import org.example.project.features.document.data.repository.InvoiceStorno
-import org.example.project.features.document.database.tables.InvoiceTable
-import org.example.project.features.document.domain.models.Document
-import org.example.project.features.document.domain.models.Invoice
-import org.example.project.features.document.domain.repository.DocumentRepository
+import org.example.project.features.document.domain.models.InvoiceRecord
+import org.example.project.features.document.domain.models.UncapturedInvoiceDocument
+import org.example.project.features.document.domain.repository.InvoiceRecordRepository
 import org.example.project.features.document.domain.service.InvoiceListService
 import org.example.project.features.finance.domain.service.BookkeepingStartService
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 import org.example.project.utils.formatter.currentTimeStamp
 import org.example.project.utils.formatter.toDecimalString
 import org.example.project.utils.formatter.toExactDecimalString
 
 /**
- * See [InvoiceListService]. Every method maps inside its own [dbQuery], because the rows come from
- * lazy Exposed entities that throw once the transaction has closed.
+ * See [InvoiceListService]. Each method is one [tx] block; rows are built from [InvoiceRecord]s only, so
+ * one row mapper serves every bucket.
  *
- * The payment buckets come from [AllocationQueueRepository] rather than a query of their own: the
- * open-invoice predicate is four coalescing clauses plus a `paid_at` check, and a second copy would
- * drift from the first, leaving the Zuordnung editor offering an invoice this list calls settled.
+ * The capture buckets come from [invoices]. The payment buckets come from [AllocationQueueRepository]
+ * rather than a query of their own: the open-invoice predicate is four coalescing clauses plus a `paid_at`
+ * check, and a second copy would drift from the first, leaving the Zuordnung editor offering an invoice
+ * this list calls settled. The queue returns records in its own order.
  */
 class InvoiceListServiceImpl(
-    private val repository: DocumentRepository,
+    private val invoices: InvoiceRecordRepository,
+    private val storno: InvoiceStornoResolver,
     private val queueRepository: AllocationQueueRepository,
     private val bookkeepingStart: BookkeepingStartService,
+    private val tx: Transactor,
 ) : InvoiceListService {
     override suspend fun list(
         bucket: InvoiceListDto.Bucket,
         limit: Int,
         offset: Long,
     ): InvoiceListDto.ListResponseDto {
-        // Outside the dbQuery below: cutoff() opens a transaction of its own, and nesting one is
+        // Outside the transaction below: cutoff() opens a transaction of its own, and nesting one is
         // the pattern pos-server/CLAUDE.md forbids.
         val bookedFrom = bookkeepingStart.cutoff()
-        return dbQuery {
+        return tx.run {
             val items =
                 when (bucket) {
                     InvoiceListDto.Bucket.ZU_ERFASSEN ->
-                        repository.findUncapturedInvoiceDocuments(limit, offset).map { it.toRow() }
+                        invoices.uncapturedDocuments(limit, offset).map { it.toRow() }
 
                     InvoiceListDto.Bucket.ZU_PRUEFEN ->
                         rowsOf(
-                            repository.findInvoicesByReviewState(reviewed = false, limit, offset),
+                            invoices.byReviewState(reviewed = false, limit, offset),
                             InvoiceListDto.Bucket.ZU_PRUEFEN,
                             bookedFrom,
                         )
 
                     InvoiceListDto.Bucket.FERTIG ->
                         rowsOf(
-                            repository.findInvoicesByReviewState(reviewed = true, limit, offset),
+                            invoices.byReviewState(reviewed = true, limit, offset),
                             InvoiceListDto.Bucket.FERTIG,
                             bookedFrom,
                         )
@@ -103,12 +104,12 @@ class InvoiceListServiceImpl(
     }
 
     override suspend fun markReviewed(invoiceId: Long): InvoiceListDto.RowDto =
-        dbQuery {
-            val invoice = requireInvoice(invoiceId)
+        tx.run(write = true) {
+            requireInvoice(invoiceId)
             // Idempotent on purpose: the first confirmation is the one an auditor asks about, so
-            // re-confirming must not move the stamp.
-            if (invoice.reviewedAt == null) invoice.reviewedAt = currentTimeStamp()
-            rowsOf(listOf(invoice), InvoiceListDto.Bucket.FERTIG, bookedFrom = null).single()
+            // re-confirming must not move the stamp (the repository writes only a NULL `reviewed_at`).
+            invoices.markReviewed(invoiceId, currentTimeStamp())
+            rowsOf(listOf(requireInvoice(invoiceId)), InvoiceListDto.Bucket.FERTIG, bookedFrom = null).single()
         }
 
     /**
@@ -120,9 +121,9 @@ class InvoiceListServiceImpl(
      */
     private fun bucketCounts(bookedFrom: LocalDateTime?): Map<String, Long> =
         mapOf(
-            InvoiceListDto.Bucket.ZU_ERFASSEN.name to repository.countUncapturedInvoiceDocuments(),
-            InvoiceListDto.Bucket.ZU_PRUEFEN.name to repository.countInvoicesByReviewState(reviewed = false),
-            InvoiceListDto.Bucket.FERTIG.name to repository.countInvoicesByReviewState(reviewed = true),
+            InvoiceListDto.Bucket.ZU_ERFASSEN.name to invoices.countUncapturedDocuments(),
+            InvoiceListDto.Bucket.ZU_PRUEFEN.name to invoices.countByReviewState(reviewed = false),
+            InvoiceListDto.Bucket.FERTIG.name to invoices.countByReviewState(reviewed = true),
             InvoiceListDto.Bucket.OFFEN.name to
                 queueRepository.countOpenInvoices(null, overdueAsOf = null, bookedFrom = bookedFrom),
             InvoiceListDto.Bucket.UEBERFAELLIG.name to
@@ -151,21 +152,21 @@ class InvoiceListServiceImpl(
     /**
      * Maps a page and decides its two flags in one batch each: [InvoiceListDto.RowDto.overdue] asks
      * the allocation queue (so it is the Überfällig bucket's own predicate) and
-     * [InvoiceListDto.RowDto.cancelled] asks [InvoiceStorno].
+     * [InvoiceListDto.RowDto.cancelled] asks [storno].
      */
     private fun rowsOf(
-        invoices: List<Invoice>,
+        page: List<InvoiceRecord>,
         bucket: InvoiceListDto.Bucket,
         bookedFrom: LocalDateTime?,
     ): List<InvoiceListDto.RowDto> {
-        val ids = invoices.map { it.id.value }
+        val ids = page.map { it.id }
         val overdueIds = queueRepository.overdueInvoiceIdsAmong(ids, currentTimeStamp(), bookedFrom)
-        val cancelledIds = InvoiceStorno.cancelledIdsAmong(invoices)
-        return invoices.map { it.toRow(bucket, overdue = it.id.value in overdueIds, cancelled = it.id.value in cancelledIds) }
+        val cancelledIds = storno.cancelledIdsAmong(page)
+        return page.map { it.toRow(bucket, overdue = it.id in overdueIds, cancelled = it.id in cancelledIds) }
     }
 
-    private fun requireInvoice(id: Long): Invoice =
-        repository.getInvoice(id)
+    private fun requireInvoice(id: Long): InvoiceRecord =
+        invoices.findById(id)
             ?: throw PosException(
                 PosErrorCode.RESOURCE_NOT_FOUND,
                 HttpStatusCode.NotFound,
@@ -173,10 +174,10 @@ class InvoiceListServiceImpl(
             )
 
     /** An uncaptured document: document-keyed, with nothing parsed out of it yet. */
-    private fun Document.toRow(): InvoiceListDto.RowDto =
+    private fun UncapturedInvoiceDocument.toRow(): InvoiceListDto.RowDto =
         InvoiceListDto.RowDto(
             bucket = InvoiceListDto.Bucket.ZU_ERFASSEN,
-            documentId = id.value,
+            documentId = documentId,
             filename = filename,
         )
 
@@ -187,30 +188,27 @@ class InvoiceListServiceImpl(
      * invoice extracted from a scanned PDF has one, and the list needs it to offer a preview. What is
      * "one or the other" is which id **identifies** the row, not which ids it may expose: `invoiceId`
      * being non-null is the discriminator.
-     *
-     * Read from `readValues` rather than `sourceDocument?.id`, which would load the whole `Document`
-     * entity for every row — an N+1 across a page of 200.
      */
-    private fun Invoice.toRow(
+    private fun InvoiceRecord.toRow(
         bucket: InvoiceListDto.Bucket,
         overdue: Boolean,
         cancelled: Boolean,
     ): InvoiceListDto.RowDto =
         InvoiceListDto.RowDto(
             bucket = bucket,
-            invoiceId = id.value,
-            documentId = readValues[InvoiceTable.sourceDocumentId]?.value,
-            supplierName = sellerName,
-            invoiceNumber = invoiceNumber,
-            issueDate = issueDate?.toString(),
-            grossTotal = taxInclusiveTotal?.toDecimalString(),
-            currency = currency,
-            eInvoiceFormat = eInvoiceFormat,
-            dueDate = dueDate?.toString(),
+            invoiceId = id,
+            documentId = sourceDocumentId,
+            supplierName = header.sellerName,
+            invoiceNumber = header.invoiceNumber,
+            issueDate = header.issueDate?.toString(),
+            grossTotal = header.taxInclusiveTotal?.toDecimalString(),
+            currency = header.currency,
+            eInvoiceFormat = header.eInvoiceFormat,
+            dueDate = header.dueDate?.toString(),
             // The same fallback the open-invoice query uses, and for the same reason: nothing writes
             // `open_amount` on insert, so a freshly parsed invoice has a NULL column and a real debt.
             // `toExactDecimalString` keeps the DECIMAL(19,4) scale the scale-2 formatter would round.
-            openAmount = (openAmount ?: amountDue ?: taxInclusiveTotal)?.toExactDecimalString(),
+            openAmount = (openAmount ?: header.amountDue ?: header.taxInclusiveTotal)?.toExactDecimalString(),
             cancelled = cancelled,
             overdue = overdue,
         )

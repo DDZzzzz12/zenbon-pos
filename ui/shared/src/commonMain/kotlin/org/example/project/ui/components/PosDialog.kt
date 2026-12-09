@@ -93,6 +93,7 @@ fun PosDialog(
     val cancel = if (showSecondary) secondary ?: PosDialogAction(str(CommonKeys.cancel), onDismiss, enabled = primary?.isLoading != true) else null
     val actionFooter: (@Composable (Dp) -> Unit)? =
         primary?.let { action -> { padding -> PosDialogFooter(action, cancel, destructive, padding, start = startAction, startIcon = startActionIcon) } }
+    val bodyModifier = modifier.reportUserActivity()
     Dialog(
         onDismissRequest = onDismiss,
         properties =
@@ -103,9 +104,9 @@ fun PosDialog(
             ),
     ) {
         if (fullScreen) {
-            FullScreenPosDialogBody(modifier, onDismiss, title, titleIcon, showCloseButton, actionFooter, footer, titleExtras, content)
+            FullScreenPosDialogBody(bodyModifier, onDismiss, title, titleIcon, showCloseButton, actionFooter, footer, titleExtras, content)
         } else {
-            CompactPosDialogBody(modifier, maxWidth, windowWidth, title, titleIcon, showCloseButton, onDismiss, actionFooter, footer, titleExtras, content)
+            CompactPosDialogBody(bodyModifier, maxWidth, windowWidth, title, titleIcon, showCloseButton, onDismiss, actionFooter, footer, titleExtras, content)
         }
     }
 }

@@ -21,14 +21,16 @@ import org.example.project.core.domain.enums.websocket.ChangeEntityType
 import org.example.project.core.domain.enums.websocket.DataChangeOperation
 import org.example.project.core.utils.KassenbuchBelegDateRule
 import org.example.project.core.websocket.NotificationService
+import org.example.project.db.DatabaseEngine
+import org.example.project.db.Transactor
 import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.features.setup.database.tables.ConfigKey
-import org.example.project.features.setup.domain.models.ShopInfo
+import org.example.project.features.setup.domain.repository.ShopInfoRepository
 import org.example.project.infrastructure.di.AppJson
 import org.example.project.utils.OsUtils
-import org.example.project.utils.dbQuery
 import org.example.project.utils.formatter.getTimeZone
 import org.koin.core.component.KoinComponent
+import org.koin.core.component.get
 import org.koin.core.component.inject
 import org.slf4j.LoggerFactory
 import java.time.LocalDateTime
@@ -62,8 +64,18 @@ object ShopConfigurationManager : IShopConfigurationManager, KoinComponent {
     /** Cache validity duration */
     private val cacheValidityDuration = 30.minutes
 
+    // The database bindings are resolved from the running Koin on every use, not captured once: this object outlives a
+    // Koin application, and a host test that starts one per test database (step 5 TestDb) must not keep the first
+    // test's engine. Production starts Koin once, so every use resolves the same singletons as before.
+
     /** Configuration repository for database operations */
-    private val configRepository: ConfigurationRepository by inject()
+    private val configRepository: ConfigurationRepository get() = get()
+    private val engine: DatabaseEngine get() = get()
+    private val tx: Transactor get() = get()
+    private val shopInfoRepository: ShopInfoRepository get() = get()
+
+    /** The cursor reads and writes on a caller's transaction; [getOrderRotationCursor]/[setOrderRotationCursor] wrap them in their own. */
+    private val cursorStore: OrderRotationCursorStore get() = OrderRotationCursorStore(engine, configRepository, shopInfoRepository)
 
     /**
      * Data class for cached configuration with metadata.
@@ -779,16 +791,17 @@ object ShopConfigurationManager : IShopConfigurationManager, KoinComponent {
      */
     override suspend fun setTseConfig(config: TseConfigDto.TseConfig) {
         try {
-            dbQuery {
+            tx.run(write = true) {
                 val shop =
-                    ShopInfo.all().limit(1).firstOrNull()
+                    shopInfoRepository.first()
                         ?: throw IllegalStateException("No shop found in database")
 
                 val jsonString = json.encodeToString(config)
-                configRepository.setSetting(shop.id.value, ConfigKey.TSE_CONFIG, jsonString)
+                configRepository.setSetting(shop.shopId, ConfigKey.TSE_CONFIG, jsonString)
                 logger.info("TSE configuration saved successfully")
-                refreshConfiguration()
             }
+            // After the commit: refreshing re-reads the settings and takes the (non-reentrant) config mutex.
+            refreshConfiguration()
             // Invalidate cache
             cachedConfig.set(null)
         } catch (e: Exception) {
@@ -835,7 +848,8 @@ object ShopConfigurationManager : IShopConfigurationManager, KoinComponent {
 
     /**
      * Gets the last-assigned employee id for the round-robin rotation cursor, read from the DATABASE
-     * row under `FOR UPDATE` in the caller's transaction — never from the configuration cache.
+     * row under the cursor lock in the caller's transaction ([OrderRotationCursorStore.lockedRead]) —
+     * never from the configuration cache.
      *
      * emu20 NOTE-r: two station opens a second apart both went to the same waiter. The cursor used to
      * live in the shared cache, which [setOrderRotationCursor] filled with a pick that was still
@@ -850,41 +864,15 @@ object ShopConfigurationManager : IShopConfigurationManager, KoinComponent {
      *
      * @return UUID of the last assigned employee, or null if the cursor has never been set
      */
-    override suspend fun getOrderRotationCursor(): UUID? =
-        dbQuery {
-            val shopId =
-                ShopInfo
-                    .all()
-                    .limit(1)
-                    .firstOrNull()
-                    ?.id
-                    ?.value ?: return@dbQuery null
-            val key = ConfigKey.ORDER_ROTATION_CURSOR.key
-            // Create the row first if it is missing, so FOR UPDATE has something to lock: two first-ever
-            // picks would otherwise both read "no cursor" and both hand out the pool's first employee.
-            val value =
-                configRepository.getSettingForUpdate(shopId, key)
-                    ?: run {
-                        configRepository.setSetting(shopId, ConfigKey.ORDER_ROTATION_CURSOR, ConfigKey.ORDER_ROTATION_CURSOR.defaultValue)
-                        configRepository.getSettingForUpdate(shopId, key)
-                    }
-            val raw = (value as? JsonObject)?.get("lastAssignedEmployeeId")?.jsonPrimitive?.contentOrNull
-            raw?.let { runCatching { UUID.fromString(it) }.getOrNull() }
-        }
+    override suspend fun getOrderRotationCursor(): UUID? = tx.run(write = true) { cursorStore.lockedRead() }
 
     /**
      * Plain read of the rotation cursor row: no `FOR UPDATE`, no row creation, no write. Null when the
      * shop, the row or the value is missing. Display use only — a pick reads via [getOrderRotationCursor].
      */
     override suspend fun peekOrderRotationCursor(): UUID? =
-        dbQuery {
-            val shopId =
-                ShopInfo
-                    .all()
-                    .limit(1)
-                    .firstOrNull()
-                    ?.id
-                    ?.value ?: return@dbQuery null
+        tx.run {
+            val shopId = shopInfoRepository.first()?.shopId ?: return@run null
             val value = configRepository.getSetting(shopId, ConfigKey.ORDER_ROTATION_CURSOR.key)
             val raw = (value as? JsonObject)?.get("lastAssignedEmployeeId")?.jsonPrimitive?.contentOrNull
             raw?.let { runCatching { UUID.fromString(it) }.getOrNull() }
@@ -900,14 +888,7 @@ object ShopConfigurationManager : IShopConfigurationManager, KoinComponent {
      */
     override suspend fun setOrderRotationCursor(employeeId: UUID?) {
         try {
-            dbQuery {
-                val shop =
-                    ShopInfo.all().limit(1).firstOrNull()
-                        ?: throw IllegalStateException("No shop found in database")
-                val cursorJson = """{"lastAssignedEmployeeId":${if (employeeId == null) "null" else "\"$employeeId\""}}"""
-                configRepository.setSetting(shop.id.value, ConfigKey.ORDER_ROTATION_CURSOR, cursorJson)
-                logger.debug("setOrderRotationCursor: cursor={}", employeeId)
-            }
+            tx.run(write = true) { cursorStore.write(employeeId) }
         } catch (e: Exception) {
             logger.error("setOrderRotationCursor: failed to save cursor", e)
             throw e
@@ -962,10 +943,10 @@ object ShopConfigurationManager : IShopConfigurationManager, KoinComponent {
 
         @Suppress("ktlint:standard:max-line-length") // single-line config JSON
         val jsonStr = """{"dailyResetEnabled":${policy.dailyResetEnabled},"dailyResetTime":"${policy.dailyResetTime}","manualCutoffAt":${policy.manualCutoffAt ?: "null"}}"""
-        // setSetting is an Exposed repository call and needs an ambient transaction, exactly like the
+        // setSetting is a repository call and needs an ambient transaction, exactly like the
         // other writers in this class (setTseConfig, setOrderRotationCursor). Without it every policy
         // save and every "log everyone out" answered 500 "No transaction in context" (T9-2).
-        dbQuery { configRepository.setSetting(shopId, ConfigKey.TOKEN_SESSION_POLICY, jsonStr) }
+        tx.run(write = true) { configRepository.setSetting(shopId, ConfigKey.TOKEN_SESSION_POLICY, jsonStr) }
         refreshConfiguration()
     }
 
@@ -1014,41 +995,36 @@ object ShopConfigurationManager : IShopConfigurationManager, KoinComponent {
      */
     private suspend fun loadConfigurationFromDatabase(): CachedConfiguration? {
         return try {
-            dbQuery {
-                // Get the first shop
-                val shop = ShopInfo.all().limit(1).firstOrNull()
-
-                if (shop != null) {
-                    val shopId = shop.id.value
-
-                    // Get all settings for this shop
-                    val set = configRepository.getAllSettings(shopId)
-
-                    // Initialize defaults if empty
-                    if (set.isEmpty()) {
-                        logger.info("No settings found for shopId=$shopId, initializing defaults")
-                        configRepository.initializeDefaults(shopId)
-                        // Reload after initialization
-                        return@dbQuery loadConfigurationFromDatabase()
-                    }
-
-                    val settings = configRepository.getAllSettings(shopId)
-
-                    val loadedAt = LocalDateTime.now()
-                    CachedConfiguration(
-                        shopId = shopId,
-                        settings = settings,
-                        loadedAt = loadedAt,
-                        expiresAt = loadedAt.plusMinutes(cacheValidityDuration.inWholeMinutes),
-                    )
-                } else {
-                    logger.warn("No shop found in database")
-                    null
-                }
-            }
+            val (shopId, settings) = readShopSettings() ?: return null
+            val loadedAt = LocalDateTime.now()
+            CachedConfiguration(
+                shopId = shopId,
+                settings = settings,
+                loadedAt = loadedAt,
+                expiresAt = loadedAt.plusMinutes(cacheValidityDuration.inWholeMinutes),
+            )
         } catch (e: Exception) {
             logger.error("Failed to load configuration from database", e)
             null
+        }
+    }
+
+    /** The first shop's id and all its settings, seeding the defaults once when there are none; null without a shop. */
+    private suspend fun readShopSettings(): Pair<Long, Map<String, JsonElement>>? {
+        val (shopId, existing) =
+            tx.run {
+                val id = shopInfoRepository.first()?.shopId
+                id to id?.let { configRepository.getAllSettings(it) }
+            }
+        if (shopId == null || existing == null) {
+            logger.warn("No shop found in database")
+            return null
+        }
+        if (existing.isNotEmpty()) return shopId to existing
+        logger.info("No settings found for shopId=$shopId, initializing defaults")
+        return tx.run(write = true) {
+            configRepository.initializeDefaults(shopId)
+            shopId to configRepository.getAllSettings(shopId)
         }
     }
 

@@ -6,19 +6,15 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.database.tables.KassenbuchHeaderTable
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.zBon.domain.models.ZBon
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.adminOrNew
+import org.example.project.testutils.seed.closing.fiscalRows
+import org.example.project.testutils.seed.closing.headers
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -47,10 +43,11 @@ import kotlin.test.assertTrue
  * and this test goes RED — `createReport` answers 400 and the stranded entry stays unlocked.
  */
 @DisplayName("Z-Bon createReport — a stranded unlocked Kassenbuch entry is healed, not a permanent brick (R7-D9)")
+@Tag("testdb")
 class ZBonCreateReportStrandedEntryTest {
     @Test
     fun `a stranded unlocked entry below the watermark is swept and locked by the next closing`() =
-        testAppWithStrandedEntry { client ->
+        testAppWithStrandedEntry { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response = client.post("/api/z-bon") { bearerAuth(token) }
 
@@ -61,18 +58,16 @@ class ZBonCreateReportStrandedEntryTest {
                     response.bodyAsText(),
             )
 
-            transaction {
+            run {
+                val headers = db.headers()
                 assertTrue(
-                    KassenbuchHeader.all().all { it.isLocked },
+                    headers.all { it.isLocked },
                     "the closing must leave no unlocked entry behind — the stranded row included",
                 )
-                val stranded =
-                    KassenbuchHeader
-                        .find { KassenbuchHeaderTable.belegtext eq STRANDED_TEXT }
-                        .first()
+                val stranded = headers.first { it.belegtext == STRANDED_TEXT }
                 assertTrue(stranded.isLocked, "the previously-stranded entry is now locked")
                 assertNotNull(
-                    stranded.zBon,
+                    stranded.zBonId,
                     "the previously-stranded entry is assigned to the closing that healed it",
                 )
             }
@@ -82,11 +77,6 @@ class ZBonCreateReportStrandedEntryTest {
 
     private companion object {
         const val STRANDED_TEXT = "STRANDED-PRIVATEINLAGE"
-
-        /** H2 stand-in for the Postgres advisory lock `createReport` takes before anything else. */
-        const val ADVISORY_LOCK_ALIAS =
-            "CREATE ALIAS IF NOT EXISTS PG_ADVISORY_XACT_LOCK AS " +
-                "'long pgAdvisoryXactLock(long key) { return key; }'"
 
         val Z1_START = LocalDateTime(2026, 7, 18, 8, 0)
         val ANCHOR_CREATED = LocalDateTime(2026, 7, 18, 9, 0)
@@ -102,84 +92,73 @@ class ZBonCreateReportStrandedEntryTest {
      *  - `stranded`: an UNLOCKED entry created FIRST so its id is *below* `anchor`'s, with `zBon`
      *    null — the entry no closing ever swept.
      *
-     * Creation order is load-bearing: `stranded` is `new {}`-ed before `anchor`, so
+     * Creation order is load-bearing: `stranded` is written before `anchor`, so
      * `stranded.id < anchor.id < watermark`, which is precisely what makes the id-bounded sweep
      * skip it while the global post-condition counts it.
      */
-    private fun testAppWithStrandedEntry(block: suspend (io.ktor.client.HttpClient) -> Unit) =
-        org.example.project.testutils.testApp(
-            setupData = {
-                transaction {
-                    exec(ADVISORY_LOCK_ALIAS)
-                    val now = currentTimeStamp()
+    private fun testAppWithStrandedEntry(block: suspend (io.ktor.client.HttpClient, TestDbScope) -> Unit) =
+        testDbApp(
+            setupData = { db ->
+                val seed = db.seed
+                val now = currentTimeStamp()
 
-                    Terminal.new {
-                        deviceId = "unknown"
-                        clientId = "TERM-TEST"
-                        registeredAt = now
-                        lastSeenAt = now
-                    }
+                db.fiscalRows.terminal(clientId = "TERM-TEST", deviceId = "unknown", registeredAt = now)
 
-                    val admin =
-                        Employee.find { EmployeeTable.username eq "admin" }.firstOrNull()
-                            ?: TestData.createAdmin()
-                    val shop = TestData.createShopInfo()
+                val admin = seed.adminOrNew().id
+                val shop = seed.shop().shopId
+                val book = seed.fiscalBook(shop).id
 
-                    // (1) stranded FIRST => lowest id, unlocked, never in a closing.
-                    KassenbuchHeader.new {
-                        this.shop = shop
-                        this.cashBook = CashBookRepositoryImpl().fiscalBookFor(shop)
-                        this.employee = admin
-                        this.entryType = KassenbuchEntryType.CASH_DEPOSIT
-                        this.belegNr = "2026-07-0002"
-                        this.belegDatum = "19.07.2026"
-                        this.belegtext = STRANDED_TEXT
-                        this.waehrung = "EUR"
-                        this.totalAmount = BigDecimal("50.00")
-                        this.currentBalance = BigDecimal("150.00")
-                        this.createdAt = now
-                    }
+                // Z1 is written first so the anchor carries it from the start (the H2 test assigned it after
+                // writing the anchor); the two entries keep their id order.
+                val z1 =
+                    db.fiscalRows.zBon(
+                        shopId = shop,
+                        employeeId = admin,
+                        startTime = Z1_START,
+                        endTime = Z1_END,
+                        createdAt = Z1_END,
+                        zbonNummer = 1,
+                        totalDiscounts = BigDecimal.ZERO,
+                        adminTip = BigDecimal.ZERO,
+                        cashRevenue = BigDecimal("100.00"),
+                        closingBalance = BigDecimal("100.00"),
+                        trainingRevenue = BigDecimal.ZERO,
+                        trainingBillCount = 0,
+                        refundAmount = BigDecimal.ZERO,
+                        stornoBillCount = 0,
+                    )
 
-                    // (2) anchor SECOND => higher id, locked, belongs to Z1, before Z1.endTime.
-                    val anchor =
-                        KassenbuchHeader.new {
-                            this.shop = shop
-                            this.cashBook = CashBookRepositoryImpl().fiscalBookFor(shop)
-                            this.employee = admin
-                            this.entryType = KassenbuchEntryType.CASH_DEPOSIT
-                            this.belegNr = "2026-07-0001"
-                            this.belegDatum = "18.07.2026"
-                            this.belegtext = "ANCHOR"
-                            this.waehrung = "EUR"
-                            this.totalAmount = BigDecimal("100.00")
-                            this.currentBalance = BigDecimal("100.00")
-                            this.createdAt = ANCHOR_CREATED
-                            this.isLocked = true
-                        }
+                // (1) stranded FIRST => lowest id, unlocked, never in a closing.
+                db.fiscalRows.kassenbuchHeader(
+                    shopId = shop,
+                    cashBookId = book,
+                    employeeId = admin,
+                    entryType = KassenbuchEntryType.CASH_DEPOSIT,
+                    belegNr = "2026-07-0002",
+                    belegDatum = "19.07.2026",
+                    belegtext = STRANDED_TEXT,
+                    waehrung = "EUR",
+                    totalAmount = BigDecimal("50.00"),
+                    currentBalance = BigDecimal("150.00"),
+                    createdAt = now,
+                )
 
-                    val z1 =
-                        ZBon.new {
-                            this.shopInfo = shop
-                            this.employee = admin
-                            this.startTime = Z1_START
-                            this.endTime = Z1_END
-                            this.cancelledAmount = BigDecimal.ZERO
-                            this.totalDiscounts = BigDecimal.ZERO
-                            this.totalPosRevenue = BigDecimal.ZERO
-                            this.adminTip = BigDecimal.ZERO
-                            this.openingBalance = BigDecimal.ZERO
-                            this.expenses = BigDecimal.ZERO
-                            this.cashRevenue = BigDecimal("100.00")
-                            this.closingBalance = BigDecimal("100.00")
-                            this.createdAt = Z1_END
-                            this.trainingRevenue = BigDecimal.ZERO
-                            this.trainingBillCount = 0
-                            this.refundAmount = BigDecimal.ZERO
-                            this.stornoBillCount = 0
-                            this.zbonNummer = 1
-                        }
-                    anchor.zBon = z1
-                }
+                // (2) anchor SECOND => higher id, locked, belongs to Z1, before Z1.endTime.
+                db.fiscalRows.kassenbuchHeader(
+                    shopId = shop,
+                    cashBookId = book,
+                    employeeId = admin,
+                    entryType = KassenbuchEntryType.CASH_DEPOSIT,
+                    belegNr = "2026-07-0001",
+                    belegDatum = "18.07.2026",
+                    belegtext = "ANCHOR",
+                    waehrung = "EUR",
+                    totalAmount = BigDecimal("100.00"),
+                    currentBalance = BigDecimal("100.00"),
+                    createdAt = ANCHOR_CREATED,
+                    isLocked = true,
+                    zBonId = z1,
+                )
             },
-        ) { client -> block(client) }
+        ) { client, db -> block(client, db) }
 }

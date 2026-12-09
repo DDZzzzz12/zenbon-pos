@@ -19,14 +19,14 @@ import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.writeFully
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.config.ShopConfigurationManager
-import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.features.setup.database.tables.ConfigKey
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.utils.dbQuery
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.firstShopId
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -40,6 +40,7 @@ import kotlin.test.assertTrue
  * byte is read) and a chunked upload with no length (refused while streaming, once the count passes
  * the cap). The cap is the backup configuration's `maxUploadBytes`, lowered to 1 KiB here.
  */
+@Tag("testdb")
 @DisplayName("Restore upload size limit")
 class BackupUploadLimitTest {
     private val smallCap = 1024L
@@ -52,9 +53,9 @@ class BackupUploadLimitTest {
     @Nested
     @DisplayName("POST /api/v1/backup/restore")
     inner class AuthenticatedRestore {
-        private fun adminWithShop() {
-            TestData.createAdmin()
-            TestData.createShopInfo()
+        private fun adminWithShop(db: TestDbScope) {
+            db.seed.admin()
+            db.seed.shop()
         }
 
         private suspend fun capped(client: HttpClient): String {
@@ -70,7 +71,7 @@ class BackupUploadLimitTest {
 
         @Test
         fun `a declared oversize upload is refused with 413 naming the limit`() =
-            testApp(setupData = { adminWithShop() }) { client ->
+            testDbApp(setupData = { db -> adminWithShop(db) }) { client, db ->
                 val token = capped(client)
                 val response =
                     client.post("/api/v1/backup/restore") {
@@ -80,13 +81,13 @@ class BackupUploadLimitTest {
                 try {
                     assertTooLarge(response)
                 } finally {
-                    resetCap()
+                    resetCap(db)
                 }
             }
 
         @Test
         fun `a chunked oversize upload is refused with 413 while streaming`() =
-            testApp(setupData = { adminWithShop() }) { client ->
+            testDbApp(setupData = { db -> adminWithShop(db) }) { client, db ->
                 val token = capped(client)
                 val response =
                     client.post("/api/v1/backup/restore") {
@@ -96,13 +97,13 @@ class BackupUploadLimitTest {
                 try {
                     assertTooLarge(response)
                 } finally {
-                    resetCap()
+                    resetCap(db)
                 }
             }
 
         @Test
         fun `an upload under the cap reaches the restore and is judged on its content`() =
-            testApp(setupData = { adminWithShop() }) { client ->
+            testDbApp(setupData = { db -> adminWithShop(db) }) { client, db ->
                 val token = capped(client)
                 val response =
                     client.post("/api/v1/backup/restore") {
@@ -113,7 +114,7 @@ class BackupUploadLimitTest {
                     assertTrue(response.status.value in 400..499, "${response.status}: ${response.bodyAsText()}")
                     assertTrue(response.status != HttpStatusCode.PayloadTooLarge, response.bodyAsText())
                 } finally {
-                    resetCap()
+                    resetCap(db)
                 }
             }
     }
@@ -122,30 +123,30 @@ class BackupUploadLimitTest {
     @DisplayName("POST /api/setup/restore-backup")
     inner class SetupRestore {
         /** A shop row and a config row but no admin: still uninitialized, so the route is open. */
-        private fun uninitializedWithSmallCap() {
-            TestData.createShopInfo()
-            writeCap(smallCap)
+        private fun uninitializedWithSmallCap(db: TestDbScope) {
+            db.seed.shop()
+            writeCap(db, smallCap)
         }
 
         @Test
         fun `a declared oversize upload is refused with 413 naming the limit`() =
-            testApp(setupData = { uninitializedWithSmallCap() }) { client ->
+            testDbApp(setupData = { db -> uninitializedWithSmallCap(db) }) { client, db ->
                 val response = client.post("/api/setup/restore-backup") { setBody(sizedMultipart(oversize)) }
                 try {
                     assertTooLarge(response)
                 } finally {
-                    resetCap()
+                    resetCap(db)
                 }
             }
 
         @Test
         fun `a chunked oversize upload is refused with 413 while streaming`() =
-            testApp(setupData = { uninitializedWithSmallCap() }) { client ->
+            testDbApp(setupData = { db -> uninitializedWithSmallCap(db) }) { client, db ->
                 val response = client.post("/api/setup/restore-backup") { setBody(ChunkedMultipart(oversize)) }
                 try {
                     assertTooLarge(response)
                 } finally {
-                    resetCap()
+                    resetCap(db)
                 }
             }
 
@@ -157,12 +158,12 @@ class BackupUploadLimitTest {
          */
         @Test
         fun `a chunked upload far over the cap is refused with 413 even when the parser trips first`() =
-            testApp(setupData = { uninitializedWithSmallCap() }) { client ->
+            testDbApp(setupData = { db -> uninitializedWithSmallCap(db) }) { client, db ->
                 val response = client.post("/api/setup/restore-backup") { setBody(ChunkedMultipart(farOversize, 1024 * 1024)) }
                 try {
                     assertTooLarge(response)
                 } finally {
-                    resetCap()
+                    resetCap(db)
                 }
             }
     }
@@ -171,19 +172,15 @@ class BackupUploadLimitTest {
      * `ShopConfigurationManager` is a process-wide cache that outlives each test's database, so the
      * 1 KiB cap is put back to the 2 GiB default before the next test in this JVM can inherit it.
      */
-    private fun writeCap(bytes: Long) =
-        runBlocking {
-            dbQuery {
-                ConfigurationRepository().setSetting(
-                    shopId = 1L,
-                    configKey = ConfigKey.BACKUP_CONFIG,
-                    value = """{"maxUploadBytes":$bytes}""",
-                )
-            }
-            ShopConfigurationManager.refreshConfiguration()
-        }
+    private fun writeCap(
+        db: TestDbScope,
+        bytes: Long,
+    ) {
+        db.seed.setting(db.seed.firstShopId(), ConfigKey.BACKUP_CONFIG, """{"maxUploadBytes":$bytes}""")
+        runBlocking { ShopConfigurationManager.refreshConfiguration() }
+    }
 
-    private fun resetCap() = writeCap(2L * 1024 * 1024 * 1024)
+    private fun resetCap(db: TestDbScope) = writeCap(db, 2L * 1024 * 1024 * 1024)
 
     private suspend fun assertTooLarge(response: HttpResponse) {
         val body = response.bodyAsText()

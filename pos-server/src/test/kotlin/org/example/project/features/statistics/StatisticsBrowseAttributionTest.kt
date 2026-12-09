@@ -2,14 +2,14 @@ package org.example.project.features.statistics
 
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.atTime
-import org.example.project.features.bill.data.service.MapperBillSummaries
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.statistics.data.repository.StatisticsRepositoryImpl
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.billRow
+import org.example.project.testutils.seed.platform.statisticsRepository
+import org.example.project.testutils.seed.platform.tableWithSessionRef
+import org.example.project.testutils.seed.platform.zBonRef
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -33,9 +33,12 @@ import kotlin.test.assertEquals
  *    endTime. That is the COALESCE fallback, and it is what a LEFT JOIN silently turned INNER would
  *    destroy — in a live POS those rows are *today's* trading.
  */
+@Tag("testdb")
 @DisplayName("Browse/list Z-Bon attribution")
 class StatisticsBrowseAttributionTest {
-    private val repo = StatisticsRepositoryImpl(MapperBillSummaries(SalesInvoiceBillInvoiceLink()))
+    private lateinit var db: TestDbScope
+
+    private val repo by lazy { db.statisticsRepository() }
 
     // A Z-Bon whose window straddles midnight: opened 2026-05-31 23:00, closed 2026-06-01 22:00.
     private val zbonStart = LocalDate(2026, 5, 31).atTime(23, 0, 0)
@@ -76,46 +79,46 @@ class StatisticsBrowseAttributionTest {
      * multiply the June rows by it and the amount assertions would catch that.
      */
     private fun seedBrowseFixture() {
-        val admin = TestData.createAdmin()
-        val shop = TestData.createShopInfo()
-        val tws = TestData.createTableWithSession("BRWATTR")
-        val zbon = TestData.createZBon(shop, admin, zbonStart, zbonEnd, nummer = 1L)
-        TestData.createZBon(
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val tws = db.seed.tableWithSessionRef("BRWATTR")
+        val zbon = db.seed.zBonRef(shop, admin, zbonStart, zbonEnd, nummer = 1L)
+        db.seed.zBonRef(
             shop = shop,
             employee = admin,
             start = LocalDate(2026, 6, 2).atTime(8, 0, 0),
             end = LocalDate(2026, 6, 2).atTime(22, 0, 0),
             nummer = 2L,
         )
-        tableId = tws.table.id.value
+        tableId = tws.table.id
 
-        transaction {
+        run {
             val session = tws.session
 
-            Bill.new {
-                this.employeeId = session.employeeId
-                this.tableSession = session
-                this.billNumber = "BRW-LATE"
-                this.billAmount = BigDecimal("24.0000")
-                this.paidAmount = BigDecimal("27.0000")
-                this.tips = BigDecimal("3.0000")
-                this.startTime = LocalDate(2026, 5, 31).atTime(23, 30, 0)
-                this.endTime = LocalDate(2026, 5, 31).atTime(23, 30, 0)
-                this.isTraining = false
-                this.zBon = zbon
-            }
+            db.seed.billRow(
+                "employee_id" to session.employeeId,
+                "table_session" to session.id,
+                "bill_number" to "BRW-LATE",
+                "bill_amount" to BigDecimal("24.0000"),
+                "paid_amount" to BigDecimal("27.0000"),
+                "tips" to BigDecimal("3.0000"),
+                "start_time" to LocalDate(2026, 5, 31).atTime(23, 30, 0),
+                "end_time" to LocalDate(2026, 5, 31).atTime(23, 30, 0),
+                "is_training" to false,
+                "zbon_id" to zbon.id,
+            )
 
-            Bill.new {
-                this.employeeId = session.employeeId
-                this.tableSession = session
-                this.billNumber = "BRW-OPEN"
-                this.billAmount = BigDecimal("10.0000")
-                this.paidAmount = BigDecimal("11.0000")
-                this.tips = BigDecimal("1.0000")
-                this.startTime = LocalDate(2026, 5, 15).atTime(12, 0, 0)
-                this.endTime = LocalDate(2026, 5, 15).atTime(12, 0, 0)
-                this.isTraining = false
-            }
+            db.seed.billRow(
+                "employee_id" to session.employeeId,
+                "table_session" to session.id,
+                "bill_number" to "BRW-OPEN",
+                "bill_amount" to BigDecimal("10.0000"),
+                "paid_amount" to BigDecimal("11.0000"),
+                "tips" to BigDecimal("1.0000"),
+                "start_time" to LocalDate(2026, 5, 15).atTime(12, 0, 0),
+                "end_time" to LocalDate(2026, 5, 15).atTime(12, 0, 0),
+                "is_training" to false,
+            )
         }
     }
 
@@ -131,8 +134,11 @@ class StatisticsBrowseAttributionTest {
 
     @Test
     fun `getPaginatedBills books the late bill to its Z-Bon day and keeps the un-cashed-up bill on its own`() =
-        testApp(setupData = { seedBrowseFixture() }) { _ ->
-            transaction {
+        testDbApp(setupData = { scope ->
+            db = scope
+            seedBrowseFixture()
+        }) { _, _ ->
+            db.seed.read {
                 // May holds only the bill that has no Z-Bon yet — the COALESCE fallback. If the join
                 // were INNER this list would be empty and a live POS would lose today's trading.
                 val may = repo.getPaginatedBills(mayStart, mayEnd)
@@ -160,8 +166,11 @@ class StatisticsBrowseAttributionTest {
 
     @Test
     fun `getPaginatedTableCards books the late bill to its Z-Bon day and keeps the un-cashed-up bill on its own`() =
-        testApp(setupData = { seedBrowseFixture() }) { _ ->
-            transaction {
+        testDbApp(setupData = { scope ->
+            db = scope
+            seedBrowseFixture()
+        }) { _, _ ->
+            db.seed.read {
                 val may = repo.getPaginatedTableCards(mayStart, mayEnd)
                 val mayCard = may.tableCards.single()
                 assertEquals("BRWATTR", mayCard.tableNumber)
@@ -186,8 +195,11 @@ class StatisticsBrowseAttributionTest {
 
     @Test
     fun `getSessionSummariesForTable books the late bill to its Z-Bon day and keeps the un-cashed-up bill on its own`() =
-        testApp(setupData = { seedBrowseFixture() }) { _ ->
-            transaction {
+        testDbApp(setupData = { scope ->
+            db = scope
+            seedBrowseFixture()
+        }) { _, _ ->
+            db.seed.read {
                 val may = repo.getSessionSummariesForTable(tableId, mayStart, mayEnd).single()
                 assertEquals(1, may.billCount, "only the un-cashed-up bill is May's")
                 assertMoney("10.00", may.revenue, "May revenue")
@@ -212,8 +224,11 @@ class StatisticsBrowseAttributionTest {
 
     @Test
     fun `getPaginatedEmployeeGroups books the late bill to its Z-Bon day and keeps the un-cashed-up bill on its own`() =
-        testApp(setupData = { seedBrowseFixture() }) { _ ->
-            transaction {
+        testDbApp(setupData = { scope ->
+            db = scope
+            seedBrowseFixture()
+        }) { _, _ ->
+            db.seed.read {
                 val may = repo.getPaginatedEmployeeGroups(mayStart, mayEnd)
                 val mayGroup = may.employeeGroups.single()
                 assertEquals(1, mayGroup.billCount, "only the un-cashed-up bill is May's")
@@ -248,8 +263,11 @@ class StatisticsBrowseAttributionTest {
      */
     @Test
     fun `a window holding both bills counts each exactly once on all four endpoints`() =
-        testApp(setupData = { seedBrowseFixture() }) { _ ->
-            transaction {
+        testDbApp(setupData = { scope ->
+            db = scope
+            seedBrowseFixture()
+        }) { _, _ ->
+            db.seed.read {
                 val bills = repo.getPaginatedBills(allStart, allEnd)
                 assertEquals(
                     setOf("BRW-LATE", "BRW-OPEN"),

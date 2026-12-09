@@ -349,7 +349,7 @@
     beim Tagesabschluss.</p>
 
     <h4>Tisch suchen</h4>
-    <p>Suche nach Tischnummer oder -name (standardmäßig 5, höchstens 20 Ergebnisse).</p>
+    <p>Suche nach Tischnummer (standardmäßig 5, höchstens 20 Ergebnisse). Gefunden wird jeder Tisch, dessen Nummer den Suchbegriff genau so enthält, wie er eingegeben wurde – Groß- und Kleinschreibung zählen, <code>%</code> und <code>_</code> sind gewöhnliche Zeichen. Ein exakter Treffer steht vorn, danach Nummern, die mit dem Begriff beginnen, dann die übrigen. Virtuelle Tische (Schnellverkauf, Gutschein) erscheinen nicht.</p>
 
     <h4>Tischliste im Web-Admin</h4>
     <p>Die Seite <strong>Tische</strong> im Web-Admin passt sich der Breite an. Oben nennt sie die Anzahl der Tische und
@@ -372,7 +372,10 @@
     </ul>
     <p>Der Dialog <strong>Tisch bearbeiten</strong> enthält Tischnummer (Pflicht), Plätze, Standort und die Zeile
     <strong>Kombinierbar mit</strong>, die eine Liste der kombinierbaren Tische öffnet (Tische desselben Standorts, mit
-    Häkchen). <strong>Löschen</strong> steht links in der Fußzeile und fragt vorher nach. Hat die Seite ungespeicherte
+    Häkchen). <strong>Löschen</strong> steht links in der Fußzeile und fragt vorher nach. Ein <strong>besetzter</strong>
+    Tisch lässt sich nicht löschen: im Dialog fehlt <strong>Löschen</strong>, in der Tabelle ist das Löschen-Symbol
+    ausgegraut („Ein besetzter Tisch kann nicht gelöscht werden“). Rechnen Sie den Tisch zuerst ab. Auch der Server
+    lehnt das Löschen ab, solange die Sitzung offen ist (Meldung „Tisch ist besetzt“). Hat die Seite ungespeicherte
     Änderungen, fragt sie vor dem Anwenden eines Filters oder dem Aktualisieren nach.</p>
 
     <h4>Abrechnung anfordern</h4>

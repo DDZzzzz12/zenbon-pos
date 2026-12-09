@@ -1,10 +1,15 @@
 package org.example.project.features.tse.data.service
 
 import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import org.example.project.core.domain.dto.tse.TseDto
 import org.example.project.core.domain.enums.tse.TseExportArchiveOrigin
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.tse.data.repository.TseExportArchiveRepositoryImpl
+import org.example.project.db.Transactor
 import org.example.project.features.tse.domain.models.TseExportArchiveRecord
 import org.example.project.features.tse.domain.provider.TseAdminProvider
 import org.example.project.features.tse.domain.repository.TseExportArchiveRepository
@@ -13,8 +18,8 @@ import org.example.project.features.tse.verification.TseExportDirectory
 import org.example.project.features.tse.verification.sha256Hex
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.tse.utils.TarLogMessageReader
-import org.example.project.utils.dbQuery
-import org.example.project.utils.errorHandling.ExceptionConverter
+import org.example.project.utils.errorHandling.AuditSpec
+import org.example.project.utils.errorHandling.OperationAuditor
 import org.example.project.utils.formatter.currentTimeStamp
 import org.example.project.utils.log.AuditEntityRef
 import org.slf4j.LoggerFactory
@@ -31,7 +36,9 @@ import java.io.File
 class TseExportArchiveService(
     private val adminProvider: TseAdminProvider,
     private val exportDir: TseExportDirectory,
-    private val repository: TseExportArchiveRepository = TseExportArchiveRepositoryImpl(),
+    private val repository: TseExportArchiveRepository,
+    private val tx: Transactor,
+    private val auditor: OperationAuditor,
 ) {
     private val logger = LoggerFactory.getLogger(TseExportArchiveService::class.java)
 
@@ -39,22 +46,25 @@ class TseExportArchiveService(
      * Exports the TSE to an archive, erases it, and registers the archive. The erase has already
      * happened when the registration runs, so a registration failure never fails the call: the reply
      * says `archiveRegistered = false` and the operator registers the file by hand.
+     *
+     * A cancelled request never starts the device call. Once started, the device call and the
+     * registration run under [NonCancellable] as one unit: the device exports and erases whether or not
+     * the request is still there, and once it has erased itself the register row is what lets a DSFinV-K
+     * export of the erased period carry its TSE data, so a request dropped while the device works, or
+     * after it answered, must not skip the registration (follow-up 8, scenarios A and B). A cancellation
+     * that arrives meanwhile is surfaced after the registration (no reply is produced for a cancelled
+     * call); the register row, or the FAILED audit row and the error log naming the file, are written
+     * either way.
      */
     suspend fun exportAndDelete(employeeId: String?): TseDto.ExportAndDeleteResultDto {
-        val result = adminProvider.deleteExportedData(outputPath = exportDir.resolve().path)
-        val registered =
-            try {
-                registerFile(File(result.archiveFilePath), TseExportArchiveOrigin.EXPORT_AND_DELETE, employeeId)
-                true
-            } catch (e: Exception) {
-                // The REGISTER_TSE_ARCHIVE FAILED row naming the file is written by registerFile.
-                logger.error(
-                    "TseExportArchiveService: the TSE was erased but archive {} could not be registered; register it by hand",
-                    result.archiveFileName,
-                    e,
-                )
-                false
+        val outputPath = exportDir.resolve().path
+        currentCoroutineContext().ensureActive()
+        val (result, registered) =
+            withContext(NonCancellable) {
+                val result = adminProvider.deleteExportedData(outputPath = outputPath)
+                result to registerAfterErase(result, employeeId)
             }
+        currentCoroutineContext().ensureActive()
         if (registered) return result.copy(archiveRegistered = true)
         return result.copy(
             archiveRegistered = false,
@@ -63,6 +73,26 @@ class TseExportArchiveService(
                     "${result.archiveFileName} by hand, or a DSFinV-K export of the deleted period cannot carry its TSE data.",
         )
     }
+
+    /** Registers the archive the erase wrote; false (logged, FAILED audit row) when that fails. */
+    private suspend fun registerAfterErase(
+        result: TseDto.ExportAndDeleteResultDto,
+        employeeId: String?,
+    ): Boolean =
+        try {
+            registerFile(File(result.archiveFilePath), TseExportArchiveOrigin.EXPORT_AND_DELETE, employeeId)
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // The REGISTER_TSE_ARCHIVE FAILED row naming the file is written by registerFile.
+            logger.error(
+                "TseExportArchiveService: the TSE was erased but archive {} could not be registered; register it by hand",
+                result.archiveFileName,
+                e,
+            )
+            false
+        }
 
     /**
      * Registers the archive [fileName] in the TSE export folder.
@@ -85,13 +115,15 @@ class TseExportArchiveService(
         origin: TseExportArchiveOrigin,
         employeeId: String?,
     ): TseDto.ExportArchiveDto =
-        ExceptionConverter.catchingThrows(
-            context = "registerTseArchive(file=${file.name}, origin=$origin)",
-            employeeId = employeeId,
-            operation = "REGISTER_TSE_ARCHIVE",
-            entityType = "TSE_ARCHIVE",
-            auditEntity = { dto: TseDto.ExportArchiveDto -> AuditEntityRef(id = dto.id.toString(), name = dto.fileName) },
-            failedEntityId = file.name,
+        auditor.audited(
+            AuditSpec(
+                context = "registerTseArchive(file=${file.name}, origin=$origin)",
+                employeeId = employeeId,
+                operation = "REGISTER_TSE_ARCHIVE",
+                entityType = "TSE_ARCHIVE",
+                auditEntity = { dto: TseDto.ExportArchiveDto -> AuditEntityRef(id = dto.id.toString(), name = dto.fileName) },
+                failedEntityId = file.name,
+            ),
         ) { insertRecord(file, origin, employeeId) }
 
     private suspend fun insertRecord(
@@ -99,31 +131,33 @@ class TseExportArchiveService(
         origin: TseExportArchiveOrigin,
         employeeId: String?,
     ): TseDto.ExportArchiveDto {
+        // File read, hash and TAR summary run before the transaction: no IO inside it.
         val bytes = file.readBytes()
         val sha256 = sha256Hex(bytes)
         val summary = summarize(file.name, bytes)
-        return dbQuery {
-            repository.findBySha256(sha256)?.let { throw alreadyRegistered(file.name, it) }
-            repository
-                .insert(
-                    TseExportArchiveRecord(
-                        fileName = file.name,
-                        filePath = file.canonicalPath,
-                        tseSerialHex = summary.serialHex,
-                        tanrFrom = summary.tanrFrom,
-                        tanrTo = summary.tanrTo,
-                        signatureCounterFrom = summary.signatureCounterFrom,
-                        signatureCounterTo = summary.signatureCounterTo,
-                        logTimeFrom = summary.logTimeFrom,
-                        logTimeTo = summary.logTimeTo,
-                        sizeBytes = bytes.size.toLong(),
-                        sha256 = sha256,
-                        origin = origin,
-                        createdAt = currentTimeStamp(),
-                        createdByEmployeeId = employeeId,
-                    ),
-                ).toDto()
-        }.also { logger.info("TseExportArchiveService: registered {} ({}, TANR {}–{})", it.fileName, it.origin, it.tanrFrom, it.tanrTo) }
+        return tx
+            .run(write = true) {
+                repository.findBySha256(sha256)?.let { throw alreadyRegistered(file.name, it) }
+                repository
+                    .insert(
+                        TseExportArchiveRecord(
+                            fileName = file.name,
+                            filePath = file.canonicalPath,
+                            tseSerialHex = summary.serialHex,
+                            tanrFrom = summary.tanrFrom,
+                            tanrTo = summary.tanrTo,
+                            signatureCounterFrom = summary.signatureCounterFrom,
+                            signatureCounterTo = summary.signatureCounterTo,
+                            logTimeFrom = summary.logTimeFrom,
+                            logTimeTo = summary.logTimeTo,
+                            sizeBytes = bytes.size.toLong(),
+                            sha256 = sha256,
+                            origin = origin,
+                            createdAt = currentTimeStamp(),
+                            createdByEmployeeId = employeeId,
+                        ),
+                    ).toDto()
+            }.also { logger.info("TseExportArchiveService: registered {} ({}, TANR {}–{})", it.fileName, it.origin, it.tanrFrom, it.tanrTo) }
     }
 
     private fun summarize(

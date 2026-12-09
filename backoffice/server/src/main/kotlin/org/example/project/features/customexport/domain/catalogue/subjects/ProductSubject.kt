@@ -2,13 +2,12 @@ package org.example.project.features.customexport.domain.catalogue.subjects
 
 import org.example.project.core.domain.enums.auth.Capability
 import org.example.project.features.customexport.domain.catalogue.ExportSubject
-import org.example.project.features.product.database.tables.ProductTable
 
 /**
  * Produkte — the article list, which is what an operator hands a new colleague, a price-checking
  * advisor or their own spreadsheet when they want to see the whole menu at once.
  *
- * The root is [ProductTable]; the Warengruppe arrives on its own, because `product.category_id` is a
+ * The root is `product`; the Warengruppe arrives on its own, because `product.category_id` is a
  * foreign key and the graph reads foreign keys. That is the point of registering the category table
  * rather than the id column: the file says "Getränke", not "17".
  *
@@ -36,7 +35,7 @@ object ProductSubject {
         ExportSubject(
             key = "produkt",
             label = "Produkte",
-            root = ProductTable,
+            root = "product",
             dateColumn = null,
             shopColumn = null,
         )

@@ -7,24 +7,19 @@ import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.promotion.DiscountType
 import org.example.project.core.domain.enums.promotion.PromotionScope
-import org.example.project.features.bill.data.service.MapperBillSummaries
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.domain.models.Vat
-import org.example.project.features.product.domain.models.Product
-import org.example.project.features.promotion.database.tables.BillPromotionTable
-import org.example.project.features.promotion.database.tables.PromotionTable
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.statistics.data.repository.StatisticsRepositoryImpl
+import org.example.project.features.employee.domain.models.EmployeeRecord
+import org.example.project.features.product.domain.models.ProductRecord
 import org.example.project.features.statistics.data.service.StatisticsServiceImpl
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.dao.id.EntityID
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.RowRef
+import org.example.project.testutils.seed.platform.billRow
+import org.example.project.testutils.seed.platform.row
+import org.example.project.testutils.seed.platform.statisticsRepository
+import org.example.project.testutils.seed.platform.tableWithSessionRef
+import org.example.project.testutils.seed.platform.zBonRef
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Proxy
 import java.math.BigDecimal
@@ -45,13 +40,19 @@ import kotlin.test.assertNull
  * Z-Bon attribution mirrors the sibling attribution tests: a bill is counted in the window its
  * Z-Bon CLOSED in, so each fixture window gets its own Z-Bon whose endTime sits inside it.
  */
+@Tag("testdb")
 @DisplayName("Statistics service previous-window comparison")
 class StatisticsCompareServiceTest {
-    private val service =
+    private lateinit var db: TestDbScope
+
+    private val service by lazy {
         StatisticsServiceImpl(
-            statisticsRepository = StatisticsRepositoryImpl(MapperBillSummaries(SalesInvoiceBillInvoiceLink())),
+            statisticsRepository = db.statisticsRepository(),
             configManager = currencyConfigProxy(),
+            employeeRepository = db.seed.repository(),
+            tx = db.engine.transactor,
         )
+    }
 
     private var adminId: String = ""
 
@@ -75,53 +76,57 @@ class StatisticsCompareServiceTest {
     }
 
     private fun seedCompareFixture() {
-        val admin = TestData.createAdmin()
-        adminId = admin.id.value.toString()
-        val shop = TestData.createShopInfo()
-        val drinks = TestData.createCategory(name = "Drinks")
+        val admin = db.seed.admin()
+        adminId = admin.id.toString()
+        val shop = db.seed.shop()
+        val drinks = db.seed.category(name = "Drinks")
         val cola =
-            TestData.createProduct(
-                categoryId = drinks.id.value,
-                productName = "Cola",
+            db.seed.product(
+                categoryId = drinks.id,
+                name = "Cola",
                 productNumber = "CMP-COLA",
-                price = BigDecimal("12.0000"),
+                price = "12.0000",
             )
         val fanta =
-            TestData.createProduct(
-                categoryId = drinks.id.value,
-                productName = "Fanta",
+            db.seed.product(
+                categoryId = drinks.id,
+                name = "Fanta",
                 productNumber = "CMP-FANTA",
-                price = BigDecimal("8.0000"),
+                price = "8.0000",
             )
-        val vat = TestData.createDefaultVatRates().first { it.vatRate == BigDecimal("0.1900") }
+        val vat = db.seed.defaultVatRates()[0]
 
         val happyHourId =
-            transaction {
-                PromotionTable.insert {
-                    it[name] = "Happy Hour -20%"
-                    it[discountType] = DiscountType.PERCENTAGE
-                    it[discountValue] = BigDecimal("20.0000")
-                    it[scope] = PromotionScope.BILL_WIDE
-                    it[validFrom] = LocalDate(2026, 1, 1).atTime(0, 0, 0)
-                    it[createdBy] = admin.id
-                    it[createdAt] = LocalDate(2026, 1, 1).atTime(0, 0, 0)
-                } get PromotionTable.id
+            run {
+                db.seed
+                    .row(
+                        "promotion",
+                        "name" to "Happy Hour -20%",
+                        "discount_type" to DiscountType.PERCENTAGE,
+                        "discount_value" to BigDecimal("20.0000"),
+                        "scope" to PromotionScope.BILL_WIDE,
+                        "valid_from" to LocalDate(2026, 1, 1).atTime(0, 0, 0),
+                        "created_by" to admin.id,
+                        "created_at" to LocalDate(2026, 1, 1).atTime(0, 0, 0),
+                    ).id
             }
         val freeDrinkId =
-            transaction {
-                PromotionTable.insert {
-                    it[name] = "Free drink"
-                    it[discountType] = DiscountType.FREE_ITEM
-                    it[discountValue] = BigDecimal("3.5000")
-                    it[scope] = PromotionScope.ITEM_SPECIFIC
-                    it[validFrom] = LocalDate(2026, 1, 1).atTime(0, 0, 0)
-                    it[createdBy] = admin.id
-                    it[createdAt] = LocalDate(2026, 1, 1).atTime(0, 0, 0)
-                } get PromotionTable.id
+            run {
+                db.seed
+                    .row(
+                        "promotion",
+                        "name" to "Free drink",
+                        "discount_type" to DiscountType.FREE_ITEM,
+                        "discount_value" to BigDecimal("3.5000"),
+                        "scope" to PromotionScope.ITEM_SPECIFIC,
+                        "valid_from" to LocalDate(2026, 1, 1).atTime(0, 0, 0),
+                        "created_by" to admin.id,
+                        "created_at" to LocalDate(2026, 1, 1).atTime(0, 0, 0),
+                    ).id
             }
 
-        val prevZbon = TestData.createZBon(shop, admin, previousStart, previousZbonEnd, nummer = 1L)
-        val curZbon = TestData.createZBon(shop, admin, currentStart, currentZbonEnd, nummer = 2L)
+        val prevZbon = db.seed.zBonRef(shop, admin, previousStart, previousZbonEnd, nummer = 1L)
+        val curZbon = db.seed.zBonRef(shop, admin, currentStart, currentZbonEnd, nummer = 2L)
 
         seedWindow(
             admin = admin,
@@ -158,86 +163,93 @@ class StatisticsCompareServiceTest {
     }
 
     private fun seedWindow(
-        admin: Employee,
-        zbon: ZBon,
+        admin: EmployeeRecord,
+        zbon: RowRef,
         billNumber: String,
         billAmount: BigDecimal,
         colaQty: Int,
         fantaQty: Int,
         happyHourApps: Int,
         freeDrinkApps: Int,
-        vat: Vat,
-        cola: Product,
-        fanta: Product,
-        happyHourId: EntityID<Long>,
-        freeDrinkId: EntityID<Long>,
+        vat: String,
+        cola: ProductRecord,
+        fanta: ProductRecord,
+        happyHourId: Long,
+        freeDrinkId: Long,
         billTime: LocalDateTime,
     ) {
-        val tws = TestData.createTableWithSession(billNumber)
-        transaction {
+        val tws = db.seed.tableWithSessionRef(billNumber)
+        run {
             val session = tws.session
             val bill =
-                Bill.new {
-                    this.employeeId = session.employeeId
-                    this.tableSession = session
-                    this.billNumber = billNumber
-                    this.billAmount = billAmount
-                    this.paidAmount = billAmount
-                    this.startTime = billTime
-                    this.endTime = billTime
-                    this.isTraining = false
-                    this.zBon = zbon
-                }
+                db.seed.billRow(
+                    "employee_id" to session.employeeId,
+                    "table_session" to session.id,
+                    "bill_number" to billNumber,
+                    "bill_amount" to billAmount,
+                    "paid_amount" to billAmount,
+                    "start_time" to billTime,
+                    "end_time" to billTime,
+                    "is_training" to false,
+                    "zbon_id" to zbon.id,
+                )
             repeat(colaQty) {
-                OrderItem.new {
-                    this.session = session
-                    this.bill = bill
-                    this.product = cola
-                    this.unitPrice = cola.price
-                    this.finalPrice = cola.price
-                    this.itemStatus = ItemStatus.PAID
-                    this.vat = vat
-                    this.takeAway = false
-                }
+                db.seed.row(
+                    "t_order_item",
+                    "table_session_id" to session.id,
+                    "bill_id" to bill.id,
+                    "product_id" to cola.id,
+                    "unit_price" to cola.price,
+                    "final_price" to cola.price,
+                    "item_status" to ItemStatus.PAID,
+                    "vat_id" to vat,
+                    "take_away" to false,
+                )
             }
             repeat(fantaQty) {
-                OrderItem.new {
-                    this.session = session
-                    this.bill = bill
-                    this.product = fanta
-                    this.unitPrice = fanta.price
-                    this.finalPrice = fanta.price
-                    this.itemStatus = ItemStatus.PAID
-                    this.vat = vat
-                    this.takeAway = false
-                }
+                db.seed.row(
+                    "t_order_item",
+                    "table_session_id" to session.id,
+                    "bill_id" to bill.id,
+                    "product_id" to fanta.id,
+                    "unit_price" to fanta.price,
+                    "final_price" to fanta.price,
+                    "item_status" to ItemStatus.PAID,
+                    "vat_id" to vat,
+                    "take_away" to false,
+                )
             }
             repeat(happyHourApps) {
-                BillPromotionTable.insert {
-                    it[billId] = bill.id
-                    it[promotionId] = happyHourId
-                    it[deductedAmount] = BigDecimal("4.0000")
-                    it[appliedBy] = admin.id
-                    it[appliedAt] = billTime
-                }
+                db.seed.row(
+                    "bill_promotion",
+                    "bill_id" to bill.id,
+                    "promotion_id" to happyHourId,
+                    "deducted_amount" to BigDecimal("4.0000"),
+                    "applied_by" to admin.id,
+                    "applied_at" to billTime,
+                )
             }
             repeat(freeDrinkApps) {
-                BillPromotionTable.insert {
-                    it[billId] = bill.id
-                    it[promotionId] = freeDrinkId
-                    it[deductedAmount] = BigDecimal("3.5000")
-                    it[appliedBy] = admin.id
-                    it[appliedAt] = billTime
-                }
+                db.seed.row(
+                    "bill_promotion",
+                    "bill_id" to bill.id,
+                    "promotion_id" to freeDrinkId,
+                    "deducted_amount" to BigDecimal("3.5000"),
+                    "applied_by" to admin.id,
+                    "applied_at" to billTime,
+                )
             }
         }
     }
 
     @Test
     fun `compare off returns null growth and delta fields instead of hardcoded placeholders`() =
-        testApp(
-            setupData = { seedCompareFixture() },
-        ) { _ ->
+        testDbApp(
+            setupData = { scope ->
+                db = scope
+                seedCompareFixture()
+            },
+        ) { _, _ ->
             val catalog =
                 service.getCatalogBreakdown(
                     currentStart,
@@ -274,9 +286,12 @@ class StatisticsCompareServiceTest {
 
     @Test
     fun `WEEK compare on a complete past window attaches hand-computed growth deltas`() =
-        testApp(
-            setupData = { seedCompareFixture() },
-        ) { _ ->
+        testDbApp(
+            setupData = { scope ->
+                db = scope
+                seedCompareFixture()
+            },
+        ) { _, _ ->
             val catalog =
                 service.getCatalogBreakdown(
                     currentStart,
@@ -300,9 +315,12 @@ class StatisticsCompareServiceTest {
 
     @Test
     fun `product without a previous-window baseline gets null growth not a fabricated zero`() =
-        testApp(
-            setupData = { seedCompareFixture() },
-        ) { _ ->
+        testDbApp(
+            setupData = { scope ->
+                db = scope
+                seedCompareFixture()
+            },
+        ) { _, _ ->
             val catalog =
                 service.getCatalogBreakdown(
                     currentStart,
@@ -319,9 +337,12 @@ class StatisticsCompareServiceTest {
 
     @Test
     fun `promotions present in both windows get prior-period deltas and absent ones stay null`() =
-        testApp(
-            setupData = { seedCompareFixture() },
-        ) { _ ->
+        testDbApp(
+            setupData = { scope ->
+                db = scope
+                seedCompareFixture()
+            },
+        ) { _, _ ->
             val result =
                 service.getPromotionBreakdown(
                     currentStart,

@@ -2,13 +2,15 @@ package org.example.project.utils.builder.tse
 
 import org.example.project.core.domain.dto.bill.BillDto
 import org.example.project.core.domain.dto.tse.TseReceiptDataDto
-import org.example.project.features.allocation.AllocationFixtures
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.features.salesinvoice.data.repository.SalesInvoiceRecordRepositoryImpl
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.firstShopOrNull
+import org.example.project.testutils.seed.invoicing.issuedSalesInvoice
+import org.example.project.testutils.seed.invoicing.updateSalesInvoice
+import org.example.project.utils.formatter.currentTimeStamp
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -18,13 +20,21 @@ import kotlin.test.assertNull
  * Pins the concrete readable-TSE-data output of the two builders in TseReceiptDataBuilder.kt (the
  * bill's QR-data form and the from-bill sales invoice's snapshot form) before the invoice one moves
  * to its own file. Expected values are literals, not derived from the code under test.
+ *
+ * On TestDb since step 5 S4j: the invoice is a row (an ISSUED invoice with a chosen TSE snapshot), read back through the
+ * production `SalesInvoiceRecordRepositoryImpl` on the test's engine.
  */
+@Tag("testdb")
 class TseReceiptDataBuilderTest {
+    private lateinit var db: TestDbScope
+
     @BeforeEach
-    fun setup() = TestDatabase.setup()
+    fun setup() {
+        db = TestDbScope.open()
+    }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
     private var counter = 1
 
@@ -66,21 +76,22 @@ class TseReceiptDataBuilderTest {
         payloadValue: String? = payload,
         serial: String? = hexSerial,
         signatureValue: String? = "SIGNATURE",
-    ): TseReceiptDataDto? =
-        transaction {
-            if (ShopInfo.count() == 0L) TestData.createShopInfo()
-            AllocationFixtures
-                .newSalesInvoice(BigDecimal("10.0000"), number = "RG-${counter++}")
-                .apply {
-                    tseQrCodePayload = payloadValue
-                    tseSerialNumber = serial
-                    tseTransactionNumber = 4711L
-                    tseSignatureCounter = 9131L
-                    tseSignature = signatureValue
-                    tseStartTimestamp = 1_777_942_923L
-                    tseTimestamp = 1_777_942_924L
-                }.toTseReceiptData()
-        }
+    ): TseReceiptDataDto? {
+        if (db.seed.firstShopOrNull() == null) db.seed.shop()
+        val invoice = db.seed.issuedSalesInvoice(BigDecimal("10.0000"), number = "RG-${counter++}")
+        db.seed.updateSalesInvoice(
+            invoice,
+            "tse_qr_code_payload" to payloadValue,
+            "tse_serial_number" to serial,
+            "tse_transaction_number" to 4711L,
+            "tse_signature_counter" to 9131L,
+            "tse_signature" to signatureValue,
+            "tse_start_timestamp" to 1_777_942_923L,
+            "tse_timestamp" to 1_777_942_924L,
+        )
+        // The receipt data reads the record.
+        return db.seed.read { SalesInvoiceRecordRepositoryImpl(db.engine, ::currentTimeStamp).findById(invoice)!! }.toTseReceiptData()
+    }
 
     @Test
     fun `sales invoice snapshot is rendered with the payload's ClientID`() {

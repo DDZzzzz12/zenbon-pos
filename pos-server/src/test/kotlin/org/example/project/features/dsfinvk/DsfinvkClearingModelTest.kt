@@ -5,21 +5,14 @@ import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.salesinvoice.RevenueOrigin
 import org.example.project.core.domain.enums.salesinvoice.SalesInvoiceStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -32,18 +25,21 @@ import kotlin.test.assertEquals
  * and no order items — so all four VAT/line/reference rows are synthesised at key 5 with zero USt.
  * Under Soll the VAT was already booked at the Forderungsentstehung (worked example 1.6).
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K Forderungsauflösung for a till clearing (4c-2c)")
 class DsfinvkClearingModelTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     /** Result of seeding: the clearing bill and the original bill its invoice references. */
@@ -56,70 +52,68 @@ class DsfinvkClearingModelTest {
     private fun seedClearing(cashTender: Boolean): Seeded {
         var clearingId = 0L
         var originalId = 0L
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            val zBon = TestData.createZBonFullDay(shop, admin, nummer = 1L)
-            val tender =
-                if (cashTender) {
-                    TestData.createPaymentType("Bar", isCash = true)
-                } else {
-                    TestData.createPaymentType("Karte", isCash = false)
-                }
-            val tws = TestData.createTableWithSession("CLR1")
-            val session = TableSession.findById(tws.session.id)!!
-            val now = currentTimeStamp()
-
-            val originalBill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "5000"
-                    this.billAmount = BigDecimal("23.00")
-                    this.paidAmount = BigDecimal("23.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
-            originalId = originalBill.id.value
-
-            val invoice =
-                SalesInvoice.new {
-                    this.shop = shop
-                    this.revenueOrigin = RevenueOrigin.POS_RECEIVABLE
-                    this.status = SalesInvoiceStatus.ISSUED
-                    this.buyerName = "Catering Nord GmbH"
-                    this.issueDate = now
-                    this.serviceDate = now
-                    this.billId = originalBill.id
-                }
-
-            val clearingBill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "5001"
-                    this.billAmount = BigDecimal("23.00")
-                    this.paidAmount = BigDecimal("23.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                    this.clearsSalesInvoiceId = invoice.id.value
-                }
-            clearingId = clearingBill.id.value
-
-            Payment.new {
-                this.bill = clearingBill
-                this.paymentType = tender
-                this.amount = BigDecimal("23.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-                this.createsReceivable = false
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val zBon = db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
+        val tender =
+            if (cashTender) {
+                db.seed.paymentType("Bar", isCash = true)
+            } else {
+                db.seed.paymentType("Karte", isCash = false)
             }
-        }
+        val tws = db.seed.tableSession("CLR1")
+        val session = tws.sessionId
+        val now = currentTimeStamp()
+
+        val originalBill =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "5000",
+                billAmount = BigDecimal("23.00"),
+                paidAmount = BigDecimal("23.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
+        originalId = originalBill
+
+        val invoice =
+            db.fiscal.salesInvoice(
+                shopId = shop.shopId,
+                revenueOrigin = RevenueOrigin.POS_RECEIVABLE,
+                status = SalesInvoiceStatus.ISSUED,
+                buyerName = "Catering Nord GmbH",
+                issueDate = now,
+                serviceDate = now,
+                billId = originalBill,
+            )
+
+        val clearingBill =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "5001",
+                billAmount = BigDecimal("23.00"),
+                paidAmount = BigDecimal("23.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+                clearsSalesInvoiceId = invoice,
+            )
+        clearingId = clearingBill
+
+        db.fiscal.payment(
+            billId = clearingBill,
+            paymentTypeId = tender.id,
+            amount = BigDecimal("23.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+            createsReceivable = false,
+        )
         return Seeded(clearingId, originalId)
     }
 

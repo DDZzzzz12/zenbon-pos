@@ -4,13 +4,14 @@ import io.ktor.client.request.*
 import io.ktor.http.*
 import io.ktor.http.content.*
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 
+@Tag("testdb")
 @DisplayName("ShopInfo Routes")
 class ShopInfoRoutesTest {
     @Nested
@@ -18,12 +19,12 @@ class ShopInfoRoutesTest {
     inner class GetAllShopInfo {
         @Test
         fun `returns 200 with shop info`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/shop-info") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -31,7 +32,7 @@ class ShopInfoRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/shop-info")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -42,9 +43,9 @@ class ShopInfoRoutesTest {
     inner class GetShopInfoById {
         @Test
         fun `returns 400 for invalid ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/shop-info/invalid") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -52,9 +53,9 @@ class ShopInfoRoutesTest {
 
         @Test
         fun `returns 400 for negative ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/shop-info/-1") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -62,9 +63,9 @@ class ShopInfoRoutesTest {
 
         @Test
         fun `returns 404 for non-existent shop`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/shop-info/9999") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.NotFound, response.status)
@@ -72,12 +73,12 @@ class ShopInfoRoutesTest {
 
         @Test
         fun `returns 200 for existing shop`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/shop-info/1") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -85,7 +86,7 @@ class ShopInfoRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/shop-info/1")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -96,12 +97,12 @@ class ShopInfoRoutesTest {
     inner class SyncShopInfo {
         @Test
         fun `returns 200 with existing shop`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/shop-info/sync") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -109,7 +110,7 @@ class ShopInfoRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/shop-info/sync")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -120,7 +121,7 @@ class ShopInfoRoutesTest {
     inner class CreateShopInfo {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/shop-info") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -130,9 +131,9 @@ class ShopInfoRoutesTest {
 
         @Test
         fun `returns 400 for invalid request`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/shop-info") {
@@ -148,9 +149,9 @@ class ShopInfoRoutesTest {
     inner class UpdateShopInfo {
         @Test
         fun `returns 400 for invalid ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.put("/api/shop-info/invalid") {
@@ -162,9 +163,9 @@ class ShopInfoRoutesTest {
 
         @Test
         fun `returns 400 for negative ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.put("/api/shop-info/-1") {
@@ -176,7 +177,7 @@ class ShopInfoRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.put("/api/shop-info/1") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -190,9 +191,9 @@ class ShopInfoRoutesTest {
     inner class DeleteShopInfo {
         @Test
         fun `returns 400 for invalid ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.delete("/api/shop-info/invalid") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -200,9 +201,9 @@ class ShopInfoRoutesTest {
 
         @Test
         fun `returns 400 for negative ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.delete("/api/shop-info/-1") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -210,7 +211,7 @@ class ShopInfoRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.delete("/api/shop-info/1")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -221,7 +222,7 @@ class ShopInfoRoutesTest {
     inner class UploadLogo {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/shop-info/upload-logo") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -235,14 +236,14 @@ class ShopInfoRoutesTest {
     inner class GetLogo {
         @Test
         fun `returns 404 for non-existent logo`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/shop-info/logo/nonexistent.jpg")
                 assertEquals(HttpStatusCode.NotFound, response.status)
             }
 
         @Test
         fun `returns 400 for path traversal attempt`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 // URL with ".." gets normalized by Ktor, so use encoded dots in the filename
                 val response = client.get("/api/shop-info/logo/..%2Fsecret.txt")
                 // Ktor normalizes the path, so this may return 400 (path traversal check) or 404 (no match)

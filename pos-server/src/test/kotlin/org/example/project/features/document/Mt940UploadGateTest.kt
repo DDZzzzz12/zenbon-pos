@@ -18,13 +18,14 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.dto.document.DocumentDto
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
-import org.example.project.features.document.domain.models.Document
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.documents.documentRecord
+import org.example.project.testutils.seed.documents.processingStatus
+import org.example.project.testutils.seed.documents.statementOf
+import org.example.project.testutils.seed.documents.transactionsOf
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.File
 import kotlin.test.assertEquals
@@ -51,10 +52,9 @@ import kotlin.test.assertNotNull
  * because its balances reconcile (1234.56 → 2394.16) and it therefore actually stores; the
  * `real-` prefixed fixtures in that corpus mostly fail on purpose.
  */
+@Tag("testdb")
 @DisplayName("Document upload — MT940 passes the file gate")
 class Mt940UploadGateTest {
-    private val repository = DocumentRepositoryImpl()
-
     private fun fixture(name: String): ByteArray =
         checkNotNull(javaClass.getResourceAsStream("/corpus/$name")) {
             "missing test fixture /corpus/$name"
@@ -138,36 +138,31 @@ class Mt940UploadGateTest {
     fun `an sta upload is accepted and its statement is parsed and stored`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 val documentId =
                     uploadAndGetDocumentId(client, "auszug.sta", fixture("mt940-statement.sta"))
-
-                // A separate transaction from the upload's: reading back inside the writing one
-                // would hit Exposed's identity map rather than the stored rows.
-                transaction {
-                    val statement =
-                        assertNotNull(
-                            repository.getBankStatementBySourceDocument(documentId),
-                            "the uploaded MT940 file must have produced a statement",
-                        )
-                    assertEquals("mt940", statement.format)
-                    assertEquals("DE02120300000000202051", statement.accountIban)
-                    assertEquals(
-                        4,
-                        repository.getTransactions(statement.id.value).size,
-                        "all four entries of the fixture must be stored",
+                val statement =
+                    assertNotNull(
+                        db.statementOf(documentId),
+                        "the uploaded MT940 file must have produced a statement",
                     )
-                    assertEquals(
-                        "COMPLETED",
-                        Document.findById(documentId)!!.processingStatus,
-                        "a document read as a bank statement must report COMPLETED",
-                    )
-                }
+                assertEquals("mt940", statement.format)
+                assertEquals("DE02120300000000202051", statement.accountIban)
+                assertEquals(
+                    4,
+                    db.transactionsOf(statement.id).size,
+                    "all four entries of the fixture must be stored",
+                )
+                assertEquals(
+                    "COMPLETED",
+                    db.processingStatus(documentId),
+                    "a document read as a bank statement must report COMPLETED",
+                )
             }
         } finally {
             root.deleteRecursively()
@@ -178,22 +173,20 @@ class Mt940UploadGateTest {
     fun `the stored media type identifies MT940 rather than octet-stream`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 val documentId =
                     uploadAndGetDocumentId(client, "auszug.sta", fixture("mt940-statement.sta"))
 
-                transaction {
-                    assertEquals(
-                        "application/x-swift-mt940",
-                        Document.findById(documentId)!!.mediaType,
-                        "the sniff must name the format; octet-stream would mean the file merely slipped through",
-                    )
-                }
+                assertEquals(
+                    "application/x-swift-mt940",
+                    db.documentRecord(documentId)!!.mediaType,
+                    "the sniff must name the format; octet-stream would mean the file merely slipped through",
+                )
             }
         } finally {
             root.deleteRecursively()
@@ -204,11 +197,11 @@ class Mt940UploadGateTest {
     fun `a plain text file is still rejected`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 val token = TestAuthHelper.loginAsManager(client)
                 val prose =

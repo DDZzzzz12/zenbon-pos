@@ -17,10 +17,10 @@ import org.example.project.core.security.JwtConfig
 import org.example.project.features.maintenance.MaintenanceConfig
 import org.example.project.features.maintenance.MaintenancePolicy
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import java.time.Instant
 import java.util.Date
 import kotlin.test.Test
@@ -30,6 +30,7 @@ import kotlin.test.assertTrue
 /**
  * The maintainer token opens ONE kind of route (spec §5.4). These tests are the evidence.
  */
+@Tag("testdb")
 class MaintainerContainmentTest {
     private val enabled =
         MaintenanceConfig("maint", BCrypt.withDefaults().hashToString(4, "pw-for-tests".toCharArray()), 30)
@@ -46,7 +47,7 @@ class MaintainerContainmentTest {
 
     @Test
     fun `a maintainer token is refused with 403 on every rule that is neither maintainer nor public`() =
-        testApp { client ->
+        testDbApp { client, _ ->
             val token = JwtConfig.generateMaintainerToken(30)
             val leaked = mutableListOf<String>()
             var checked = 0
@@ -70,7 +71,7 @@ class MaintainerContainmentTest {
 
     @Test
     fun `the 403 does not depend on how the Authorization scheme is spelled`() =
-        testApp { client ->
+        testDbApp { client, _ ->
             // bearerAuth() always sends "Bearer", so the walk above cannot see a case-sensitive parser.
             val token = JwtConfig.generateMaintainerToken(30)
             listOf("Bearer", "bearer", "BEARER").forEach { scheme ->
@@ -85,7 +86,7 @@ class MaintainerContainmentTest {
 
     @Test
     fun `a maintainer-typed token with a foreign signature is refused with 403 too`() =
-        testApp { client ->
+        testDbApp { client, _ ->
             // Fail closed: the guard reads the type without verifying, so a forgery is refused like the real thing.
             val forged =
                 JWT
@@ -103,7 +104,7 @@ class MaintainerContainmentTest {
 
     @Test
     fun `the maintainer token cannot write to the client-error log through the public route`() =
-        testApp { client ->
+        testDbApp { client, _ ->
             // /api/v1/client-errors is Public and accepts "a valid JWT with a deviceId". A maintainer
             // token must not count: validateToken answers null for it.
             val response =
@@ -117,7 +118,7 @@ class MaintainerContainmentTest {
 
     @Test
     fun `the log search answers 404 while the feature is off, whatever is presented`() =
-        testApp { client ->
+        testDbApp { client, _ ->
             MaintenancePolicy.useForTesting(MaintenanceConfig.DISABLED)
             assertEquals(HttpStatusCode.NotFound, client.get("/api/maintenance/logs").status)
             assertEquals(
@@ -128,7 +129,7 @@ class MaintainerContainmentTest {
 
     @Test
     fun `the log search needs a maintainer token - nothing, or an employee token, is a 401`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { it.seed.admin() }) { client, _ ->
             assertEquals(HttpStatusCode.Unauthorized, client.get("/api/maintenance/logs").status)
             val adminToken = TestAuthHelper.loginAsAdmin(client)
             assertEquals(

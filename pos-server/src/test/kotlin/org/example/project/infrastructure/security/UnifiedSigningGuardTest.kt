@@ -124,7 +124,7 @@ class UnifiedSigningGuardTest {
         // `getTseMode()` takes `configMutex` and, on a cache miss, opens its own `dbQuery`. Calling
         // it inside an enclosing transaction is therefore both a nested transaction (forbidden by
         // CLAUDE.md) and a lock-ordering hazard — and every one of these transactions holds
-        // `pg_advisory_xact_lock(1)`, so a stall there would block Z-Bon and Kassenbuch writes
+        // `FiscalLocks.CASH_LEDGER`, so a stall there would block Z-Bon and Kassenbuch writes
         // shop-wide. `KassenbuchServiceImpl` already hoists its ERP config above the transaction for
         // exactly this reason; Stage 4b initially failed to do the same for the mode.
         //

@@ -22,11 +22,6 @@ interface PaymentTypeService {
     suspend fun getPaymentTypeById(id: Long): PaymentTypeDto.PaymentTypeResponseDto
 
     /**
-     * Retrieves a payment type by its name.
-     */
-    suspend fun getPaymentTypeByName(name: String): PaymentTypeDto.PaymentTypeResponseDto
-
-    /**
      * Creates a new payment type with business validation.
      *
      * @param employeeId ID of the employee performing the operation (for entry logging)

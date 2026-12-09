@@ -1,7 +1,7 @@
 /**
  * Order entity to DTO mapping functions.
  *
- * Provides conversion methods for Order entities to their corresponding DTOs
+ * Provides conversion methods for Order entities and records to their corresponding DTOs
  * for API responses and data transfer operations.
  *
  * @since 1.0.0
@@ -10,40 +10,26 @@
 package org.example.project.features.order.mapper
 
 import org.example.project.core.domain.dto.order.OrderDto
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.order.domain.models.Orders
-import org.example.project.utils.builder.tse.toTseQrCodeContent
+import org.example.project.features.order.domain.models.OrderRecord
 import org.example.project.utils.formatter.formatDecimal
+import org.example.project.utils.toBigDecimal
 
 /**
- * Converts Orders entity to OrderResponseDto.
+ * Converts an order record to OrderResponseDto: [employeeNumber] is the placing employee's number, [items] the
+ * order's lines (grouped here), [tseQr] the TSE QR content or null.
  */
-fun Orders.toOrderResponseDto(
-    items: List<OrderItem>? = null,
-    withTseData: Boolean = false,
+fun OrderRecord.toOrderResponseDto(
+    employeeNumber: String,
+    items: List<OrderLineView>,
+    tseQr: String?,
 ): OrderDto.OrderResponseDto =
     OrderDto.OrderResponseDto(
-        orderId = this.id.value,
+        orderId = this.id,
         orderNumber = this.orderNumber,
-        employeeId = this.employee.employeeNumber,
-        tableNumber = this.tableSession.table.tableNumber,
+        employeeId = employeeNumber,
+        tableNumber = this.tableNumber,
         orderTime = this.orderTime.toString(),
-        orderTotal = formatDecimal(this.orderTotal),
-        tseTransaction = if (withTseData)this.tseTransaction?.toTseQrCodeContent() else null,
-        orderItems =
-            items?.toGroupedOrderItemResponseDto() ?: this.items
-                .toList()
-                .toGroupedOrderItemResponseDto(),
-    )
-
-/**
- * Converts Orders entity to OrderSummaryDto.
- */
-fun Orders.toOrderSummaryDto(): OrderDto.OrderSummaryDto =
-    OrderDto.OrderSummaryDto(
-        orderId = this.id.value,
-        orderNumber = this.orderNumber,
-        orderTime = this.orderTime.toString(),
-        orderTotal = formatDecimal(this.orderTotal),
-        tableNumber = this.tableSession.table.tableNumber,
+        orderTotal = formatDecimal(this.orderTotal.toBigDecimal()),
+        tseTransaction = tseQr,
+        orderItems = items.toGroupedOrderItemResponseDto(),
     )

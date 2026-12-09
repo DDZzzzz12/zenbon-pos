@@ -13,17 +13,15 @@ import org.example.project.core.domain.enums.datev.Kontenrahmen
 import org.example.project.core.domain.enums.setting.DatevExportSource
 import org.example.project.core.domain.enums.setting.RestoredPathSetting
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
 import org.example.project.export.datevbuchungsstapel.DatevBuchungsstapelExportBuilder
 import org.example.project.export.datevbuchungsstapel.model.BuchungsstapelFileConfig
 import org.example.project.features.datevexportlog.domain.models.DatevExportType
 import org.example.project.features.datevexportlog.domain.service.DatevExportLogService
-import org.example.project.features.kassenbuch.domain.repository.KassenbuchRepository
 import org.example.project.features.kassenbuch.domain.service.DatevBuchungsstapelExportService
 import org.example.project.features.kassenbuch.domain.service.TransientExportResult
-import org.example.project.features.setup.domain.repository.ShopInfoRepository
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.utils.FileSystemUtils
-import org.example.project.utils.dbQuery
 import org.slf4j.LoggerFactory
 import java.io.File
 import java.io.IOException
@@ -37,12 +35,15 @@ import kotlinx.datetime.LocalDate as KotlinLocalDate
  *
  * Throws [PosException] on errors. Migrated from `Result<T, Error>` in
  * Stage B Batch 3.
+ *
+ * The entries are read in one read transaction ([KassenbuchExportSource.snapshot]); the rows and the CSV are built
+ * after it.
  */
 class DatevBuchungsstapelExportServiceImpl(
-    private val kassenbuchRepository: KassenbuchRepository,
-    private val shopInfoRepository: ShopInfoRepository,
+    private val source: KassenbuchExportSource,
     private val configManager: IShopConfigurationManager,
     private val exportLogService: DatevExportLogService,
+    private val tx: Transactor,
 ) : DatevBuchungsstapelExportService {
     private val logger = LoggerFactory.getLogger(DatevBuchungsstapelExportServiceImpl::class.java)
 
@@ -55,11 +56,11 @@ class DatevBuchungsstapelExportServiceImpl(
     )
 
     /**
-     * Runs the full Buchungsstapel generation pipeline (DB query → CSV build) and
+     * Runs the full Buchungsstapel generation pipeline (DB snapshot → CSV build) and
      * returns the raw bytes plus row count. Does NOT write to disk or record a log entry.
      *
-     * @param cashBookIds When non-null, restricts the export to these cash books (see
-     *        [KassenbuchRepository.getEntriesByDateRange]); `null` exports ALL books.
+     * @param cashBookIds When non-null, restricts the export to these cash books (an empty list exports none, see
+     *        [KassenbuchExportSource.snapshot]); `null` exports ALL books.
      */
     private suspend fun generate(
         startDate: String,
@@ -68,47 +69,31 @@ class DatevBuchungsstapelExportServiceImpl(
     ): BuchungsstapelExportData {
         val mapping = DatevBuchungsstapelMappingGate.requireConfigured(configManager.getDatevAccountMapping())
         val cfg = loadConfig(startDate, endDate, mapping.kontenrahmen)
-        var rowCount = 0
-        var warnings = emptyList<String>()
-        var unassignedContra: UnassignedSummary? = null
-        val bytes =
-            dbQuery {
-                val shop =
-                    shopInfoRepository.findById(1L)
-                        ?: throw PosException(
-                            PosErrorCode.RESOURCE_NOT_FOUND,
-                            HttpStatusCode.NotFound,
-                            "Default shop not found",
-                        )
-                val headers = kassenbuchRepository.getEntriesByDateRange(shop, startDate, endDate, cashBookIds = cashBookIds)
-                if (headers.isEmpty()) {
-                    throw PosException(
-                        PosErrorCode.RESOURCE_NOT_FOUND,
-                        HttpStatusCode.NotFound,
-                        "No Kassenbuch entries for $startDate..$endDate",
-                    )
-                }
-                val rows = headers.flatMap { KassenbuchBuchungsstapelRowMapper.mapHeader(it, mapping = mapping) }
-                warnings =
-                    SplitTransferWarnings.detect(headers) +
-                    BuchungsstapelPeriodWarnings.detect(
-                        rows = rows,
-                        requestedStart = cfg.startDate,
-                        requestedEnd = cfg.endDate,
-                        wirtschaftsjahrBeginn = cfg.wirtschaftsjahrBeginn,
-                    )
-                if (rows.isEmpty()) {
-                    throw PosException(
-                        PosErrorCode.RESOURCE_NOT_FOUND,
-                        HttpStatusCode.NotFound,
-                        "No exportable rows in $startDate..$endDate",
-                    )
-                }
-                rowCount = rows.size
-                unassignedContra = KassenbuchUnassignedContra.collect(headers, mapping)
-                DatevBuchungsstapelExportBuilder.build(cfg, rows)
-            }
-        return BuchungsstapelExportData(bytes = bytes, rowCount = rowCount, warnings = warnings, unassignedContra = unassignedContra)
+        val snapshot =
+            tx.run { source.snapshot(startDate, endDate, cashBookIds, emptyMessage = "No Kassenbuch entries for $startDate..$endDate") }
+        val views = snapshot.entries.map { it.view }
+        val rows = views.flatMap { KassenbuchBuchungsstapelRowMapper.mapHeader(it, mapping = mapping) }
+        val warnings =
+            SplitTransferWarnings.detect(views.map { it.header }) +
+                BuchungsstapelPeriodWarnings.detect(
+                    rows = rows,
+                    requestedStart = cfg.startDate,
+                    requestedEnd = cfg.endDate,
+                    wirtschaftsjahrBeginn = cfg.wirtschaftsjahrBeginn,
+                )
+        if (rows.isEmpty()) {
+            throw PosException(
+                PosErrorCode.RESOURCE_NOT_FOUND,
+                HttpStatusCode.NotFound,
+                "No exportable rows in $startDate..$endDate",
+            )
+        }
+        return BuchungsstapelExportData(
+            bytes = DatevBuchungsstapelExportBuilder.build(cfg, rows),
+            rowCount = rows.size,
+            warnings = warnings,
+            unassignedContra = KassenbuchUnassignedContra.collect(views, mapping),
+        )
     }
 
     override suspend fun export(

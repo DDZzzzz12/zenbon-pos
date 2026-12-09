@@ -13,21 +13,18 @@ import org.example.project.core.domain.enums.bill.TipRecipient
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.domain.models.setup.VoucherSourceType
 import org.example.project.core.websocket.NotificationHub
-import org.example.project.features.bill.RebookFixture
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.database.tables.BillTable
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.SeededRebook
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.setTseMode
+import org.example.project.testutils.seed.stornoOf
 import org.example.project.testutils.testApp
-import org.example.project.testutils.testJson
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -40,11 +37,22 @@ import kotlin.test.assertEquals
  * every surface and the Neubuchung must stand as an ordinary sale — its voucher redemption, its
  * owner tip as 19 % turnover — so the closing's business cases net to exactly one sale.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K — Zahlartwechsel export")
 class DsfinvkRebookExportTest {
+    private lateinit var db: FiscalTestDb
+
+    @BeforeEach
+    fun openDb() {
+        db = FiscalTestDb.open()
+    }
+
+    @AfterEach
+    fun closeDb() = db.close()
+
     private val deviceId = "dsfinvk-rebook-export-device"
-    private val fixture = RebookFixture(deviceId)
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private val fixture by lazy { SeededRebook(db, deviceId) }
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @AfterEach
     fun tearDown() {
@@ -56,18 +64,12 @@ class DsfinvkRebookExportTest {
         VoucherDto.RedeemVoucherRequestDto(voucherNumber = number, redeemedAmount = "23.00", voucherSource = VoucherSourceType.EXTERNAL)
 
     private fun stornoIdOf(billId: Long): Long =
-        transaction {
-            Bill
-                .find { BillTable.deletedBillId eq billId }
-                .single()
-                .id.value
+        run {
+            db.seed.stornoOf(billId)
         }
 
     /** Closes the day through the real Z-Bon route and exports it. */
     private suspend fun closeAndExport(client: HttpClient): ByteArray {
-        transaction {
-            exec("CREATE ALIAS IF NOT EXISTS PG_ADVISORY_XACT_LOCK AS 'long pgAdvisoryXactLock(long key) { return key; }'")
-        }
         val token = TestAuthHelper.loginAs(client, "admin", deviceId = deviceId)
         val closing = client.post("/api/z-bon") { bearerAuth(token) }
         assertEquals(HttpStatusCode.Created, closing.status, "body: ${closing.bodyAsText()}")
@@ -75,16 +77,19 @@ class DsfinvkRebookExportTest {
     }
 
     private fun adminWithoutTse() {
-        TestData.setTseMode(TseMode.DISABLED)
-        TestData.createAdmin()
+        db.seed.setTseMode(TseMode.DISABLED)
+        db.seed.admin()
     }
 
     @Test
     fun `voucher A rebooked to voucher B - Storno reverses A, the Neubuchung redeems B, the closing nets to one sale`() =
-        testApp(setupData = { adminWithoutTse() }) { client ->
+        testApp(
+            engine = { db.engine },
+            setupData = { adminWithoutTse() },
+        ) { client ->
             val sale =
                 fixture.closeSale(
-                    RebookFixture.SaleSpec(tender = RebookFixture.Tender.VOUCHER, voucherRedeem = listOf(externalRedeem("EXT-ZW-A"))),
+                    SeededRebook.SaleSpec(tender = SeededRebook.Tender.VOUCHER, voucherRedeem = listOf(externalRedeem("EXT-ZW-A"))),
                 )
             val rebooked =
                 fixture.rebook(
@@ -122,7 +127,10 @@ class DsfinvkRebookExportTest {
 
     @Test
     fun `owner tip added by a rebook is 19 percent turnover on the Neubuchung`() =
-        testApp(setupData = { adminWithoutTse() }) { client ->
+        testApp(
+            engine = { db.engine },
+            setupData = { adminWithoutTse() },
+        ) { client ->
             val sale = fixture.closeSale(TipRecipient.OWNER)
             val rebooked =
                 fixture.rebook(

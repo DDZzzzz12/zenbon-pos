@@ -1,0 +1,201 @@
+[
+    {
+        "headerId": 20,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0018",
+        "entryType": "CASH_WITHDRAWAL",
+        "belegtext": "TA:Trinkgeld-Auszahlung gold_anna",
+        "belegDatum": "03.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "-3.0000",
+        "lineItems": [
+            {
+                "id": 30,
+                "vorzBetrag": "-3.00",
+                "ustSatz": null,
+                "belegtext": "TA:Trinkgeld-Auszahlung gold_anna",
+                "kind": "EMPLOYEE_TIP",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "47.0000",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": false,
+        "createdAt": "2026-03-03T09:10",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 19,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0017",
+        "entryType": "CASH_DEPOSIT",
+        "belegtext": "Wechselgeld",
+        "belegDatum": "03.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "50.0000",
+        "lineItems": [
+            {
+                "id": 29,
+                "vorzBetrag": "50.00",
+                "ustSatz": "0",
+                "belegtext": "Wechselgeld",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "50.0000",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": false,
+        "createdAt": "2026-03-03T09:00",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 18,
+        "cashBookId": 1,
+        "belegNr": "2026-03-0002",
+        "entryType": "CASH_TRANSFER_IN",
+        "belegtext": "Tageseinnahmen",
+        "belegDatum": "02.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "335.0500",
+        "lineItems": [
+            {
+                "id": 28,
+                "vorzBetrag": "335.05",
+                "ustSatz": null,
+                "belegtext": "Tageseinnahmen",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "385.0500",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": true,
+        "createdAt": "2026-03-02T22:00",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 17,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0016",
+        "entryType": "CASH_TRANSFER_OUT",
+        "belegtext": "Geldtransit an Tresor",
+        "belegDatum": "02.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "-335.0500",
+        "lineItems": [
+            {
+                "id": 27,
+                "vorzBetrag": "-335.05",
+                "ustSatz": null,
+                "belegtext": "Geldtransit an Tresor",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "0.0000",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": true,
+        "createdAt": "2026-03-02T22:00",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 16,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0015",
+        "entryType": "CASH_SALE",
+        "belegtext": "ZBon Nr. 1",
+        "belegDatum": "02.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "154.6000",
+        "lineItems": [
+            {
+                "id": 18,
+                "vorzBetrag": "148.35",
+                "ustSatz": "19",
+                "belegtext": "ZBon Nr. 1 - TE19%",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            },
+            {
+                "id": 19,
+                "vorzBetrag": "0.25",
+                "ustSatz": "19",
+                "belegtext": "ZBon Nr. 1 - TEPfand19%",
+                "kind": "PFAND",
+                "paymentTypeName": null
+            },
+            {
+                "id": 20,
+                "vorzBetrag": "-0.15",
+                "ustSatz": "19",
+                "belegtext": "ZBon Nr. 1 - TELeergut19%",
+                "kind": "PFAND",
+                "paymentTypeName": null
+            },
+            {
+                "id": 21,
+                "vorzBetrag": "10.91",
+                "ustSatz": "7",
+                "belegtext": "ZBon Nr. 1 - TE7%",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            },
+            {
+                "id": 22,
+                "vorzBetrag": "30.00",
+                "ustSatz": "0",
+                "belegtext": "ZBon Nr. 1 - TE0%",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            },
+            {
+                "id": 23,
+                "vorzBetrag": "6.50",
+                "ustSatz": "0",
+                "belegtext": "ZBon Nr. 1 - TE:Trinkgeld (AN)",
+                "kind": "EMPLOYEE_TIP",
+                "paymentTypeName": null
+            },
+            {
+                "id": 24,
+                "vorzBetrag": "-22.00",
+                "ustSatz": null,
+                "belegtext": "ZBon Nr. 1 - TE:Unbare Zahlung: Card_GOLD",
+                "kind": "NON_CASH_PAYMENT",
+                "paymentTypeName": "Card_GOLD"
+            },
+            {
+                "id": 25,
+                "vorzBetrag": "-9.26",
+                "ustSatz": null,
+                "belegtext": "ZBon Nr. 1 - TE:Unbare Zahlung: EC MIX",
+                "kind": "NON_CASH_PAYMENT",
+                "paymentTypeName": "EC MIX"
+            },
+            {
+                "id": 26,
+                "vorzBetrag": "-10.00",
+                "ustSatz": null,
+                "belegtext": "ZBon Nr. 1 - TE:Unbare Zahlung: Gutschein VOU",
+                "kind": "NON_CASH_PAYMENT",
+                "paymentTypeName": "Gutschein VOU"
+            }
+        ],
+        "currentBalance": "335.0500",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": true,
+        "createdAt": "2026-03-02T22:00",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    }
+]

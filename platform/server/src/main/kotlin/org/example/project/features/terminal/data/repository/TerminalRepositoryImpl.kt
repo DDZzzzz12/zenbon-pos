@@ -1,32 +1,46 @@
-/**
- * Implementation of TerminalRepository using Exposed ORM.
- *
- * Provides concrete implementation of terminal data access operations
- * using Exposed database framework. Exceptions propagate to service layer.
- *
- * @since 1.0.0
- * @author Generated with Claude Code
- */
 package org.example.project.features.terminal.data.repository
 
 import kotlinx.datetime.LocalDateTime
-import org.example.project.core.domain.enums.terminal.ClientKind
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.terminal.database.tables.TerminalTable
-import org.example.project.features.terminal.domain.models.Terminal
+import org.example.project.core.locks.PlatformLocks
+import org.example.project.db.DatabaseEngine
+import org.example.project.features.terminal.domain.models.TerminalBinding
+import org.example.project.features.terminal.domain.models.TerminalRecord
 import org.example.project.features.terminal.domain.repository.TerminalRepository
+import org.example.project.platform.db.PlatformDatabases
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.jdbc.*
 
 /**
- * Exposed-based implementation of TerminalRepository.
+ * [TerminalRepository] on any [DatabaseEngine] (SQLite or PostgreSQL). Never opens a transaction.
  *
- * Provides data access for terminal registration and management.
- * Note: Does NOT wrap in dbQuery - service layer controls transactions.
+ * Client ids are allocated under [PlatformLocks.TERMINAL_CLIENT_ID]: the lock is taken first, then the next
+ * `TER-NNN` is computed and inserted once. There is no retry on a unique violation — on PostgreSQL a failed
+ * `INSERT` aborts the transaction, so a retry could never succeed there.
  */
-class TerminalRepositoryImpl : TerminalRepository {
-    override fun findByDeviceId(deviceId: String): Terminal? = Terminal.find { TerminalTable.deviceId eq deviceId }.firstOrNull()
+class TerminalRepositoryImpl(
+    private val engine: DatabaseEngine,
+) : TerminalRepository {
+    private val queries = PlatformDatabases.create(engine.driver).terminalQueries
+
+    override fun findByDeviceId(deviceId: String): TerminalRecord? = queries.selectByDeviceId(deviceId, ::toRecord).executeAsOneOrNull()
+
+    override fun findById(id: Long): TerminalRecord? = queries.selectById(id, ::toRecord).executeAsOneOrNull()
+
+    override fun findByDeviceTokenHash(deviceTokenHash: String): TerminalRecord? =
+        queries.selectByDeviceTokenHash(deviceTokenHash, ::toRecord).executeAsOneOrNull()
+
+    override fun getAll(): List<TerminalRecord> = queries.selectAll(::toRecord).executeAsList()
+
+    override fun getActive(): List<TerminalRecord> = queries.selectActive(::toRecord).executeAsList()
+
+    override fun findBoundBrowserTerminals(): List<TerminalRecord> = queries.selectBoundBrowser(::toRecord).executeAsList()
+
+    override fun findClientIdsByDeviceIds(deviceIds: List<String>): Map<String, String> {
+        if (deviceIds.isEmpty()) return emptyMap()
+        return queries
+            .selectClientIdsByDeviceIds(deviceIds) { deviceId, clientId -> checkNotNull(deviceId) to clientId }
+            .executeAsList()
+            .toMap()
+    }
 
     override fun create(
         deviceId: String,
@@ -34,185 +48,187 @@ class TerminalRepositoryImpl : TerminalRepository {
         brand: String?,
         serialNr: String?,
         swVersion: String?,
-    ): Terminal {
-        val timestamp = currentTimeStamp()
-
-        // Get next terminal number for human-readable ID
-        val nextNumber = getNextTerminalNumberInternal()
-        val terminalId = "TER-${nextNumber.toString().padStart(3, '0')}"
-
-        // Get shop info for reference
-        val shopInfo = ShopInfo.all().firstOrNull()
-
-        return Terminal.new {
-            this.deviceId = deviceId
-            this.clientId = terminalId
-            this.terminalBrand = brand
-            this.terminalModel = model
-            this.terminalSerialNr = serialNr
-            this.terminalSwBrand = "POS-KMP"
-            this.terminalSwVersion = swVersion
-            this.isActive = true
-            this.shopInfo = shopInfo
-            this.registeredAt = timestamp
-            this.lastSeenAt = timestamp
-        }
+    ): TerminalRecord {
+        val clientId = allocateClientId()
+        queries.insertBound(
+            deviceId = deviceId,
+            clientId = clientId,
+            brand = brand,
+            model = model,
+            serialNr = serialNr,
+            swVersion = swVersion,
+            now = currentTimeStamp(),
+        )
+        return created()
     }
-
-    override fun update(
-        terminal: Terminal,
-        model: String?,
-        brand: String?,
-        serialNr: String?,
-        swVersion: String?,
-    ): Terminal? {
-        terminal.apply {
-            model?.let { terminalModel = it }
-            brand?.let { terminalBrand = it }
-            serialNr?.let { terminalSerialNr = it }
-            swVersion?.let { terminalSwVersion = it }
-            lastSeenAt = currentTimeStamp()
-        }
-
-        return terminal
-    }
-
-    override fun updateLastSeen(deviceId: String) {
-        val terminal =
-            Terminal.find { TerminalTable.deviceId eq deviceId }.firstOrNull()
-                ?: throw NoSuchElementException("Terminal not found: $deviceId")
-        terminal.lastSeenAt = currentTimeStamp()
-    }
-
-    override fun getAll(): List<Terminal> = Terminal.all().toList()
-
-    override fun getActive(): List<Terminal> = Terminal.find { TerminalTable.isActive eq true }.toList()
-
-    override fun deactivate(terminalId: Long) {
-        val terminal =
-            Terminal.findById(terminalId)
-                ?: throw NoSuchElementException("Terminal not found: $terminalId")
-        // lastSeenAt records device contact, not administration: an operator's click must not make
-        // a never-seen terminal read "seen today" (real-TSE QA rt14).
-        terminal.isActive = false
-    }
-
-    override fun reactivate(terminalId: Long) {
-        val terminal =
-            Terminal.findById(terminalId)
-                ?: throw NoSuchElementException("Terminal not found: $terminalId")
-        terminal.isActive = true
-    }
-
-    override fun getNextTerminalNumber(): Int = getNextTerminalNumberInternal()
 
     override fun createUnbound(
         name: String?,
         role: String,
         fiscal: Boolean,
-    ): Terminal {
-        val timestamp = currentTimeStamp()
-        val shopInfo = ShopInfo.all().firstOrNull()
-        // clientId is UNIQUE (V104). Two managers provisioning at once could collide on max+1;
-        // retry a few times before surfacing. Exposed defers the INSERT until flush/commit, so
-        // without an eager flush() here the unique violation would surface OUTSIDE this try (at
-        // the enclosing transaction's commit) and the retry would never fire — force the flush so
-        // the violation, if any, is raised and caught within this loop.
-        var lastError: Throwable? = null
-        repeat(5) {
-            val terminalId = "TER-${getNextTerminalNumberInternal().toString().padStart(3, '0')}"
-            try {
-                val terminal =
-                    Terminal.new {
-                        this.deviceId = null
-                        this.clientId = terminalId
-                        this.name = name ?: terminalId
-                        this.role = role
-                        this.fiscal = fiscal
-                        this.terminalSwBrand = "POS-KMP"
-                        this.isActive = true
-                        this.shopInfo = shopInfo
-                        this.registeredAt = timestamp
-                        this.lastSeenAt = timestamp
-                    }
-                terminal.flush()
-                return terminal
-            } catch (e: Exception) {
-                lastError = e // unique-violation on terminal_id — recompute max+1 and retry
-            }
-        }
-        throw lastError ?: IllegalStateException("Failed to allocate a terminal id")
+    ): TerminalRecord {
+        val clientId = allocateClientId()
+        queries.insertUnbound(clientId = clientId, name = name ?: clientId, role = role, fiscal = fiscal, now = currentTimeStamp())
+        return created()
     }
 
-    override fun findById(id: Long): Terminal? = Terminal.findById(id)
-
-    override fun updateDetails(
-        terminal: Terminal,
-        name: String?,
-        location: String?,
-        role: String?,
-    ) {
-        // A blank string is the back office clearing the field; null is "not part of this request".
-        name?.let { terminal.name = it.trim().ifBlank { null } }
-        location?.let { terminal.location = it.trim().ifBlank { null } }
-        role?.let { terminal.role = it }
-    }
-
-    override fun bindDevice(
-        terminal: Terminal,
-        deviceId: String,
+    override fun update(
+        id: Long,
         model: String?,
         brand: String?,
         serialNr: String?,
         swVersion: String?,
-        deviceTokenHash: String,
-        tokenExpiresAt: LocalDateTime,
-        clientKind: ClientKind,
-    ): Terminal {
-        val timestamp = currentTimeStamp()
-        terminal.apply {
-            this.deviceId = deviceId
-            model?.let { terminalModel = it }
-            brand?.let { terminalBrand = it }
-            serialNr?.let { terminalSerialNr = it }
-            swVersion?.let { terminalSwVersion = it }
-            this.deviceTokenHash = deviceTokenHash
-            this.deviceTokenExpiresAt = tokenExpiresAt
-            this.boundAt = timestamp
-            this.lastSeenAt = timestamp
-            this.isActive = true
-            this.clientKind = clientKind.name
-        }
-        return terminal
+    ): TerminalRecord? {
+        val changed =
+            queries
+                .updateHardware(
+                    model = model,
+                    brand = brand,
+                    serialNr = serialNr,
+                    swVersion = swVersion,
+                    lastSeenAt = currentTimeStamp(),
+                    id = id,
+                ).value
+        return if (changed == 0L) null else findById(id)
     }
 
-    override fun findBoundBrowserTerminals(): List<Terminal> =
-        Terminal
-            .find { (TerminalTable.deviceId.isNotNull()) and (TerminalTable.clientKind eq ClientKind.BROWSER.name) }
-            .toList()
-
-    override fun findByDeviceTokenHash(deviceTokenHash: String): Terminal? = Terminal.find { TerminalTable.deviceTokenHash eq deviceTokenHash }.firstOrNull()
-
-    override fun clearBinding(terminal: Terminal) {
-        terminal.deviceId = null
-        terminal.deviceTokenHash = null
-        terminal.deviceTokenExpiresAt = null
-        terminal.boundAt = null
+    override fun updateLastSeen(deviceId: String) {
+        val changed = queries.updateLastSeen(lastSeenAt = currentTimeStamp(), deviceId = deviceId).value
+        if (changed == 0L) throw NoSuchElementException("Terminal not found: $deviceId")
     }
 
-    /**
-     * Internal method to get next terminal number.
-     * Parses existing TER-XXX format terminal IDs to find the next number.
-     */
-    private fun getNextTerminalNumberInternal(): Int {
-        val maxTerminal =
-            Terminal
-                .all()
-                .map { it.clientId }
-                .filter { it.startsWith("TER-") }
-                .mapNotNull { it.removePrefix("TER-").toIntOrNull() }
+    override fun deactivate(terminalId: Long) = setActive(terminalId, active = false)
+
+    override fun reactivate(terminalId: Long) = setActive(terminalId, active = true)
+
+    override fun getNextTerminalNumber(): Int {
+        val highest =
+            queries
+                .selectAllClientIds()
+                .executeAsList()
+                .filter { it.startsWith(CLIENT_ID_PREFIX) }
+                .mapNotNull { it.removePrefix(CLIENT_ID_PREFIX).toIntOrNull() }
                 .maxOrNull() ?: 0
+        return highest + 1
+    }
 
-        return maxTerminal + 1
+    override fun updateDetails(
+        id: Long,
+        name: String?,
+        location: String?,
+        role: String?,
+    ) {
+        // A blank string is the back office clearing the field ('' is NULL in SQL); null is "not part of this request".
+        queries.updateDetails(name = name?.trim(), location = location?.trim(), role = role, id = id)
+    }
+
+    override fun bindDevice(
+        id: Long,
+        binding: TerminalBinding,
+    ): TerminalRecord {
+        val changed =
+            queries
+                .bindDevice(
+                    deviceId = binding.deviceId,
+                    model = binding.model,
+                    brand = binding.brand,
+                    serialNr = binding.serialNr,
+                    swVersion = binding.swVersion,
+                    deviceTokenHash = binding.deviceTokenHash,
+                    tokenExpiresAt = binding.tokenExpiresAt,
+                    now = currentTimeStamp(),
+                    clientKind = binding.clientKind.name,
+                    id = id,
+                ).value
+        if (changed == 0L) throw notFound(id)
+        return checkNotNull(findById(id)) { "Bound terminal $id not found" }
+    }
+
+    override fun clearBinding(id: Long) {
+        queries.clearBinding(id)
+    }
+
+    override fun setTseClientRegistered(
+        id: Long,
+        registered: Boolean,
+    ) {
+        queries.setTseClientRegistered(registered = registered, id = id)
+    }
+
+    override fun clearAllTseClientRegistered(): Int = queries.clearAllTseClientRegistered().value.toInt()
+
+    /** Takes the allocation lock, then names the next `TER-NNN`; the caller inserts it in the same transaction. */
+    private fun allocateClientId(): String {
+        engine.writeLock.lock(PlatformLocks.TERMINAL_CLIENT_ID)
+        return CLIENT_ID_PREFIX + getNextTerminalNumber().toString().padStart(3, '0')
+    }
+
+    private fun created(): TerminalRecord {
+        val id = engine.sql.lastInsertId()
+        return checkNotNull(findById(id)) { "Created terminal $id not found" }
+    }
+
+    private fun setActive(
+        terminalId: Long,
+        active: Boolean,
+    ) {
+        // last_seen_at records device contact, not administration: an operator's click must not make a
+        // never-seen terminal read "seen today" (real-TSE QA rt14).
+        if (queries.setActive(active = active, id = terminalId).value == 0L) throw notFound(terminalId)
+    }
+
+    private fun notFound(id: Long) = NoSuchElementException("Terminal not found: $id")
+
+    @Suppress("LongParameterList")
+    private fun toRecord(
+        id: Long,
+        deviceId: String?,
+        clientId: String,
+        name: String?,
+        terminalBrand: String?,
+        terminalModel: String?,
+        terminalSerialNr: String?,
+        terminalSwBrand: String,
+        terminalSwVersion: String?,
+        isActive: Boolean,
+        tseClientRegistered: Boolean,
+        role: String,
+        clientKind: String,
+        fiscal: Boolean,
+        deviceTokenHash: String?,
+        deviceTokenExpiresAt: LocalDateTime?,
+        boundAt: LocalDateTime?,
+        location: String?,
+        displayConfig: String?,
+        shopInfoId: Long?,
+        registeredAt: LocalDateTime,
+        lastSeenAt: LocalDateTime,
+    ) = TerminalRecord(
+        id = id,
+        deviceId = deviceId,
+        clientId = clientId,
+        name = name,
+        terminalBrand = terminalBrand,
+        terminalModel = terminalModel,
+        terminalSerialNr = terminalSerialNr,
+        terminalSwBrand = terminalSwBrand,
+        terminalSwVersion = terminalSwVersion,
+        isActive = isActive,
+        tseClientRegistered = tseClientRegistered,
+        role = role,
+        clientKind = clientKind,
+        fiscal = fiscal,
+        deviceTokenHash = deviceTokenHash,
+        deviceTokenExpiresAt = deviceTokenExpiresAt,
+        boundAt = boundAt,
+        location = location,
+        displayConfig = displayConfig,
+        shopInfoId = shopInfoId,
+        registeredAt = registeredAt,
+        lastSeenAt = lastSeenAt,
+    )
+
+    private companion object {
+        const val CLIENT_ID_PREFIX = "TER-"
     }
 }

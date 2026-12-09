@@ -3,9 +3,10 @@ package org.example.project.features.zBon.domain
 import io.ktor.http.HttpStatusCode
 import org.example.project.core.domain.dto.setup.ShopInfoDto
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.kassenbuch.domain.models.CashBook
-import org.example.project.features.setup.domain.models.ShopInfo
+import org.example.project.features.kassenbuch.domain.models.CashBookRecord
+import org.example.project.features.setup.domain.models.ShopInfoRecord
 import org.example.project.features.setup.domain.service.ShopIdentityChangeGuard
+import org.example.project.features.zBon.domain.repository.ZBonRecordRepository
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.utils.TestOnlyApi
 import org.slf4j.LoggerFactory
@@ -13,17 +14,21 @@ import org.slf4j.LoggerFactory
 /**
  * DSFinV-K Tz. 3.2 closing duty for shop-info edits (audit KABS-2, round-6 C5): refuses a
  * fiscal-identity change while business is open and freezes the pre-edit Stammdaten onto closings
- * that carry no snapshot. Extracted verbatim from `ShopInfoServiceImpl.updateShopInfo`.
+ * that carry no snapshot. Extracted verbatim from `ShopInfoServiceImpl.updateShopInfo`. Reads and writes records
+ * in the caller's transaction.
  */
-class FiscalShopIdentityGuard : ShopIdentityChangeGuard {
+class FiscalShopIdentityGuard(
+    private val openBusiness: OpenBusinessCheck,
+    private val zBons: ZBonRecordRepository,
+) : ShopIdentityChangeGuard {
     private val logger = LoggerFactory.getLogger(FiscalShopIdentityGuard::class.java)
 
     @OptIn(TestOnlyApi::class)
     override fun beforeUpdate(
-        current: ShopInfo,
+        current: ShopInfoRecord,
         request: ShopInfoDto.UpdateShopInfoRequestDto,
     ) {
-        val shopId = current.id.value
+        val shopId = current.shopId
         // DSFinV-K Tz. 3.2 (p.23) closing duty, audit KABS-2: „Werden Änderungen an den …
         // Stammdaten vorgenommen, ist zuvor automatisch ein Abschluss zu erstellen." Turnover
         // already recorded must be closed under the identity that applied to it before that
@@ -36,8 +41,8 @@ class FiscalShopIdentityGuard : ShopIdentityChangeGuard {
         //  * only fields whose value actually CHANGES count — resubmitting the same address
         //    is not a Stammdaten change.
         val fiscalChange = changesFiscalIdentity(current, request)
-        if (fiscalChange && OpenBusinessCheck.hasOpenBusiness(CashScope.ALL_BOOKS)) {
-            throw closingRequired(OpenBusinessCheck.blockingBook())
+        if (fiscalChange && openBusiness.hasOpenBusiness(CashScope.ALL_BOOKS)) {
+            throw closingRequired(openBusiness.blockingBook())
         }
 
         // Freeze-on-edit — round-6 C5. Closings taken before the snapshot existed carry NULL
@@ -55,7 +60,7 @@ class FiscalShopIdentityGuard : ShopIdentityChangeGuard {
         // changes no exported value, so there is nothing to preserve and the closing keeps its
         // honest NULL.
         if (fiscalChange) {
-            val frozen = StammdatenSnapshot.freezeUnsnapshottedClosings(current)
+            val frozen = StammdatenSnapshot.freezeUnsnapshottedClosings(current, zBons)
             if (frozen > 0) {
                 logger.info(
                     "updateShopInfo: froze pre-edit Stammdaten onto {} un-snapshotted closing(s) of shopId={}",
@@ -82,7 +87,7 @@ class FiscalShopIdentityGuard : ShopIdentityChangeGuard {
      */
     @TestOnlyApi
     fun changesFiscalIdentity(
-        current: ShopInfo,
+        current: ShopInfoRecord,
         request: ShopInfoDto.UpdateShopInfoRequestDto,
     ): Boolean {
         fun changed(
@@ -103,7 +108,7 @@ class FiscalShopIdentityGuard : ShopIdentityChangeGuard {
      * Ladenkasse; a Tresor or other Nebenkasse is locked by its own Kassensturz. Telling the
      * operator to "create a Z-Bon" for a blocking Tresor sent them to an action that cannot help.
      */
-    private fun closingRequired(blockingBook: CashBook?): PosException {
+    private fun closingRequired(blockingBook: CashBookRecord?): PosException {
         val remedy =
             if (blockingBook == null || blockingBook.isFiscal) {
                 "Create a Kassenabschluss (Z-Bon) first"

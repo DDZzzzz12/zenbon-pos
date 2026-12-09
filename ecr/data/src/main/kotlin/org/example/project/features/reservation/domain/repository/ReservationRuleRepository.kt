@@ -1,30 +1,31 @@
 package org.example.project.features.reservation.domain.repository
 
 import kotlinx.datetime.LocalDate
-import kotlinx.datetime.LocalTime
-import org.example.project.core.domain.enums.reservation.ReservationRuleType
-import org.example.project.features.reservation.domain.models.ReservationRule
+import org.example.project.features.reservation.domain.models.NewReservationRule
+import org.example.project.features.reservation.domain.models.ReservationRuleChange
+import org.example.project.features.reservation.domain.models.ReservationRuleRecord
 
+/** Reservation rules, one per date. Runs inside the calling service's transaction; never opens one. */
 interface ReservationRuleRepository {
-    fun getById(id: Long): ReservationRule?
+    fun findById(id: Long): ReservationRuleRecord?
 
-    fun getByDate(date: LocalDate): ReservationRule?
+    fun findByDate(date: LocalDate): ReservationRuleRecord?
 
-    fun getByDateRange(
+    /** Rules from [startDate] to [endDate], both inclusive, ordered by date. */
+    fun listByDateRange(
         startDate: LocalDate,
         endDate: LocalDate,
-    ): List<ReservationRule>
+    ): List<ReservationRuleRecord>
 
-    fun create(
-        ruleDate: LocalDate,
-        ruleType: ReservationRuleType,
-        durationMinutes: Int?,
-        timeSlots: String?,
-        startTime: LocalTime?,
-        endTime: LocalTime?,
-    ): ReservationRule
+    /** Inserts the rule; a second rule for the same date violates the unique index. */
+    fun create(new: NewReservationRule): ReservationRuleRecord
 
-    fun update(rule: ReservationRule): ReservationRule
+    /** Writes [change] whole and keeps `created_at`; null when no rule has [id]. */
+    fun update(
+        id: Long,
+        change: ReservationRuleChange,
+    ): ReservationRuleRecord?
 
-    fun delete(id: Long)
+    /** True when a rule was deleted. */
+    fun delete(id: Long): Boolean
 }

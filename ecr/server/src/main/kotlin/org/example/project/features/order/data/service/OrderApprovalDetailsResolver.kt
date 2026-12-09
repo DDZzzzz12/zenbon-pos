@@ -1,16 +1,20 @@
 package org.example.project.features.order.data.service
 
+import org.example.project.db.Transactor
 import org.example.project.features.auth.domain.service.ApprovalDetailsResolver
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.table.domain.models.RTable
-import org.example.project.utils.dbQuery
+import org.example.project.features.order.domain.repository.OrderItemRepository
+import org.example.project.features.table.domain.repository.RTableRepository
 import org.slf4j.LoggerFactory
 
 /**
  * Resolves `itemIds` to "productNumber-name" (key `items`) and `targetTableId` to the table number
  * (key `targetTable`). A failed lookup is logged and leaves the details as far as they got.
  */
-class OrderApprovalDetailsResolver : ApprovalDetailsResolver {
+class OrderApprovalDetailsResolver(
+    private val orderItems: OrderItemRepository,
+    private val tables: RTableRepository,
+    private val tx: Transactor,
+) : ApprovalDetailsResolver {
     private val logger = LoggerFactory.getLogger(OrderApprovalDetailsResolver::class.java)
 
     override suspend fun resolve(details: Map<String, String>): Map<String, String> {
@@ -22,12 +26,9 @@ class OrderApprovalDetailsResolver : ApprovalDetailsResolver {
                 val itemIds = itemIdsStr.split(",").mapNotNull { it.trim().toLongOrNull() }
                 if (itemIds.isNotEmpty()) {
                     val productNames =
-                        dbQuery {
-                            itemIds.mapNotNull { id ->
-                                OrderItem.findById(id)?.let { item ->
-                                    "${item.product.productNumber}-${item.product.name}"
-                                }
-                            }
+                        tx.run {
+                            val byId = orderItems.findByIds(itemIds).associateBy { it.id }
+                            itemIds.mapNotNull { id -> byId[id]?.let { item -> "${item.productNumber}-${item.productName}" } }
                         }
                     resolved["items"] = productNames.joinToString(", ")
                 }
@@ -39,10 +40,7 @@ class OrderApprovalDetailsResolver : ApprovalDetailsResolver {
             if (!targetTableIdStr.isNullOrBlank()) {
                 val targetTableId = targetTableIdStr.toLongOrNull()
                 if (targetTableId != null) {
-                    val tableNumber =
-                        dbQuery {
-                            RTable.findById(targetTableId)?.tableNumber
-                        }
+                    val tableNumber = tx.run { tables.findById(targetTableId)?.tableNumber }
                     if (tableNumber != null) {
                         resolved["targetTable"] = tableNumber
                     }

@@ -1,7 +1,7 @@
 package org.example.project.features.salesinvoice.domain.service
 
 import org.example.project.core.domain.dto.salesinvoice.SalesInvoiceDto
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
+import org.example.project.features.salesinvoice.domain.models.SalesInvoiceRecord
 import java.util.UUID
 
 /** The outgoing-invoice lifecycle. Every method opens its own transaction. */
@@ -9,9 +9,9 @@ interface SalesInvoiceService {
     /**
      * [createFromBill], read back as a DTO.
      *
-     * The DTO-returning wrappers exist because a route must not touch an Exposed entity outside a
-     * transaction — the line and VAT collections are lazy — and because the lifecycle methods are
-     * exercised directly by the slice's own tests, which should not be forced through the wire shape.
+     * The DTO-returning wrappers carry the full invoice (lines, VAT rows, links) to the routes; the lifecycle
+     * methods return the [SalesInvoiceRecord] header and are exercised directly by the slice's own tests, which
+     * should not be forced through the wire shape.
      */
     suspend fun createFromBillAsDto(
         request: SalesInvoiceDto.CreateFromBillRequestDto,
@@ -65,7 +65,7 @@ interface SalesInvoiceService {
         billId: Long,
         buyer: InvoiceBuyer,
         createdBy: UUID?,
-    ): SalesInvoice
+    ): SalesInvoiceRecord
 
     /**
      * Creates a case-C (STANDALONE) draft from human-typed lines.
@@ -98,7 +98,7 @@ interface SalesInvoiceService {
     suspend fun issue(
         invoiceId: Long,
         issuedBy: UUID,
-    ): SalesInvoice
+    ): SalesInvoiceRecord
 
     /**
      * Cancels an issued invoice by creating a **381 Gutschrift** with its own number and negated
@@ -120,14 +120,14 @@ interface SalesInvoiceService {
         invoiceId: Long,
         cancelledBy: UUID,
         reason: String?,
-    ): SalesInvoice
+    ): SalesInvoiceRecord
 
     /**
      * Takes a payment at the counter against an open `POS_RECEIVABLE` invoice.
      *
-     * One transaction: a TSE-signed clearing [org.example.project.features.bill.domain.models.Bill],
-     * its payment row, and the `TILL_RECEIPT` allocation that drops `open_amount`. A failure anywhere
-     * leaves none of the three.
+     * One transaction: a clearing bill, its payment row, and the `TILL_RECEIPT` allocation that drops
+     * `open_amount`; a failure anywhere leaves none of the three. The bill is TSE-signed after commit, and
+     * the outcome is recorded on it even when the caller is cancelled meanwhile.
      */
     suspend fun settleAtTill(
         invoiceId: Long,

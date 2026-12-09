@@ -386,6 +386,13 @@
         <li><strong>Steuerklasse</strong> – Kategorisierung (z.&nbsp;B. "Normalsatz", "Ermäßigt")</li>
         <li><strong>Steuersatz</strong> – Prozentwert</li>
     </ul>
+    <p>
+        Ein Satz, auf den eine Bestellposition, ein Kassenbeleg oder ein Kassenabschluss verweist, kann weder gelöscht
+        noch auf einen anderen Steuersatz geändert werden (der Server antwortet mit HTTP&nbsp;409). Im Web-Admin ist
+        <em>Löschen</em> für einen solchen Satz deaktiviert, und ein Hinweis nennt den Grund; im Bearbeiten-Dialog ist die
+        Satzauswahl gesperrt, nur die Steuerklasse bleibt bearbeitbar (die MwSt.-ID ist nach der Anlage ohnehin fest). Für
+        einen neuen Steuersatz einen neuen Satz anlegen und die Produkte darauf umstellen.
+    </p>
 
     <h4>MwSt.-Zuordnung (VAT Mapping)</h4>
     <p>
@@ -954,7 +961,7 @@
         <li><strong>TSE-Informationen</strong> – Seriennummer, Firmware-Version, Zertifikatsdaten, Health-Check und Flash-Speicher-Zustand. Zusätzlich bei TSE&nbsp;2.0: <em>TSE-Generation</em>, <em>Angemeldeter Benutzer</em> und <em>Freier Speicher</em> (siehe unten)</li>
         <li><strong>Admin-Operationen</strong> – Selbsttest, Zeitsynchronisation, Firmware-Prüfung und -Anwendung, CSP-Export deaktivieren, LCM-Diagnose exportieren, Außerbetriebnahme, Werksreset</li>
         <li><strong>Log-Einträge</strong> – Browser für TSE-Log-Einträge (erste, letzte Einträge oder Suche nach ID)</li>
-        <li><strong>Signatur-Warteschlange</strong> – Überwachung und Verwaltung der Nachsignier-Warteschlange (Queue-Status, Einträge filtern, Pause/Fortsetzen, manueller Retry, Cleanup) – „Erneut versuchen“ wartet die Wartezeit zwischen zwei Versuchen nicht ab: Wer die Ursache gerade behoben hat, etwa die Station registriert, sieht die Einträge sofort signiert.</li>
+        <li><strong>Signatur-Warteschlange</strong> – Überwachung und Verwaltung der Nachsignier-Warteschlange (Queue-Status, Einträge filtern, Pause/Fortsetzen, manueller Retry, Cleanup) – „Erneut versuchen“ wartet die Wartezeit zwischen zwei Versuchen nicht ab: Wer die Ursache gerade behoben hat, etwa die Station registriert, sieht die Einträge sofort signiert. Antwortet keine TSE, wird „Erneut versuchen“ mit „TSE nicht erreichbar“ abgelehnt und der Eintrag bleibt unverändert. „Aufräumen“ löscht alte signierte und abgebrochene Einträge; fehlgeschlagene (nie signierte) bleiben stehen, bis Sie sie erneut versuchen oder abbrechen.</li>
     </ul>
 
     <p>

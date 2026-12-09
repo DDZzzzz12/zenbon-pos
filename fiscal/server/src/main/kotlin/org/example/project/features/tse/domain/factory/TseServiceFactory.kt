@@ -7,7 +7,6 @@ import org.example.project.features.tse.data.service.DisabledTseTransactionServi
 import org.example.project.features.tse.data.service.RealTseTransactionServiceImpl
 import org.example.project.features.tse.data.service.TseVorgangSigner
 import org.example.project.features.tse.domain.provider.TseSignProvider
-import org.example.project.features.tse.domain.repository.TseTransactionRepository
 import org.example.project.features.tse.domain.service.TseTransactionService
 
 /**
@@ -22,13 +21,12 @@ import org.example.project.features.tse.domain.service.TseTransactionService
  * - This keeps the main server simple - it just forwards to TSE Server
  * - DISABLED mode uses DisabledTseTransactionServiceImpl for non-German markets
  *
- * @property tseTransactionRepository Repository for TSE operations
  * @property tseSignClient Client for TSE server communication
+ * @property signer Signs each Vorgang and records its outcome
  * @since 1.0.0
  * @author Generated with Claude Code
  */
 class TseServiceFactory(
-    private val tseTransactionRepository: TseTransactionRepository,
     private val tseSignClient: TseSignProvider,
     private val signer: TseVorgangSigner,
 ) {
@@ -46,7 +44,7 @@ class TseServiceFactory(
             return when (tseMode) {
                 // Both SIMULATION and NORMAL use RealTseTransactionServiceImpl
                 // The TSE Connector Server handles simulation mode internally
-                TseMode.SIMULATION, TseMode.NORMAL -> RealTseTransactionServiceImpl(tseTransactionRepository, tseSignClient, signer)
+                TseMode.SIMULATION, TseMode.NORMAL -> RealTseTransactionServiceImpl(tseSignClient, signer)
                 TseMode.DISABLED -> DisabledTseTransactionServiceImpl()
             }
         } catch (e: Exception) {

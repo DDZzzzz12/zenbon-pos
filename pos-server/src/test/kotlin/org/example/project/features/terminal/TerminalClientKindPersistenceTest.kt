@@ -10,17 +10,19 @@ import io.ktor.http.ContentType
 import io.ktor.http.content.TextContent
 import org.example.project.core.domain.enums.terminal.TerminalRole
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.platform.setBrowserStationRoles
+import org.example.project.testutils.seed.testDbApp
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
+@Tag("testdb")
 class TerminalClientKindPersistenceTest {
     @Test
     fun `pairing from a BROWSER client stores and reports client kind`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
-            TestData.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
+            db.seed.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
             val token = TestAuthHelper.loginAsAdmin(client)
             val id = client.provisionTerminal(token)
 
@@ -38,7 +40,7 @@ class TerminalClientKindPersistenceTest {
 
     @Test
     fun `pairing without clientKind defaults to NATIVE`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val id = client.provisionTerminal(token)
 
@@ -50,8 +52,8 @@ class TerminalClientKindPersistenceTest {
 
     @Test
     fun `a browser device id is stored as BROWSER even when the client claims NATIVE`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
-            TestData.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
+            db.seed.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
             val token = TestAuthHelper.loginAsAdmin(client)
             val id = client.provisionTerminal(token)
 

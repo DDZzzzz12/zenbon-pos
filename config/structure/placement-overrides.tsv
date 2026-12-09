@@ -12,8 +12,6 @@ core/domain/enums/tse/TseFailureBehavior.kt	platform:api	field of TseConfigDto, 
 # A§C11: NotificationDto (platform) needs RotationDto and TseHealthState
 core/domain/dto/rotation/RotationDto.kt	platform:api	carried by platform NotificationDto (A§C11)
 core/domain/enums/tse/TseHealthState.kt	platform:api	carried by platform NotificationDto (A§C11)
-# A§C6: EmployeeTable (platform) references it by FK
-features/timetracking/database/tables/CostCenterTable.kt	platform:data	EmployeeTable (platform) holds a foreign key to it (A§C6)
 # A§0.2: pure security types the platform gate and call authorization depend on; the plugins themselves stay in the host
 infrastructure/security/AccessLevel.kt	platform:server	pure, depends only on Capability; what a route requires (A§0.2)
 infrastructure/security/AccessDecision.kt	platform:server	pure capability comparison shared by gate and diagnostics (A§0.2)
@@ -121,9 +119,6 @@ core/domain/dto/datev/UnassignedBooking.kt	fiscal:api	lifted out of DatevAccount
 core/domain/dto/datev/UnassignedSummary.kt	fiscal:api	lifted out of DatevAccountMappingDto; carried by DatevExportLogDto (fiscal:api) (B2-3 A4, F2)
 features/kassenbuch/domain/routes/DatevKassenbuchRoutes.kt	accounting:server	spec §13: the DATEV export endpoints of the Kassenbuch API are accounting work (B2-3 A6, F4)
 # B2-5 A4 (G3, Open decision 1): the managed table list and the cross-area FK declarations sit in core-data for the custom-export schema graph
-database/ManagedTables.kt	backoffice:data	spec §10: the schema list is data the backoffice export walks; DDL stays in the host (B2-5 A4)
-database/CrossAreaForeignKeyCatalog.kt	backoffice:data	spec §10: the schema list is data the backoffice export walks; DDL stays in the host (B2-5 A4)
-database/CrossAreaForeignKey.kt	backoffice:data	spec §10: the schema list is data the backoffice export walks; DDL stays in the host (B2-5 A4)
 # C4: RuleModule is the contract every *Rules object implements; the area servers reach it through platform-server
 infrastructure/security/RuleModule.kt	platform:server	pure contract (HttpMethod, Capability, AccessLevel only); every area server's *Rules implements it (B2-5 C4)
 # B2-5 C4: route rules (one RuleModule object per feature) live in the server tier of the area that owns the feature

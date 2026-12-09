@@ -5,26 +5,30 @@ import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.enums.setting.DatevExportSource
 import org.example.project.features.datevexportlog.data.repository.DatevExportLogRepositoryImpl
 import org.example.project.features.datevexportlog.domain.models.DatevExportType
-import org.example.project.testutils.TestDatabase
-import org.example.project.utils.dbQuery
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.utils.formatter.currentTimeStamp
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.util.UUID
 import kotlin.test.assertEquals
 
+@Tag("testdb")
 class DatevExportLogRepositoryTest {
+    private lateinit var db: TestDbScope
+
     private lateinit var repo: DatevExportLogRepositoryImpl
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
-        repo = DatevExportLogRepositoryImpl()
+        db = TestDbScope.open()
+        repo = DatevExportLogRepositoryImpl(db.engine, ::currentTimeStamp)
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
@@ -34,7 +38,7 @@ class DatevExportLogRepositoryTest {
             val periodStart = LocalDateTime.parse("2026-06-01T00:00:00")
             val periodEnd = LocalDateTime.parse("2026-07-01T00:00:00")
 
-            dbQuery {
+            db.engine.transactor.run(write = true) {
                 repo.insert(
                     exportType = DatevExportType.KASSENBUCH,
                     periodStart = periodStart,
@@ -50,7 +54,7 @@ class DatevExportLogRepositoryTest {
             }
 
             val overlap =
-                dbQuery {
+                db.engine.transactor.run {
                     repo.findOverlapping(
                         periodStart = LocalDateTime.parse("2026-06-15T00:00:00"),
                         periodEnd = LocalDateTime.parse("2026-08-01T00:00:00"),
@@ -67,7 +71,7 @@ class DatevExportLogRepositoryTest {
         runBlocking {
             val user = UUID.randomUUID()
 
-            dbQuery {
+            db.engine.transactor.run(write = true) {
                 repo.insert(
                     exportType = DatevExportType.KASSENBUCH,
                     periodStart = LocalDateTime.parse("2026-06-01T00:00:00"),
@@ -83,7 +87,7 @@ class DatevExportLogRepositoryTest {
             }
 
             val overlap =
-                dbQuery {
+                db.engine.transactor.run {
                     repo.findOverlapping(
                         periodStart = LocalDateTime.parse("2026-07-01T00:00:00"),
                         periodEnd = LocalDateTime.parse("2026-08-01T00:00:00"),
@@ -98,7 +102,7 @@ class DatevExportLogRepositoryTest {
         runBlocking {
             val user = UUID.randomUUID()
 
-            dbQuery {
+            db.engine.transactor.run(write = true) {
                 repo.insert(
                     exportType = DatevExportType.KASSENBUCH,
                     periodStart = LocalDateTime.parse("2026-06-01T00:00:00"),
@@ -126,7 +130,7 @@ class DatevExportLogRepositoryTest {
             }
 
             val overlap =
-                dbQuery {
+                db.engine.transactor.run {
                     repo.findOverlapping(
                         periodStart = LocalDateTime.parse("2026-06-15T00:00:00"),
                         periodEnd = LocalDateTime.parse("2026-06-20T00:00:00"),
@@ -144,7 +148,7 @@ class DatevExportLogRepositoryTest {
         runBlocking {
             val user = UUID.randomUUID()
 
-            dbQuery {
+            db.engine.transactor.run(write = true) {
                 repo.insert(
                     exportType = DatevExportType.KASSENBUCH,
                     periodStart = LocalDateTime.parse("2026-06-01T00:00:00"),
@@ -172,7 +176,7 @@ class DatevExportLogRepositoryTest {
             }
 
             val overlap =
-                dbQuery {
+                db.engine.transactor.run {
                     repo.findOverlapping(
                         periodStart = LocalDateTime.parse("2026-06-15T00:00:00"),
                         periodEnd = LocalDateTime.parse("2026-06-20T00:00:00"),

@@ -5,22 +5,15 @@ import io.ktor.client.request.post
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
 import org.example.project.core.domain.enums.bill.PaymentStatus
-import org.example.project.core.domain.enums.rTable.TableStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.bill.domain.models.BillVatDetail
-import org.example.project.features.kassenbuch.database.tables.KassenbuchHeaderTable
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.table.domain.models.RTable
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.fiscalRows
+import org.example.project.testutils.seed.closing.headers
+import org.example.project.testutils.seed.closing.linesOf
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -52,30 +45,28 @@ import kotlin.test.assertNotNull
  * mechanism other than a tip — and none exists yet.
  */
 @DisplayName("Z-Bon createReport — a card-paid employee tip moves no cash")
+@Tag("testdb")
 class ZBonCardTipMovesNoCashTest {
     @Test
     fun `a day settled entirely by card leaves the kassenbuch balance unchanged`() =
-        testApp(
-            setupData = { setupNegativeNetCashDay() },
-        ) { client ->
+        testDbApp(
+            setupData = { setupNegativeNetCashDay(it) },
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response = client.post("/api/z-bon") { bearerAuth(token) }
             assertEquals(HttpStatusCode.Created, response.status, "body: ${response.bodyAsText()}")
 
-            transaction {
+            run {
                 val header =
                     assertNotNull(
-                        KassenbuchHeader
-                            .all()
-                            .orderBy(KassenbuchHeaderTable.id to SortOrder.DESC)
-                            .firstOrNull(),
+                        db.headers().maxByOrNull { it.id },
                         "Z-Bon should have created a kassenbuch entry",
                     )
                 // Nothing was tendered in cash, so the drawer neither gained nor lost.
                 assertEquals(0, BigDecimal("0.00").compareTo(header.totalAmount))
                 assertEquals(0, BigDecimal("0.00").compareTo(header.currentBalance)) // opening balance 0
 
-                val lines = header.lineItems.sortedBy { it.lineNumber }
+                val lines = db.seed.linesOf(header.id)
                 assertEquals(3, lines.size, "19 % turnover, the non-taxable tip, and the card tender")
                 // Signed accumulation across all three: +100.00 turnover, +30.00 tip, -130.00 card.
                 val expectedSubBalances = listOf("100.00", "130.00", "0.00").map { BigDecimal(it) }
@@ -85,65 +76,50 @@ class ZBonCardTipMovesNoCashTest {
             }
         }
 
-    private fun setupNegativeNetCashDay() {
-        val admin = TestData.createAdmin()
-        TestData.createShopInfo()
-        val vats = TestData.createDefaultVatRates() // [0]=19% Normal
-        val card = TestData.createPaymentType("Card", isCash = false)
-        val tws = TestData.createTableWithSession("ZNC1")
+    private fun setupNegativeNetCashDay(db: TestDbScope) {
+        val seed = db.seed
+        val admin = seed.admin()
+        seed.shop()
+        val vats = seed.defaultVatRates() // [0]=19% Normal
+        val card = seed.paymentType("Card", isCash = false)
+        val tws = seed.tableWithSession("ZNC1")
+        val now = currentTimeStamp()
 
-        transaction {
-            // H2 stand-in for the Postgres advisory lock used to serialize Z-Bon creation.
-            exec("CREATE ALIAS IF NOT EXISTS PG_ADVISORY_XACT_LOCK AS 'long pgAdvisoryXactLock(long key) { return key; }'")
+        // Terminal for the token's deviceId (no X-Device-ID header at login => "unknown")
+        db.fiscalRows.terminal(clientId = "TERM-TEST", deviceId = "unknown", registeredAt = now)
 
-            val now = currentTimeStamp()
+        // Close the session and free the table so Z-Bon validation passes
+        seed.completeAndFree(tws)
 
-            // Terminal for the token's deviceId (no X-Device-ID header at login => "unknown")
-            Terminal.new {
-                deviceId = "unknown"
-                clientId = "TERM-TEST"
-                registeredAt = now
-                lastSeenAt = now
-            }
+        // Production invariant (BillServiceImpl): sum(payments) = billAmount - promotions + tips
+        // => 130.00 = 100.00 - 0.00 + 30.00, all on ONE card payment.
+        val bill =
+            db.fiscalRows.bill(
+                employeeId = admin.id,
+                tableSessionId = tws.sessionId,
+                billNumber = "ZNC-1",
+                billAmount = BigDecimal("100.00"),
+                paidAmount = BigDecimal("130.00"),
+                tips = BigDecimal("30.00"),
+                startTime = now,
+                endTime = now,
+            )
 
-            // Close the session and free the table so Z-Bon validation passes
-            val session = TableSession.findById(tws.session.id)!!
-            val table = RTable.findById(tws.table.id)!!
-            session.completed = true
-            session.endTime = now
-            table.currentSession = null
-            table.tableStatus = TableStatus.FREE
+        db.fiscalRows.billVatDetail(
+            billId = bill,
+            vatId = vats[0],
+            netAmount = BigDecimal("84.03"),
+            vatAmount = BigDecimal("15.97"),
+            totalAmount = BigDecimal("100.00"),
+        )
 
-            // Production invariant (BillServiceImpl): sum(payments) = billAmount - promotions + tips
-            // => 130.00 = 100.00 - 0.00 + 30.00, all on ONE card payment.
-            val bill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "ZNC-1"
-                    this.billAmount = BigDecimal("100.00")
-                    this.paidAmount = BigDecimal("130.00")
-                    this.tips = BigDecimal("30.00")
-                    this.startTime = now
-                    this.endTime = now
-                }
-
-            BillVatDetail.new {
-                this.bill = bill
-                this.vat = vats[0]
-                this.netAmount = BigDecimal("84.03")
-                this.vatAmount = BigDecimal("15.97")
-                this.totalAmount = BigDecimal("100.00")
-            }
-
-            Payment.new {
-                this.bill = bill
-                this.paymentType = card
-                this.amount = BigDecimal("130.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
-        }
+        db.fiscalRows.payment(
+            billId = bill,
+            paymentTypeId = card.id,
+            amount = BigDecimal("130.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
     }
 }

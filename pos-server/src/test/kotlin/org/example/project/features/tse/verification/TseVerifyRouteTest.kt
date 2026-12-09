@@ -10,11 +10,11 @@ import io.ktor.http.content.TextContent
 import io.ktor.http.contentType
 import org.example.project.core.domain.dto.tse.TseVerificationDto
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -29,6 +29,7 @@ import kotlin.test.assertEquals
  * tree clean. No DATEV export path is configured by this test's setup data, so the resolver falls
  * back to the relative "exports/tse" directory.
  */
+@Tag("testdb")
 @DisplayName("POST /api/tse/verify")
 class TseVerifyRouteTest {
     private lateinit var fixtureFile: File
@@ -69,12 +70,12 @@ class TseVerifyRouteTest {
         fixtureFile = File(exportsDir, "route-test-${System.nanoTime()}.tar")
         fixtureFile.writeBytes(tarWithInfoCsv())
 
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
             },
-        ) { client ->
+        ) { client, _ ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response =
                 client.post("/api/tse/verify") {
@@ -104,7 +105,7 @@ class TseVerifyRouteTest {
 
     @Test
     fun `unauthenticated request is rejected`() =
-        testApp { client ->
+        testDbApp { client, _ ->
             // No bearerAuth: rejected by the auth-jwt plugin before the handler (and its
             // call.receive<VerifyRequestDto>()) ever runs, same as the sibling checks in
             // TseAdminRoutesTest (e.g. UpdateConfig) — the body content is irrelevant here.

@@ -1,0 +1,39 @@
+takings.unclosed	[4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18]
+takings.active	[4, 5, 6, 7, 8, 13, 15, 16, 17, 18]
+takings.sale	[4, 5, 6, 7, 8, 13, 15]
+takings.clearing	[16, 17, 18]
+takings.revenueGross	101.2000
+takings.nonTaxableTips	3.5000
+takings.saleNonCashByType	[(Card_CRP, 41.5000), (Gutschein_CRP, 5.0000), (Rechnung_CRP, 23.0000)]
+takings.clearingCashByReceivableTender	[(Rechnung_CRP, 23.0000), (null, 11.0000)]
+takings.totalNonCashWithdrawals	69.5000
+takings.clearingCash	34.0000
+takings.netCashAmount	69.2000
+unbookedCashTakings	69.2000
+openPeriodTips	[[CRP_W0, 2.0000, 2.0000, 0], [CRP_W1, 2.5000, 0.0000, 2.5000]]
+pfand	[(19, 0.2500, -0.1500), (7, 0.2500, -0.1000)]
+rules.period1.posRevenueOf	100.2000
+rules.period1.saleRevenue	98.7000
+rules.period1.ownerTips	1.5000
+rules.period1.employeeTips	4.5000
+rules.period1.isOwnerTip	[false, false, true, false, false, false, false, false, false, false, false, false, false, false, false]
+rules.period2.posRevenueOf	60.0000
+rules.period2.saleRevenue	60.0000
+rules.period2.ownerTips	0
+rules.period2.employeeTips	9.0000
+rules.period2.isOwnerTip	[false, false, false]
+ledger.real.isLegacyClosing	false
+ledger.real.carries	[(CRP_W0, false), (CRP_W1, false)]
+ledger.real.isPayable	true
+ledger.real.positions	[[CRP_W0, 5.0000, 2.0000, 3.0000, [[1, 2, YYYY-MM-0002, 2.0000, t, false, CASH]]], [CRP_W1, 4.0000, 1.5000, 2.5000, [[2, null, null, 1.5000, t, false, BANK_PAYROLL]]]]
+ledger.real.positionOf	[3.0000, 2.5000]
+ledger.handmade0.isLegacyClosing	true
+ledger.handmade0.carries	[(CRP_ADM, true), (CRP_W0, false)]
+ledger.handmade0.isPayable	false
+ledger.handmade0.positions	[]
+ledger.handmade0.positionOf	[null, null]
+ledger.handmade1.isLegacyClosing	false
+ledger.handmade1.carries	[(CRP_ADM, false), (CRP_W0, false)]
+ledger.handmade1.isPayable	false
+ledger.handmade1.positions	[]
+ledger.handmade1.positionOf	[null, null]

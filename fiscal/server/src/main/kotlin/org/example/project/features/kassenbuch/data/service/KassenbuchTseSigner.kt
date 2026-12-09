@@ -11,19 +11,24 @@
 package org.example.project.features.kassenbuch.data.service
 
 import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.domain.enums.tse.TseEntityType
 import org.example.project.core.domain.enums.tse.TseSigningStatus
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
+import org.example.project.db.Transactor
+import org.example.project.features.audit.domain.service.TransactionAuditService
+import org.example.project.features.kassenbuch.domain.repository.KassenbuchRecordRepository
+import org.example.project.features.tse.data.service.LiveSignLostReplyAudit
+import org.example.project.features.tse.data.service.LostReplyVorgang
 import org.example.project.features.tse.domain.TseSignOutcome
 import org.example.project.features.tse.domain.TseSigningOutcomeResolver
 import org.example.project.features.tse.domain.factory.TseServiceFactory
-import org.example.project.features.tse.domain.models.TseTransaction
+import org.example.project.features.tse.domain.models.TseTransactionRecord
 import org.example.project.features.tse.domain.service.TseSigningQueueService
 import org.example.project.features.tse.domain.toLateSigningCause
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 import org.slf4j.LoggerFactory
 
 /**
@@ -36,8 +41,14 @@ class KassenbuchTseSigner(
     private val configManager: IShopConfigurationManager,
     private val tseServiceFactory: TseServiceFactory,
     private val tseSigningQueueService: TseSigningQueueService,
+    private val kassenbuch: KassenbuchRecordRepository,
+    private val tx: Transactor,
+    transactionAudit: TransactionAuditService,
 ) {
     private val logger = LoggerFactory.getLogger(KassenbuchTseSigner::class.java)
+
+    /** The `TSE_POSSIBLE_DOUBLE_SIGN` row of a signing whose answer was lost (follow-up 6(c)). */
+    private val lostReplyAudit = LiveSignLostReplyAudit(transactionAudit)
 
     /**
      * Phase 2 of the create-then-sign flow — **deliberately outside the creating transaction**, so
@@ -50,6 +61,11 @@ class KassenbuchTseSigner(
      *
      * The mode/behaviour/outcome triple is resolved by [TseSigningOutcomeResolver] rather than
      * branched on here, so the FAIL-vs-QUEUE policy lives in one pure, exhaustively tested place.
+     *
+     * From the moment the attempt returned, the outcome is written under [NonCancellable]: a caller
+     * cancelled now still gets the signed TSE transaction linked (no sweeper re-drives a Kassenbuch
+     * entry). [sign] then returns normally (or throws the FAIL-mode error), and the cancellation surfaces
+     * at the caller's next suspension point.
      */
     suspend fun sign(
         headerId: Long,
@@ -60,7 +76,7 @@ class KassenbuchTseSigner(
     ) {
         val mode = configManager.getTseMode()
         val failureBehavior = configManager.getTseConfig().failureBehavior
-        var signedTx: TseTransaction? = null
+        var signedTx: TseTransactionRecord? = null
         val outcome =
             try {
                 val tseTx =
@@ -76,33 +92,38 @@ class KassenbuchTseSigner(
             } catch (e: PosException) {
                 TseSignOutcome.Failed(e)
             }
+        lostReplyAudit.recordIfLost(
+            LostReplyVorgang(TseEntityType.KASSENBUCH, headerId.toString(), clientId, processType),
+            outcome,
+            failureBehavior,
+        )
 
         val decision = TseSigningOutcomeResolver.resolve(mode, failureBehavior, outcome)
 
-        dbQuery {
-            val header = KassenbuchHeader.findById(headerId)!!
-            if (signedTx != null) header.tseTransaction = signedTx
-            header.tseSigningStatus = decision.status
-        }
+        withContext(NonCancellable) {
+            tx.run(write = true) {
+                check(kassenbuch.recordSigning(headerId, signedTx?.id, decision.status)) { "Kassenbuch header $headerId vanished" }
+            }
 
-        if (decision.enqueue) {
-            val (lateReason, lateReasonText) = outcome.toLateSigningCause()
-            try {
-                tseSigningQueueService.enqueue(
-                    referenceId = headerId.toString(),
-                    entityType = TseEntityType.KASSENBUCH,
-                    processType = processType,
-                    processData = processData,
-                    clientId = clientId,
-                    reason = lateReason,
-                    reasonText = lateReasonText,
-                )
-                logger.info("KassenbuchTseSigner.sign: KB-{} queued for Nachsignieren", belegNr)
-            } catch (eq: PosException) {
-                logger.error("KassenbuchTseSigner.sign: failed to queue KB-{}: code={} msg={}", belegNr, eq.code, eq.message, eq)
-                // Back to PENDING so TsePendingSweeper rescues it: an entry that failed BOTH the
-                // sign and the enqueue must not be left claiming a terminal state.
-                dbQuery { KassenbuchHeader.findById(headerId)!!.tseSigningStatus = TseSigningStatus.PENDING }
+            if (decision.enqueue) {
+                val (lateReason, lateReasonText) = outcome.toLateSigningCause()
+                try {
+                    tseSigningQueueService.enqueue(
+                        referenceId = headerId.toString(),
+                        entityType = TseEntityType.KASSENBUCH,
+                        processType = processType,
+                        processData = processData,
+                        clientId = clientId,
+                        reason = lateReason,
+                        reasonText = lateReasonText,
+                    )
+                    logger.info("KassenbuchTseSigner.sign: KB-{} queued for Nachsignieren", belegNr)
+                } catch (eq: PosException) {
+                    logger.error("KassenbuchTseSigner.sign: failed to queue KB-{}: code={} msg={}", belegNr, eq.code, eq.message, eq)
+                    // Back to PENDING so TsePendingSweeper rescues it: an entry that failed BOTH the
+                    // sign and the enqueue must not be left claiming a terminal state.
+                    tx.run(write = true) { kassenbuch.recordSigning(headerId, null, TseSigningStatus.PENDING) }
+                }
             }
         }
 

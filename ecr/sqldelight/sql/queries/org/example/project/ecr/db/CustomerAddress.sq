@@ -1,0 +1,44 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- "state" is quoted as Exposed creates it and table-qualified in expressions. Ids are generated in Kotlin,
+-- so a create reads its row back by that id. The optional type filter is
+-- (CAST(:addressType AS TEXT) IS NULL OR predicate), see Customer.sq.
+
+selectById:
+SELECT address_id, customer_id, address_type, is_default, street, house_number, apartment, postal_code, city,
+       customer_addresses."state", country, additional_info, latitude, longitude, created_at, updated_at
+FROM customer_addresses
+WHERE address_id = ?;
+
+selectByIds:
+SELECT address_id, customer_id, address_type, is_default, street, house_number, apartment, postal_code, city,
+       customer_addresses."state", country, additional_info, latitude, longitude, created_at, updated_at
+FROM customer_addresses
+WHERE address_id IN :ids
+ORDER BY created_at, address_id;
+
+selectByCustomer:
+SELECT address_id, customer_id, address_type, is_default, street, house_number, apartment, postal_code, city,
+       customer_addresses."state", country, additional_info, latitude, longitude, created_at, updated_at
+FROM customer_addresses
+WHERE customer_id = :customerId
+  AND (CAST(:addressType AS TEXT) IS NULL OR address_type = CAST(:addressType AS TEXT))
+ORDER BY created_at, address_id;
+
+selectAll:
+SELECT address_id, customer_id, address_type, is_default, street, house_number, apartment, postal_code, city,
+       customer_addresses."state", country, additional_info, latitude, longitude, created_at, updated_at
+FROM customer_addresses
+ORDER BY created_at, address_id
+LIMIT :limit OFFSET :offset;
+
+insert:
+INSERT INTO customer_addresses(address_id, customer_id, address_type, is_default, street, house_number, apartment,
+                               postal_code, city, "state", country, additional_info, latitude, longitude,
+                               created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+-- Leaves updated_at alone, as clearing the flag on the entity did.
+clearDefaults:
+UPDATE customer_addresses SET is_default = FALSE WHERE customer_id = ? AND is_default = TRUE;

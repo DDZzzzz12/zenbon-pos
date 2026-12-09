@@ -14,14 +14,16 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.example.project.core.security.JwtConfig
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
+@Tag("testdb")
 class MaintenanceLoginRoutesTest {
     private val password = "route-test-password"
     private val enabled = MaintenanceConfig("maint", BCrypt.withDefaults().hashToString(4, password.toCharArray()), 30)
@@ -46,7 +48,7 @@ class MaintenanceLoginRoutesTest {
 
     @Test
     fun `the right credentials return a token that validates as a maintainer token`() =
-        testApp { client ->
+        testDbApp { client, db ->
             val response = client.login()
             assertEquals(HttpStatusCode.OK, response.status)
             val body = Json.parseToJsonElement(response.bodyAsText()).jsonObject
@@ -57,7 +59,7 @@ class MaintenanceLoginRoutesTest {
 
     @Test
     fun `the token response must not be cached`() =
-        testApp { client ->
+        testDbApp { client, db ->
             val response = client.login()
             assertEquals(HttpStatusCode.OK, response.status)
             assertEquals("no-store", response.headers[HttpHeaders.CacheControl])
@@ -65,7 +67,7 @@ class MaintenanceLoginRoutesTest {
 
     @Test
     fun `a wrong password and a wrong username are indistinguishable`() =
-        testApp { client ->
+        testDbApp { client, db ->
             val wrongPassword = client.login(pw = "nope")
             val wrongUser = client.login(username = "someone-else")
             assertEquals(HttpStatusCode.Unauthorized, wrongPassword.status)
@@ -79,7 +81,7 @@ class MaintenanceLoginRoutesTest {
 
     @Test
     fun `the fifth failure answers 429 with Retry-After, even for the right password`() =
-        testApp { client ->
+        testDbApp { client, db ->
             repeat(5) { client.login(pw = "nope") }
             val response = client.login()
             assertEquals(HttpStatusCode.TooManyRequests, response.status)
@@ -89,7 +91,7 @@ class MaintenanceLoginRoutesTest {
 
     @Test
     fun `while the feature is off login answers 404`() =
-        testApp { client ->
+        testDbApp { client, db ->
             MaintenancePolicy.useForTesting(MaintenanceConfig.DISABLED)
             assertEquals(HttpStatusCode.NotFound, client.login().status)
         }

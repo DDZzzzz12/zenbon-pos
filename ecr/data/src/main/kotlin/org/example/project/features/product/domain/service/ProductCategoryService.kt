@@ -12,11 +12,7 @@ import org.example.project.core.domain.dto.setup.InitialSetupDto
 interface ProductCategoryService {
     suspend fun getAllCategories(includeInactive: Boolean = false): List<ProductCategoryDto.ProductCategoryResponseDto>
 
-    suspend fun getCategoriesByVisibility(visibilityScopes: List<String>): List<ProductCategoryDto.ProductCategoryResponseDto>
-
     suspend fun getCategoryById(id: Int): ProductCategoryDto.ProductCategoryResponseDto
-
-    suspend fun getActiveCategories(): List<ProductCategoryDto.ProductCategoryResponseDto>
 
     suspend fun createCategory(
         employeeId: String,
@@ -43,6 +39,7 @@ interface ProductCategoryService {
     )
 
     suspend fun importCategoriesCsv(
+        employeeId: String,
         csvContent: ByteArray,
         overwrite: Boolean,
     ): InitialSetupDto.CsvImportResultDto

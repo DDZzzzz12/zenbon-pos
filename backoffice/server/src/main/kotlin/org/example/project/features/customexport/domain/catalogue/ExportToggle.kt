@@ -1,7 +1,5 @@
 package org.example.project.features.customexport.domain.catalogue
 
-import org.jetbrains.exposed.v1.core.Op
-
 /**
  * A named, pre-written filter an operator may switch on.
  *
@@ -12,5 +10,5 @@ import org.jetbrains.exposed.v1.core.Op
 data class ExportToggle(
     val key: String,
     val label: String,
-    val predicate: () -> Op<Boolean>,
+    val predicate: ExportPredicate,
 )

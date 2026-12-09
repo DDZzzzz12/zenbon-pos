@@ -39,6 +39,10 @@ object BackOfficeErrorKeys {
     val pdfPasswordIncorrectTitle = StringKey("backoffice_error.pdf_password_incorrect_title")
     val pdfPasswordIncorrect = StringKey("backoffice_error.pdf_password_incorrect")
 
+    /** DOCUMENT_DUPLICATE_CONTENT: an identical file is already archived. */
+    val documentDuplicateTitle = StringKey("backoffice_error.document_duplicate_title")
+    val documentDuplicate = StringKey("backoffice_error.document_duplicate")
+
     /**
      * SYSTEM_RECORD_PROTECTED: an update/delete of a record the system depends on (PFAND/VOUCHER
      * category, the voucher article, the virtual VOUCHER table, the virtual location types).
@@ -48,4 +52,12 @@ object BackOfficeErrorKeys {
     val systemRecordTitle = StringKey("backoffice_error.system_record_title")
     val systemRecordProtected = StringKey("backoffice_error.system_record_protected")
     val systemRecordHint = StringKey("backoffice_error.system_record_hint")
+
+    /**
+     * TABLE_HAS_ACTIVE_SESSION: a table still has an open session (guests sit there), so it cannot be deleted or
+     * its session closed yet. [tableOccupiedHint] explains a disabled delete control on an occupied table.
+     */
+    val tableActiveSessionTitle = StringKey("backoffice_error.table_active_session_title")
+    val tableActiveSession = StringKey("backoffice_error.table_active_session")
+    val tableOccupiedHint = StringKey("backoffice_error.table_occupied_hint")
 }

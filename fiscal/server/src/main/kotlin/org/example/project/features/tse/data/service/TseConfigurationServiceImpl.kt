@@ -5,13 +5,13 @@ import kotlinx.coroutines.delay
 import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.dto.tse.TseConfigDto
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
 import org.example.project.features.terminal.domain.repository.TerminalRepository
 import org.example.project.features.tse.domain.model.TseInitResult
 import org.example.project.features.tse.domain.provider.TseAdminProvider
 import org.example.project.features.tse.domain.service.TseConfigurationService
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.utils.TestOnlyApi
-import org.example.project.utils.dbQuery
 import org.slf4j.LoggerFactory
 
 /**
@@ -25,6 +25,7 @@ import org.slf4j.LoggerFactory
  * explicit `POST /api/v1/terminals/{id}/tse-register`, which also keep the terminal's
  * `tseClientRegistered` flag in step with the device (F41).
  *
+ * @param tx the read transaction of the terminal lookup; the device is never called inside it.
  * @param reloadProviders re-initializes the TSE after a config change; supplied by the DI module (the
  *   hardware reload lives in the host); tests stand in for it.
  * @since 1.0.0
@@ -32,6 +33,7 @@ import org.slf4j.LoggerFactory
 class TseConfigurationServiceImpl(
     private val tseAdminProvider: TseAdminProvider,
     private val terminalRepository: TerminalRepository,
+    private val tx: Transactor,
     private val reloadProviders: (configure: Boolean) -> TseInitResult,
 ) : TseConfigurationService {
     private val logger = LoggerFactory.getLogger(TseConfigurationServiceImpl::class.java)
@@ -131,7 +133,7 @@ class TseConfigurationServiceImpl(
             // The caller need not be a terminal: the back office (adminApp) switches modes too. This
             // lookup used to throw for it — AFTER the mode had been persisted and applied above — so
             // a switch that took effect answered 400 "Terminal not found" (E2E round 4, R4-12).
-            val clientId = dbQuery { terminalRepository.findByDeviceId(deviceId)?.clientId }
+            val clientId = tx.run { terminalRepository.findByDeviceId(deviceId)?.clientId }
             try {
                 tseAdminProvider.setMode(request.mode.toString(), clientId.orEmpty())
                 logger.info("TSE mode updated successfully")

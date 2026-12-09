@@ -14,8 +14,9 @@ import kotlin.test.assertNull
  * is no error to see — it reads as though the search returned something that does not exist.
  *
  * The contract these cases defend is that the client picks the same date the server filters on.
- * `KassenbuchRepositoryImpl.getEntriesByDateRange` uses `header.createdAt.date in start..end`, on a
- * naive `datetime` column, with no timezone conversion.
+ * The server selects a period by `created_at` (`KassenbuchEntryFilter` /
+ * `KassenbuchRecordRepository.entriesCreatedBetween`: `created_at >= start 00:00 AND created_at < end+1 00:00`,
+ * i.e. `createdAt.date in start..end`), on a naive `datetime` column, with no timezone conversion.
  */
 class AttestedDateTest {
     @Test

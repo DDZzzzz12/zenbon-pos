@@ -2,14 +2,13 @@ package org.example.project.features.customexport.domain.catalogue.subjects
 
 import org.example.project.core.domain.enums.auth.Capability
 import org.example.project.features.customexport.domain.catalogue.ExportSubject
-import org.example.project.features.voucher.database.tables.VoucherTable
 
 /**
  * Gutscheine — issued vouchers with what is left on them, which is the list behind a figure an
  * advisor asks for every year: the outstanding voucher liability, money the shop has been paid and
  * still owes in goods.
  *
- * The root is [VoucherTable]. It reaches nothing: its two foreign keys point at `order_item` and
+ * The root is `voucher`. It reaches nothing: its two foreign keys point at `order_item` and
  * `zbon`, neither of which is registered, so the walk stops immediately and the subject offers its
  * own columns alone. The aggregates the registry declares on the table are therefore **not** reachable
  * from here — an aggregate attaches to a to-many *path*, and a root is not one — but they are declared
@@ -43,9 +42,8 @@ object VoucherSubject {
         ExportSubject(
             key = "gutschein",
             label = "Gutscheine",
-            root = VoucherTable,
-            // No cast, unlike the AP invoice's `issueDate`: `voucher.created_at` is NOT NULL.
-            dateColumn = VoucherTable.createdAt,
+            root = "voucher",
+            dateColumn = "created_at",
             shopColumn = null,
         )
 }

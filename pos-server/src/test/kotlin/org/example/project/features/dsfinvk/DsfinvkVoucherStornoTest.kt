@@ -9,28 +9,22 @@ import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.models.setup.VoucherSourceType
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.database.tables.BillTable
-import org.example.project.features.bill.domain.models.Bill
 import org.example.project.features.bill.domain.service.BillService
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.voucher.domain.models.Voucher
-import org.example.project.features.voucher.domain.models.VoucherRedeem
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.SeededTippedDay
+import org.example.project.testutils.seed.billsOf
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.dsfinvkPeriodOf
+import org.example.project.testutils.seed.setSessionOwner
+import org.example.project.testutils.seed.stornoOf
+import org.example.project.testutils.seed.tableSession
+import org.example.project.testutils.seed.zBonRecord
 import org.example.project.testutils.testApp
-import org.example.project.testutils.testJson
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.io.ByteArrayInputStream
@@ -48,9 +42,12 @@ import kotlin.test.assertEquals
  * emitted/aggregated it a second time with the SAME negative sign, leaving the voucher
  * totals at -20 instead of 0 after a full storno.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K voucher redemption — storno sign flip (H1)")
 class DsfinvkVoucherStornoTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     private val deviceId = "dsfinvk-voucher-storno-device"
 
@@ -59,11 +56,11 @@ class DsfinvkVoucherStornoTest {
 
     /** The hand-built test below owns its database; the service-driven one gets it from [testApp]. */
     private fun <T> withDatabase(block: () -> T): T {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
         try {
             return block()
         } finally {
-            TestDatabase.teardown()
+            db.close()
         }
     }
 
@@ -71,123 +68,126 @@ class DsfinvkVoucherStornoTest {
     fun `full storno of a voucher-redeemed sale nets redemption lines and businesscases to zero`() = withDatabase { handBuiltVoucherStorno() }
 
     private fun handBuiltVoucherStorno() =
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            val vats = TestData.createDefaultVatRates()
-            val voucherType = TestData.createPaymentType("Voucher", isCash = false, isVoucher = true)
-            val tws = TestData.createTableWithSession("VST1")
-            val category = TestData.createCategory("Voucher Storno Cat")
-            val product = TestData.createProduct(category.id.value, "Voucher Storno Product", "VST001")
+        run {
+            val admin = db.seed.admin()
+            val shop = db.seed.shop()
+            val vats = db.seed.defaultVatRates()
+            val voucherType = db.seed.paymentType("Voucher", isCash = false, isVoucher = true)
+            val tws = db.seed.tableSession("VST1")
+            val category = db.seed.category("Voucher Storno Cat")
+            val product = db.seed.createProduct(category.id, "Voucher Storno Product", "VST001")
             val now = currentTimeStamp()
 
-            Terminal.new {
-                deviceId = "unknown"
-                clientId = "TERM-TEST"
-                registeredAt = now
-                lastSeenAt = now
-            }
+            db.fiscal.terminal(
+                deviceId = "unknown",
+                clientId = "TERM-TEST",
+                registeredAt = now,
+                lastSeenAt = now,
+            )
 
             val zBon =
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = 1L
-                }
+                db.fiscal.zBon(
+                    shopId = shop.shopId,
+                    employeeId = admin.id,
+                    startTime = now,
+                    endTime = now,
+                    cancelledAmount = BigDecimal.ZERO,
+                    totalDiscounts = BigDecimal.ZERO,
+                    totalPosRevenue = BigDecimal.ZERO,
+                    adminTip = BigDecimal.ZERO,
+                    openingBalance = BigDecimal.ZERO,
+                    expenses = BigDecimal.ZERO,
+                    cashRevenue = BigDecimal.ZERO,
+                    closingBalance = BigDecimal.ZERO,
+                    createdAt = now,
+                    trainingRevenue = BigDecimal.ZERO,
+                    trainingBillCount = 0,
+                    refundAmount = BigDecimal.ZERO,
+                    stornoBillCount = 0,
+                    zbonNummer = 1L,
+                )
 
-            val session = TableSession.findById(tws.session.id)!!
+            val session = tws.sessionId
             val vat19 = vats[0]
 
             // Sale: +10.00 item, fully paid by a -10.00 voucher redemption.
             val originalBill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "VST-ORIG"
-                    this.billAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
+                db.fiscal.bill(
+                    employeeId = admin.id,
+                    tableSessionId = session,
+                    billNumber = "VST-ORIG",
+                    billAmount = BigDecimal("10.00"),
+                    paidAmount = BigDecimal("10.00"),
+                    tips = BigDecimal.ZERO,
+                    startTime = now,
+                    endTime = now,
+                    zBonId = zBon,
+                )
             val reverseBill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "VST-REV"
-                    this.billAmount = BigDecimal("-10.00")
-                    this.paidAmount = BigDecimal("-10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.deletedBill = originalBill
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
+                db.fiscal.bill(
+                    employeeId = admin.id,
+                    tableSessionId = session,
+                    billNumber = "VST-REV",
+                    billAmount = BigDecimal("-10.00"),
+                    paidAmount = BigDecimal("-10.00"),
+                    tips = BigDecimal.ZERO,
+                    deletedBillId = originalBill,
+                    startTime = now,
+                    endTime = now,
+                    zBonId = zBon,
+                )
 
             val item =
-                OrderItem.new {
-                    this.session = session
-                    this.product = product
-                    this.bill = originalBill
-                    this.unitPrice = BigDecimal("10.00")
-                    this.finalPrice = BigDecimal("10.00")
-                    this.itemStatus = ItemStatus.PAID
-                    this.vat = vat19
-                    this.takeAway = false
-                }
+                db.fiscal.orderItem(
+                    sessionId = session,
+                    productId = product.id,
+                    billId = originalBill,
+                    unitPrice = BigDecimal("10.00"),
+                    finalPrice = BigDecimal("10.00"),
+                    itemStatus = ItemStatus.PAID,
+                    vatId = vat19,
+                    takeAway = false,
+                )
 
             val voucherPayment =
-                Payment.new {
-                    this.bill = originalBill
-                    this.paymentType = voucherType
-                    this.amount = BigDecimal("10.00")
-                    this.currency = "EUR"
-                    this.paymentStatus = PaymentStatus.REFUNDED
-                    this.paymentTime = now
-                    this.refundTime = now
-                    this.refundedBillId = reverseBill
-                }
+                db.fiscal.payment(
+                    billId = originalBill,
+                    paymentTypeId = voucherType.id,
+                    amount = BigDecimal("10.00"),
+                    currency = "EUR",
+                    paymentStatus = PaymentStatus.REFUNDED,
+                    paymentTime = now,
+                    refundTime = now,
+                    refundedBillId = reverseBill,
+                )
 
             val voucher =
-                Voucher.new {
-                    this.orderItem = item
-                    this.voucherNumber = "V-VST-1"
-                    this.originalValue = BigDecimal("25.00")
-                    this.remainingValue = BigDecimal("15.00")
-                    this.createdAt = now
-                }
-            VoucherRedeem.new {
-                this.voucher = voucher
-                this.payment = voucherPayment
-                this.redeemAmount = BigDecimal("10.00")
-                this.redeemedAt = now
-                this.voucherType = VoucherSourceType.INTERNAL
-                this.voucherNumber = "V-VST-1"
-            }
+                db.fiscal.voucher(
+                    orderItemId = item,
+                    voucherNumber = "V-VST-1",
+                    originalValue = BigDecimal("25.00"),
+                    remainingValue = BigDecimal("15.00"),
+                    createdAt = now,
+                )
+            db.fiscal.voucherRedeem(
+                voucherId = voucher,
+                paymentId = voucherPayment,
+                redeemAmount = BigDecimal("10.00"),
+                redeemedAt = now,
+                voucherType = VoucherSourceType.INTERNAL,
+                voucherNumber = "V-VST-1",
+            )
 
             // --- lines.csv: redemption line must net to zero across original + reverse Beleg ---
             val lines =
-                service.generateLineItems(
-                    bills = listOf(originalBill, reverseBill),
-                    zBons = listOf(zBon),
-                    cashRegisterId = "SN-1",
-                )
+                db.seed.dsfinvkPeriodOf(listOf(zBon)).let { period ->
+                    service.generateLineItems(
+                        period = period,
+                        bills = period.billsOf(listOf(originalBill, reverseBill)),
+                        zBons = period.zBons,
+                        cashRegisterId = "SN-1",
+                    )
+                }
 
             val redemptionLines = lines.filter { it.gvTyp == DsfinvkExportDto.BusinessCaseTypes.MEHRZWECKGUTSCHEIN_EINLOESUNG }
             assertEquals(
@@ -196,8 +196,8 @@ class DsfinvkVoucherStornoTest {
                 "expected exactly one redemption line per Beleg (original + reverse), got: $redemptionLines",
             )
 
-            val originalRedemptionLine = redemptionLines.single { it.bonId == "B-${originalBill.id.value}" }
-            val reverseRedemptionLine = redemptionLines.single { it.bonId == "B-${reverseBill.id.value}" }
+            val originalRedemptionLine = redemptionLines.single { it.bonId == "B-$originalBill" }
+            val reverseRedemptionLine = redemptionLines.single { it.bonId == "B-$reverseBill" }
             assertEquals("-10.00", originalRedemptionLine.stkBr, "original Beleg redemption line must stay negative")
             assertEquals(
                 "10.00",
@@ -213,7 +213,10 @@ class DsfinvkVoucherStornoTest {
             )
 
             // --- businesscases.csv: voucher GV_TYP aggregate must net to zero after full storno ---
-            val businessCases = service.generateBusinessCases(zBons = listOf(zBon), cashRegisterId = "SN-1")
+            val businessCases =
+                listOf(db.seed.zBonRecord(zBon)).let { zBons ->
+                    service.generateBusinessCases(period = db.seed.dsfinvkPeriodOf(zBons.map { it.id }), zBons = zBons, cashRegisterId = "SN-1")
+                }
             val voucherAggregateRows = businessCases.filter { it.gvTyp == DsfinvkExportDto.BusinessCaseTypes.MEHRZWECKGUTSCHEIN_EINLOESUNG }
             val netVoucherBrutto = voucherAggregateRows.sumOf { BigDecimal(it.zUmsBrutto) }
             val netVoucherNetto = voucherAggregateRows.sumOf { BigDecimal(it.zUmsNetto) }
@@ -238,9 +241,14 @@ class DsfinvkVoucherStornoTest {
      * Σ lines == UMS_BRUTTO.
      */
     @Test
-    fun `ordinary voucher storno still emits its positive redemption line`() {
+    fun `ordinary voucher storno still emits its positive redemption line`() = withDatabase { ordinaryVoucherStorno() }
+
+    private fun ordinaryVoucherStorno() {
         var reverseId = 0L
-        testApp(setupData = { reverseId = voucherSaleThenStorno() }) { _ ->
+        testApp(
+            engine = { db.engine },
+            setupData = { reverseId = voucherSaleThenStorno() },
+        ) { _ ->
             val zip =
                 service.generateExport(DsfinvkExportDto.ExportRequestDto(startDate = "2000-01-01", endDate = "2100-01-01"))
             val bon = "B-$reverseId"
@@ -260,33 +268,32 @@ class DsfinvkVoucherStornoTest {
 
     /** createBill (50,00 € voucher tender) → deleteBill, then attributes both Belege to one closing. */
     private fun voucherSaleThenStorno(): Long {
-        val admin = TestData.createAdmin(employeeNumber = "DVS_ADM", username = "dvs_adm")
-        val shop = TestData.createShopInfo()
-        val vat19 = TestData.createDefaultVatRates().first()
-        val voucherTender = TestData.createPaymentType("Voucher_DVS", isCash = false, isVoucher = true)
-        val tws = TestData.createTableWithSession("DVS")
-        val category = TestData.createCategory("DVS Cat")
-        val product = TestData.createProduct(category.id.value, "DVS Product", "DVS_P", BigDecimal("50.0000"))
-        TestData.createFiscalRegisteredTerminal(deviceId = deviceId, clientId = "TERM-DVS")
+        val admin = db.seed.admin(employeeNumber = "DVS_ADM", username = "dvs_adm")
+        val shop = db.seed.shop()
+        val vat19 = db.seed.defaultVatRates().first()
+        val voucherTender = db.seed.paymentType("Voucher_DVS", isCash = false, isVoucher = true)
+        val tws = db.seed.tableSession("DVS")
+        val category = db.seed.category("DVS Cat")
+        val product = db.seed.createProduct(category.id, "DVS Product", "DVS_P", BigDecimal("50.0000"))
+        SeededTippedDay.fiscalTerminal(db.seed, deviceId, "TERM-DVS")
 
         val itemId =
-            transaction {
-                val session = TableSession.findById(tws.session.id)!!
-                session.employeeId = admin
-                OrderItem
-                    .new {
-                        this.session = session
-                        this.product = product
-                        this.unitPrice = BigDecimal("50.00")
-                        this.finalPrice = BigDecimal("50.00")
-                        this.itemStatus = ItemStatus.OPEN
-                        this.vat = vat19
-                        this.discount = BigDecimal.ONE
-                        this.customPrice = false
-                        this.takeAway = false
-                        this.transferred = false
-                        this.sideNotes = null
-                    }.id.value
+            run {
+                val session = tws.sessionId
+                db.seed.setSessionOwner(session, admin.id)
+                db.fiscal.orderItem(
+                    sessionId = session,
+                    productId = product.id,
+                    unitPrice = BigDecimal("50.00"),
+                    finalPrice = BigDecimal("50.00"),
+                    itemStatus = ItemStatus.OPEN,
+                    vatId = vat19,
+                    discount = BigDecimal.ONE,
+                    customPrice = false,
+                    takeAway = false,
+                    transferred = false,
+                    sideNotes = null,
+                )
             }
 
         val billService = GlobalContext.get().get<BillService>()
@@ -294,15 +301,15 @@ class DsfinvkVoucherStornoTest {
             runBlocking {
                 billService
                     .createBill(
-                        employeeId = admin.id.value.toString(),
+                        employeeId = admin.id.toString(),
                         deviceId = deviceId,
                         request =
                             BillDto.CreateBillRequestDto(
-                                tableSessionId = tws.session.id.value,
+                                tableSessionId = tws.sessionId,
                                 orderItems = listOf(itemId),
                                 billAmount = "50.00",
                                 tips = "0.00",
-                                payments = listOf(PaymentDto.PaymentRequest(amount = "50.00", paymentTypeId = voucherTender.id.value)),
+                                payments = listOf(PaymentDto.PaymentRequest(amount = "50.00", paymentTypeId = voucherTender.id)),
                                 voucherRedeem =
                                     listOf(
                                         VoucherDto.RedeemVoucherRequestDto(
@@ -314,22 +321,19 @@ class DsfinvkVoucherStornoTest {
                             ),
                     ).billId
             }
-        runBlocking { billService.deleteBill(admin.id.value.toString(), deviceId, billId.toString(), "voucher storno") }
+        runBlocking { billService.deleteBill(admin.id.toString(), deviceId, billId.toString(), "voucher storno") }
 
-        return transaction {
-            val reverse = Bill.find { BillTable.deletedBillId eq billId }.single()
-            val redeem =
-                Bill
-                    .findById(billId)!!
-                    .payments
-                    .single()
-                    .voucherRedeem!!
-            assertEquals(reverse.id.value, redeem.reversedByBill?.id?.value, "deleteBill stamps the reverse bill itself")
-            // deleteBill refuses a closed day, so the closing is attached afterwards.
-            val zBon = TestData.createZBonFullDay(shop, admin, nummer = 1L)
-            Bill.all().forEach { it.zBon = zBon }
-            reverse.id.value
-        }
+        val reverse = db.seed.stornoOf(billId)
+        val reversedBy =
+            db.sql.longs(
+                "SELECT r.reversed_by_bill_id FROM payment p LEFT JOIN voucher_redeem r ON r.payment_id = p.id WHERE p.bill_id = ?",
+                billId,
+            )
+        assertEquals(listOf(reverse), reversedBy, "deleteBill stamps the reverse bill itself")
+        // deleteBill refuses a closed day, so the closing is attached afterwards.
+        val zBon = db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
+        db.sql.longs("SELECT id FROM bill ORDER BY id").forEach { db.fiscal.updateBill(it, "zbon_id" to zBon) }
+        return reverse
     }
 
     private fun splitCsvLine(line: String): List<String> {

@@ -11,36 +11,37 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.example.project.core.domain.enums.reservation.ReservationStatus
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
 import org.example.project.testutils.assertStatus
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.routesrest.reservation
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 @DisplayName("Reservation Routes")
-class
-ReservationRoutesTest {
+@Tag("testdb")
+class ReservationRoutesTest {
     @Nested
     @DisplayName("GET /api/reservations")
     inner class GetByDate {
         @Test
         fun `returns 200 with reservations for date`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val admin = TestData.createAdmin()
-                    TestData.createReservation(
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val admin = db.seed.admin()
+                    db.seed.reservation(
                         employee = admin,
                         partySize = 4,
                         reservationDate = LocalDate(2026, 3, 20),
                         reservationTime = LocalTime(18, 0),
                     )
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations?date=2026-03-20") {
@@ -53,12 +54,12 @@ ReservationRoutesTest {
 
         @Test
         fun `returns 400 when date parameter missing`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations") {
@@ -69,12 +70,12 @@ ReservationRoutesTest {
 
         @Test
         fun `returns 400 for invalid status filter`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations?date=2026-03-20&status=INVALID") {
@@ -85,7 +86,7 @@ ReservationRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/reservations?date=2026-03-20")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -96,18 +97,18 @@ ReservationRoutesTest {
     inner class GetById {
         @Test
         fun `returns 200 for existing reservation`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val admin = TestData.createAdmin()
-                    TestData.createReservation(
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val admin = db.seed.admin()
+                    db.seed.reservation(
                         employee = admin,
                         partySize = 4,
                         reservationDate = LocalDate(2026, 3, 20),
                         reservationTime = LocalTime(18, 0),
                     )
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/1") {
@@ -120,12 +121,12 @@ ReservationRoutesTest {
 
         @Test
         fun `returns 404 for non-existent reservation`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 assertStatus(HttpStatusCode.NotFound) {
                     client.get("/api/reservations/99999") {
@@ -136,12 +137,12 @@ ReservationRoutesTest {
 
         @Test
         fun `returns 400 for invalid id`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/invalid") {
@@ -152,7 +153,7 @@ ReservationRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/reservations/1")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -163,12 +164,12 @@ ReservationRoutesTest {
     inner class Create {
         @Test
         fun `returns 201 when creating reservation`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val requestBody = """{
                 "guestName": "John Doe",
@@ -190,12 +191,12 @@ ReservationRoutesTest {
 
         @Test
         fun `returns 400 for invalid request body`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val requestBody = """{"invalid": "data"}"""
                 val response =
@@ -208,7 +209,7 @@ ReservationRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/reservations") {
                         setBody(
@@ -227,18 +228,18 @@ ReservationRoutesTest {
     inner class Update {
         @Test
         fun `returns 200 when updating reservation`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val admin = TestData.createAdmin()
-                    TestData.createReservation(
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val admin = db.seed.admin()
+                    db.seed.reservation(
                         employee = admin,
                         partySize = 4,
                         reservationDate = LocalDate(2026, 3, 20),
                         reservationTime = LocalTime(18, 0),
                     )
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val requestBody = """{"partySize": 6}"""
                 val response =
@@ -251,12 +252,12 @@ ReservationRoutesTest {
 
         @Test
         fun `returns 400 for invalid id`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.put("/api/reservations/invalid") {
@@ -268,7 +269,7 @@ ReservationRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.put("/api/reservations/1") {
                         setBody(TextContent("""{"partySize": 6}""", ContentType.Application.Json))
@@ -282,11 +283,11 @@ ReservationRoutesTest {
     inner class UpdateStatus {
         @Test
         fun `returns 200 when updating status`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val admin = TestData.createAdmin()
-                    TestData.createReservation(
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val admin = db.seed.admin()
+                    db.seed.reservation(
                         employee = admin,
                         partySize = 4,
                         reservationDate = LocalDate(2026, 3, 20),
@@ -294,7 +295,7 @@ ReservationRoutesTest {
                         status = ReservationStatus.CONFIRMED,
                     )
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val requestBody = """{"status":"CANCELLED"}"""
                 val response =
@@ -307,12 +308,12 @@ ReservationRoutesTest {
 
         @Test
         fun `returns 400 for invalid id`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.put("/api/reservations/invalid/status") {
@@ -324,7 +325,7 @@ ReservationRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.put("/api/reservations/1/status") {
                         setBody(TextContent("""{"status":"CANCELLED"}""", ContentType.Application.Json))
@@ -338,18 +339,18 @@ ReservationRoutesTest {
     inner class Delete {
         @Test
         fun `returns 204 when manager deletes`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val manager = TestData.createManager()
-                    TestData.createReservation(
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val manager = db.seed.manager()
+                    db.seed.reservation(
                         employee = manager,
                         partySize = 4,
                         reservationDate = LocalDate(2026, 3, 20),
                         reservationTime = LocalTime(18, 0),
                     )
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response =
                     client.delete("/api/reservations/1") {
@@ -360,18 +361,18 @@ ReservationRoutesTest {
 
         @Test
         fun `returns 403 when cashier attempts`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val cashier = TestData.createCashier()
-                    TestData.createReservation(
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val cashier = db.seed.cashier()
+                    db.seed.reservation(
                         employee = cashier,
                         partySize = 4,
                         reservationDate = LocalDate(2026, 3, 20),
                         reservationTime = LocalTime(18, 0),
                     )
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response =
                     client.delete("/api/reservations/1") {
@@ -382,12 +383,12 @@ ReservationRoutesTest {
 
         @Test
         fun `returns 400 for invalid id`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createManager()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.manager()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response =
                     client.delete("/api/reservations/invalid") {
@@ -398,7 +399,7 @@ ReservationRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.delete("/api/reservations/1")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -409,11 +410,11 @@ ReservationRoutesTest {
     inner class Search {
         @Test
         fun `returns 200 with results`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    val admin = TestData.createAdmin()
-                    TestData.createReservation(
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    val admin = db.seed.admin()
+                    db.seed.reservation(
                         employee = admin,
                         guestName = "Alice Smith",
                         partySize = 4,
@@ -421,7 +422,7 @@ ReservationRoutesTest {
                         reservationTime = LocalTime(18, 0),
                     )
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/search?q=Alice") {
@@ -432,12 +433,12 @@ ReservationRoutesTest {
 
         @Test
         fun `returns 400 when query missing`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/search") {
@@ -448,7 +449,7 @@ ReservationRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/reservations/search?q=test")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -459,12 +460,12 @@ ReservationRoutesTest {
     inner class Availability {
         @Test
         fun `returns 200 for valid date`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/availability?date=2026-03-20") {
@@ -475,12 +476,12 @@ ReservationRoutesTest {
 
         @Test
         fun `returns 400 when date missing`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/reservations/availability") {
@@ -491,7 +492,7 @@ ReservationRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/reservations/availability?date=2026-03-20")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }

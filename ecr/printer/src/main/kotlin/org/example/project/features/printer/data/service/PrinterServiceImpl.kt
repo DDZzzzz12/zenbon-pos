@@ -28,10 +28,13 @@ import org.example.project.core.domain.enums.setup.IppDocumentFormat
 import org.example.project.core.domain.enums.setup.Language
 import org.example.project.core.domain.enums.setup.PrinterType
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.printer.domain.models.PrinterLocation
+import org.example.project.db.Transactor
+import org.example.project.features.printer.domain.models.NewPrintJob
+import org.example.project.features.printer.domain.models.PrinterLocationRecord
+import org.example.project.features.printer.domain.models.PrinterSetupRecord
 import org.example.project.features.printer.domain.repository.PrintJobHistoryRepository
 import org.example.project.features.printer.domain.repository.PrinterConfigurationRepository
+import org.example.project.features.printer.domain.repository.PrinterLocationRepository
 import org.example.project.features.printer.domain.service.PrinterService
 import org.example.project.features.printer.domain.service.ReceiptPdfRenderer
 import org.example.project.features.setup.domain.service.ShopInfoService
@@ -43,7 +46,6 @@ import org.example.project.printer.core.enums.Alignment
 import org.example.project.printer.core.enums.CutType
 import org.example.project.printer.core.enums.FontSize
 import org.example.project.printer.ipp.domain.service.IppPrinterService
-import org.example.project.utils.dbQuery
 import org.slf4j.LoggerFactory
 import kotlin.time.Clock
 import kotlin.time.ExperimentalTime
@@ -51,20 +53,30 @@ import kotlin.time.ExperimentalTime
 /**
  * Printer service implementation.
  *
- * Main orchestrator for print operations handling the complete workflow:
- * configuration -> formatting -> printing -> audit logging.
+ * Every print runs in three steps (slice-2 Decision 5): the printer configuration is read into a [PrinterTarget]
+ * snapshot in one [Transactor] read, the document is formatted and sent to the printer with no transaction open,
+ * and the job is recorded in its own write ([recordJob]; a failed insert yields `printJobId = null`). A printer
+ * that blocks therefore pins no database connection.
  */
 @OptIn(ExperimentalTime::class)
 class PrinterServiceImpl(
     private val printerConfigRepository: PrinterConfigurationRepository,
+    private val printerLocationRepository: PrinterLocationRepository,
     private val printJobHistoryRepository: PrintJobHistoryRepository,
     private val printFormatterService: PrintFormatterService,
     private val printerServiceFactory: PrinterServiceFactory,
     private val shopInfoService: ShopInfoService,
     private val ippPrinterService: IppPrinterService,
     private val pdfGenerationService: ReceiptPdfRenderer,
+    private val tx: Transactor,
 ) : PrinterService {
     private val logger = LoggerFactory.getLogger(PrinterServiceImpl::class.java)
+
+    /** The printer a job goes to and the location using its setup (the two are 1:1), read in one transaction. */
+    private data class PrinterTarget(
+        val setup: PrinterSetupRecord,
+        val location: PrinterLocationRecord?,
+    )
 
     /**
      * Build ShopHeaderData from the default shop info record.
@@ -81,120 +93,126 @@ class PrinterServiceImpl(
         )
     }
 
+    /** The printer [printerId] (or the default printer) with its location; null when there is none. Runs inside the caller's `tx.run`. */
+    private fun findTarget(printerId: Long?): PrinterTarget? {
+        val setup =
+            (if (printerId != null) printerConfigRepository.getPrinterById(printerId) else printerConfigRepository.getDefaultPrinter())
+                ?: return null
+        return PrinterTarget(setup, printerLocationRepository.findBySetupId(setup.id))
+    }
+
+    /** [findTarget] in its own read transaction; no printer configured throws today's 404. */
+    private suspend fun readTarget(printerId: Long?): PrinterTarget = tx.run { findTarget(printerId) } ?: throw printerNotConfigured()
+
+    /** Records [job] in its own write transaction; a failure to record yields null, as it always has. */
+    private suspend fun recordJob(job: NewPrintJob): Long? =
+        try {
+            tx.run(write = true) { printJobHistoryRepository.createPrintJob(job) }
+        } catch (_: Exception) {
+            null
+        }
+
+    /** Sends [data] to [setup] as ESC/POS: over IPP, or through the transport of its type. */
+    private suspend fun sendEscPos(
+        data: ByteArray,
+        setup: PrinterSetupRecord,
+    ): String =
+        if (setup.printerType == PrinterType.IPP) {
+            val uri = setup.printerIp ?: throw ippUriNotConfigured()
+            ippPrinterService.printViaIpp(data, uri, IppDocumentFormat.ESC_POS)
+        } else {
+            val printService = printerServiceFactory.getPrintService(setup.printerType)
+            val printerIdentifier =
+                buildPrinterIdentifier(setup)
+                    ?: throw printerIdentifierNotConfigured()
+            printService.print(data, printerIdentifier)
+        }
+
+    /** Sends a PDF to [setup], an IPP printer. */
+    private suspend fun sendPdf(
+        data: ByteArray,
+        setup: PrinterSetupRecord,
+    ): String {
+        val uri = setup.printerIp ?: throw ippUriNotConfigured()
+        return ippPrinterService.printViaIpp(data, uri, IppDocumentFormat.PDF)
+    }
+
+    private fun PrinterSetupRecord.printsPdf(): Boolean = printerType == PrinterType.IPP && ippDocumentFormat == IppDocumentFormat.PDF
+
+    private fun Result<String>.jobStatus(): PrinterDto.PrintJobStatus = if (isSuccess) PrinterDto.PrintJobStatus.SUCCESS else PrinterDto.PrintJobStatus.FAILED
+
+    /** The response for [printResult]: the printer's message, or the failure's ([failureFallback] if it has none). */
+    private fun Result<String>.toResponse(
+        jobId: Long?,
+        failureFallback: String = "Unknown error occurred",
+    ): PrinterDto.PrintResponseDto =
+        PrinterDto.PrintResponseDto(
+            success = isSuccess,
+            message = if (isSuccess) getOrNull() ?: "OK" else exceptionOrNull()?.message ?: failureFallback,
+            printJobId = jobId,
+            timestamp = Clock.System.now().toString(),
+        )
+
     /**
      * Print a bill to a thermal printer.
+     *
+     * The checks (no printer 404, no location 400, bill printing disabled 400) run in that order in the read
+     * transaction; the shop header is read in its own before the I/O.
      */
     override suspend fun printBill(
         bill: BillDto.BillResponseDto,
-        employee: Employee,
+        printedBy: String,
         printerId: Long?,
         bewirtungsbeleg: Boolean,
-    ): PrinterDto.PrintResponseDto =
-        dbQuery {
-            logger.info(
-                "PrinterServiceImpl.printBill: printing bill billId={}, printerId={}, employee={}",
-                bill.billId,
-                printerId,
-                employee.employeeNumber,
-            )
-            // Step 1: Get printer configuration
-            val printer =
-                (
-                    if (printerId != null) {
-                        printerConfigRepository.getPrinterById(printerId)
-                    } else {
-                        printerConfigRepository.getDefaultPrinter()
-                    }
-                ) ?: throw printerNotConfigured()
-
-            val location =
-                printer.printerLocation
-                    ?: throw printerLocationNotConfigured()
-
-            if (!location.printBill) throw billPrintingDisabled()
-
-            // Step 2: Format data and execute print based on printer type + document format
-            val shopHeader = getShopHeader()
-            val printResult: kotlin.Result<String> =
-                runCatching {
-                    if (printer.printerType == PrinterType.IPP && printer.ippDocumentFormat == IppDocumentFormat.PDF) {
-                        val pdfData = pdfGenerationService.generateBillReceiptPdf(bill, shopHeader)
-                        val uri = printer.printerIp ?: throw ippUriNotConfigured()
-                        ippPrinterService.printViaIpp(pdfData, uri, IppDocumentFormat.PDF)
-                    } else {
-                        val formattedData = printFormatterService.formatBill(bill, shopHeader, Language.GERMAN, bewirtungsbeleg)
-                        if (printer.printerType == PrinterType.IPP) {
-                            val uri = printer.printerIp ?: throw ippUriNotConfigured()
-                            ippPrinterService.printViaIpp(formattedData, uri, IppDocumentFormat.ESC_POS)
-                        } else {
-                            val printService = printerServiceFactory.getPrintService(printer.printerType)
-                            val printerIdentifier =
-                                buildPrinterIdentifier(printer)
-                                    ?: throw printerIdentifierNotConfigured()
-                            printService.print(formattedData, printerIdentifier)
-                        }
-                    }
-                }
-
-            // Step 3: Determine status and error message
-            val status =
-                if (printResult.isSuccess) {
-                    PrinterDto.PrintJobStatus.SUCCESS
-                } else {
-                    PrinterDto.PrintJobStatus.FAILED
-                }
-            val errorMessage = printResult.exceptionOrNull()?.message
-
-            // Step 4: Log to audit trail
-            val jobId =
-                try {
-                    printJobHistoryRepository.createPrintJob(
-                        printType = PrinterDto.PrintType.BILL,
-                        printerType = printer.printerType,
-                        documentId = bill.billId.toString(),
-                        status = status,
-                        errorMessage = errorMessage,
-                        printedBy = employee.employeeNumber,
-                        printerLocationId = location.id.value,
-                    )
-                } catch (_: Exception) {
-                    null
-                }
-
-            // Step 5: Build and return response
-            if (printResult.isSuccess) {
-                logger.info(
-                    "PrinterServiceImpl.printBill: successfully printed bill billId={}, jobId={}",
-                    bill.billId,
-                    jobId,
-                )
-                PrinterDto.PrintResponseDto(
-                    success = true,
-                    message = printResult.getOrNull() ?: "OK",
-                    printJobId = jobId,
-                    timestamp = Clock.System.now().toString(),
-                )
-            } else {
-                logger.warn(
-                    "PrinterServiceImpl.printBill: failed to print bill billId={}, error={}",
-                    bill.billId,
-                    errorMessage,
-                )
-                PrinterDto.PrintResponseDto(
-                    success = false,
-                    message = errorMessage ?: "Unknown error occurred",
-                    printJobId = jobId,
-                    timestamp = Clock.System.now().toString(),
-                )
+    ): PrinterDto.PrintResponseDto {
+        logger.info(
+            "PrinterServiceImpl.printBill: printing bill billId={}, printerId={}, employee={}",
+            bill.billId,
+            printerId,
+            printedBy,
+        )
+        val (printer, location) =
+            tx.run {
+                val target = findTarget(printerId) ?: throw printerNotConfigured()
+                val location = target.location ?: throw printerLocationNotConfigured()
+                if (!location.printBill) throw billPrintingDisabled()
+                target.setup to location
             }
+        val shopHeader = getShopHeader()
+
+        val printResult: Result<String> =
+            runCatching {
+                if (printer.printsPdf()) {
+                    sendPdf(pdfGenerationService.generateBillReceiptPdf(bill, shopHeader), printer)
+                } else {
+                    sendEscPos(printFormatterService.formatBill(bill, shopHeader, Language.GERMAN, bewirtungsbeleg), printer)
+                }
+            }
+
+        val errorMessage = printResult.exceptionOrNull()?.message
+        val jobId =
+            recordJob(
+                NewPrintJob(
+                    printType = PrinterDto.PrintType.BILL,
+                    printerType = printer.printerType,
+                    documentId = bill.billId.toString(),
+                    status = printResult.jobStatus(),
+                    errorMessage = errorMessage,
+                    printedBy = printedBy,
+                    printerLocationId = location.id,
+                ),
+            )
+
+        if (printResult.isSuccess) {
+            logger.info("PrinterServiceImpl.printBill: successfully printed bill billId={}, jobId={}", bill.billId, jobId)
+        } else {
+            logger.warn("PrinterServiceImpl.printBill: failed to print bill billId={}, error={}", bill.billId, errorMessage)
         }
+        return printResult.toResponse(jobId)
+    }
 
     /**
      * Print an order to a kitchen/bar printer.
-     *
-     * The DB transaction is held only for the printer-config lookup. Network/IPP/USB I/O
-     * runs outside `dbQuery` so a non-responsive printer can't pin a Hikari connection
-     * (Exposed entities lazy-load, so all needed fields are extracted into a snapshot first).
      */
     override suspend fun printOrder(
         order: OrderDto.OrderResponseDto,
@@ -203,180 +221,62 @@ class PrinterServiceImpl(
         takeAway: Boolean,
     ): PrinterDto.PrintResponseDto {
         logger.info("PrinterServiceImpl.printOrder: printing order orderId={}, printerId={}", order.orderId, printerId)
-
-        // Step 1: Snapshot printer config inside dbQuery (no I/O here)
-        val snapshot =
-            dbQuery {
-                val printer =
-                    if (printerId != null) {
-                        printerConfigRepository.getPrinterById(printerId)
-                    } else {
-                        printerConfigRepository.getDefaultPrinter()
-                    } ?: return@dbQuery null
-
-                PrinterSnapshot(
-                    printerType = printer.printerType,
-                    printerIp = printer.printerIp,
-                    printerPort = printer.printerPort,
-                    printerName = printer.printerName,
-                    ippDocumentFormat = printer.ippDocumentFormat,
-                    language = printer.printerLocation?.language,
-                    beepMode = printer.printerLocation?.beepMode ?: BeepMode.DISABLED,
-                    printerLocationId = printer.printerLocation?.id?.value,
-                )
-            } ?: throw printerNotConfigured()
+        val (printer, location) = readTarget(printerId)
 
         val effectiveLanguage =
-            language ?: snapshot.language
+            language ?: location?.language
                 ?: throw printerLocationLanguageNotConfigured()
 
-        // Step 2: Format and print outside dbQuery — TCP/IPP I/O cannot pin a DB connection
         val printResult: Result<String> =
             runCatching {
-                if (snapshot.printerType == PrinterType.IPP && snapshot.ippDocumentFormat == IppDocumentFormat.PDF) {
-                    val pdfData = pdfGenerationService.generateOrderReceiptPdf(order, takeAway)
-                    val uri = snapshot.printerIp ?: throw ippUriNotConfigured()
-                    ippPrinterService.printViaIpp(pdfData, uri, IppDocumentFormat.PDF)
+                if (printer.printsPdf()) {
+                    sendPdf(pdfGenerationService.generateOrderReceiptPdf(order, takeAway), printer)
                 } else {
-                    val formattedData = printFormatterService.formatOrder(order, effectiveLanguage, snapshot.beepMode, takeAway)
-                    if (snapshot.printerType == PrinterType.IPP) {
-                        val uri = snapshot.printerIp ?: throw ippUriNotConfigured()
-                        ippPrinterService.printViaIpp(formattedData, uri, IppDocumentFormat.ESC_POS)
-                    } else {
-                        val printService = printerServiceFactory.getPrintService(snapshot.printerType)
-                        val printerIdentifier =
-                            snapshot.buildIdentifier()
-                                ?: throw printerIdentifierNotConfigured()
-                        printService.print(formattedData, printerIdentifier)
-                    }
+                    val beepMode = location?.beepMode ?: BeepMode.DISABLED
+                    sendEscPos(printFormatterService.formatOrder(order, effectiveLanguage, beepMode, takeAway), printer)
                 }
             }
 
-        // Step 3: Determine status and error message
-        val status =
-            if (printResult.isSuccess) {
-                PrinterDto.PrintJobStatus.SUCCESS
-            } else {
-                PrinterDto.PrintJobStatus.FAILED
-            }
         val errorMessage = printResult.exceptionOrNull()?.message
-
-        // Step 4: Log to audit trail (separate dbQuery)
         val jobId =
-            try {
-                dbQuery {
-                    printJobHistoryRepository.createPrintJob(
-                        printType = PrinterDto.PrintType.ORDER,
-                        printerType = snapshot.printerType,
-                        documentId = order.orderId.toString(),
-                        status = status,
-                        errorMessage = errorMessage,
-                        printedBy = order.employeeId,
-                        printerLocationId = snapshot.printerLocationId,
-                    )
-                }
-            } catch (_: Exception) {
-                null
-            }
+            recordJob(
+                NewPrintJob(
+                    printType = PrinterDto.PrintType.ORDER,
+                    printerType = printer.printerType,
+                    documentId = order.orderId.toString(),
+                    status = printResult.jobStatus(),
+                    errorMessage = errorMessage,
+                    printedBy = order.employeeId,
+                    printerLocationId = location?.id,
+                ),
+            )
 
-        // Step 5: Build and return response
-        return if (printResult.isSuccess) {
-            logger.info(
-                "PrinterServiceImpl.printOrder: successfully printed order orderId={}, jobId={}",
-                order.orderId,
-                jobId,
-            )
-            PrinterDto.PrintResponseDto(
-                success = true,
-                message = printResult.getOrNull() ?: "OK",
-                printJobId = jobId,
-                timestamp = Clock.System.now().toString(),
-            )
+        if (printResult.isSuccess) {
+            logger.info("PrinterServiceImpl.printOrder: successfully printed order orderId={}, jobId={}", order.orderId, jobId)
         } else {
-            logger.warn(
-                "PrinterServiceImpl.printOrder: failed to print order orderId={}, error={}",
-                order.orderId,
-                errorMessage,
-            )
-            PrinterDto.PrintResponseDto(
-                success = false,
-                message = errorMessage ?: "Unknown error occurred",
-                printJobId = jobId,
-                timestamp = Clock.System.now().toString(),
-            )
+            logger.warn("PrinterServiceImpl.printOrder: failed to print order orderId={}, error={}", order.orderId, errorMessage)
         }
-    }
-
-    private data class PrinterSnapshot(
-        val printerType: PrinterType,
-        val printerIp: String?,
-        val printerPort: Int?,
-        val printerName: String?,
-        val ippDocumentFormat: IppDocumentFormat?,
-        val language: Language?,
-        val beepMode: BeepMode,
-        val printerLocationId: Long?,
-    ) {
-        fun buildIdentifier(): String? =
-            when (printerType) {
-                PrinterType.USB -> printerName
-                PrinterType.NETWORK -> "$printerIp:${printerPort ?: 9100}"
-                PrinterType.IPP -> printerIp
-            }
+        return printResult.toResponse(jobId)
     }
 
     /**
-     * Print a Z-Bon (end-of-day report) to a printer.
+     * Print a Z-Bon (end-of-day report) to a printer. No print job is recorded for a Z-Bon (as before).
      */
     override suspend fun printZBon(
         format: suspend () -> ByteArray,
         printerId: Long?,
     ): PrinterDto.PrintResponseDto {
         logger.info("PrinterServiceImpl.printZBon: printing Z-Bon, printerId={}", printerId)
-        // Step 1: Get printer configuration
-        val printer =
-            dbQuery {
-                if (printerId != null) {
-                    printerConfigRepository.getPrinterById(printerId)
-                } else {
-                    printerConfigRepository.getDefaultPrinter()
-                }
-            } ?: throw printerNotConfigured()
+        val printer = readTarget(printerId).setup
 
-        // Step 2: Format + print
-        val printResult: kotlin.Result<String> =
-            runCatching {
-                val formattedData = format()
-                if (printer.printerType == PrinterType.IPP) {
-                    val uri = printer.printerIp ?: throw ippUriNotConfigured()
-                    ippPrinterService.printViaIpp(formattedData, uri, IppDocumentFormat.ESC_POS)
-                } else {
-                    val printService = printerServiceFactory.getPrintService(printer.printerType)
-                    val printerIdentifier =
-                        buildPrinterIdentifier(printer)
-                            ?: throw printerIdentifierNotConfigured()
-                    printService.print(formattedData, printerIdentifier)
-                }
-            }
+        val printResult: Result<String> = runCatching { sendEscPos(format(), printer) }
 
-        return if (printResult.isSuccess) {
+        if (printResult.isSuccess) {
             logger.info("PrinterServiceImpl.printZBon: successfully printed Z-Bon")
-            PrinterDto.PrintResponseDto(
-                success = true,
-                message = printResult.getOrNull() ?: "OK",
-                printJobId = null,
-                timestamp = Clock.System.now().toString(),
-            )
         } else {
-            val zbonError = printResult.exceptionOrNull()?.message ?: "Unknown error"
-            logger.warn("PrinterServiceImpl.printZBon: failed to print Z-Bon, error={}", zbonError)
-            PrinterDto.PrintResponseDto(
-                success = false,
-                message = zbonError,
-                printJobId = null,
-                timestamp = Clock.System.now().toString(),
-            )
+            logger.warn("PrinterServiceImpl.printZBon: failed to print Z-Bon, error={}", printResult.exceptionOrNull()?.message ?: "Unknown error")
         }
+        return printResult.toResponse(jobId = null, failureFallback = "Unknown error")
     }
 
     /**
@@ -391,100 +291,45 @@ class PrinterServiceImpl(
         printerId: Long?,
     ): PrinterDto.PrintResponseDto {
         logger.info("PrinterServiceImpl.printReferencePrint: printing reference for table={}", tableNumber)
+        val (printer, location) = readTarget(printerId)
 
-        val printer =
-            if (printerId != null) {
-                printerConfigRepository.getPrinterById(printerId)
-            } else {
-                printerConfigRepository.getDefaultPrinter()
-            } ?: throw printerNotConfigured()
-
-        val printResult: kotlin.Result<String> =
+        val printResult: Result<String> =
             runCatching {
-                if (printer.printerType == PrinterType.IPP && printer.ippDocumentFormat == IppDocumentFormat.PDF) {
-                    val pdfData =
-                        pdfGenerationService.generateReferencePrintPdf(
-                            shopHeader,
-                            tableNumber,
-                            employeeNumber,
-                            dateTime,
-                            items,
-                        )
-                    val uri = printer.printerIp ?: throw ippUriNotConfigured()
-                    ippPrinterService.printViaIpp(pdfData, uri, IppDocumentFormat.PDF)
+                if (printer.printsPdf()) {
+                    sendPdf(pdfGenerationService.generateReferencePrintPdf(shopHeader, tableNumber, employeeNumber, dateTime, items), printer)
                 } else {
                     val formattedData =
-                        printFormatterService.formatReferencePrint(
-                            shopHeader,
-                            tableNumber,
-                            employeeNumber,
-                            dateTime,
-                            items,
-                            Language.GERMAN,
-                        )
-                    if (printer.printerType == PrinterType.IPP) {
-                        val uri = printer.printerIp ?: throw ippUriNotConfigured()
-                        ippPrinterService.printViaIpp(formattedData, uri, IppDocumentFormat.ESC_POS)
-                    } else {
-                        val printService = printerServiceFactory.getPrintService(printer.printerType)
-                        val printerIdentifier =
-                            buildPrinterIdentifier(printer)
-                                ?: throw printerIdentifierNotConfigured()
-                        printService.print(formattedData, printerIdentifier)
-                    }
+                        printFormatterService.formatReferencePrint(shopHeader, tableNumber, employeeNumber, dateTime, items, Language.GERMAN)
+                    sendEscPos(formattedData, printer)
                 }
             }
 
-        val status =
-            if (printResult.isSuccess) {
-                PrinterDto.PrintJobStatus.SUCCESS
-            } else {
-                PrinterDto.PrintJobStatus.FAILED
-            }
         val errorMessage = printResult.exceptionOrNull()?.message
-
         val jobId =
-            try {
-                printJobHistoryRepository.createPrintJob(
+            recordJob(
+                NewPrintJob(
                     printType = PrinterDto.PrintType.REFERENCE_PRINT,
                     printerType = printer.printerType,
                     documentId = "table-$tableNumber",
-                    status = status,
+                    status = printResult.jobStatus(),
                     errorMessage = errorMessage,
                     printedBy = employeeNumber,
-                    printerLocationId = printer.printerLocation?.id?.value,
-                )
-            } catch (_: Exception) {
-                null
-            }
+                    printerLocationId = location?.id,
+                ),
+            )
 
-        return if (printResult.isSuccess) {
+        if (printResult.isSuccess) {
             logger.info("PrinterServiceImpl.printReferencePrint: success for table={}, jobId={}", tableNumber, jobId)
-            PrinterDto.PrintResponseDto(
-                success = true,
-                message = printResult.getOrNull() ?: "OK",
-                printJobId = jobId,
-                timestamp = Clock.System.now().toString(),
-            )
         } else {
-            logger.warn(
-                "PrinterServiceImpl.printReferencePrint: failed for table={}, error={}",
-                tableNumber,
-                errorMessage,
-            )
-            PrinterDto.PrintResponseDto(
-                success = false,
-                message = errorMessage ?: "Unknown error occurred",
-                printJobId = jobId,
-                timestamp = Clock.System.now().toString(),
-            )
+            logger.warn("PrinterServiceImpl.printReferencePrint: failed for table={}, error={}", tableNumber, errorMessage)
         }
+        return printResult.toResponse(jobId)
     }
 
     /**
      * Build printer identifier string from printer setup entity.
      */
-    private fun buildPrinterIdentifier(printer: org.example.project.features.printer.domain.models.PrinterSetup): String? =
+    private fun buildPrinterIdentifier(printer: PrinterSetupRecord): String? =
         when (printer.printerType) {
             PrinterType.USB -> printer.printerName
             PrinterType.NETWORK -> "${printer.printerIp}:${printer.printerPort ?: 9100}"
@@ -503,27 +348,22 @@ class PrinterServiceImpl(
             printerLocationId,
             printedBy,
         )
-        // Step 1: Get printer location and setup
-        val (locationName, printerSetup, printerType, ippFormat) =
-            dbQuery {
-                val location =
-                    PrinterLocation.findById(printerLocationId)
-                        ?: throw printerLocationNotFound(printerLocationId)
-                val setup = location.printerSetup
-                TestPrintConfig(location.printerLocation, setup, setup.printerType, setup.ippDocumentFormat)
-            }
+        val location =
+            tx.run { printerLocationRepository.findById(printerLocationId) }
+                ?: throw printerLocationNotFound(printerLocationId)
+        val printerSetup = location.setup
+        val printerType = printerSetup.printerType
+        val ippFormat = printerSetup.ippDocumentFormat
 
-        // Step 2: Generate test page content
         val testPageBytes =
             generateTestPage(
-                locationName = locationName,
+                locationName = location.printerLocation,
                 printerType = printerType,
                 printerSetup = printerSetup,
                 ippFormat = ippFormat,
             )
 
-        // Step 3: Execute print based on printer type
-        val printResult: kotlin.Result<String> =
+        val printResult: Result<String> =
             runCatching {
                 if (printerType == PrinterType.IPP) {
                     val uri = printerSetup.printerIp ?: throw ippUriNotConfigured()
@@ -538,44 +378,25 @@ class PrinterServiceImpl(
                 }
             }
 
-        val status =
-            if (printResult.isSuccess) {
-                PrinterDto.PrintJobStatus.SUCCESS
-            } else {
-                PrinterDto.PrintJobStatus.FAILED
-            }
         val errorMessage = printResult.exceptionOrNull()?.message
-
-        // Step 5: Log to audit trail
         val jobId =
-            try {
-                dbQuery {
-                    printJobHistoryRepository.createPrintJob(
-                        printType = PrinterDto.PrintType.TEST_PRINT,
-                        printerType = printerType,
-                        documentId = "test-print-$printerLocationId",
-                        status = status,
-                        errorMessage = errorMessage,
-                        printedBy = printedBy,
-                        printerLocationId = printerLocationId,
-                    )
-                }
-            } catch (_: Exception) {
-                null
-            }
+            recordJob(
+                NewPrintJob(
+                    printType = PrinterDto.PrintType.TEST_PRINT,
+                    printerType = printerType,
+                    documentId = "test-print-$printerLocationId",
+                    status = printResult.jobStatus(),
+                    errorMessage = errorMessage,
+                    printedBy = printedBy,
+                    printerLocationId = printerLocationId,
+                ),
+            )
 
-        // Step 6: Build and return response
-        return if (printResult.isSuccess) {
+        if (printResult.isSuccess) {
             logger.info(
                 "PrinterServiceImpl.testPrint: successfully sent test print to location {}, jobId={}",
                 printerLocationId,
                 jobId,
-            )
-            PrinterDto.PrintResponseDto(
-                success = true,
-                message = "Test print sent successfully",
-                printJobId = jobId,
-                timestamp = Clock.System.now().toString(),
             )
         } else {
             logger.warn(
@@ -583,13 +404,8 @@ class PrinterServiceImpl(
                 printerLocationId,
                 errorMessage,
             )
-            PrinterDto.PrintResponseDto(
-                success = false,
-                message = errorMessage ?: "Test print failed",
-                printJobId = jobId,
-                timestamp = Clock.System.now().toString(),
-            )
         }
+        return printResult.map { "Test print sent successfully" }.toResponse(jobId, failureFallback = "Test print failed")
     }
 
     /**
@@ -598,7 +414,7 @@ class PrinterServiceImpl(
     private suspend fun generateTestPage(
         locationName: String,
         printerType: PrinterType,
-        printerSetup: org.example.project.features.printer.domain.models.PrinterSetup,
+        printerSetup: PrinterSetupRecord,
         ippFormat: IppDocumentFormat?,
     ): ByteArray =
         if (printerType == PrinterType.IPP && ippFormat == IppDocumentFormat.PDF) {
@@ -613,7 +429,7 @@ class PrinterServiceImpl(
     private fun generateEscPosTestPage(
         locationName: String,
         printerType: PrinterType,
-        printerSetup: org.example.project.features.printer.domain.models.PrinterSetup,
+        printerSetup: PrinterSetupRecord,
     ): ByteArray {
         val printerIdentifier = buildPrinterIdentifier(printerSetup) ?: "Unknown"
         val timestamp =
@@ -655,7 +471,7 @@ class PrinterServiceImpl(
      */
     private suspend fun generatePdfTestPage(
         locationName: String,
-        printerSetup: org.example.project.features.printer.domain.models.PrinterSetup,
+        printerSetup: PrinterSetupRecord,
     ): ByteArray {
         val timestamp =
             Clock.System
@@ -672,53 +488,6 @@ class PrinterServiceImpl(
             timestamp = timestamp,
         )
     }
-
-    /**
-     * Build a failure PrintResponseDto when formatting fails. Logs to audit trail
-     * with status=FAILED so the failure is recorded even though the caller does
-     * not see a thrown exception.
-     */
-    private suspend fun buildFailureResponse(
-        printerType: PrinterType,
-        printerLocationId: Long?,
-        printType: PrinterDto.PrintType,
-        documentId: String,
-        printedBy: String,
-        errorMessage: String,
-    ): PrinterDto.PrintResponseDto {
-        val jobId =
-            try {
-                dbQuery {
-                    printJobHistoryRepository.createPrintJob(
-                        printType = printType,
-                        printerType = printerType,
-                        documentId = documentId,
-                        status = PrinterDto.PrintJobStatus.FAILED,
-                        errorMessage = errorMessage,
-                        printedBy = printedBy,
-                        printerLocationId = printerLocationId,
-                    )
-                }
-            } catch (_: Exception) {
-                null
-            }
-        return PrinterDto.PrintResponseDto(
-            success = false,
-            message = errorMessage,
-            printJobId = jobId,
-            timestamp = Clock.System.now().toString(),
-        )
-    }
-
-    /**
-     * Data class for extracting printer location config from DB transaction.
-     */
-    private data class TestPrintConfig(
-        val locationName: String,
-        val printerSetup: org.example.project.features.printer.domain.models.PrinterSetup,
-        val printerType: PrinterType,
-        val ippFormat: IppDocumentFormat?,
-    )
 
     // ---- PosException helpers ----
 

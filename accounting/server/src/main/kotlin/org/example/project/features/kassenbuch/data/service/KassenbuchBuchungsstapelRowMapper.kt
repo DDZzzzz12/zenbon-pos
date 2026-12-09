@@ -5,15 +5,15 @@ import org.example.project.core.domain.dto.datev.DatevAccountMappingDto
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchLineKind
 import org.example.project.core.error.PosErrorCode
 import org.example.project.export.datevbuchungsstapel.model.BuchungsstapelRowInput
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.kassenbuch.domain.models.KassenbuchLineItem
+import org.example.project.features.kassenbuch.domain.models.KassenbuchEntryView
+import org.example.project.features.kassenbuch.domain.models.KassenbuchLineItemRecord
 import org.example.project.infrastructure.errors.PosException
 import org.slf4j.LoggerFactory
 import java.math.BigDecimal
 import java.time.LocalDate
 
 /**
- * Maps a [KassenbuchHeader] and its line items to [BuchungsstapelRowInput]s.
+ * Maps a Kassenbuch entry ([KassenbuchEntryView]) and its lines to [BuchungsstapelRowInput]s.
  * Shared by the plain Buchungsstapel export and the Buchungsstapel-mit-Belegen export.
  *
  * @param belegLink optional pre-formatted DATEV Beleglink cell value applied to every
@@ -23,29 +23,30 @@ object KassenbuchBuchungsstapelRowMapper {
     private val logger = LoggerFactory.getLogger(KassenbuchBuchungsstapelRowMapper::class.java)
 
     fun mapHeader(
-        header: KassenbuchHeader,
+        view: KassenbuchEntryView,
         belegLink: String? = null,
         mapping: DatevAccountMappingDto.MappingDto? = null,
     ): List<BuchungsstapelRowInput> {
+        val header = view.header
         val belegDate = parseBelegDatum(header.belegDatum)
         // Accounts resolve through KassenbuchAccountResolver.resolveLine: a NON-numeric
         // header.gegenkonto is dropped (spec §3.4) and a Storno resolves through the entry it
         // reverses — same accounts, opposite sign (the sign is already in its vorzBetrag, F64).
         // Belegfeld 1: plain for the fiscal Ladenkasse, book-prefixed for any other book, so two
         // books' identical per-book numbers cannot collide in one Buchungsstapel.
-        val belegNr = DatevBelegfeld1.of(header)
+        val belegNr = DatevBelegfeld1.of(view)
 
-        return header.lineItems.mapNotNull { li ->
+        return view.lines.mapNotNull { li ->
             val amount = li.vorzBetrag
             if (amount.compareTo(BigDecimal.ZERO) == 0) {
                 logger.warn(
                     "KassenbuchBuchungsstapelRowMapper: skipping zero-amount line item on header {}",
-                    header.id.value,
+                    header.id,
                 )
                 return@mapNotNull null
             }
 
-            val resolution = KassenbuchAccountResolver.resolveLine(header, li, mapping)
+            val resolution = KassenbuchAccountResolver.resolveLine(view, li, mapping)
             val buchungstext = (li.belegtext ?: header.belegtext).ifBlank { "Buchung" }
             when (resolution) {
                 is KassenbuchAccountResolver.Resolution.Mapped ->
@@ -54,7 +55,7 @@ object KassenbuchBuchungsstapelRowMapper {
                         belegDate = belegDate,
                         belegNr = belegNr,
                         buchungstext = buchungstext,
-                        konto = cashAccountOf(header, mappedKasseKonto = resolution.konto),
+                        konto = cashAccountOf(view, mappedKasseKonto = resolution.konto),
                         // Null when the cell's „Konto automatisch zuordnen" switch is off: the
                         // generator then writes the Gegenkonto (and BU) field empty, Konto and
                         // Soll/Haben unchanged, and the Steuerberater completes it in DATEV.
@@ -70,7 +71,7 @@ object KassenbuchBuchungsstapelRowMapper {
                 // contra account in Konto for five entry types, inverting the booking. An
                 // unresolvable line is a configuration gap the operator must close, and a refused
                 // export is the only outcome that cannot become a wrong one in the ledger.
-                KassenbuchAccountResolver.Resolution.Legacy -> throw unresolvableLine(header, li)
+                KassenbuchAccountResolver.Resolution.Legacy -> throw unresolvableLine(view, li)
             }
         }
     }
@@ -87,15 +88,15 @@ object KassenbuchBuchungsstapelRowMapper {
      * back to `kasseKonto` as well rather than inventing an account.
      */
     private fun cashAccountOf(
-        header: KassenbuchHeader,
+        view: KassenbuchEntryView,
         mappedKasseKonto: Int,
     ): Int {
-        val book = header.cashBook
+        val book = view.cashBook
         if (book.isFiscal) return mappedKasseKonto
         return book.datevAccount.trim().toIntOrNull() ?: mappedKasseKonto.also {
             logger.warn(
                 "KassenbuchBuchungsstapelRowMapper: cash book {} has no numeric DATEV account ('{}'), using Kasse {}",
-                book.id.value,
+                book.id,
                 book.datevAccount,
                 mappedKasseKonto,
             )
@@ -122,10 +123,11 @@ object KassenbuchBuchungsstapelRowMapper {
      * fallback account, no default tender and no invented split on either branch.
      */
     private fun unresolvableLine(
-        header: KassenbuchHeader,
-        line: KassenbuchLineItem,
+        view: KassenbuchEntryView,
+        line: KassenbuchLineItemRecord,
     ): PosException {
-        if (line.kind == KassenbuchLineKind.RECEIVABLE_SETTLEMENT && line.paymentType == null) {
+        val header = view.header
+        if (line.kind == KassenbuchLineKind.RECEIVABLE_SETTLEMENT && line.paymentTypeId == null) {
             return PosException(
                 PosErrorCode.DATEV_ACCOUNT_MAPPING_REQUIRED,
                 HttpStatusCode.Conflict,
@@ -145,7 +147,7 @@ object KassenbuchBuchungsstapelRowMapper {
             HttpStatusCode.Conflict,
             "No DATEV account is configured for entry type ${header.entryType} " +
                 "(line kind ${line.kind}, VAT rate ${line.ustSatz ?: "-"}, " +
-                "payment type ${line.paymentType?.name ?: "-"}) on Beleg ${header.belegNr}. " +
+                "payment type ${line.paymentTypeId?.let { view.paymentTypeNames[it] } ?: "-"}) on Beleg ${header.belegNr}. " +
                 "Complete the account mapping under ${DatevBuchungsstapelMappingGate.MAPPING_LOCATION} and export again.",
         )
     }

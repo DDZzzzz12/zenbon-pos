@@ -74,4 +74,22 @@ class TablePatchTest {
             )
         assertEquals(before, after)
     }
+
+    @Test
+    fun `a free push that still names the acting employee and session leaves none on the card`() {
+        val before = listOf(table(1, "OCCUPIED").copy(openAmount = "12.00", currentSessionId = 9L, currentEmployeeNumber = "K001"))
+        val after =
+            before.patchTableStatus(
+                tableId = 1,
+                status = "FREE",
+                openAmount = null,
+                employeeNumber = "K002",
+                sessionId = 9L,
+                isTraining = true,
+            )
+        assertEquals("FREE", after.first().tableStatus)
+        assertNull(after.first().currentEmployeeNumber)
+        assertNull(after.first().currentSessionId)
+        assertEquals(false, after.first().isTraining)
+    }
 }

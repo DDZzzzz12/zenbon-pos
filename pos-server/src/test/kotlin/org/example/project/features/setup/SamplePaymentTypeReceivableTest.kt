@@ -1,25 +1,15 @@
 package org.example.project.features.setup
 
 import kotlinx.coroutines.runBlocking
-import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.dto.setup.InitialSetupDto
 import org.example.project.core.domain.enums.setup.SetupSteps
-import org.example.project.features.employee.data.repository.EmployeeInfoRepositoryImpl
-import org.example.project.features.employee.data.repository.EmployeeRepositoryImpl
-import org.example.project.features.payment.data.repository.PaymentTypeRepositoryImpl
-import org.example.project.features.payment.database.tables.PaymentTypeTable
-import org.example.project.features.payment.domain.models.PaymentType
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.data.repository.ShopInfoRepositoryImpl
-import org.example.project.features.setup.data.repository.VatRepositoryImpl
-import org.example.project.features.setup.data.service.InitialSetupServiceImpl
-import org.example.project.testutils.TestDatabase
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.core.neq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.features.payment.domain.repository.PaymentTypeRepository
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.initialSetupService
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -31,27 +21,20 @@ import kotlin.test.assertTrue
  * tender takes money and must stay non-receivable, or an ordinary card sale would be booked as an
  * open debt.
  */
+@Tag("testdb")
 @DisplayName("Sample seed — ÜBERWEISUNG is the only receivable default tender (4c-3)")
 class SamplePaymentTypeReceivableTest {
-    private val service =
-        InitialSetupServiceImpl(
-            EmployeeRepositoryImpl(),
-            EmployeeInfoRepositoryImpl(),
-            ShopInfoRepositoryImpl(),
-            ConfigurationRepository(),
-            PaymentTypeRepositoryImpl(),
-            VatRepositoryImpl(),
-            ShopConfigurationManager,
-        )
+    private lateinit var db: TestDbScope
+    private val service by lazy { db.initialSetupService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     private val samplePaymentTypes =
@@ -65,24 +48,20 @@ class SamplePaymentTypeReceivableTest {
         runBlocking {
             service.executeSetupStep(samplePaymentTypes)
 
-            transaction {
-                val transfer =
-                    assertNotNull(
-                        PaymentType.find { PaymentTypeTable.name eq "ÜBERWEISUNG" }.firstOrNull(),
-                        "the sample seed must create ÜBERWEISUNG",
-                    )
-                assertTrue(transfer.createsReceivable, "a bank transfer is settled auf Rechnung")
-
-                val takingTenders =
-                    PaymentType
-                        .find { PaymentTypeTable.name neq "ÜBERWEISUNG" }
-                        .toList()
-                assertTrue(takingTenders.isNotEmpty(), "the seed also creates cash and card tenders")
-                assertTrue(
-                    takingTenders.none { it.createsReceivable },
-                    "every money-taking tender must stay non-receivable, got " +
-                        takingTenders.filter { it.createsReceivable }.map { it.name },
+            val all = db.seed.read { db.seed.repository<PaymentTypeRepository>().getAllPaymentTypes(includeInactive = true) }
+            val transfer =
+                assertNotNull(
+                    all.firstOrNull { it.name == "ÜBERWEISUNG" },
+                    "the sample seed must create ÜBERWEISUNG",
                 )
-            }
+            assertTrue(transfer.createsReceivable, "a bank transfer is settled auf Rechnung")
+
+            val takingTenders = all.filter { it.name != "ÜBERWEISUNG" }
+            assertTrue(takingTenders.isNotEmpty(), "the seed also creates cash and card tenders")
+            assertTrue(
+                takingTenders.none { it.createsReceivable },
+                "every money-taking tender must stay non-receivable, got " +
+                    takingTenders.filter { it.createsReceivable }.map { it.name },
+            )
         }
 }

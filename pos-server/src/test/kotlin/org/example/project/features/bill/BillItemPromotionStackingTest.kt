@@ -12,28 +12,23 @@ import org.example.project.core.domain.enums.promotion.DiscountType
 import org.example.project.core.domain.enums.promotion.PromotionScope
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.websocket.NotificationHub
-import org.example.project.features.bill.RebookFixture.SaleSpec
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.product.domain.models.Product
-import org.example.project.features.promotion.database.tables.BillPromotionTable
-import org.example.project.features.promotion.domain.models.BillPromotion
-import org.example.project.features.promotion.domain.models.Promotion
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
+import org.example.project.features.dsfinvk.domain.service.DsfinvkExportService
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.decimal
+import org.example.project.testutils.seed.longOrNull
+import org.example.project.testutils.seed.sales.SeededRebookFixture
+import org.example.project.testutils.seed.sales.SeededRebookFixture.SaleSpec
+import org.example.project.testutils.seed.sales.promotion
+import org.example.project.testutils.seed.setTseMode
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
+import org.koin.core.context.GlobalContext
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
 import java.util.zip.ZipInputStream
@@ -50,13 +45,16 @@ import kotlin.test.assertTrue
  * was sold), the 7 % row 20.00 — which still passed the Σ rows == paid invariant and was signed and
  * exported as such.
  *
- * Every bill goes through the REAL bill service ([RebookFixture]). Under TseMode.SIMULATION
+ * Every bill goes through the REAL bill service ([SeededRebookFixture]). Under TseMode.SIMULATION
  * `TseTransaction.processDataHash` stores the signed processData verbatim.
  */
+@Tag("testdb")
 @DisplayName("Stacked item promotions never take an item below zero")
 class BillItemPromotionStackingTest {
     private val deviceId = "item-promo-stacking-device"
-    private val fixture = RebookFixture(deviceId)
+    private val fixtureDeviceId = deviceId
+    private lateinit var db: TestDbScope
+    private lateinit var fixture: SeededRebookFixture
     private var authorSeq = 0
 
     @AfterEach
@@ -72,26 +70,18 @@ class BillItemPromotionStackingTest {
     ): (Long) -> Long =
         { productId ->
             val n = ++authorSeq
-            val author = TestData.createAdmin(employeeNumber = "IPST_A$n", username = "ipst_a$n")
-            transaction {
-                val now = currentTimeStamp()
-                Promotion
-                    .new {
-                        this.name = name
-                        this.description = null
-                        this.discountType = type
-                        this.discountValue = BigDecimal(value)
-                        this.scope = PromotionScope.ITEM_SPECIFIC
-                        this.targetProduct = Product.findById(productId)!!
-                        this.isMultiUse = false
-                        this.combinable = true
-                        this.validFrom = now.toJavaLocalDateTime().minusSeconds(60).toKotlinLocalDateTime()
-                        this.validUntil = now.toJavaLocalDateTime().plusSeconds(600).toKotlinLocalDateTime()
-                        this.isActive = true
-                        this.createdBy = Employee.findById(author.id)!!
-                        this.createdAt = now
-                    }.id.value
-            }
+            val author = db.seed.admin(employeeNumber = "IPST_A$n", username = "ipst_a$n")
+            val now = currentTimeStamp()
+            db.seed.promotion(
+                name = name,
+                discountType = type,
+                discountValue = value,
+                scope = PromotionScope.ITEM_SPECIFIC,
+                createdBy = author.id,
+                targetProductId = productId,
+                validFrom = now.toJavaLocalDateTime().minusSeconds(60).toKotlinLocalDateTime(),
+                validUntil = now.toJavaLocalDateTime().plusSeconds(600).toKotlinLocalDateTime(),
+            )
         }
 
     private fun fixed(
@@ -113,22 +103,29 @@ class BillItemPromotionStackingTest {
 
     /** The bill's BillPromotion.deductedAmount rows in the order they were applied. */
     private fun deductions(billId: Long): List<String> =
-        BillPromotion
-            .find { BillPromotionTable.billId eq billId }
-            .orderBy(BillPromotionTable.id to SortOrder.ASC)
-            .map { it.deductedAmount.setScale(2).toPlainString() }
-
-    /** The bill's signed VAT rows as rate percent → gross. */
-    private fun rows(bill: Bill): Map<String, String> =
-        bill.vatDetails.associate {
-            it.vat.vatRate
-                .movePointRight(2)
-                .stripTrailingZeros()
-                .toPlainString() to it.totalAmount.setScale(2).toPlainString()
+        db.sql.rows("SELECT deducted_amount FROM bill_promotion WHERE bill_id = ? ORDER BY id", billId).map {
+            (it.decimal("deducted_amount")).setScale(2).toPlainString()
         }
 
-    private fun signedProcessData(bill: Bill): String =
-        assertNotNull(bill.tseTransaction, "bill ${bill.billNumber} must be TSE-signed, or this proves nothing").processDataHash!!
+    /** The bill's signed VAT rows as rate percent → gross. */
+    private fun rows(billId: Long): Map<String, String> =
+        db.sql
+            .rows("SELECT v.vat_rate, d.total_amount FROM bill_vat_detail d JOIN vat v ON v.id = d.vat_id WHERE d.bill_id = ?", billId)
+            .associate {
+                (it.decimal("vat_rate"))
+                    .movePointRight(2)
+                    .stripTrailingZeros()
+                    .toPlainString() to (it.decimal("total_amount")).setScale(2).toPlainString()
+            }
+
+    private fun billRow(billId: Long): Map<String, Any?> = db.sql.rows("SELECT * FROM bill WHERE id = ?", billId).single()
+
+    private fun Map<String, Any?>.money(column: String): BigDecimal = this.decimal(column)
+
+    private fun signedProcessData(bill: Map<String, Any?>): String {
+        val tse = assertNotNull(bill.longOrNull("tse_transaction_id"), "bill ${bill["bill_number"]} must be TSE-signed, or this proves nothing")
+        return db.sql.string("SELECT process_data_hash FROM tse_transaction WHERE id = ?", tse)!!
+    }
 
     private fun assertMoney(
         expected: String,
@@ -138,106 +135,108 @@ class BillItemPromotionStackingTest {
 
     @Test
     fun `two 8 euro promotions on a 10 euro item - the second takes only the 2 euro left`() =
-        testApp { _ ->
+        testDbApp { _, scope ->
+            db = scope
+            fixture = SeededRebookFixture(scope.seed, fixtureDeviceId)
             fixture.withSimulationTse {
                 val sale = saleOnTheTenEuroItem("20.00", fixed("A", "8.00"), fixed("B", "8.00"))
 
-                transaction {
-                    val bill = Bill.findById(sale.billId)!!
-                    assertEquals(listOf("8.00", "2.00"), deductions(sale.billId), "the second promotion takes only what is left")
-                    assertMoney("10.00", bill.promotionAmount, "Σ deductions == the item")
-                    assertMoney("20.00", bill.paidAmount, "paid")
-                    assertEquals(mapOf("19" to "0.00", "7" to "20.00"), rows(bill), "no negative row")
-                    assertEquals("Beleg^0.00_20.00_0.00_0.00_0.00^20.00:Unbar", signedProcessData(bill))
-                }
+                val bill = billRow(sale.billId)
+                assertEquals(listOf("8.00", "2.00"), deductions(sale.billId), "the second promotion takes only what is left")
+                assertMoney("10.00", bill.money("promotion_amount"), "Σ deductions == the item")
+                assertMoney("20.00", bill.money("paid_amount"), "paid")
+                assertEquals(mapOf("19" to "0.00", "7" to "20.00"), rows(sale.billId), "no negative row")
+                assertEquals("Beleg^0.00_20.00_0.00_0.00_0.00^20.00:Unbar", signedProcessData(bill))
             }
         }
 
     @Test
     fun `percentage then fixed on one item - the fixed promotion is capped at the rest`() =
-        testApp { _ ->
+        testDbApp { _, scope ->
+            db = scope
+            fixture = SeededRebookFixture(scope.seed, fixtureDeviceId)
             fixture.withSimulationTse {
                 val sale =
                     saleOnTheTenEuroItem("20.00", itemPromotion("Halber Preis", DiscountType.PERCENTAGE, "50.00"), fixed("Acht", "8.00"))
 
-                transaction {
-                    val bill = Bill.findById(sale.billId)!!
-                    assertEquals(listOf("5.00", "5.00"), deductions(sale.billId))
-                    assertEquals(mapOf("19" to "0.00", "7" to "20.00"), rows(bill))
-                    assertEquals("Beleg^0.00_20.00_0.00_0.00_0.00^20.00:Unbar", signedProcessData(bill))
-                }
+                val bill = billRow(sale.billId)
+                assertEquals(listOf("5.00", "5.00"), deductions(sale.billId))
+                assertEquals(mapOf("19" to "0.00", "7" to "20.00"), rows(sale.billId))
+                assertEquals("Beleg^0.00_20.00_0.00_0.00_0.00^20.00:Unbar", signedProcessData(bill))
             }
         }
 
     @Test
     fun `fixed then percentage - the percentage keeps the item price as its base`() =
-        testApp { _ ->
+        testDbApp { _, scope ->
+            db = scope
+            fixture = SeededRebookFixture(scope.seed, fixtureDeviceId)
             fixture.withSimulationTse {
                 // 3.00 off, then 50 % of the 10.00 price (5.00, not 50 % of the 7.00 left): 2.00 remain.
                 val sale =
                     saleOnTheTenEuroItem("22.00", fixed("Drei", "3.00"), itemPromotion("Halber Preis", DiscountType.PERCENTAGE, "50.00"))
 
-                transaction {
-                    val bill = Bill.findById(sale.billId)!!
-                    assertEquals(listOf("3.00", "5.00"), deductions(sale.billId))
-                    assertEquals(mapOf("19" to "2.00", "7" to "20.00"), rows(bill))
-                    assertEquals("Beleg^2.00_20.00_0.00_0.00_0.00^22.00:Unbar", signedProcessData(bill))
-                }
+                val bill = billRow(sale.billId)
+                assertEquals(listOf("3.00", "5.00"), deductions(sale.billId))
+                assertEquals(mapOf("19" to "2.00", "7" to "20.00"), rows(sale.billId))
+                assertEquals("Beleg^2.00_20.00_0.00_0.00_0.00^22.00:Unbar", signedProcessData(bill))
             }
         }
 
     @Test
     fun `fixed then free item - the free item takes what is left`() =
-        testApp { _ ->
+        testDbApp { _, scope ->
+            db = scope
+            fixture = SeededRebookFixture(scope.seed, fixtureDeviceId)
             fixture.withSimulationTse {
                 val sale = saleOnTheTenEuroItem("20.00", fixed("Drei", "3.00"), itemPromotion("Gratis", DiscountType.FREE_ITEM, "0"))
 
-                transaction {
-                    val bill = Bill.findById(sale.billId)!!
-                    assertEquals(listOf("3.00", "7.00"), deductions(sale.billId))
-                    assertEquals(mapOf("19" to "0.00", "7" to "20.00"), rows(bill))
-                    assertEquals("Beleg^0.00_20.00_0.00_0.00_0.00^20.00:Unbar", signedProcessData(bill))
-                }
+                val bill = billRow(sale.billId)
+                assertEquals(listOf("3.00", "7.00"), deductions(sale.billId))
+                assertEquals(mapOf("19" to "0.00", "7" to "20.00"), rows(sale.billId))
+                assertEquals("Beleg^0.00_20.00_0.00_0.00_0.00^20.00:Unbar", signedProcessData(bill))
             }
         }
 
     @Test
     fun `a third promotion that finds nothing left is recorded with zero`() =
-        testApp { _ ->
+        testDbApp { _, scope ->
+            db = scope
+            fixture = SeededRebookFixture(scope.seed, fixtureDeviceId)
             fixture.withSimulationTse {
                 val sale = saleOnTheTenEuroItem("20.00", fixed("Vier", "4.00"), fixed("Sechs", "6.00"), fixed("Fünf", "5.00"))
 
-                transaction {
-                    val bill = Bill.findById(sale.billId)!!
-                    assertEquals(listOf("4.00", "6.00", "0.00"), deductions(sale.billId), "the audit row stays, at zero")
-                    assertMoney("10.00", bill.promotionAmount, "Σ deductions")
-                    assertEquals(mapOf("19" to "0.00", "7" to "20.00"), rows(bill))
-                    assertEquals("Beleg^0.00_20.00_0.00_0.00_0.00^20.00:Unbar", signedProcessData(bill))
-                }
+                val bill = billRow(sale.billId)
+                assertEquals(listOf("4.00", "6.00", "0.00"), deductions(sale.billId), "the audit row stays, at zero")
+                assertMoney("10.00", bill.money("promotion_amount"), "Σ deductions")
+                assertEquals(mapOf("19" to "0.00", "7" to "20.00"), rows(sale.billId))
+                assertEquals("Beleg^0.00_20.00_0.00_0.00_0.00^20.00:Unbar", signedProcessData(bill))
             }
         }
 
     @Test
     fun `stacked promotions that fit the item deduct exactly what they did before`() =
-        testApp { _ ->
+        testDbApp { _, scope ->
+            db = scope
+            fixture = SeededRebookFixture(scope.seed, fixtureDeviceId)
             fixture.withSimulationTse {
                 val sale = saleOnTheTenEuroItem("23.00", fixed("Drei", "3.00"), fixed("Vier", "4.00"))
 
-                transaction {
-                    val bill = Bill.findById(sale.billId)!!
-                    assertEquals(listOf("3.00", "4.00"), deductions(sale.billId))
-                    assertEquals(mapOf("19" to "3.00", "7" to "20.00"), rows(bill))
-                    assertEquals("Beleg^3.00_20.00_0.00_0.00_0.00^23.00:Unbar", signedProcessData(bill))
-                }
+                val bill = billRow(sale.billId)
+                assertEquals(listOf("3.00", "4.00"), deductions(sale.billId))
+                assertEquals(mapOf("19" to "3.00", "7" to "20.00"), rows(sale.billId))
+                assertEquals("Beleg^3.00_20.00_0.00_0.00_0.00^23.00:Unbar", signedProcessData(bill))
             }
         }
 
     @Test
     fun `the capped bill exports Rabatt lines equal to its promotion and no negative turnover`() =
-        testApp(setupData = {
-            TestData.setTseMode(TseMode.DISABLED)
-            TestData.createAdmin()
-        }) { client ->
+        testDbApp(setupData = { scope ->
+            scope.seed.setTseMode(TseMode.DISABLED)
+            scope.seed.admin()
+        }) { client, scope ->
+            db = scope
+            fixture = SeededRebookFixture(scope.seed, fixtureDeviceId)
             val sale = saleOnTheTenEuroItem("20.00", fixed("A", "8.00"), fixed("B", "8.00"))
             val zip = closeAndExport(client)
             val bon = "B-${sale.billId}"
@@ -272,13 +271,12 @@ class BillItemPromotionStackingTest {
 
     /** Closes the day through the real Z-Bon route and exports it. */
     private suspend fun closeAndExport(client: HttpClient): ByteArray {
-        transaction {
-            exec("CREATE ALIAS IF NOT EXISTS PG_ADVISORY_XACT_LOCK AS 'long pgAdvisoryXactLock(long key) { return key; }'")
-        }
         val token = TestAuthHelper.loginAs(client, "admin", deviceId = deviceId)
         val closing = client.post("/api/z-bon") { bearerAuth(token) }
         assertEquals(HttpStatusCode.Created, closing.status, "body: ${closing.bodyAsText()}")
-        return DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+        return GlobalContext
+            .get()
+            .get<DsfinvkExportService>()
             .generateExport(DsfinvkExportDto.ExportRequestDto(startDate = "2000-01-01", endDate = "2100-01-01"))
     }
 

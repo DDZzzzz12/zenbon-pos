@@ -2,9 +2,12 @@ package org.example.project.features.document.data.service
 
 import kotlinx.serialization.json.Json
 import org.example.project.core.domain.dto.document.DocumentDto
-import org.example.project.features.document.domain.models.DocumentInvoiceMetadata
-import org.example.project.features.document.domain.models.Invoice
-import org.example.project.features.document.domain.repository.DocumentRepository
+import org.example.project.features.document.domain.models.InvoiceBookingChange
+import org.example.project.features.document.domain.models.InvoiceHeader
+import org.example.project.features.document.domain.models.InvoiceRecord
+import org.example.project.features.document.domain.models.LegacyInvoiceMetadataRecord
+import org.example.project.features.document.domain.repository.InvoiceRecordRepository
+import org.example.project.features.document.domain.repository.VatBreakdownRow
 import org.slf4j.LoggerFactory
 import java.math.BigDecimal
 import java.math.RoundingMode
@@ -13,14 +16,14 @@ import java.math.RoundingMode
  * Creates a normalized invoice from a legacy `document_invoice_metadata` row.
  *
  * **This is history-only machinery.** Its sole caller is [InvoiceBackfill], which
- * `SchemaManager.backfillLegacyInvoices()` runs at startup to give pre-migration legacy rows an
+ * `BootSeeds.backfillLegacyInvoices()` runs at startup to give pre-migration legacy rows an
  * invoice on the normalized model. Nothing writes `document_invoice_metadata` any more — the legacy
  * write path was frozen when the operator's editor moved onto the normalized aggregate — so after
  * the first successful boot on this build the backfill, and therefore this class, is a no-op.
  *
  * It is kept rather than deleted because the backfill is still the **only** populator of
- * `InvoiceTable` for pre-migration rows, and document search depends on that, not only the DATEV
- * Eingangsrechnungen export: `DocumentRepositoryImpl.invoiceMatches` resolves the vendor,
+ * `invoice` table for pre-migration rows, and document search depends on that, not only the DATEV
+ * Eingangsrechnungen export: document search resolves the vendor,
  * invoice-number and amount filters through a correlated `EXISTS` on `InvoiceTable`. A document
  * whose invoice was never backfilled is invisible to all three filters.
  *
@@ -46,18 +49,19 @@ import java.math.RoundingMode
  * `ParsedInvoiceWriter`, not reconstructed from a blob, and nothing downstream reads them. Legacy
  * scalars with no destination in the new model (`order_id`, `ship_to_country`, `ship_from_country`,
  * `exchange_rate`, `eu_tax_rate`, `delivery_date_start`, `delivery_date_end`) are left behind on
- * purpose; the legacy table is untouched, so nothing is lost. (`invoice_type` and `drawee_no` are
- * not in that list: they became BT-3 and BT-25 on the normalized model.)
+ * purpose; the legacy table is untouched, so nothing is lost. `invoice_type` and `drawee_no` are left
+ * behind too: the header is written with `invoiceTypeCode = "380"` and no BT-25 preceding-invoice
+ * reference, whatever the legacy row held.
  *
  * A note for anyone reading [splitGross]: `adminApp`'s `capture/VatDerivation.kt` is a
  * transliteration of it and `VatDerivationTest` pins the two against each other. Changing it here
  * silently changes what the capture form derives.
  *
- * Requires an ambient transaction — it reads and writes entities directly, like the repository it
- * calls.
+ * Works on records through [InvoiceRecordRepository] and opens no transaction: it runs inside the caller's
+ * (the boot sweep's own transaction).
  */
 class LegacyInvoiceSync(
-    private val repository: DocumentRepository,
+    private val invoices: InvoiceRecordRepository,
 ) {
     private companion object {
         val HUNDRED: BigDecimal = BigDecimal("100")
@@ -72,10 +76,10 @@ class LegacyInvoiceSync(
      * Used by [InvoiceBackfill] only. Calling it for a document that already has an invoice
      * produces a duplicate — `source_document_id` is a plain index, not unique.
      */
-    fun createFromLegacy(legacy: DocumentInvoiceMetadata): Invoice {
-        val invoice = writeHeader(legacy)
-        writeVatBreakdown(legacy, invoice.id.value)
-        writeBooking(legacy, invoice.id.value)
+    fun createFromLegacy(legacy: LegacyInvoiceMetadataRecord): InvoiceRecord {
+        val invoice = invoices.create(legacy.documentId, headerOf(legacy))
+        writeVatBreakdown(legacy, invoice.id)
+        writeBooking(legacy, invoice.id)
         return invoice
     }
 
@@ -86,17 +90,21 @@ class LegacyInvoiceSync(
      * legacy editor. The parser's counterpart is `EINVOICE_XML`, written by `ParsedInvoiceWriter`,
      * and the backfill never touches a document that already has one.
      */
-    private fun writeHeader(legacy: DocumentInvoiceMetadata): Invoice =
-        repository.createInvoice(
-            sourceDocumentId = legacy.document.id.value,
+    private fun headerOf(legacy: LegacyInvoiceMetadataRecord): InvoiceHeader =
+        InvoiceHeader(
+            eInvoiceFormat = null,
             extractionSource = "MANUAL",
             invoiceNumber = legacy.invoiceNumber,
             issueDate = legacy.invoiceDate,
             dueDate = legacy.dueDate,
             deliveryDate = legacy.deliveryDate,
             currency = legacy.currency.takeIf { it.isNotBlank() } ?: "EUR",
+            invoiceTypeCode = "380",
+            precedingInvoiceReference = null,
+            buyerReference = null,
             sellerName = legacy.vendorName,
             sellerVatId = legacy.vatId,
+            sellerTaxNumber = null,
             sellerStreet = legacy.supplierStreet,
             sellerZip = legacy.supplierZip,
             sellerCity = legacy.supplierCity,
@@ -106,9 +114,11 @@ class LegacyInvoiceSync(
             paymentIban = legacy.iban,
             paymentReference = legacy.paymentReference,
             paymentTermsText = legacy.paymentConditionsText,
+            lineNetTotal = null,
             taxExclusiveTotal = legacy.netAmount,
             taxTotal = legacy.taxAmount,
             taxInclusiveTotal = legacy.grossAmount,
+            amountDue = null,
         )
 
     /**
@@ -118,12 +128,12 @@ class LegacyInvoiceSync(
      * the invoice's breakdown absent rather than explicitly empty.
      */
     private fun writeVatBreakdown(
-        legacy: DocumentInvoiceMetadata,
+        legacy: LegacyInvoiceMetadataRecord,
         invoiceId: Long,
     ) {
         val rows = vatRows(legacy)
         if (rows.isEmpty()) return
-        repository.replaceVatBreakdown(invoiceId, rows)
+        invoices.replaceVatBreakdown(invoiceId, rows)
     }
 
     /**
@@ -134,7 +144,7 @@ class LegacyInvoiceSync(
      * The blob wins because it is the finer-grained truth and the only source of a mixed-rate
      * split — see the class KDoc.
      */
-    private fun vatRows(legacy: DocumentInvoiceMetadata) = taxLineRows(legacy) ?: headerRateRow(legacy)
+    private fun vatRows(legacy: LegacyInvoiceMetadataRecord) = taxLineRows(legacy) ?: headerRateRow(legacy)
 
     /**
      * One row per legacy tax line, reproducing exactly what the pre-model export read from the
@@ -150,7 +160,7 @@ class LegacyInvoiceSync(
      * export's `?: BigDecimal.ZERO`. Returns null — not an empty list — when there is no usable
      * blob at all, so the caller can fall back to the header rate.
      */
-    private fun taxLineRows(legacy: DocumentInvoiceMetadata): List<DocumentRepository.VatBreakdownRow>? {
+    private fun taxLineRows(legacy: LegacyInvoiceMetadataRecord): List<VatBreakdownRow>? {
         val json = legacy.taxLineItemsJson ?: return null
         val lines =
             try {
@@ -159,7 +169,7 @@ class LegacyInvoiceSync(
                 logger.warn(
                     "Unparseable tax_line_items_json on document {} — falling back to the header tax rate, " +
                         "so a mixed-rate invoice will export as a single ledger entry",
-                    legacy.document.id.value,
+                    legacy.documentId,
                     e,
                 )
                 null
@@ -170,7 +180,7 @@ class LegacyInvoiceSync(
             val rate = line.taxRate.toBigDecimalOrNull() ?: BigDecimal.ZERO
             val amounts = splitGross(gross, rate)
 
-            DocumentRepository.VatBreakdownRow(
+            VatBreakdownRow(
                 vatCategoryCode = categoryCodeFor(rate),
                 vatRate = rate,
                 taxableAmount = amounts.first,
@@ -191,12 +201,12 @@ class LegacyInvoiceSync(
      * A null rate means no VAT was recorded at all, so no row is produced — the invoice keeps the
      * empty-breakdown fallback.
      */
-    private fun headerRateRow(legacy: DocumentInvoiceMetadata): List<DocumentRepository.VatBreakdownRow> {
+    private fun headerRateRow(legacy: LegacyInvoiceMetadataRecord): List<VatBreakdownRow> {
         val rate = legacy.taxRate ?: return emptyList()
         val amounts = resolveVatAmounts(legacy, rate) ?: return emptyList()
 
         return listOf(
-            DocumentRepository.VatBreakdownRow(
+            VatBreakdownRow(
                 vatCategoryCode = categoryCodeFor(rate),
                 vatRate = rate,
                 taxableAmount = amounts.first,
@@ -214,7 +224,7 @@ class LegacyInvoiceSync(
 
     /** `(taxableAmount, vatAmount)`, preferring the stored pair and deriving from gross otherwise. */
     private fun resolveVatAmounts(
-        legacy: DocumentInvoiceMetadata,
+        legacy: LegacyInvoiceMetadataRecord,
         rate: BigDecimal,
     ): Pair<BigDecimal, BigDecimal>? {
         legacy.netAmount?.let { net ->
@@ -247,7 +257,7 @@ class LegacyInvoiceSync(
      * is treated as "no decision" rather than as a value worth creating a booking row for.
      */
     private fun writeBooking(
-        legacy: DocumentInvoiceMetadata,
+        legacy: LegacyInvoiceMetadataRecord,
         invoiceId: Long,
     ) {
         val dunningBlock = true.takeIf { legacy.paymentDunningBlock }
@@ -266,18 +276,20 @@ class LegacyInvoiceSync(
             ).isNotEmpty()
         if (!hasBooking) return
 
-        repository.upsertInvoiceBooking(
-            invoiceId = invoiceId,
-            accountNo = legacy.accountNo,
-            bpAccountNo = legacy.bpAccountNo,
-            buCode = legacy.buCode,
-            bookingText = legacy.bookingText,
-            costCategoryId = legacy.costCategoryId,
-            costCategoryId2 = legacy.costCategoryId2,
-            costAmount = legacy.costAmount,
-            typeOfReceivable = legacy.typeOfReceivable,
-            paymentDunningBlock = dunningBlock,
-            paidAt = legacy.paidAt,
+        invoices.upsertBooking(
+            invoiceId,
+            InvoiceBookingChange(
+                accountNo = legacy.accountNo,
+                bpAccountNo = legacy.bpAccountNo,
+                buCode = legacy.buCode,
+                bookingText = legacy.bookingText,
+                costCategoryId = legacy.costCategoryId,
+                costCategoryId2 = legacy.costCategoryId2,
+                costAmount = legacy.costAmount,
+                typeOfReceivable = legacy.typeOfReceivable,
+                paymentDunningBlock = dunningBlock,
+                paidAt = legacy.paidAt,
+            ),
         )
     }
 }

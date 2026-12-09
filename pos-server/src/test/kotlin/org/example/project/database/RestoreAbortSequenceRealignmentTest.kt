@@ -4,9 +4,10 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.features.backup.data.service.BackupRestoreServiceImpl
-import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.infrastructure.plugins.initDB
 import org.example.project.testutils.PostgresTestDatabase
+import org.example.project.testutils.testConfigurationRepository
+import org.example.project.testutils.testTransactor
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.DisplayName
@@ -52,7 +53,7 @@ class RestoreAbortSequenceRealignmentTest {
     fun start() {
         pg = PostgresTestDatabase.start()
         stopKoin() // this test drives the service directly; no Koin container
-        // Fresh DB: Exposed builds the CURRENT schema and Flyway is baselined at the latest version
+        // Fresh DB: the baseline builds the CURRENT schema and Flyway is baselined at the latest version
         // (never migrated up from scratch). The baseline matters — `createBackup` reads
         // `flyway_schema_history`, and a missing table poisons the backup's transaction.
         initDB(pg.hikariConfig(), runMigrations = true)
@@ -73,17 +74,23 @@ class RestoreAbortSequenceRealignmentTest {
         val safetyDir = Files.createTempDirectory("posrestore-safety").toFile().apply { deleteOnExit() }
         val service =
             BackupRestoreServiceImpl(
-                ConfigurationRepository(),
+                testConfigurationRepository(),
+                testTransactor(),
                 TempPathConfigManager(docDir.absolutePath, safetyDir.absolutePath),
-                org.example.project.database
-                    .LiveDataSourceProvider {
-                        org.example.project.database.DatabaseFactory
-                            .getDataSource()
-                    },
+                org.example.project.features.backup.data.service.PostgresBackupEngine(
+                    org.example.project.database
+                        .LiveDataSourceProvider {
+                            org.example.project.database.DatabaseFactory
+                                .getDataSource()
+                        },
+                ),
                 postRestoreHooks =
                     listOf(
                         org.example.project.features.zBon.domain
-                            .KassenSwVersionPostRestoreHook(ConfigurationRepository()),
+                            .KassenSwVersionPostRestoreHook(
+                                org.example.project.testutils
+                                    .testKassenSwVersionSync(),
+                            ),
                     ),
             ) { error("BuiltInJobsSeeder is never used by the backup/restore path") }
 

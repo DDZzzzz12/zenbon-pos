@@ -10,15 +10,12 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
 import org.example.project.testutils.assertStatus
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -34,22 +31,20 @@ import kotlin.test.assertTrue
  * and says why.
  */
 @DisplayName("Permission group CRUD")
+@Tag("testdb")
 class PermissionGroupCrudRoutesTest {
     private val base = "/api/admin/permission-groups"
 
     private fun json(raw: String) = TextContent(raw, ContentType.Application.Json)
 
-    private fun idOf(username: String) =
-        transaction {
-            Employee
-                .find { EmployeeTable.username eq username }
-                .first()
-                .id.value
-        }
+    private fun idOf(
+        db: TestDbScope,
+        username: String,
+    ) = db.seed.employeeByUsername(username).id
 
     @Test
     fun `the list reports the seeded groups and flags them as system groups`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val body = client.get(base) { bearerAuth(token) }.bodyAsText()
 
@@ -60,7 +55,7 @@ class PermissionGroupCrudRoutesTest {
 
     @Test
     fun `the capability catalog marks reserved capabilities as not assignable`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val body = client.get("$base/capabilities") { bearerAuth(token) }.bodyAsText()
 
@@ -78,12 +73,12 @@ class PermissionGroupCrudRoutesTest {
 
     @Test
     fun `a created group is editable, holds members, and is deletable once empty`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createCashier()
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.cashier()
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
 
             val created =
@@ -103,7 +98,7 @@ class PermissionGroupCrudRoutesTest {
             assertTrue(created.bodyAsText().contains("\"isSystem\":false"))
             assertTrue(created.bodyAsText().contains("\"isDeletable\":true"))
 
-            val cashier = idOf("cashier")
+            val cashier = idOf(db, "cashier")
             assertEquals(
                 HttpStatusCode.OK,
                 client
@@ -133,7 +128,7 @@ class PermissionGroupCrudRoutesTest {
 
     @Test
     fun `a reserved capability cannot be granted by creating a group`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
 
             // The whole point of Assignability.RESERVED: an admin who may manage groups still cannot
@@ -149,7 +144,7 @@ class PermissionGroupCrudRoutesTest {
 
     @Test
     fun `a reserved capability cannot be added to an existing group either`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             client.post(base) {
                 bearerAuth(token)
@@ -172,7 +167,7 @@ class PermissionGroupCrudRoutesTest {
 
     @Test
     fun `an unknown capability name is rejected, not silently dropped`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
 
             // Dropping it would create a group the operator believes grants ORDER_WRITE and which
@@ -188,7 +183,7 @@ class PermissionGroupCrudRoutesTest {
 
     @Test
     fun `a duplicate code is a conflict rather than an overwrite`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val body = json("""{"code":"HOSTS","name":"Hosts","capabilities":["SELF_READ"]}""")
 
@@ -210,11 +205,11 @@ class PermissionGroupCrudRoutesTest {
 
     @Test
     fun `a system group's capabilities are fixed but its label is not`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
 
             // Editing a seeded set would put the database and the compiled CapabilityBundles
-            // permanently out of step, and SchemaManager's reconciling seed would put it back on the
+            // permanently out of step, and BootSeeds's reconciling seed would put it back on the
             // next boot — a change that appears to work and silently reverts.
             assertStatus(HttpStatusCode.Forbidden) {
                 client.put("$base/CASHIER") {
@@ -238,7 +233,7 @@ class PermissionGroupCrudRoutesTest {
 
     @Test
     fun `a system group cannot be deleted`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             assertStatus(HttpStatusCode.Forbidden) { client.delete("$base/AUDITOR") { bearerAuth(token) } }
             assertEquals(HttpStatusCode.OK, client.get("$base/AUDITOR") { bearerAuth(token) }.status)
@@ -246,18 +241,18 @@ class PermissionGroupCrudRoutesTest {
 
     @Test
     fun `editing a group takes effect on an already-issued token`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createCashier()
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.cashier()
             },
-        ) { client ->
+        ) { client, db ->
             val admin = TestAuthHelper.loginAsAdmin(client)
             client.post(base) {
                 bearerAuth(admin)
                 setBody(json("""{"code":"FLOOR","name":"Floor","capabilities":["SELF_READ","EMPLOYEE_READ"]}"""))
             }
-            val cashier = idOf("cashier")
+            val cashier = idOf(db, "cashier")
             client.put("/api/employees/$cashier/permission-group") {
                 bearerAuth(admin)
                 setBody(json("""{"groupCode":"FLOOR"}"""))
@@ -279,7 +274,7 @@ class PermissionGroupCrudRoutesTest {
 
     @Test
     fun `a manager cannot reach the group API at all`() =
-        testApp(setupData = { TestData.createManager() }) { client ->
+        testDbApp(setupData = { db -> db.seed.manager() }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
 
             // Not EMPLOYEE_WRITE: a manager who may edit staff must not thereby be able to author the

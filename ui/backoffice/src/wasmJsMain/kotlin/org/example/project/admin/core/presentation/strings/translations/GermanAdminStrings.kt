@@ -640,6 +640,9 @@ object GermanAdminStrings {
             AdminStringKeys.SettingsSectionShopData to "Geschäftsdaten",
             AdminStringKeys.SettingsSectionVatRates to "MwSt-Sätze",
             AdminStringKeys.SettingsVatHistoricalNote to "Historischer Satz — bleibt für den Export bestehen, kann nicht neu gewählt werden",
+            AdminStringKeys.SettingsVatReferencedNote to
+                "Von Bestellpositionen, Belegen oder Abschlüssen verwendet — kann nicht gelöscht und der Satz nicht geändert werden",
+            AdminStringKeys.SettingsVatRateReferenced to "Dieser Satz ist in Verwendung; legen Sie für einen neuen gesetzlichen Satz einen neuen Steuersatz an",
             AdminStringKeys.SettingsSectionVatMapping to "MwSt-Zuordnung",
             AdminStringKeys.SettingsVatMappingDescription to
                 "Welche MwSt-Klasse je Produktart gebucht wird, inklusive der Außer-Haus-Regel.",
@@ -903,6 +906,9 @@ object GermanAdminStrings {
                 "Vorschlag: die einzige geeignete Kasse. Zum Übernehmen speichern.",
             AdminStringKeys.CashBookSigningTerminalNone to
                 "Keine geeignete Kasse. Eine Kasse muss aktiv, fiskalisch und bei der TSE registriert sein.",
+            AdminStringKeys.CashBookSigningTerminalStale to "{0} (nicht mehr verfügbar)",
+            AdminStringKeys.CashBookSigningTerminalStaleNote to
+                "Die festgelegte Kasse ist deaktiviert oder darf nicht mehr signieren; deshalb meldet der Z-Bon seine Bereitschaft nicht. Bitte eine andere Kasse wählen und speichern.",
             AdminStringKeys.CashBookSigningTerminalUnset to
                 "Keine (die abschließende Kasse signiert)",
             AdminStringKeys.KassenbuchBelegAge to "Belegdatum: höchstens Tage zurück",

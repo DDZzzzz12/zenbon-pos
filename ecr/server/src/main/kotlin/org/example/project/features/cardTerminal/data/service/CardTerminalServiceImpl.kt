@@ -18,15 +18,17 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import org.example.project.core.domain.dto.cardTerminal.CardTerminalDto
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.cardTerminal.domain.models.CardTerminal
+import org.example.project.db.Transactor
+import org.example.project.features.cardTerminal.domain.models.CardTerminalRecord
 import org.example.project.features.cardTerminal.domain.repository.CardTerminalRepository
 import org.example.project.features.cardTerminal.domain.service.CardTerminalService
 import org.example.project.features.cardTerminal.zvt.client.ZvtClient
 import org.example.project.features.cardTerminal.zvt.client.ZvtClientImpl
 import org.example.project.features.cardTerminal.zvt.client.ZvtMessageHandler
 import org.example.project.features.cardTerminal.zvt.models.ZvtConfig
+import org.example.project.features.setup.domain.repository.ShopInfoRepository
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
+import org.example.project.utils.TestOnlyApi
 import org.slf4j.LoggerFactory
 import java.util.concurrent.ConcurrentHashMap
 
@@ -36,10 +38,17 @@ import java.util.concurrent.ConcurrentHashMap
  * Manages the lifecycle of ZVT card terminal connections. Maintains an
  * in-memory map of active [ZvtClient] instances keyed by terminal ID.
  *
- * @property repository Data access for CardTerminal entities
+ * Every database step runs in its own [Transactor.run]; no ZVT I/O runs inside one (read config → commit → device
+ * → write the outcome).
+ *
+ * @property repository Data access for `card_terminal`
+ * @property shops Checks the terminal's shop exists before registering it
+ * @property tx The transaction boundary
  */
 class CardTerminalServiceImpl(
     private val repository: CardTerminalRepository,
+    private val shops: ShopInfoRepository,
+    private val tx: Transactor,
 ) : CardTerminalService {
     private val logger = LoggerFactory.getLogger(CardTerminalServiceImpl::class.java)
 
@@ -56,48 +65,59 @@ class CardTerminalServiceImpl(
      */
     fun getMessageHandler(terminalId: Long): ZvtMessageHandler? = messageHandlers[terminalId]
 
+    /** Registers [client] and [handler] for [terminalId] as [connectTerminal] would, without a device. Tests only. */
+    @TestOnlyApi
+    fun attachClient(
+        terminalId: Long,
+        client: ZvtClient,
+        handler: ZvtMessageHandler,
+    ) {
+        clients[terminalId] = client
+        messageHandlers[terminalId] = handler
+    }
+
     override suspend fun getAllTerminals(): List<CardTerminalDto.CardTerminalResponseDto> =
-        dbQuery {
+        tx.run {
             repository.getAll().map { it.toResponse() }
         }
 
     override suspend fun getTerminalById(id: Long): CardTerminalDto.CardTerminalResponseDto =
-        dbQuery {
+        tx.run {
             val terminal = repository.getById(id) ?: throw cardTerminalNotFound(id)
             terminal.toResponse()
         }
 
     override suspend fun getAvailableTerminals(): List<CardTerminalDto.CardTerminalResponseDto> =
-        dbQuery {
+        tx.run {
             repository.getActiveTerminals().filter { it.isConnected && !it.isBusy }.map { it.toResponse() }
         }
 
     override suspend fun registerTerminal(request: CardTerminalDto.CreateCardTerminalRequestDto): CardTerminalDto.CardTerminalResponseDto =
-        dbQuery {
-            try {
-                repository
-                    .create(
-                        name = request.name,
-                        host = request.host,
-                        port = request.port,
-                        password = request.password,
-                        shopInfoId = request.shopInfoId,
-                    ).toResponse()
-            } catch (e: NoSuchElementException) {
+        tx.run(write = true) {
+            validated { request.validate() }
+            if (!shops.exists(request.shopInfoId)) {
                 throw PosException(
                     PosErrorCode.RESOURCE_NOT_FOUND,
                     HttpStatusCode.NotFound,
                     "ShopInfo ${request.shopInfoId} not found",
-                    cause = e,
                 )
             }
+            repository
+                .create(
+                    name = request.name,
+                    host = request.host,
+                    port = request.port,
+                    password = request.password,
+                    shopInfoId = request.shopInfoId,
+                ).toResponse()
         }
 
     override suspend fun updateTerminal(
         id: Long,
         request: CardTerminalDto.UpdateCardTerminalRequestDto,
     ): CardTerminalDto.CardTerminalResponseDto =
-        dbQuery {
+        tx.run(write = true) {
+            validated { request.validate() }
             val terminal =
                 repository.update(id, request.name, request.host, request.port, request.password)
                     ?: throw cardTerminalNotFound(id)
@@ -115,8 +135,8 @@ class CardTerminalServiceImpl(
                 logger.warn("Error during logOff on delete for terminal $id: ${e.message}")
             }
         }
-        dbQuery {
-            val deleted = repository.delete(id)
+        tx.run(write = true) {
+            val deleted = repository.deactivate(id)
             if (!deleted) {
                 throw cardTerminalNotFound(id)
             }
@@ -124,14 +144,14 @@ class CardTerminalServiceImpl(
     }
 
     override suspend fun connectTerminal(id: Long): CardTerminalDto.CardTerminalResponseDto {
-        // Read config inside dbQuery
+        // Read the config in its own transaction; the registration below runs with none open.
         data class TerminalConfig(
             val host: String,
             val port: Int,
             val password: String,
         )
         val config =
-            dbQuery {
+            tx.run {
                 val t = repository.getById(id) ?: throw cardTerminalNotFound(id)
                 TerminalConfig(t.host, t.port, t.password)
             }
@@ -150,7 +170,7 @@ class CardTerminalServiceImpl(
                 client.register(zvtConfig)
             } catch (e: PosException) {
                 try {
-                    dbQuery { repository.updateConnectionState(id, false) }
+                    markDisconnected(id)
                 } catch (ignored: Exception) {
                     logger.warn("Failed to update disconnected state for terminal $id after register failure: ${ignored.message}")
                 }
@@ -158,7 +178,7 @@ class CardTerminalServiceImpl(
             } catch (e: Exception) {
                 logger.error("Failed to connect terminal $id: ${e.message}", e)
                 try {
-                    dbQuery { repository.updateConnectionState(id, false) }
+                    markDisconnected(id)
                 } catch (ignored: Exception) {
                     logger.warn("Failed to update disconnected state for terminal $id: ${ignored.message}")
                 }
@@ -168,9 +188,9 @@ class CardTerminalServiceImpl(
         clients[id] = client
         messageHandlers[id] = handler
         val terminalIdStr = terminalStatus.terminalId
-        return dbQuery {
-            repository.updateConnectionState(id, true)
-            repository.updateTerminalInfo(id, terminalIdStr, null)
+        return tx.run(write = true) {
+            requireTerminal(id, repository.updateConnectionState(id, true))
+            requireTerminal(id, repository.updateTerminalInfo(id, terminalIdStr, null))
             repository.getById(id)!!.toResponse()
         }
     }
@@ -185,8 +205,8 @@ class CardTerminalServiceImpl(
                 logger.warn("Error during logOff for terminal $id: ${e.message}")
             }
         }
-        return dbQuery {
-            repository.updateConnectionState(id, false)
+        return tx.run(write = true) {
+            requireTerminal(id, repository.updateConnectionState(id, false))
             val t = repository.getById(id) ?: throw cardTerminalNotFound(id)
             t.toResponse()
         }
@@ -203,8 +223,8 @@ class CardTerminalServiceImpl(
                 logger.error("Failed to get terminal status for $id: ${e.message}", e)
                 throw cardTerminalUnreachable(id, e.message ?: "I/O", cause = e)
             }
-        return dbQuery {
-            repository.updateTerminalInfo(id, terminalStatus.terminalId, null)
+        return tx.run(write = true) {
+            requireTerminal(id, repository.updateTerminalInfo(id, terminalStatus.terminalId, null))
             repository.getById(id)!!.toResponse()
         }
     }
@@ -219,7 +239,7 @@ class CardTerminalServiceImpl(
             val softwareVersion: String?,
         )
         val info =
-            dbQuery {
+            tx.run {
                 val t = repository.getById(id) ?: throw cardTerminalNotFound(id)
                 TerminalInfo(t.name, t.host, t.port, t.softwareVersion)
             }
@@ -248,11 +268,11 @@ class CardTerminalServiceImpl(
     override suspend fun initializeOnStartup() {
         try {
             logger.info("Resetting all terminal runtime state")
-            dbQuery { repository.resetRuntimeState() }
+            tx.run(write = true) { repository.resetRuntimeState() }
 
             val terminalIds =
-                dbQuery {
-                    repository.getActiveTerminals().map { it.id.value }
+                tx.run {
+                    repository.getActiveTerminals().map { it.id }
                 }
             logger.info("Attempting to connect ${terminalIds.size} active terminal(s) on startup")
 
@@ -272,11 +292,25 @@ class CardTerminalServiceImpl(
         }
     }
 
+    // ===== Helpers =====
+
+    private suspend fun markDisconnected(id: Long) {
+        tx.run(write = true) { requireTerminal(id, repository.updateConnectionState(id, false)) }
+    }
+
+    /** The repository answers `false` for an unknown row; the service keeps the exception it always threw (Decision 12). */
+    private fun requireTerminal(
+        id: Long,
+        found: Boolean,
+    ) {
+        if (!found) throw cardTerminalNotFound(id)
+    }
+
     // ===== Mapping =====
 
-    private fun CardTerminal.toResponse(): CardTerminalDto.CardTerminalResponseDto =
+    private fun CardTerminalRecord.toResponse(): CardTerminalDto.CardTerminalResponseDto =
         CardTerminalDto.CardTerminalResponseDto(
-            id = id.value,
+            id = id,
             name = name,
             host = host,
             port = port,
@@ -285,12 +319,21 @@ class CardTerminalServiceImpl(
             isActive = isActive,
             isConnected = isConnected,
             isBusy = isBusy,
-            shopInfoId = shopInfo.id.value,
+            shopInfoId = shopInfoId,
             createdAt = createdAt.toString(),
             updatedAt = updatedAt.toString(),
         )
 
     // ===== PosException helpers =====
+
+    /** Runs a request DTO's `require` checks and turns a failed one into a 400. */
+    private inline fun validated(check: () -> Unit) {
+        try {
+            check()
+        } catch (e: IllegalArgumentException) {
+            throw PosException(PosErrorCode.VALIDATION_FAILED, HttpStatusCode.BadRequest, e.message ?: "Invalid card terminal request")
+        }
+    }
 
     private fun cardTerminalNotFound(id: Long) =
         PosException(

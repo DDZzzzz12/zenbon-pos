@@ -1,6 +1,7 @@
 package org.example.project.features.zBon.domain
 
-import org.example.project.features.bill.domain.models.Bill
+import org.example.project.features.bill.domain.models.BillRecord
+import org.example.project.utils.toBigDecimal
 import java.math.BigDecimal
 
 /**
@@ -23,18 +24,21 @@ import java.math.BigDecimal
  * bills above Netto + MwSt and above the bill-derived Umsatz the statistics show. Stored closings
  * are fiscal records and are never rewritten; the difference is shown, not corrected.
  *
- * Requires an ambient Exposed transaction (it reads bill references).
+ * The rules read records and need no transaction.
  */
 object ZBonRevenueRule {
     /** Σ(billAmount − promotionAmount) — the Umsatz of [saleBills], before any owner tip. */
-    fun saleRevenue(saleBills: List<Bill>): BigDecimal = saleBills.sumOf { it.billAmount - it.promotionAmount }
+    fun saleRevenue(saleBills: List<BillRecord>): BigDecimal = revenueOf(saleBills.map { it.billAmount.toBigDecimal() to it.promotionAmount.toBigDecimal() })
 
     /**
      * The `totalPosRevenue` a closing over [bills] gets under today's rule. [bills] is every bill
      * linked to the closing; training bills, Stornos, cancelled originals and clearings drop out here.
      */
-    fun posRevenueOf(bills: List<Bill>): BigDecimal {
-        val active = DrawerCashDerivation.activeBills(bills)
-        return saleRevenue(DrawerCashDerivation.saleBills(active)) + ZBonOwnerTipRule.ownerTips(active)
+    fun posRevenueOf(bills: List<BillRecord>): BigDecimal {
+        val active = bills.filter { DrawerCashDerivation.isActive(it.isTraining, it.deletingReason, it.deletedBillId) }
+        return saleRevenue(active.filter { it.clearsSalesInvoiceId == null }) + ZBonOwnerTipRule.ownerTips(active)
     }
+
+    /** Σ(billAmount − promotionAmount) over (billAmount, promotionAmount) pairs. */
+    private fun revenueOf(amounts: List<Pair<BigDecimal, BigDecimal>>): BigDecimal = amounts.sumOf { (bill, promotion) -> bill - promotion }
 }

@@ -11,26 +11,20 @@ import org.example.project.core.domain.dto.tse.TseConfigDto
 import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.bill.database.tables.BillTable
-import org.example.project.features.bill.domain.models.Bill
 import org.example.project.features.bill.domain.service.BillService
-import org.example.project.features.order.database.tables.OrdersTable
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.order.domain.models.Orders
 import org.example.project.features.order.domain.service.OrderService
-import org.example.project.features.table.domain.models.TableSession
+import org.example.project.features.terminal.data.repository.TerminalRepositoryImpl
 import org.example.project.features.terminal.data.service.TransactionSigningGuard
-import org.example.project.features.terminal.domain.models.Terminal
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.boolOrNull
+import org.example.project.testutils.seed.long
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
-import java.math.BigDecimal
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
@@ -44,32 +38,35 @@ import kotlin.test.assertNotNull
  *
  * `ShopConfigurationManager` is a process-wide singleton (mirrors `DsfinvkOrderDiscountPreisfindungTest`
  * / `DsfinvkSignedPayloadGateTest`'s pattern), so `setTseConfig` needs a `ShopInfo` row to persist
- * into — each test seeds its own via `TestData.createShopInfo()` inside `testApp`'s own fresh DB
+ * into — each test seeds its own via `db.seed.shop()` inside `testApp`'s own fresh DB
  * (an `@AfterEach` reset is NOT used here: `testApp` tears its DB down internally before the
  * `@Test` method returns, so anything DB-bound in `@AfterEach` would run against a closed
  * connection). `setTseConfig` invalidates the process-wide cache on write, so the next test's own
  * `setTseConfig`/fresh-DB read is what keeps these isolated, exactly as the existing DSFinV-K
- * TSE-mode tests already rely on.
+ * TSE-mode tests already rely on. On TestDb (`testDbApp`).
  */
+@Tag("testdb")
 @DisplayName("Order signing guard: never sign under a non-fiscal / TSE-unregistered terminal (A3 Task 4)")
 class OrderSigningGuardTest {
     private fun seedTerminal(
+        db: TestDbScope,
         deviceId: String,
         clientId: String,
         fiscal: Boolean,
         tseClientRegistered: Boolean,
         isActive: Boolean = true,
-    ) = transaction {
+    ): Long {
         val now = currentTimeStamp()
-        Terminal.new {
-            this.deviceId = deviceId
-            this.clientId = clientId
-            this.registeredAt = now
-            this.lastSeenAt = now
-            this.fiscal = fiscal
-            this.tseClientRegistered = tseClientRegistered
-            this.isActive = isActive
-        }
+        return db.seed.rows.insert(
+            "terminals",
+            "device_id" to deviceId,
+            "terminal_id" to clientId,
+            "registered_at" to now,
+            "last_seen_at" to now,
+            "fiscal" to fiscal,
+            "tse_client_registered" to tseClientRegistered,
+            "is_active" to isActive,
+        )
     }
 
     /**
@@ -77,10 +74,10 @@ class OrderSigningGuardTest {
      * back the whole transaction — no order row may exist for the session afterward. Counts are
      * scoped to the test's own freshly-created session (testApp gives each test a fresh DB).
      */
-    private fun countOrdersForSession(sessionId: Long): Long =
-        transaction {
-            Orders.find { OrdersTable.tableSessionId eq sessionId }.count()
-        }
+    private fun countOrdersForSession(
+        db: TestDbScope,
+        sessionId: Long,
+    ): Long = db.sql.long("SELECT COUNT(*) FROM t_order WHERE table_session_id = ?", sessionId)
 
     /** Creates a one-item order request against the given deviceId's terminal. */
     private fun createOrderRequest(
@@ -113,22 +110,17 @@ class OrderSigningGuardTest {
 
     @Test
     fun `NORMAL mode rejects an unregistered fiscal terminal with TERMINAL_NOT_TSE_REGISTERED`() =
-        testApp(
-            setupData = {
-                val manager = TestData.createManager(employeeNumber = "OSG_N1", username = "osg_n1")
-                val category = TestData.createCategory(name = "OSG_Cat_N1")
+        testDbApp(
+            setupData = { db ->
+                val manager = db.seed.manager(employeeNumber = "OSG_N1", username = "osg_n1")
+                val category = db.seed.category(name = "OSG_Cat_N1")
                 val product =
-                    TestData.createProduct(
-                        categoryId = category.id.value,
-                        productName = "OSG_Prod_N1",
-                        productNumber = "OSG_N1",
-                        price = BigDecimal("5.0000"),
-                    )
-                TestData.createDefaultVatRates()
-                val tws = TestData.createTableWithSession(tableNumber = "OSG_N1")
+                    db.seed.product(category.id, name = "OSG_Prod_N1", productNumber = "OSG_N1", price = "5.0000")
+                db.seed.defaultVatRates()
+                val tws = db.seed.tableWithSession(tableNumber = "OSG_N1")
                 val deviceId = "osg-n1-device"
-                seedTerminal(deviceId, "OSG-N1-CLIENT", fiscal = true, tseClientRegistered = false)
-                TestData.createShopInfo()
+                seedTerminal(db, deviceId, "OSG-N1-CLIENT", fiscal = true, tseClientRegistered = false)
+                db.seed.shop()
 
                 runBlocking {
                     ShopConfigurationManager.setTseConfig(
@@ -140,10 +132,10 @@ class OrderSigningGuardTest {
                     assertFailsWith<PosException> {
                         createOrderRequest(
                             deviceId = deviceId,
-                            employeeId = manager.id.value.toString(),
-                            tableInfoId = tws.session.id.value,
-                            tableId = tws.table.id.value,
-                            productId = product.id.value,
+                            employeeId = manager.id.toString(),
+                            tableInfoId = tws.sessionId,
+                            tableId = tws.tableId,
+                            productId = product.id,
                         )
                     }
 
@@ -159,31 +151,26 @@ class OrderSigningGuardTest {
                 // guard lived in Phase 2 (post-commit) and the order was already committed here.
                 assertEquals(
                     0L,
-                    countOrdersForSession(tws.session.id.value),
+                    countOrdersForSession(db, tws.sessionId),
                     "the rejected order must NOT be committed — the guard must roll back Phase 1",
                 )
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     @Test
     fun `NORMAL mode rejects a non-fiscal terminal with VALIDATION_FAILED (Forbidden)`() =
-        testApp(
-            setupData = {
-                val manager = TestData.createManager(employeeNumber = "OSG_N2", username = "osg_n2")
-                val category = TestData.createCategory(name = "OSG_Cat_N2")
+        testDbApp(
+            setupData = { db ->
+                val manager = db.seed.manager(employeeNumber = "OSG_N2", username = "osg_n2")
+                val category = db.seed.category(name = "OSG_Cat_N2")
                 val product =
-                    TestData.createProduct(
-                        categoryId = category.id.value,
-                        productName = "OSG_Prod_N2",
-                        productNumber = "OSG_N2",
-                        price = BigDecimal("5.0000"),
-                    )
-                TestData.createDefaultVatRates()
-                val tws = TestData.createTableWithSession(tableNumber = "OSG_N2")
+                    db.seed.product(category.id, name = "OSG_Prod_N2", productNumber = "OSG_N2", price = "5.0000")
+                db.seed.defaultVatRates()
+                val tws = db.seed.tableWithSession(tableNumber = "OSG_N2")
                 val deviceId = "osg-n2-device"
                 // Non-fiscal AND unregistered — the fiscal check must fire first regardless.
-                seedTerminal(deviceId, "OSG-N2-CLIENT", fiscal = false, tseClientRegistered = false)
-                TestData.createShopInfo()
+                seedTerminal(db, deviceId, "OSG-N2-CLIENT", fiscal = false, tseClientRegistered = false)
+                db.seed.shop()
 
                 runBlocking {
                     ShopConfigurationManager.setTseConfig(
@@ -195,10 +182,10 @@ class OrderSigningGuardTest {
                     assertFailsWith<PosException> {
                         createOrderRequest(
                             deviceId = deviceId,
-                            employeeId = manager.id.value.toString(),
-                            tableInfoId = tws.session.id.value,
-                            tableId = tws.table.id.value,
-                            productId = product.id.value,
+                            employeeId = manager.id.toString(),
+                            tableInfoId = tws.sessionId,
+                            tableId = tws.tableId,
+                            productId = product.id,
                         )
                     }
 
@@ -213,31 +200,26 @@ class OrderSigningGuardTest {
                 // rejection must also roll back Phase 1, leaving no committed order behind.
                 assertEquals(
                     0L,
-                    countOrdersForSession(tws.session.id.value),
+                    countOrdersForSession(db, tws.sessionId),
                     "the rejected order must NOT be committed — the guard must roll back Phase 1",
                 )
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     @Test
     fun `DISABLED mode succeeds regardless of terminal fiscal or registration state`() =
-        testApp(
-            setupData = {
-                val manager = TestData.createManager(employeeNumber = "OSG_D1", username = "osg_d1")
-                val category = TestData.createCategory(name = "OSG_Cat_D1")
+        testDbApp(
+            setupData = { db ->
+                val manager = db.seed.manager(employeeNumber = "OSG_D1", username = "osg_d1")
+                val category = db.seed.category(name = "OSG_Cat_D1")
                 val product =
-                    TestData.createProduct(
-                        categoryId = category.id.value,
-                        productName = "OSG_Prod_D1",
-                        productNumber = "OSG_D1",
-                        price = BigDecimal("5.0000"),
-                    )
-                TestData.createDefaultVatRates()
-                val tws = TestData.createTableWithSession(tableNumber = "OSG_D1")
+                    db.seed.product(category.id, name = "OSG_Prod_D1", productNumber = "OSG_D1", price = "5.0000")
+                db.seed.defaultVatRates()
+                val tws = db.seed.tableWithSession(tableNumber = "OSG_D1")
                 val deviceId = "osg-d1-device"
                 // Worst case: non-fiscal AND unregistered — DISABLED must not care.
-                seedTerminal(deviceId, "OSG-D1-CLIENT", fiscal = false, tseClientRegistered = false)
-                TestData.createShopInfo()
+                seedTerminal(db, deviceId, "OSG-D1-CLIENT", fiscal = false, tseClientRegistered = false)
+                db.seed.shop()
 
                 // testApp's TSE config defaults to DISABLED; set it explicitly for clarity/robustness.
                 runBlocking {
@@ -249,32 +231,27 @@ class OrderSigningGuardTest {
                 val response =
                     createOrderRequest(
                         deviceId = deviceId,
-                        employeeId = manager.id.value.toString(),
-                        tableInfoId = tws.session.id.value,
-                        tableId = tws.table.id.value,
-                        productId = product.id.value,
+                        employeeId = manager.id.toString(),
+                        tableInfoId = tws.sessionId,
+                        tableId = tws.tableId,
+                        productId = product.id,
                     )
 
                 assertNotNull(response, "order creation must succeed when TSE is DISABLED")
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     @Test
     fun `DISABLED mode still refuses an order from a device that is not a registered till`() =
-        testApp(
-            setupData = {
-                val manager = TestData.createManager(employeeNumber = "OSG_D2", username = "osg_d2")
-                val category = TestData.createCategory(name = "OSG_Cat_D2")
+        testDbApp(
+            setupData = { db ->
+                val manager = db.seed.manager(employeeNumber = "OSG_D2", username = "osg_d2")
+                val category = db.seed.category(name = "OSG_Cat_D2")
                 val product =
-                    TestData.createProduct(
-                        categoryId = category.id.value,
-                        productName = "OSG_Prod_D2",
-                        productNumber = "OSG_D2",
-                        price = BigDecimal("5.0000"),
-                    )
-                TestData.createDefaultVatRates()
-                val tws = TestData.createTableWithSession(tableNumber = "OSG_D2")
-                TestData.createShopInfo()
+                    db.seed.product(category.id, name = "OSG_Prod_D2", productNumber = "OSG_D2", price = "5.0000")
+                db.seed.defaultVatRates()
+                val tws = db.seed.tableWithSession(tableNumber = "OSG_D2")
+                db.seed.shop()
                 runBlocking {
                     ShopConfigurationManager.setTseConfig(
                         TseConfigDto.TseConfig(timeAdminPin = "12345", mode = TseMode.DISABLED),
@@ -287,16 +264,16 @@ class OrderSigningGuardTest {
                     assertFailsWith<PosException> {
                         createOrderRequest(
                             deviceId = "admin-web-d2",
-                            employeeId = manager.id.value.toString(),
-                            tableInfoId = tws.session.id.value,
-                            tableId = tws.table.id.value,
-                            productId = product.id.value,
+                            employeeId = manager.id.toString(),
+                            tableInfoId = tws.sessionId,
+                            tableId = tws.tableId,
+                            productId = product.id,
                         )
                     }
                 assertEquals(PosErrorCode.AUTH_FORBIDDEN, ex.code)
                 assertEquals(HttpStatusCode.Forbidden, ex.httpStatus)
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     /**
      * MAJOR ceiling-bypass fix: `deactivateTerminal` only flips `isActive=false` (the token/binding
@@ -310,20 +287,22 @@ class OrderSigningGuardTest {
      */
     @Test
     fun `assertMaySign rejects a deactivated terminal even in DISABLED mode`() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
                 val deviceId = "osg-deact-device"
                 // Worst case for every OTHER check: fiscal + TSE-registered (would pass in any mode
                 // if isActive were not checked) but isActive=false.
+                seedTerminal(
+                    db,
+                    deviceId,
+                    "OSG-DEACT-CLIENT",
+                    fiscal = true,
+                    tseClientRegistered = true,
+                    isActive = false,
+                )
                 val terminal =
-                    seedTerminal(
-                        deviceId,
-                        "OSG-DEACT-CLIENT",
-                        fiscal = true,
-                        tseClientRegistered = true,
-                        isActive = false,
-                    )
+                    assertNotNull(db.seed.read { TerminalRepositoryImpl(db.engine).findByDeviceId(deviceId) })
 
                 val ex =
                     assertFailsWith<PosException> {
@@ -337,27 +316,22 @@ class OrderSigningGuardTest {
                 )
                 assertEquals(HttpStatusCode.Forbidden, ex.httpStatus)
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     @Test
     fun `SIMULATION mode does NOT refuse an unregistered fiscal terminal`() =
-        testApp(
-            setupData = {
-                val manager = TestData.createManager(employeeNumber = "OSG_S1", username = "osg_s1")
-                val category = TestData.createCategory(name = "OSG_Cat_S1")
+        testDbApp(
+            setupData = { db ->
+                val manager = db.seed.manager(employeeNumber = "OSG_S1", username = "osg_s1")
+                val category = db.seed.category(name = "OSG_Cat_S1")
                 val product =
-                    TestData.createProduct(
-                        categoryId = category.id.value,
-                        productName = "OSG_Prod_S1",
-                        productNumber = "OSG_S1",
-                        price = BigDecimal("5.0000"),
-                    )
-                TestData.createDefaultVatRates()
-                val tws = TestData.createTableWithSession(tableNumber = "OSG_S1")
+                    db.seed.product(category.id, name = "OSG_Prod_S1", productNumber = "OSG_S1", price = "5.0000")
+                db.seed.defaultVatRates()
+                val tws = db.seed.tableWithSession(tableNumber = "OSG_S1")
                 val deviceId = "osg-s1-device"
                 // Fiscal but never TSE-registered — SIMULATION mock-signs and must accept this.
-                seedTerminal(deviceId, "OSG-S1-CLIENT", fiscal = true, tseClientRegistered = false)
-                TestData.createShopInfo()
+                seedTerminal(db, deviceId, "OSG-S1-CLIENT", fiscal = true, tseClientRegistered = false)
+                db.seed.shop()
 
                 runBlocking {
                     ShopConfigurationManager.setTseConfig(
@@ -368,10 +342,10 @@ class OrderSigningGuardTest {
                 val response =
                     createOrderRequest(
                         deviceId = deviceId,
-                        employeeId = manager.id.value.toString(),
-                        tableInfoId = tws.session.id.value,
-                        tableId = tws.table.id.value,
-                        productId = product.id.value,
+                        employeeId = manager.id.toString(),
+                        tableInfoId = tws.sessionId,
+                        tableId = tws.tableId,
+                        productId = product.id,
                     )
 
                 assertNotNull(
@@ -379,7 +353,7 @@ class OrderSigningGuardTest {
                     "SIMULATION mock-signs — an unregistered fiscal terminal must NOT be refused",
                 )
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     /**
      * BLOCKER rollback proof for `BillServiceImpl.createBill`: the guard used to live in Phase 2
@@ -392,43 +366,21 @@ class OrderSigningGuardTest {
      */
     @Test
     fun `NORMAL mode rejects an unregistered fiscal terminal on createBill with no committed bill and an open session`() =
-        testApp(
-            setupData = {
-                val admin = TestData.createAdmin(employeeNumber = "OSG_B1", username = "osg_b1")
-                val cash = TestData.createPaymentType("Cash_OSG_B1", isCash = true)
-                val vat19 = TestData.createDefaultVatRates().first()
-                val tws = TestData.createTableWithSession(tableNumber = "OSG_B1")
-                val category = TestData.createCategory(name = "OSG_Cat_B1")
+        testDbApp(
+            setupData = { db ->
+                val admin = db.seed.admin(employeeNumber = "OSG_B1", username = "osg_b1")
+                val cash = db.seed.paymentType("Cash_OSG_B1", isCash = true)
+                val vat19 = db.seed.defaultVatRates().first()
+                // The session is opened for the admin directly (the H2 fixture opened it for the table's cashier and re-owned it).
+                val tws = db.seed.tableWithSession(tableNumber = "OSG_B1", owner = admin.id)
+                val category = db.seed.category(name = "OSG_Cat_B1")
                 val product =
-                    TestData.createProduct(
-                        categoryId = category.id.value,
-                        productName = "OSG_Prod_B1",
-                        productNumber = "OSG_B1",
-                        price = BigDecimal("20.0000"),
-                    )
+                    db.seed.product(category.id, name = "OSG_Prod_B1", productNumber = "OSG_B1", price = "20.0000")
                 val deviceId = "osg-b1-device"
-                seedTerminal(deviceId, "OSG-B1-CLIENT", fiscal = true, tseClientRegistered = false)
-                TestData.createShopInfo()
+                seedTerminal(db, deviceId, "OSG-B1-CLIENT", fiscal = true, tseClientRegistered = false)
+                db.seed.shop()
 
-                val itemId =
-                    transaction {
-                        val session = TableSession.findById(tws.session.id)!!
-                        session.employeeId = admin
-                        OrderItem
-                            .new {
-                                this.session = session
-                                this.product = product
-                                this.unitPrice = BigDecimal("20.00")
-                                this.finalPrice = BigDecimal("20.00")
-                                this.itemStatus = ItemStatus.OPEN
-                                this.vat = vat19
-                                this.discount = BigDecimal.ONE
-                                this.customPrice = false
-                                this.takeAway = false
-                                this.transferred = false
-                                this.sideNotes = null
-                            }.id.value
-                    }
+                val itemId = db.seed.orderItem(tws.sessionId, product.id, "20.00", vat19, ItemStatus.OPEN)
 
                 runBlocking {
                     ShopConfigurationManager.setTseConfig(
@@ -445,17 +397,17 @@ class OrderSigningGuardTest {
                         assertFailsWith<PosException> {
                             runBlocking {
                                 billService.createBill(
-                                    employeeId = admin.id.value.toString(),
+                                    employeeId = admin.id.toString(),
                                     deviceId = deviceId,
                                     request =
                                         BillDto.CreateBillRequestDto(
-                                            tableSessionId = tws.session.id.value,
+                                            tableSessionId = tws.sessionId,
                                             orderItems = listOf(itemId),
                                             billAmount = "20.00",
                                             tips = "0.00",
                                             payments =
                                                 listOf(
-                                                    PaymentDto.PaymentRequest(amount = "20.00", paymentTypeId = cash.id.value),
+                                                    PaymentDto.PaymentRequest(amount = "20.00", paymentTypeId = cash.id),
                                                 ),
                                         ),
                                 )
@@ -469,27 +421,30 @@ class OrderSigningGuardTest {
                     )
                     assertEquals(HttpStatusCode.FailedDependency, ex.httpStatus)
 
-                    val billCount =
-                        transaction {
-                            Bill.find { BillTable.tableSession eq tws.session.id }.count()
-                        }
+                    val billCount = db.sql.long("SELECT COUNT(*) FROM bill WHERE table_session = ?", tws.sessionId)
                     assertEquals(
                         0L,
                         billCount,
                         "no bill may be committed when the pre-commit guard rejects createBill",
                     )
 
-                    val sessionAfter = transaction { TableSession.findById(tws.session.id)!! }
+                    val sessionCompleted =
+                        db.sql
+                            .rows(
+                                "SELECT completed FROM table_session WHERE table_session_id = ?",
+                                tws.sessionId,
+                            ).single()
+                            .boolOrNull("completed")
                     assertEquals(
                         false,
-                        sessionAfter.completed,
+                        sessionCompleted,
                         "the table session must NOT be closed when the bill is rejected pre-commit",
                     )
 
-                    val itemAfter = transaction { OrderItem.findById(itemId)!! }
+                    val itemStatusAfter = db.sql.string("SELECT item_status FROM t_order_item WHERE id = ?", itemId)
                     assertEquals(
-                        ItemStatus.OPEN,
-                        itemAfter.itemStatus,
+                        ItemStatus.OPEN.name,
+                        itemStatusAfter,
                         "the order item must remain OPEN (not marked PAID) when the bill is rejected pre-commit",
                     )
                 } finally {
@@ -498,5 +453,5 @@ class OrderSigningGuardTest {
                     }
                 }
             },
-        ) { _ -> }
+        ) { _, _ -> }
 }

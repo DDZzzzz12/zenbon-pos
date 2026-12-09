@@ -1,0 +1,89 @@
+-- The two legacy metadata tables (DocumentRecordRepositoryImpl). No identifier of either table is quoted.
+-- document_invoice_metadata is FROZEN: it is read-only here and written nowhere (LegacyInvoiceMetadataFrozenTest
+-- fails on any shared statement that inserts, updates or deletes it). document_bank_statement_metadata is
+-- live: pdf_document_id is unique, and the upsert is an UPDATE followed, on zero rows, by an INSERT (no
+-- ON CONFLICT). A null :currency keeps the stored one on update.
+
+selectLegacyInvoiceMetadataByDocumentIds:
+SELECT document_invoice_metadata.id, document_invoice_metadata.pdf_document_id,
+       document_invoice_metadata.vendor_name, document_invoice_metadata.invoice_number,
+       document_invoice_metadata.invoice_date, document_invoice_metadata.due_date,
+       document_invoice_metadata.net_amount, document_invoice_metadata.gross_amount,
+       document_invoice_metadata.tax_amount, document_invoice_metadata.tax_rate, document_invoice_metadata.currency,
+       document_invoice_metadata.iban, document_invoice_metadata.payment_reference,
+       document_invoice_metadata.supplier_city, document_invoice_metadata.vat_id, document_invoice_metadata.account_no,
+       document_invoice_metadata.bp_account_no, document_invoice_metadata.delivery_date,
+       document_invoice_metadata.booking_text, document_invoice_metadata.tax_line_items_json,
+       document_invoice_metadata.line_items_json, document_invoice_metadata.payment_details_json,
+       document_invoice_metadata.discount_terms_json, document_invoice_metadata.invoice_type,
+       document_invoice_metadata.drawee_no, document_invoice_metadata.order_id,
+       document_invoice_metadata.supplier_street, document_invoice_metadata.supplier_zip,
+       document_invoice_metadata.supplier_country, document_invoice_metadata.supplier_phone,
+       document_invoice_metadata.supplier_email, document_invoice_metadata.ship_to_country,
+       document_invoice_metadata.ship_from_country, document_invoice_metadata.payment_conditions_text,
+       document_invoice_metadata.paid_at, document_invoice_metadata.payment_dunning_block,
+       document_invoice_metadata.cost_category_id, document_invoice_metadata.cost_category_id2,
+       document_invoice_metadata.cost_amount, document_invoice_metadata.exchange_rate,
+       document_invoice_metadata.eu_tax_rate, document_invoice_metadata.bu_code,
+       document_invoice_metadata.type_of_receivable, document_invoice_metadata.delivery_date_start,
+       document_invoice_metadata.delivery_date_end, document_invoice_metadata.additional_info_json
+FROM document_invoice_metadata
+WHERE document_invoice_metadata.pdf_document_id IN ?;
+
+selectAllLegacyInvoiceMetadata:
+SELECT document_invoice_metadata.id, document_invoice_metadata.pdf_document_id,
+       document_invoice_metadata.vendor_name, document_invoice_metadata.invoice_number,
+       document_invoice_metadata.invoice_date, document_invoice_metadata.due_date,
+       document_invoice_metadata.net_amount, document_invoice_metadata.gross_amount,
+       document_invoice_metadata.tax_amount, document_invoice_metadata.tax_rate, document_invoice_metadata.currency,
+       document_invoice_metadata.iban, document_invoice_metadata.payment_reference,
+       document_invoice_metadata.supplier_city, document_invoice_metadata.vat_id, document_invoice_metadata.account_no,
+       document_invoice_metadata.bp_account_no, document_invoice_metadata.delivery_date,
+       document_invoice_metadata.booking_text, document_invoice_metadata.tax_line_items_json,
+       document_invoice_metadata.line_items_json, document_invoice_metadata.payment_details_json,
+       document_invoice_metadata.discount_terms_json, document_invoice_metadata.invoice_type,
+       document_invoice_metadata.drawee_no, document_invoice_metadata.order_id,
+       document_invoice_metadata.supplier_street, document_invoice_metadata.supplier_zip,
+       document_invoice_metadata.supplier_country, document_invoice_metadata.supplier_phone,
+       document_invoice_metadata.supplier_email, document_invoice_metadata.ship_to_country,
+       document_invoice_metadata.ship_from_country, document_invoice_metadata.payment_conditions_text,
+       document_invoice_metadata.paid_at, document_invoice_metadata.payment_dunning_block,
+       document_invoice_metadata.cost_category_id, document_invoice_metadata.cost_category_id2,
+       document_invoice_metadata.cost_amount, document_invoice_metadata.exchange_rate,
+       document_invoice_metadata.eu_tax_rate, document_invoice_metadata.bu_code,
+       document_invoice_metadata.type_of_receivable, document_invoice_metadata.delivery_date_start,
+       document_invoice_metadata.delivery_date_end, document_invoice_metadata.additional_info_json
+FROM document_invoice_metadata
+ORDER BY document_invoice_metadata.id;
+
+selectLegacyBankMetadataByDocumentIds:
+SELECT document_bank_statement_metadata.id, document_bank_statement_metadata.pdf_document_id,
+       document_bank_statement_metadata.bank_name, document_bank_statement_metadata.bic,
+       document_bank_statement_metadata.iban, document_bank_statement_metadata.account_number,
+       document_bank_statement_metadata.statement_number, document_bank_statement_metadata.statement_date,
+       document_bank_statement_metadata.period_start, document_bank_statement_metadata.period_end,
+       document_bank_statement_metadata.opening_balance, document_bank_statement_metadata.closing_balance,
+       document_bank_statement_metadata.currency, document_bank_statement_metadata.transactions_json
+FROM document_bank_statement_metadata
+WHERE document_bank_statement_metadata.pdf_document_id IN ?;
+
+countLegacyBankMetadata:
+SELECT COUNT(document_bank_statement_metadata.id)
+FROM document_bank_statement_metadata
+WHERE document_bank_statement_metadata.pdf_document_id = :documentId;
+
+insertLegacyBankMetadata:
+INSERT INTO document_bank_statement_metadata (pdf_document_id, bank_name, bic, iban, account_number, statement_number,
+                                              statement_date, period_start, period_end, opening_balance,
+                                              closing_balance, currency, transactions_json)
+VALUES (:documentId, :bankName, :bic, :iban, :accountNumber, :statementNumber, :statementDate, :periodStart, :periodEnd,
+        :openingBalance, :closingBalance, :currency, :transactionsJson);
+
+updateLegacyBankMetadata:
+UPDATE document_bank_statement_metadata
+SET bank_name = :bankName, bic = :bic, iban = :iban, account_number = :accountNumber,
+    statement_number = :statementNumber, statement_date = :statementDate, period_start = :periodStart,
+    period_end = :periodEnd, opening_balance = :openingBalance, closing_balance = :closingBalance,
+    currency = COALESCE(CAST(:currency AS TEXT), document_bank_statement_metadata.currency),
+    transactions_json = :transactionsJson
+WHERE document_bank_statement_metadata.pdf_document_id = :documentId;

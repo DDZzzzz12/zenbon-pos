@@ -9,12 +9,10 @@ import kotlinx.serialization.json.Json
 import org.example.project.core.domain.dto.bill.BillDto
 import org.example.project.core.domain.dto.cardTerminal.CardPaymentEventDto
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.bill.domain.requireMayBillAs
 import org.example.project.features.bill.domain.service.BillService
 import org.example.project.features.cardTerminal.domain.service.CardPaymentService
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.infrastructure.plugins.getTokenClaims
-import org.example.project.utils.dbQuery
 import org.koin.ktor.ext.inject
 import org.slf4j.LoggerFactory
 
@@ -61,9 +59,7 @@ fun Route.cardPaymentSseRoutes() {
                 // `createBill` refuses too, but only after authorization, which would leave a charged
                 // card with no bill behind it. Attribution, not device: a person's own login on the
                 // station device takes a card payment like anywhere else.
-                dbQuery {
-                    requireMayBillAs(tokenClaims.employeeId)
-                }
+                cardPaymentService.requireMayBillAs(tokenClaims.employeeId)
 
                 // Deserialize bill request
                 val billRequest: BillDto.CreateBillRequestDto =

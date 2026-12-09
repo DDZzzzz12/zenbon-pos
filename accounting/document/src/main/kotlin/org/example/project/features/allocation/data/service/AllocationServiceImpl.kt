@@ -7,42 +7,51 @@ import org.example.project.core.domain.dto.allocation.AllocationDto
 import org.example.project.core.domain.dto.matching.MatchTelemetryDto
 import org.example.project.core.domain.enums.salesinvoice.SalesInvoiceStatus
 import org.example.project.core.error.PosErrorCode
+import org.example.project.core.locks.AccountingLocks
+import org.example.project.db.Transactor
+import org.example.project.db.WriteLock
 import org.example.project.features.allocation.domain.models.AllocationMatchedBy
 import org.example.project.features.allocation.domain.models.AllocationSourceKind
 import org.example.project.features.allocation.domain.models.AllocationTargetKind
+import org.example.project.features.allocation.domain.models.AllocationTargetLabels
 import org.example.project.features.allocation.domain.models.NewAllocation
-import org.example.project.features.allocation.domain.models.PaymentAllocation
+import org.example.project.features.allocation.domain.models.PaymentAllocationRecord
 import org.example.project.features.allocation.domain.models.ReversedAllocation
 import org.example.project.features.allocation.domain.repository.AllocationQueueRepository
 import org.example.project.features.allocation.domain.repository.AllocationRepository
 import org.example.project.features.allocation.domain.service.AllocationService
-import org.example.project.features.bank.domain.models.BankAccount
-import org.example.project.features.bill.domain.models.Bill
+import org.example.project.features.bank.domain.repository.BankAccountRepository
 import org.example.project.features.contract.data.service.deriveInstalmentStatus
-import org.example.project.features.contract.domain.models.ContractInstalment
+import org.example.project.features.contract.domain.models.ContractInstalmentRecord
 import org.example.project.features.contract.domain.repository.ContractRepository
-import org.example.project.features.document.data.repository.InvoiceStorno
-import org.example.project.features.document.database.tables.BankStatementTable
-import org.example.project.features.document.domain.models.BankStatementTransaction
-import org.example.project.features.document.domain.models.Invoice
+import org.example.project.features.document.data.service.InvoiceStornoResolver
+import org.example.project.features.document.domain.models.BankStatementTransactionRecord
+import org.example.project.features.document.domain.models.InvoiceRecord
+import org.example.project.features.document.domain.repository.BankStatementRecordRepository
+import org.example.project.features.document.domain.repository.InvoiceRecordRepository
 import org.example.project.features.finance.domain.service.BookkeepingStartService
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
 import org.example.project.features.matching.data.service.MatchSignal
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
+import org.example.project.features.salesinvoice.domain.models.SalesInvoiceRecord
+import org.example.project.features.salesinvoice.domain.repository.SalesInvoiceRecordRepository
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
-import org.example.project.utils.errorHandling.ExceptionConverter
+import org.example.project.utils.errorHandling.AuditSpec
+import org.example.project.utils.errorHandling.OperationAuditor
 import org.example.project.utils.formatter.currentTimeStamp
 import org.example.project.utils.formatter.toExactDecimalString
 import org.example.project.utils.log.AuditEntityRef
 import java.math.BigDecimal
 
 /**
- * See [AllocationService]. Every method maps inside its own [dbQuery]: the rows are lazy Exposed
- * entities that throw once the transaction has closed.
+ * See [AllocationService]. Every method is one [tx] block over records; suspend reads (the Buchungsbeginn,
+ * the currency) happen before it.
  *
  * The write path validates and then hands off to [AllocationWriter], which is the only thing allowed
  * to touch `payment_allocation` — the allocation and both residuals have to commit together.
+ *
+ * **Every write transaction takes [AccountingLocks.ALLOCATION_LEDGER] as its first statement**, before the
+ * source's headroom and the target's status are read: both checks are read-modify-writes, and without the
+ * key two concurrent allocations could both pass against one payment, or an allocation could pass while a
+ * cancellation of its target commits. The writer takes the key again (re-entrant).
  *
  * Amounts are written with [toExactDecimalString], not `toDecimalString`: these columns are
  * `DECIMAL(19,4)` and the scale-2 formatter would silently round a residual on its way to the wire.
@@ -61,29 +70,39 @@ import java.math.BigDecimal
  *   claiming it would corrupt the only record of how an assignment came about.
  * - No cross-shop guard: this branch's `InvoiceTable` has no `shop_id` and the system is single-shop.
  */
+@Suppress("LongParameterList")
 class AllocationServiceImpl(
     private val queueRepository: AllocationQueueRepository,
     private val writer: AllocationWriter,
     private val allocationRepository: AllocationRepository,
     private val contractRepository: ContractRepository,
+    private val invoices: InvoiceRecordRepository,
+    private val storno: InvoiceStornoResolver,
+    private val statements: BankStatementRecordRepository,
+    private val salesInvoices: SalesInvoiceRecordRepository,
+    private val bankAccounts: BankAccountRepository,
     private val bookkeepingStart: BookkeepingStartService,
     private val configManager: IShopConfigurationManager,
+    private val auditor: OperationAuditor,
+    private val tx: Transactor,
+    private val writeLock: WriteLock,
 ) : AllocationService {
     override suspend fun queue(
         filter: AllocationDto.QueueFilter,
         limit: Int,
         offset: Long,
     ): AllocationDto.QueueResponseDto {
-        // Outside the dbQuery below: cutoff() opens a transaction of its own, and nesting one is
+        // Outside the transaction below: cutoff() opens a transaction of its own, and nesting one is
         // the pattern pos-server/CLAUDE.md forbids.
         val bookedFrom = bookkeepingStart.cutoff()
-        return dbQuery {
+        return tx.run {
             val unassignedOnly = filter == AllocationDto.QueueFilter.NICHT_ZUGEORDNET
             val transactions = queueRepository.queue(unassignedOnly, bookedFrom, limit, offset)
-            // One lookup for the whole page rather than one per row.
-            val allocations = queueRepository.allocationsForTransactions(transactions.map { it.id.value })
+            // One lookup for the whole page rather than one per row, and one for the target labels.
+            val allocations = queueRepository.allocationsForTransactions(transactions.map { it.id })
+            val labels = allocationRepository.labelsFor(allocations.values.flatten().map { it.id })
             AllocationDto.QueueResponseDto(
-                items = transactions.map { it.toRow(allocations[it.id.value].orEmpty()) },
+                items = transactions.map { it.toRow(allocations[it.id].orEmpty(), labels) },
                 total = queueRepository.countQueue(unassignedOnly, bookedFrom),
             )
         }
@@ -95,7 +114,7 @@ class AllocationServiceImpl(
         offset: Long,
     ): AllocationDto.OpenInvoiceListDto {
         val bookedFrom = bookkeepingStart.cutoff()
-        return dbQuery {
+        return tx.run {
             AllocationDto.OpenInvoiceListDto(
                 // The Zuordnung editor lists every open invoice, not only the late ones.
                 items =
@@ -118,7 +137,7 @@ class AllocationServiceImpl(
         offset: Long,
     ): AllocationDto.OpenSalesInvoiceListDto {
         val bookedFrom = bookkeepingStart.cutoff()
-        return dbQuery {
+        return tx.run {
             AllocationDto.OpenSalesInvoiceListDto(
                 items =
                     queueRepository
@@ -142,13 +161,13 @@ class AllocationServiceImpl(
         // Read out here for the same reason as cutoff() above: the configuration lookup can fall
         // through to the database in its own transaction, and nesting one is forbidden.
         val currency = configManager.getDefaultCurrency()
-        return dbQuery {
+        return tx.run {
             val today = currentTimeStamp().date
+            val page = queueRepository.openInstalments(bookedFrom = bookedFrom, limit = limit, offset = offset)
+            val owners = ownersOf(page)
             AllocationDto.OpenInstalmentListDto(
-                items =
-                    queueRepository
-                        .openInstalments(bookedFrom = bookedFrom, limit = limit, offset = offset)
-                        .map { it.toOpenInstalment(today, currency) },
+                // An instalment whose contract was deleted after the page was read (CASCADE) is left out.
+                items = page.mapNotNull { instalment -> owners[instalment.contractId]?.let { instalment.toOpenInstalment(it, today, currency) } },
                 total = queueRepository.countOpenInstalments(bookedFrom),
             )
         }
@@ -157,17 +176,22 @@ class AllocationServiceImpl(
     override suspend fun create(
         request: AllocationDto.CreateRequestDto,
         createdBy: String?,
-    ): AllocationDto.CreateResponseDto = dbQuery { request.validate().write(createdBy) }
+    ): AllocationDto.CreateResponseDto =
+        tx.run(write = true) {
+            writeLock.lock(AccountingLocks.ALLOCATION_LEDGER)
+            request.validate().write(createdBy)
+        }
 
     override suspend fun createAll(
         requests: List<AllocationDto.CreateRequestDto>,
         createdBy: String?,
     ): List<AllocationDto.CreateResponseDto> {
         if (requests.isEmpty()) badRequest("A batch needs at least one allocation")
-        return dbQuery {
-            // One dbQuery around the whole list: the writer below requires an ambient transaction and
+        return tx.run(write = true) {
+            // One transaction around the whole list: the writer below runs in the caller's transaction and
             // recomputes both residuals per write, so the single-item path composes here unchanged and
-            // any rejection rolls the entire set back.
+            // any rejection rolls the entire set back. The ledger key comes first, before any headroom read.
+            writeLock.lock(AccountingLocks.ALLOCATION_LEDGER)
             val validated = requests.map { it.validate() }
             requireBatchHeadroom(validated)
             validated.map { it.write(createdBy) }
@@ -178,15 +202,22 @@ class AllocationServiceImpl(
         allocationId: Long,
         reversedBy: String?,
     ) {
-        // T9-12: the row is hard-deleted, so the audit row — written outside this transaction by
-        // catchingThrows — is the only trace of what was undone. The block returns the snapshot.
-        ExceptionConverter.catchingThrows(
-            context = "reverseAllocation(allocationId=$allocationId, reversedBy=$reversedBy)",
-            employeeId = reversedBy,
-            operation = "REVERSE_ALLOCATION",
-            entityType = "PAYMENT_ALLOCATION",
-            auditEntity = { reversed -> AuditEntityRef(id = reversed.id.toString(), name = reversed.describe()) },
-        ) { dbQuery { removeAndSnapshot(allocationId) } }
+        // T9-12: the row is hard-deleted, so the audit row — written outside this transaction by the
+        // auditor — is the only trace of what was undone. The block returns the snapshot.
+        auditor.audited(
+            AuditSpec(
+                context = "reverseAllocation(allocationId=$allocationId, reversedBy=$reversedBy)",
+                employeeId = reversedBy,
+                operation = "REVERSE_ALLOCATION",
+                entityType = "PAYMENT_ALLOCATION",
+                auditEntity = { reversed: ReversedAllocation -> AuditEntityRef(id = reversed.id.toString(), name = reversed.describe()) },
+            ),
+        ) {
+            tx.run(write = true) {
+                writeLock.lock(AccountingLocks.ALLOCATION_LEDGER)
+                removeAndSnapshot(allocationId)
+            }
+        }
     }
 
     private fun removeAndSnapshot(allocationId: Long): ReversedAllocation {
@@ -201,17 +232,14 @@ class AllocationServiceImpl(
             ReversedAllocation(
                 id = allocationId,
                 sourceKind = existing.sourceKind,
-                sourceId =
-                    existing.bankTransaction?.id?.value
-                        ?: existing.kassenbuchHeader?.id?.value
-                        ?: existing.bill?.id?.value,
+                sourceId = existing.bankTransactionId ?: existing.kassenbuchHeaderId ?: existing.billId,
                 targetKind = existing.targetKind,
                 targetId =
-                    existing.invoice?.id?.value
-                        ?: existing.salesInvoice?.id?.value
-                        ?: existing.contractInstalment?.id?.value
-                        ?: existing.counterKassenbuchHeader?.id?.value
-                        ?: existing.counterBankAccount?.id?.value,
+                    existing.invoiceId
+                        ?: existing.salesInvoiceId
+                        ?: existing.contractInstalmentId
+                        ?: existing.counterKassenbuchHeaderId
+                        ?: existing.counterBankAccountId,
                 amount = existing.amount,
             )
         writer.remove(allocationId)
@@ -229,7 +257,7 @@ class AllocationServiceImpl(
      * their names live in the matcher and the ladder is expected to grow.
      */
     override suspend fun telemetry(): MatchTelemetryDto.ResponseDto =
-        dbQuery {
+        tx.run {
             val byMatchedBy = allocationRepository.countByMatchedBy()
             MatchTelemetryDto.ResponseDto(
                 byMatchedBy = AllocationMatchedBy.entries.associate { it.name to (byMatchedBy[it.name] ?: 0L) },
@@ -253,10 +281,10 @@ class AllocationServiceImpl(
         val amount: BigDecimal,
         val matchedBy: AllocationMatchedBy,
         val matchedSignal: String?,
-        val transaction: BankStatementTransaction?,
-        val invoice: Invoice?,
-        val instalment: ContractInstalment?,
-        val salesInvoice: SalesInvoice?,
+        val transactionId: Long?,
+        val invoiceId: Long?,
+        val instalmentId: Long?,
+        val salesInvoiceId: Long?,
     )
 
     private fun AllocationDto.CreateRequestDto.validate(): ValidatedAllocation {
@@ -271,21 +299,21 @@ class AllocationServiceImpl(
             amount = amount.toPositiveAmount(),
             matchedBy = matchedBy,
             matchedSignal = signalFor(matchedBy),
-            transaction = sourceKind.requireSource(this),
-            invoice = target.invoice,
-            instalment = target.instalment,
-            salesInvoice = target.salesInvoice,
+            transactionId = sourceKind.requireSource(this)?.id,
+            invoiceId = target.invoice?.id,
+            instalmentId = target.instalment?.id,
+            salesInvoiceId = target.salesInvoice?.id,
         )
     }
 
     /**
-     * Writes one validated allocation and reads both residuals back. Requires an ambient transaction:
-     * a batch calls this once per item and they must commit together.
+     * Writes one validated allocation and reads both residuals back. Runs in the caller's write transaction,
+     * under the ledger key: a batch calls this once per item and they must commit together.
      */
     private fun ValidatedAllocation.write(createdBy: String?): AllocationDto.CreateResponseDto {
         // Re-checked per item, not only per batch: after the previous write the source residual has
-        // already been recomputed, so this reads what is genuinely left.
-        requireHeadroom(transaction, amount)
+        // already been recomputed, so this re-reads what is genuinely left.
+        requireHeadroom(transactionId?.let(::currentSource), amount)
 
         val written =
             writer.allocate(
@@ -295,12 +323,12 @@ class AllocationServiceImpl(
                     amount = amount,
                     matchedBy = matchedBy,
                     matchedSignal = matchedSignal,
-                    bankTransactionId = transaction?.id?.value,
+                    bankTransactionId = transactionId,
                     kassenbuchHeaderId = request.kassenbuchHeaderId,
                     billId = request.billId,
-                    invoiceId = invoice?.id?.value,
-                    contractInstalmentId = instalment?.id?.value,
-                    salesInvoiceId = salesInvoice?.id?.value,
+                    invoiceId = invoiceId,
+                    contractInstalmentId = instalmentId,
+                    salesInvoiceId = salesInvoiceId,
                     counterKassenbuchHeaderId = request.counterKassenbuchHeaderId,
                     counterBankAccountId = request.counterBankAccountId,
                     accountNo = request.accountNo,
@@ -310,13 +338,25 @@ class AllocationServiceImpl(
                 ),
             )
 
+        // Both residuals re-read after the writer recomputed them. Only one target id is ever set.
         return AllocationDto.CreateResponseDto(
-            allocation = written.toRow(),
-            sourceOpenAmount = transaction?.openAmount?.toExactDecimalString(),
-            // Only one of the three is ever set — the target kind decides which.
-            targetOpenAmount = (salesInvoice?.openAmount ?: invoice?.openAmount ?: instalment?.openAmount)?.toExactDecimalString(),
+            allocation = written.toRow(allocationRepository.labelsFor(listOf(written.id))),
+            sourceOpenAmount = transactionId?.let(::currentSource)?.openAmount?.toExactDecimalString(),
+            targetOpenAmount = targetOpenAmount()?.toExactDecimalString(),
         )
     }
+
+    private fun ValidatedAllocation.targetOpenAmount(): BigDecimal? =
+        when {
+            salesInvoiceId != null -> salesInvoices.findById(salesInvoiceId)?.totals?.openAmount
+            invoiceId != null -> invoices.findById(invoiceId)?.openAmount
+            instalmentId != null -> contractRepository.findInstalment(instalmentId)?.openAmount
+            else -> null
+        }
+
+    /** The source entry as stored now — its residual changes with every write of a batch. */
+    private fun currentSource(transactionId: Long): BankStatementTransactionRecord =
+        checkNotNull(statements.transactionsByIds(listOf(transactionId))[transactionId]) { "Bank transaction $transactionId vanished" }
 
     /**
      * A batch's items share a payment, so what each one may take is the *sum* against that payment's
@@ -325,9 +365,9 @@ class AllocationServiceImpl(
      */
     private fun requireBatchHeadroom(items: List<ValidatedAllocation>) {
         items
-            .groupBy { it.transaction }
-            .forEach { (transaction, group) ->
-                requireHeadroom(transaction, group.fold(BigDecimal.ZERO) { sum, item -> sum + item.amount })
+            .groupBy { it.transactionId }
+            .forEach { (transactionId, group) ->
+                requireHeadroom(transactionId?.let(::currentSource), group.fold(BigDecimal.ZERO) { sum, item -> sum + item.amount })
             }
     }
 
@@ -335,17 +375,17 @@ class AllocationServiceImpl(
      * A cash-book source is read only — `kassenbuch_header` is TSE-signed and this feature never
      * writes it, so there is no residual to check and nothing to look up here.
      */
-    private fun AllocationSourceKind.requireSource(request: AllocationDto.CreateRequestDto): BankStatementTransaction? =
+    private fun AllocationSourceKind.requireSource(request: AllocationDto.CreateRequestDto): BankStatementTransactionRecord? =
         when (this) {
             AllocationSourceKind.BANK_TRANSACTION -> {
                 val id =
                     request.bankTransactionId
                         ?: badRequest("BANK_TRANSACTION needs a bankTransactionId")
                 val found =
-                    BankStatementTransaction.findById(id)
+                    statements.transactionOnAccount(id)
                         ?: notFound("Bank transaction $id not found")
-                requireResolvedStatement(found, id)
-                found
+                requireResolvedStatement(found.bankAccountId, id)
+                found.transaction
             }
 
             AllocationSourceKind.CASH_BOOK_ENTRY -> {
@@ -357,7 +397,7 @@ class AllocationServiceImpl(
                 // Resolved only to prove the row exists, exactly as CASH_BOOK_ENTRY above: a
                 // clearing Bill is not a transaction with a residual, so there is nothing to return.
                 val id = request.billId ?: badRequest("TILL_RECEIPT needs a billId")
-                Bill.findById(id) ?: notFound("Bill $id not found")
+                if (!allocationRepository.billExists(id)) notFound("Bill $id not found")
                 null
             }
         }
@@ -366,16 +406,12 @@ class AllocationServiceImpl(
      * Which of our accounts a statement belongs to is our decision and may not have been made yet.
      * Until it is, the transaction has no shop, so no guard depending on one can be evaluated — which
      * is why such rows never enter the queue either.
-     *
-     * The account id is read off `readValues` rather than through the `bankAccount` accessor, which
-     * would materialize the whole `BankAccount` entity just to learn whether it exists.
      */
     private fun requireResolvedStatement(
-        source: BankStatementTransaction,
+        bankAccountId: Long?,
         id: Long,
     ) {
-        val resolved = source.statement.readValues[BankStatementTable.bankAccountId] != null
-        if (!resolved) {
+        if (bankAccountId == null) {
             throw PosException(
                 PosErrorCode.ALLOCATION_SOURCE_UNRESOLVED,
                 HttpStatusCode.Conflict,
@@ -385,13 +421,13 @@ class AllocationServiceImpl(
     }
 
     /**
-     * The entity a target kind names — exactly one of the three is ever set. A holder rather than a
+     * The row a target kind names — exactly one of the three is ever set. A holder rather than a
      * `Pair` because a third residual-carrying kind (`SALES_INVOICE`) does not fit a pair.
      */
     private data class ResolvedTarget(
-        val invoice: Invoice? = null,
-        val instalment: ContractInstalment? = null,
-        val salesInvoice: SalesInvoice? = null,
+        val invoice: InvoiceRecord? = null,
+        val instalment: ContractInstalmentRecord? = null,
+        val salesInvoice: SalesInvoiceRecord? = null,
     )
 
     /**
@@ -405,11 +441,11 @@ class AllocationServiceImpl(
         when (this) {
             AllocationTargetKind.INVOICE -> {
                 val id = request.invoiceId ?: badRequest("INVOICE needs an invoiceId")
-                val invoice = Invoice.findById(id) ?: notFound("Invoice $id not found")
+                val invoice = invoices.findById(id) ?: notFound("Invoice $id not found")
                 // T9-19: a cancelled invoice and its correction carry a zero residual and never
                 // appear in the picker, but a direct API call could still target one — and the
                 // recompute would resurrect the cancelled invoice as partly open.
-                if (InvoiceStorno.isFrozen(invoice)) {
+                if (storno.isFrozen(invoice)) {
                     throw PosException(
                         PosErrorCode.ALLOCATION_TARGET_NOT_OPEN,
                         HttpStatusCode.Conflict,
@@ -431,7 +467,7 @@ class AllocationServiceImpl(
                     request.salesInvoiceId
                         ?: badRequest("SALES_INVOICE needs a salesInvoiceId")
                 val invoice =
-                    SalesInvoice.findById(id)
+                    salesInvoices.findById(id)
                         ?: notFound("Sales invoice $id not found")
                 // The picker lists only ISSUED invoices, but this guard is what keeps a direct API
                 // call from targeting a DRAFT or CANCELLED one. Writing open_amount onto a cancelled
@@ -456,7 +492,7 @@ class AllocationServiceImpl(
                 val id =
                     request.counterKassenbuchHeaderId
                         ?: badRequest("CASH_TRANSIT needs a counterKassenbuchHeaderId naming the cash-book side of the transfer")
-                KassenbuchHeader.findById(id) ?: notFound("Kassenbuch entry $id not found")
+                if (!allocationRepository.kassenbuchEntryExists(id)) notFound("Kassenbuch entry $id not found")
                 ResolvedTarget()
             }
 
@@ -464,7 +500,7 @@ class AllocationServiceImpl(
                 val id =
                     request.counterBankAccountId
                         ?: badRequest("INTERNAL_TRANSFER needs a counterBankAccountId naming the other account")
-                BankAccount.findById(id) ?: notFound("Bank account $id not found")
+                bankAccounts.findById(id) ?: notFound("Bank account $id not found")
                 ResolvedTarget()
             }
 
@@ -495,7 +531,7 @@ class AllocationServiceImpl(
      * what keeps the overshoot visible. Do not "fix" this into a check.
      */
     private fun requireHeadroom(
-        transaction: BankStatementTransaction?,
+        transaction: BankStatementTransactionRecord?,
         amount: BigDecimal,
     ) {
         val source = transaction ?: return
@@ -575,9 +611,12 @@ class AllocationServiceImpl(
         return parsed
     }
 
-    private fun BankStatementTransaction.toRow(allocations: List<PaymentAllocation>): AllocationDto.QueueRowDto =
+    private fun BankStatementTransactionRecord.toRow(
+        allocations: List<PaymentAllocationRecord>,
+        labels: Map<Long, AllocationTargetLabels>,
+    ): AllocationDto.QueueRowDto =
         AllocationDto.QueueRowDto(
-            transactionId = id.value,
+            transactionId = id,
             bookingDate = bookingDate.toString(),
             valueDate = valueDate.toString(),
             amount = amount.toExactDecimalString(),
@@ -587,36 +626,52 @@ class AllocationServiceImpl(
             counterpartyName = counterpartyName,
             counterpartyIban = counterpartyIban,
             remittance = remittanceUnstructured ?: remittanceStructuredRef,
-            allocations = allocations.map { it.toRow() },
+            allocations = allocations.map { it.toRow(labels) },
             reversalIndicator = reversalIndicator,
         )
 
-    private fun Invoice.toOpenInvoice(): AllocationDto.OpenInvoiceDto =
+    private fun InvoiceRecord.toOpenInvoice(): AllocationDto.OpenInvoiceDto =
         AllocationDto.OpenInvoiceDto(
-            invoiceId = id.value,
+            invoiceId = id,
+            invoiceNumber = header.invoiceNumber,
+            supplierId = supplierId,
+            supplierName = header.sellerName,
+            issueDate = header.issueDate?.toString(),
+            dueDate = header.dueDate?.toString(),
+            grossTotal = header.taxInclusiveTotal?.toExactDecimalString(),
+            openAmount = (openAmount ?: header.amountDue ?: header.taxInclusiveTotal ?: BigDecimal.ZERO).toExactDecimalString(),
+            currency = header.currency,
+        )
+
+    /** The AR mirror of [InvoiceRecord.toOpenInvoice]; the buyer name is the snapshot, not the master record. */
+    private fun SalesInvoiceRecord.toOpenSalesInvoice(): AllocationDto.OpenSalesInvoiceDto =
+        AllocationDto.OpenSalesInvoiceDto(
+            salesInvoiceId = id,
             invoiceNumber = invoiceNumber,
-            supplierId = supplier?.id?.value,
-            supplierName = sellerName,
-            issueDate = issueDate?.toString(),
+            debtorId = debtorId,
+            debtorName = buyer.name,
+            issueDate = issueDate.toString(),
             dueDate = dueDate?.toString(),
-            grossTotal = taxInclusiveTotal?.toExactDecimalString(),
-            openAmount = (openAmount ?: amountDue ?: taxInclusiveTotal ?: BigDecimal.ZERO).toExactDecimalString(),
+            grossTotal = totals.taxInclusiveTotal?.toExactDecimalString(),
+            openAmount = (totals.openAmount ?: totals.amountDue ?: totals.taxInclusiveTotal ?: BigDecimal.ZERO).toExactDecimalString(),
             currency = currency,
         )
 
-    /** The AR mirror of [Invoice.toOpenInvoice]; [SalesInvoice.buyerName] is the snapshot, not the master record. */
-    private fun SalesInvoice.toOpenSalesInvoice(): AllocationDto.OpenSalesInvoiceDto =
-        AllocationDto.OpenSalesInvoiceDto(
-            salesInvoiceId = id.value,
-            invoiceNumber = invoiceNumber,
-            debtorId = debtor?.id?.value,
-            debtorName = buyerName,
-            issueDate = issueDate.toString(),
-            dueDate = dueDate?.toString(),
-            grossTotal = taxInclusiveTotal?.toExactDecimalString(),
-            openAmount = (openAmount ?: amountDue ?: taxInclusiveTotal ?: BigDecimal.ZERO).toExactDecimalString(),
-            currency = currency,
-        )
+    /** The owning contract of each instalment on a page, with its supplier's party name; two reads per page. */
+    private fun ownersOf(page: List<ContractInstalmentRecord>): Map<Long, InstalmentOwner> {
+        val contracts = contractRepository.findByIds(page.map { it.contractId })
+        val supplierNames = contractRepository.supplierNamesFor(contracts.values.mapNotNull { it.supplierId })
+        return contracts.mapValues { (id, contract) ->
+            InstalmentOwner(contractId = id, contractName = contract.name, supplierName = contract.supplierId?.let(supplierNames::get))
+        }
+    }
+
+    /** What an instalment row shows of its contract. */
+    private data class InstalmentOwner(
+        val contractId: Long,
+        val contractName: String,
+        val supplierName: String?,
+    )
 
     /**
      * The status is **derived**, never read off the column, so this picker and the Verträge screen
@@ -626,17 +681,17 @@ class AllocationServiceImpl(
      * the Verträge screen — the instalment itself carries none, and defaulting to EUR here would let
      * the two screens quote the same instalment in different currencies.
      */
-    private fun ContractInstalment.toOpenInstalment(
+    private fun ContractInstalmentRecord.toOpenInstalment(
+        owner: InstalmentOwner,
         today: LocalDate,
         currency: String,
-    ): AllocationDto.OpenInstalmentDto {
-        val owningContract = contract
-        return AllocationDto.OpenInstalmentDto(
-            instalmentId = id.value,
-            contractId = owningContract.id.value,
-            contractName = owningContract.name,
+    ): AllocationDto.OpenInstalmentDto =
+        AllocationDto.OpenInstalmentDto(
+            instalmentId = id,
+            contractId = owner.contractId,
+            contractName = owner.contractName,
             // Through the party: the creditor role no longer carries a name of its own.
-            supplierName = owningContract.supplier?.partner?.name,
+            supplierName = owner.supplierName,
             dueDate = dueDate.date.toString(),
             expectedAmount = expectedAmount?.toExactDecimalString(),
             openAmount = (openAmount ?: expectedAmount ?: BigDecimal.ZERO).toExactDecimalString(),
@@ -650,28 +705,23 @@ class AllocationServiceImpl(
                     asOf = today,
                 ).name,
         )
-    }
 
-    /**
-     * The instalment is resolved once into a local: the row needs its contract's name and its due
-     * date, not only the id, so there is nothing to save by reading the column off `readValues` —
-     * and on a target that is not an instalment the accessor is null without touching the database.
-     */
-    private fun PaymentAllocation.toRow(): AllocationDto.AllocationRowDto {
-        val instalment = contractInstalment
+    /** The row of one allocation; the target's number, contract and due date come from [labels]. */
+    private fun PaymentAllocationRecord.toRow(labels: Map<Long, AllocationTargetLabels>): AllocationDto.AllocationRowDto {
+        val label = labels[id]
         return AllocationDto.AllocationRowDto(
-            id = id.value,
+            id = id,
             sourceKind = sourceKind,
             targetKind = targetKind,
             amount = amount.toExactDecimalString(),
             matchedBy = matchedBy,
-            invoiceId = invoice?.id?.value,
-            invoiceNumber = invoice?.invoiceNumber,
-            salesInvoiceId = salesInvoice?.id?.value,
-            salesInvoiceNumber = salesInvoice?.invoiceNumber,
-            contractInstalmentId = instalment?.id?.value,
-            contractName = instalment?.contract?.name,
-            instalmentDueDate = instalment?.dueDate?.date?.toString(),
+            invoiceId = invoiceId,
+            invoiceNumber = label?.invoiceNumber,
+            salesInvoiceId = salesInvoiceId,
+            salesInvoiceNumber = label?.salesInvoiceNumber,
+            contractInstalmentId = contractInstalmentId,
+            contractName = label?.contractName,
+            instalmentDueDate = label?.instalmentDueDate?.date?.toString(),
             accountNo = accountNo,
             bookingText = bookingText,
             note = note,

@@ -1,0 +1,56 @@
+[
+    {
+        "headerId": 20,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0018",
+        "entryType": "CASH_WITHDRAWAL",
+        "belegtext": "TA:Trinkgeld-Auszahlung gold_anna",
+        "belegDatum": "03.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "-3.0000",
+        "lineItems": [
+            {
+                "id": 30,
+                "vorzBetrag": "-3.00",
+                "ustSatz": null,
+                "belegtext": "TA:Trinkgeld-Auszahlung gold_anna",
+                "kind": "EMPLOYEE_TIP",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "47.0000",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": false,
+        "createdAt": "2026-03-03T09:10",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 19,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0017",
+        "entryType": "CASH_DEPOSIT",
+        "belegtext": "Wechselgeld",
+        "belegDatum": "03.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "50.0000",
+        "lineItems": [
+            {
+                "id": 29,
+                "vorzBetrag": "50.00",
+                "ustSatz": "0",
+                "belegtext": "Wechselgeld",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "50.0000",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": false,
+        "createdAt": "2026-03-03T09:00",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    }
+]

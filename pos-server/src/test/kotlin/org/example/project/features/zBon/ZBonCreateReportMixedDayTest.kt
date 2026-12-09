@@ -9,29 +9,18 @@ import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.bill.TipRecipient
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchLineKind
 import org.example.project.core.domain.enums.order.ItemStatus
-import org.example.project.core.domain.enums.rTable.TableStatus
 import org.example.project.core.domain.models.setup.VoucherSourceType
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.bill.domain.models.BillVatDetail
-import org.example.project.features.kassenbuch.database.tables.KassenbuchHeaderTable
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.order.domain.models.Cancellation
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.payment.domain.models.PaymentType
-import org.example.project.features.table.domain.models.RTable
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.voucher.domain.models.Voucher
-import org.example.project.features.voucher.domain.models.VoucherRedeem
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.fiscalRows
+import org.example.project.testutils.seed.closing.headers
+import org.example.project.testutils.seed.closing.linesOf
+import org.example.project.testutils.seed.testDbApp
+import org.example.project.testutils.seed.zbon.unknownDeviceTerminal
 import org.example.project.testutils.testJson
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -48,12 +37,13 @@ import kotlin.test.assertTrue
  * ordering, rounding, BigDecimal arithmetic) that alters the output is caught.
  */
 @DisplayName("Z-Bon createReport — mixed day totals")
+@Tag("testdb")
 class ZBonCreateReportMixedDayTest {
     @Test
     fun `creates report with exact totals for a mixed day`() =
-        testApp(
-            setupData = { setupMixedDay() },
-        ) { client ->
+        testDbApp(
+            setupData = { setupMixedDay(it) },
+        ) { client, _ ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response = client.post("/api/z-bon") { bearerAuth(token) }
             assertEquals(HttpStatusCode.Created, response.status, "body: ${response.bodyAsText()}")
@@ -134,20 +124,16 @@ class ZBonCreateReportMixedDayTest {
 
     @Test
     fun `z-bon kassenbuch lines carry kinds and payment type refs`() =
-        testApp(
-            setupData = { setupMixedDay() },
-        ) { client ->
+        testDbApp(
+            setupData = { setupMixedDay(it) },
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response = client.post("/api/z-bon") { bearerAuth(token) }
             assertEquals(HttpStatusCode.Created, response.status, "body: ${response.bodyAsText()}")
 
-            transaction {
-                val header =
-                    KassenbuchHeader
-                        .all()
-                        .orderBy(KassenbuchHeaderTable.id to SortOrder.DESC)
-                        .first()
-                val lines = header.lineItems.toList()
+            run {
+                val header = db.headers().maxBy { it.id }
+                val lines = db.seed.linesOf(header.id)
                 val revenue = lines.filter { it.ustSatz != null }
                 val rateless = lines.filter { it.ustSatz == null }
                 assertTrue(revenue.isNotEmpty(), "expected revenue lines")
@@ -174,166 +160,146 @@ class ZBonCreateReportMixedDayTest {
                 val nonCash = rateless.filter { it.kind == KassenbuchLineKind.NON_CASH_PAYMENT }
                 assertTrue(nonCash.isNotEmpty(), "expected non-cash lines")
                 nonCash.forEach {
-                    assertNotNull(it.paymentType, "paymentTypeId must be set on new Z-Bon non-cash lines")
+                    assertNotNull(it.paymentTypeId, "paymentTypeId must be set on new Z-Bon non-cash lines")
                     // TSE-relevant text is unchanged (byte-identity regression)
                     assertTrue(it.belegtext!!.startsWith("TE:Unbare Zahlung: "))
                 }
             }
         }
 
-    private fun setupMixedDay() {
-        val admin = TestData.createAdmin()
-        TestData.createShopInfo()
-        val vats = TestData.createDefaultVatRates() // [0]=19% Normal, [1]=7% Reduced
-        val cash = TestData.createPaymentType("Cash", isCash = true)
-        val card = TestData.createPaymentType("Card", isCash = false)
-        val tws = TestData.createTableWithSession("Z1")
-        val category = TestData.createCategory("ZBon Cat")
-        val product = TestData.createProduct(category.id.value, "ZBon Product", "ZBP001")
+    private fun setupMixedDay(db: TestDbScope) {
+        val seed = db.seed
+        val rows = db.fiscalRows
+        val admin = seed.admin().id
+        seed.shop()
+        val vats = seed.defaultVatRates() // [0]=19% Normal, [1]=7% Reduced
+        val cash = seed.paymentType("Cash", isCash = true).id
+        val card = seed.paymentType("Card", isCash = false).id
+        val tws = seed.tableWithSession("Z1")
+        val category = seed.category("ZBon Cat")
+        val product = seed.product(category.id, "ZBon Product", "ZBP001").id
 
-        transaction {
-            // H2 stand-in for the Postgres advisory lock used to serialize Z-Bon creation.
-            exec("CREATE ALIAS IF NOT EXISTS PG_ADVISORY_XACT_LOCK AS 'long pgAdvisoryXactLock(long key) { return key; }'")
+        val now = currentTimeStamp()
 
-            val now = currentTimeStamp()
+        // Terminal for the token's deviceId (no X-Device-ID header at login => "unknown")
+        db.unknownDeviceTerminal()
 
-            // Terminal for the token's deviceId (no X-Device-ID header at login => "unknown")
-            Terminal.new {
-                deviceId = "unknown"
-                clientId = "TERM-TEST"
-                registeredAt = now
-                lastSeenAt = now
-            }
+        // Close the session and free the table so Z-Bon validation passes
+        seed.completeAndFree(tws)
+        val session = tws.sessionId
 
-            // Close the session and free the table so Z-Bon validation passes
-            val session = TableSession.findById(tws.session.id)!!
-            val table = RTable.findById(tws.table.id)!!
-            session.completed = true
-            session.endTime = now
-            table.currentSession = null
-            table.tableStatus = TableStatus.FREE
+        val vat19 = vats[0]
+        val vat7 = vats[1]
 
-            val vat19 = vats[0]
-            val vat7 = vats[1]
+        @Suppress("LongParameterList")
+        fun newBill(
+            nr: String,
+            amount: String,
+            paid: String,
+            tip: String = "0.00",
+            training: Boolean = false,
+            tipRecipient: TipRecipient? = null,
+            deletingReason: String? = null,
+            deletedBillId: Long? = null,
+        ): Long =
+            rows.bill(
+                employeeId = admin,
+                tableSessionId = session,
+                billNumber = nr,
+                billAmount = BigDecimal(amount),
+                paidAmount = BigDecimal(paid),
+                tips = BigDecimal(tip),
+                startTime = now,
+                endTime = now,
+                isTraining = training,
+                tipRecipient = tipRecipient,
+                deletingReason = deletingReason,
+                deletedBillId = deletedBillId,
+            )
 
-            fun newBill(
-                nr: String,
-                amount: String,
-                paid: String,
-                tip: String = "0.00",
-                training: Boolean = false,
-            ): Bill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = nr
-                    this.billAmount = BigDecimal(amount)
-                    this.paidAmount = BigDecimal(paid)
-                    this.tips = BigDecimal(tip)
-                    this.startTime = now
-                    this.endTime = now
-                    this.isTraining = training
-                }
+        // Closed by an ADMIN, so the tip is TrinkgeldAG (OWNER) — what BillRepositoryImpl derives
+        // for an ADMIN closer, and what this test's own "adminTip 5.00" assertions describe.
+        // Set explicitly because the column DEFAULTS to EMPLOYEE: leaving it would model a
+        // non-taxable TrinkgeldAN closed by an admin, a shape production cannot produce, and
+        // DrawerCashDerivation would then correctly add the 5.00 back to the drawer (plan
+        // 2026-09-16 P1.3) and this fixture's 119.00 closing balance would no longer hold.
+        val bill1 = newBill("ZBMIX-1", "119.00", "124.00", tip = "5.00", tipRecipient = TipRecipient.OWNER)
+        val bill2 = newBill("ZBMIX-2", "107.00", "107.00")
+        newBill("ZBMIX-3", "50.00", "50.00", training = true)
+        val bill4 = newBill("ZBMIX-4", "20.00", "20.00", deletingReason = "storno test")
+        newBill("ZBMIX-5", "-20.00", "-20.00", deletedBillId = bill4)
 
-            // Closed by an ADMIN, so the tip is TrinkgeldAG (OWNER) — what BillRepositoryImpl derives
-            // for an ADMIN closer, and what this test's own "adminTip 5.00" assertions describe.
-            // Set explicitly because the column DEFAULTS to EMPLOYEE: leaving it would model a
-            // non-taxable TrinkgeldAN closed by an admin, a shape production cannot produce, and
-            // DrawerCashDerivation would then correctly add the 5.00 back to the drawer (plan
-            // 2026-09-16 P1.3) and this fixture's 119.00 closing balance would no longer hold.
-            val bill1 =
-                newBill("ZBMIX-1", "119.00", "124.00", tip = "5.00").apply {
-                    this.tipRecipient = TipRecipient.OWNER
-                }
-            val bill2 = newBill("ZBMIX-2", "107.00", "107.00")
-            newBill("ZBMIX-3", "50.00", "50.00", training = true)
-            val bill4 = newBill("ZBMIX-4", "20.00", "20.00").apply { deletingReason = "storno test" }
-            newBill("ZBMIX-5", "-20.00", "-20.00").apply { deletedBill = bill4 }
+        // Production shape for an OWNER tip on a bill WITH items: BillServiceImpl folds the tip
+        // across the item rates (`OwnerTipWeights` + `PromotionApportionment`), so the single
+        // 19 % row carries 119.00 + 5.00 = 124.00 — and step 8 then enforces
+        // `Σ vatDetails == paidAmount` (124.00) because the non-taxable tip is zero for an OWNER.
+        // A 119.00 row against a 124.00 paidAmount is a shape `createBill` would REJECT, and it
+        // understated the drawer by the tip while this same test asserted 124.00 cash was taken.
+        rows.billVatDetail(billId = bill1, vatId = vat19, netAmount = BigDecimal("104.20"), vatAmount = BigDecimal("19.80"), totalAmount = BigDecimal("124.00"))
+        rows.billVatDetail(billId = bill2, vatId = vat7, netAmount = BigDecimal("100.00"), vatAmount = BigDecimal("7.00"), totalAmount = BigDecimal("107.00"))
 
-            // Production shape for an OWNER tip on a bill WITH items: BillServiceImpl folds the tip
-            // across the item rates (`OwnerTipWeights` + `PromotionApportionment`), so the single
-            // 19 % row carries 119.00 + 5.00 = 124.00 — and step 8 then enforces
-            // `Σ vatDetails == paidAmount` (124.00) because the non-taxable tip is zero for an OWNER.
-            // A 119.00 row against a 124.00 paidAmount is a shape `createBill` would REJECT, and it
-            // understated the drawer by the tip while this same test asserted 124.00 cash was taken.
-            BillVatDetail.new {
-                this.bill = bill1
-                this.vat = vat19
-                this.netAmount = BigDecimal("104.20")
-                this.vatAmount = BigDecimal("19.80")
-                this.totalAmount = BigDecimal("124.00")
-            }
-            BillVatDetail.new {
-                this.bill = bill2
-                this.vat = vat7
-                this.netAmount = BigDecimal("100.00")
-                this.vatAmount = BigDecimal("7.00")
-                this.totalAmount = BigDecimal("107.00")
-            }
+        fun pay(
+            target: Long,
+            type: Long,
+            value: String,
+        ): Long =
+            rows.payment(
+                billId = target,
+                paymentTypeId = type,
+                amount = BigDecimal(value),
+                currency = "EUR",
+                paymentStatus = PaymentStatus.COMPLETED,
+                paymentTime = now,
+            )
+        pay(bill1, cash, "124.00")
+        val cardPayment = pay(bill2, card, "107.00")
 
-            fun pay(
-                target: Bill,
-                type: PaymentType,
-                value: String,
-            ): Payment =
-                Payment.new {
-                    this.bill = target
-                    this.paymentType = type
-                    this.amount = BigDecimal(value)
-                    this.currency = "EUR"
-                    this.paymentStatus = PaymentStatus.COMPLETED
-                    this.paymentTime = now
-                }
-            pay(bill1, cash, "124.00")
-            val cardPayment = pay(bill2, card, "107.00")
+        // Cancelled item => cancelledAmount 8.00
+        val cancelledItem =
+            rows.orderItem(
+                sessionId = session,
+                productId = product,
+                unitPrice = BigDecimal("8.00"),
+                finalPrice = BigDecimal("8.00"),
+                itemStatus = ItemStatus.CANCELLED,
+                vatId = vat19,
+                takeAway = false,
+            )
+        rows.cancellation(
+            orderItemId = cancelledItem,
+            reason = "dropped plate",
+            employeeId = admin,
+            createdAt = now,
+            isTraining = false,
+        )
 
-            // Cancelled item => cancelledAmount 8.00
-            val cancelledItem =
-                OrderItem.new {
-                    this.session = session
-                    this.product = product
-                    this.unitPrice = BigDecimal("8.00")
-                    this.finalPrice = BigDecimal("8.00")
-                    this.itemStatus = ItemStatus.CANCELLED
-                    this.vat = vat19
-                    this.takeAway = false
-                }
-            Cancellation.new {
-                this.orderItem = cancelledItem
-                this.reason = "dropped plate"
-                this.employeeId = admin
-                this.createdAt = now
-                this.isTraining = false
-            }
-
-            // Voucher sold in the period (order item on bill2) + partial redeem
-            val voucherItem =
-                OrderItem.new {
-                    this.session = session
-                    this.product = product
-                    this.bill = bill2
-                    this.unitPrice = BigDecimal("25.00")
-                    this.finalPrice = BigDecimal("25.00")
-                    this.itemStatus = ItemStatus.PAID
-                    this.vat = vat19
-                    this.takeAway = false
-                }
-            val voucher =
-                Voucher.new {
-                    this.orderItem = voucherItem
-                    this.voucherNumber = "V-100"
-                    this.originalValue = BigDecimal("25.00")
-                    this.remainingValue = BigDecimal("15.00")
-                    this.createdAt = now
-                }
-            VoucherRedeem.new {
-                this.voucher = voucher
-                this.payment = cardPayment
-                this.redeemAmount = BigDecimal("10.00")
-                this.redeemedAt = now
-                this.voucherType = VoucherSourceType.INTERNAL
-                this.voucherNumber = "V-100"
-            }
-        }
+        // Voucher sold in the period (order item on bill2) + partial redeem
+        val voucherItem =
+            rows.orderItem(
+                sessionId = session,
+                productId = product,
+                billId = bill2,
+                unitPrice = BigDecimal("25.00"),
+                finalPrice = BigDecimal("25.00"),
+                itemStatus = ItemStatus.PAID,
+                vatId = vat19,
+                takeAway = false,
+            )
+        val voucher =
+            rows.voucher(
+                orderItemId = voucherItem,
+                voucherNumber = "V-100",
+                originalValue = BigDecimal("25.00"),
+                remainingValue = BigDecimal("15.00"),
+                createdAt = now,
+            )
+        rows.voucherRedeem(
+            voucherId = voucher,
+            paymentId = cardPayment,
+            redeemAmount = BigDecimal("10.00"),
+            redeemedAt = now,
+            voucherType = VoucherSourceType.INTERNAL,
+            voucherNumber = "V-100",
+        )
     }
 }

@@ -1,27 +1,19 @@
 package org.example.project.features.statistics
 
-import com.zaxxer.hikari.HikariConfig
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.atTime
 import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.bill.TipRecipient
-import org.example.project.database.DatabaseFactory
-import org.example.project.features.bill.data.service.MapperBillSummaries
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.payment.database.tables.PaymentTable
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
 import org.example.project.features.statistics.data.repository.StatisticsRepositoryImpl
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.infrastructure.plugins.initDB
-import org.example.project.testutils.PostgresTestDatabase
-import org.example.project.testutils.TestData
-import org.jetbrains.exposed.v1.core.dao.id.EntityID
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.RowRef
+import org.example.project.testutils.seed.platform.SessionRef
+import org.example.project.testutils.seed.platform.billRow
+import org.example.project.testutils.seed.platform.row
+import org.example.project.testutils.seed.platform.statisticsRepository
+import org.example.project.testutils.seed.platform.tableWithSessionRef
+import org.example.project.testutils.seed.platform.zBonRef
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.DisplayName
@@ -34,7 +26,7 @@ import kotlin.test.assertEquals
 
 /**
  * Runs the six revenue queries that subtract employee tips against a real PostgreSQL (zonky
- * embedded PG), not H2.
+ * embedded PG).
  *
  * ### Why this exists
  *
@@ -46,10 +38,10 @@ import kotlin.test.assertEquals
  * ```
  *
  * a `DECIMAL(19,4)` column in the THEN arm against a literal in the ELSE arm, wrapped in `SUM()`.
- * Postgres types `CASE` branches strictly where H2 is lenient, so a type or scale mismatch there is
+ * Postgres types `CASE` branches strictly where H2 was lenient, so a type or scale mismatch there is
  * a **runtime failure on a live statistics endpoint** that no H2 test can see. The sibling
  * `StatisticsRevenueExcludesEmployeeTipTest` proves the *arithmetic* — but only on H2, and no other
- * `@Tag("postgres")` statistics suite reaches these expressions with a TIPPED bill. This suite
+ * `@Tag("testdb")` statistics suite reaches these expressions with a TIPPED bill. This suite
  * closes that engine gap: what matters most is that each of the six queries *executes* on the real
  * dialect, with the values asserted so a silently-wrong CASE cannot pass either.
  *
@@ -79,10 +71,10 @@ import kotlin.test.assertEquals
  * The sibling H2 test closes its bills through the real [org.example.project.features.bill.domain.service.BillService],
  * which is the right way to build a tipped bill: the closer's role is what derives the recipient
  * (`BillRepositoryImpl`: non-ADMIN → TrinkgeldAN, ADMIN → TrinkgeldAG), so nothing about the shape
- * is assumed. That is **not reachable here**: `testApp` calls `TestDatabase.setup()`, which hardcodes
- * an H2 JDBC URL, and it is `testApp` that starts Koin — so there is no service layer on a Postgres
- * connection to call. Every `@Tag("postgres")` suite in this module seeds through Exposed for the
- * same reason.
+ * is assumed. That was **not reachable** when this suite ran in `postgresTest`: the app harness then
+ * connected only H2, so there was no service layer on a Postgres connection to call. Since step 5 the
+ * suite runs on its own TestDb database and keeps the hand-seeded fixture (row for row what the
+ * Exposed seeding wrote), so its figures are unchanged.
  *
  * Hand-seeded tip fixtures in this repo have repeatedly modelled shapes production cannot produce —
  * `StatisticsBrowseAttributionTest` seeds `paidAmount = 24.00` NEXT TO `tips = 3.00`, which no closed
@@ -112,12 +104,12 @@ import kotlin.test.assertEquals
  * different revenue for the same day. The June figures are deliberately reconcilable by eye: the
  * sales-overview headline and the financial-overview headline are both 31.30 on the same fixture.
  */
-@Tag("postgres")
+@Tag("testdb")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @DisplayName("Employee-tip revenue exclusion runs on real PostgreSQL")
 class StatisticsEmployeeTipRevenuePostgresTest {
-    private lateinit var pg: PostgresTestDatabase
-    private val repo = StatisticsRepositoryImpl(MapperBillSummaries(SalesInvoiceBillInvoiceLink()))
+    private lateinit var db: TestDbScope
+    private val repo by lazy { db.statisticsRepository() }
 
     private val day = LocalDate(2026, 6, 10)
     private val windowStart = LocalDate(2026, 6, 1).atTime(0, 0, 0)
@@ -160,31 +152,19 @@ class StatisticsEmployeeTipRevenuePostgresTest {
 
     @BeforeAll
     fun startDatabase() {
-        pg = PostgresTestDatabase.start()
         stopKoin()
-        if (DatabaseFactory.isInitialized()) DatabaseFactory.close()
-        initDB(
-            HikariConfig().apply {
-                jdbcUrl = pg.jdbcUrl
-                driverClassName = "org.postgresql.Driver"
-                username = "postgres"
-                password = "postgres"
-                maximumPoolSize = 4
-                isAutoCommit = false
-            },
-            runMigrations = false,
-        )
+        db = TestDbScope.open()
 
-        val admin = TestData.createAdmin()
-        val shop = TestData.createShopInfo()
-        val cash = TestData.createPaymentType(name = "Cash")
-        val staff = TestData.createTableWithSession(staffTable)
-        val owner = TestData.createTableWithSession(ownerTable)
-        val split = TestData.createTableWithSession(splitTable)
-        staffTableId = staff.table.id.value
-        ownerTableId = owner.table.id.value
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val cash = db.seed.paymentType(name = "Cash")
+        val staff = db.seed.tableWithSessionRef(staffTable)
+        val owner = db.seed.tableWithSessionRef(ownerTable)
+        val split = db.seed.tableWithSessionRef(splitTable)
+        staffTableId = staff.table.id
+        ownerTableId = owner.table.id
         val zbon =
-            TestData.createZBon(
+            db.seed.zBonRef(
                 shop = shop,
                 employee = admin,
                 start = day.atTime(0, 0, 0),
@@ -192,7 +172,7 @@ class StatisticsEmployeeTipRevenuePostgresTest {
                 nummer = 1L,
             )
         val splitZbon =
-            TestData.createZBon(
+            db.seed.zBonRef(
                 shop = shop,
                 employee = admin,
                 start = splitDay.atTime(0, 0, 0),
@@ -200,7 +180,7 @@ class StatisticsEmployeeTipRevenuePostgresTest {
                 nummer = 2L,
             )
 
-        transaction {
+        run {
             seedClosedBill(
                 session = staff.session,
                 zbon = zbon,
@@ -235,8 +215,7 @@ class StatisticsEmployeeTipRevenuePostgresTest {
 
     @AfterAll
     fun stopDatabase() {
-        DatabaseFactory.close()
-        pg.close()
+        db.close()
     }
 
     /**
@@ -244,10 +223,23 @@ class StatisticsEmployeeTipRevenuePostgresTest {
      * inside `paidAmount` exactly once, the June bills really do carry different recipients, and the
      * July one really is settled by two payment rows.
      */
+
+    /** A stored bill's columns the fixture check reads (the H2 version read the `Bill` entity). */
+    private class StoredBill(
+        row: Map<String, Any?>,
+    ) {
+        val id = (row["id"] as Number).toLong()
+        val tipRecipient = TipRecipient.valueOf(row["tip_recipient"] as String)
+        val paidAmount = row["paid_amount"] as BigDecimal
+    }
+
     @Test
     fun `fixtureIsShapedLikeAClosedBill`() {
-        transaction {
-            val bills = Bill.all().associateBy { it.billNumber }
+        run {
+            val bills =
+                db.sql
+                    .rows("SELECT id, bill_number, tip_recipient, paid_amount FROM bill")
+                    .associate { it["bill_number"] as String to StoredBill(it) }
             val staff = bills.getValue("PGTIP-1")
             val owner = bills.getValue("PGTIP-2")
 
@@ -268,11 +260,7 @@ class StatisticsEmployeeTipRevenuePostgresTest {
             // ONE payment row, the naive correction would give the right answer too and the test
             // below would pass without proving anything.
             val split = bills.getValue("PGTIP-3")
-            val splitPayments =
-                PaymentTable
-                    .selectAll()
-                    .where { PaymentTable.billId eq split.id }
-                    .map { it[PaymentTable.amount] }
+            val splitPayments = db.sql.rows("SELECT amount FROM payment WHERE bill_id = ?", split.id).map { it["amount"] as BigDecimal }
 
             assertEquals(TipRecipient.EMPLOYEE, split.tipRecipient, "TrinkgeldAN bill, settled twice")
             assertEquals(2, splitPayments.size, "one bill, TWO payment rows — the fan-out this suite turns on")
@@ -298,7 +286,7 @@ class StatisticsEmployeeTipRevenuePostgresTest {
     @Test
     fun `getSalesOverviewSummary excludes the employee tip and keeps the owner tip`() {
         val overview =
-            transaction {
+            db.seed.read {
                 repo.getSalesOverviewSummary(windowStart, windowEnd, "EUR")
             }
 
@@ -313,7 +301,7 @@ class StatisticsEmployeeTipRevenuePostgresTest {
     @Test
     fun `getPaginatedTableCards excludes the employee tip and keeps the owner tip`() {
         val cards =
-            transaction {
+            db.seed.read {
                 repo.getPaginatedTableCards(windowStart, windowEnd).tableCards.associateBy { it.tableNumber }
             }
 
@@ -326,7 +314,7 @@ class StatisticsEmployeeTipRevenuePostgresTest {
     @Test
     fun `getSessionSummariesForTable excludes the employee tip and keeps the owner tip`() {
         val (staff, owner) =
-            transaction {
+            db.seed.read {
                 repo.getSessionSummariesForTable(staffTableId, windowStart, windowEnd).single() to
                     repo.getSessionSummariesForTable(ownerTableId, windowStart, windowEnd).single()
             }
@@ -340,7 +328,7 @@ class StatisticsEmployeeTipRevenuePostgresTest {
     @Test
     fun `getPaginatedEmployeeGroups excludes the employee tip and keeps the owner tip`() {
         val groups =
-            transaction {
+            db.seed.read {
                 repo.getPaginatedEmployeeGroups(windowStart, windowEnd).employeeGroups.associateBy { it.employeeNumber }
             }
 
@@ -367,7 +355,7 @@ class StatisticsEmployeeTipRevenuePostgresTest {
     @Test
     fun `getFinancialOverview excludes the employee tip and keeps the owner tip`() {
         val financial =
-            transaction {
+            db.seed.read {
                 repo.getFinancialOverview(windowStart, windowEnd, "EUR", null, false)
             }
         val daily = financial.dailyFinancialSummary.getValue(day.toString())
@@ -398,7 +386,7 @@ class StatisticsEmployeeTipRevenuePostgresTest {
     @Test
     fun `a split payment does not subtract the employee tip once per payment`() {
         val financial =
-            transaction {
+            db.seed.read {
                 repo.getFinancialOverview(splitWindowStart, splitWindowEnd, "EUR", null, false)
             }
         val daily = financial.dailyFinancialSummary.getValue(splitDay.toString())
@@ -426,7 +414,7 @@ class StatisticsEmployeeTipRevenuePostgresTest {
     fun `the daily series buckets each day's tip and sums to the headline`() {
         // June 1 – July 31: both fixtures in one window, so the grouped CASE has two day buckets.
         val financial =
-            transaction {
+            db.seed.read {
                 repo.getFinancialOverview(windowStart, splitWindowEnd, "EUR", null, false)
             }
         val daily = financial.dailyFinancialSummary
@@ -457,13 +445,13 @@ class StatisticsEmployeeTipRevenuePostgresTest {
      * so a caller can put a bill on another day and give the daily series a second bucket.
      */
     private fun seedClosedBill(
-        session: TableSession,
-        zbon: ZBon,
+        session: SessionRef,
+        zbon: RowRef,
         billNumber: String,
         item: BigDecimal,
         tip: BigDecimal,
         recipient: TipRecipient,
-        cashTypeId: EntityID<Long>,
+        cashTypeId: Long,
         tenders: List<BigDecimal>? = null,
         at: LocalDateTime = day.atTime(12, 0, 0),
     ) {
@@ -474,28 +462,29 @@ class StatisticsEmployeeTipRevenuePostgresTest {
         }
 
         val bill =
-            Bill.new {
-                this.employeeId = session.employeeId
-                this.tableSession = session
-                this.billNumber = billNumber
-                this.billAmount = item
-                this.paidAmount = tendered
-                this.tips = tip
-                this.tipRecipient = recipient
-                this.startTime = at
-                this.endTime = at
-                this.isTraining = false
-                this.zBon = zbon
-            }
+            db.seed.billRow(
+                "employee_id" to session.employeeId,
+                "table_session" to session.id,
+                "bill_number" to billNumber,
+                "bill_amount" to item,
+                "paid_amount" to tendered,
+                "tips" to tip,
+                "tip_recipient" to recipient,
+                "start_time" to at,
+                "end_time" to at,
+                "is_training" to false,
+                "zbon_id" to zbon.id,
+            )
         payments.forEach { split ->
-            PaymentTable.insert {
-                it[billId] = bill.id
-                it[paymentTypeId] = cashTypeId
-                it[amount] = split
-                it[paymentStatus] = PaymentStatus.COMPLETED
-                it[paymentTime] = at
-                it[currency] = "EUR"
-            }
+            db.seed.row(
+                "payment",
+                "bill_id" to bill.id,
+                "payment_type_id" to cashTypeId,
+                "amount" to split,
+                "payment_status" to PaymentStatus.COMPLETED,
+                "payment_time" to at,
+                "currency" to "EUR",
+            )
         }
     }
 }

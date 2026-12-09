@@ -1,0 +1,110 @@
+-- invoice (InvoiceRecordRepositoryImpl). No identifier of the table (nor of documents) is quoted. Money is
+-- never summed or ordered in SQL. invoice.open_amount is written here only by settleStornoHalf (the
+-- allocation writer sets it through the DAO); contract_id is never written. The 27 header columns are the
+-- supplier-asserted and provenance fields of InvoiceHeader: insertInvoice and updateInvoiceHeader write all of
+-- them, nulls included. updated_at is stamped by updateInvoiceHeader, touchInvoice (the child replacements)
+-- and settleStornoHalf; linkSupplierIfUnlinked and markReviewed leave it alone.
+
+-- The key-column read behind create's "Document not found" refusal.
+selectDocumentExists:
+SELECT documents.id FROM documents WHERE documents.id = :id;
+
+insertInvoice:
+INSERT INTO invoice (source_document_id, e_invoice_format, extraction_source, invoice_number, issue_date, due_date,
+                     delivery_date, currency, invoice_type_code, preceding_invoice_reference, buyer_reference,
+                     seller_name, seller_vat_id, seller_tax_number, seller_street, seller_zip, seller_city,
+                     seller_country, seller_phone, seller_email, payment_iban, payment_reference, payment_terms_text,
+                     line_net_total, tax_exclusive_total, tax_total, tax_inclusive_total, amount_due, created_at)
+VALUES (:sourceDocumentId, :eInvoiceFormat, :extractionSource, :invoiceNumber, :issueDate, :dueDate,
+        :deliveryDate, :currency, :invoiceTypeCode, :precedingInvoiceReference, :buyerReference,
+        :sellerName, :sellerVatId, :sellerTaxNumber, :sellerStreet, :sellerZip, :sellerCity,
+        :sellerCountry, :sellerPhone, :sellerEmail, :paymentIban, :paymentReference, :paymentTermsText,
+        :lineNetTotal, :taxExclusiveTotal, :taxTotal, :taxInclusiveTotal, :amountDue, :createdAt);
+
+updateInvoiceHeader:
+UPDATE invoice
+SET e_invoice_format = :eInvoiceFormat, extraction_source = :extractionSource, invoice_number = :invoiceNumber,
+    issue_date = :issueDate, due_date = :dueDate, delivery_date = :deliveryDate, currency = :currency,
+    invoice_type_code = :invoiceTypeCode, preceding_invoice_reference = :precedingInvoiceReference,
+    buyer_reference = :buyerReference, seller_name = :sellerName, seller_vat_id = :sellerVatId,
+    seller_tax_number = :sellerTaxNumber, seller_street = :sellerStreet, seller_zip = :sellerZip,
+    seller_city = :sellerCity, seller_country = :sellerCountry, seller_phone = :sellerPhone,
+    seller_email = :sellerEmail, payment_iban = :paymentIban, payment_reference = :paymentReference,
+    payment_terms_text = :paymentTermsText, line_net_total = :lineNetTotal,
+    tax_exclusive_total = :taxExclusiveTotal, tax_total = :taxTotal, tax_inclusive_total = :taxInclusiveTotal,
+    amount_due = :amountDue, updated_at = :updatedAt
+WHERE invoice.id = :id;
+
+-- A child replacement is a change to the invoice; its zero-row result is the "Invoice not found" refusal.
+touchInvoice:
+UPDATE invoice SET updated_at = :updatedAt WHERE invoice.id = :id;
+
+linkSupplierIfUnlinked:
+UPDATE invoice SET supplier_id = :supplierId WHERE invoice.id = :id AND invoice.supplier_id IS NULL;
+
+-- The first stamp wins.
+markReviewed:
+UPDATE invoice SET reviewed_at = :reviewedAt WHERE invoice.id = :id AND invoice.reviewed_at IS NULL;
+
+settleStornoHalf:
+UPDATE invoice
+SET open_amount = :zero, reviewed_at = COALESCE(invoice.reviewed_at, :reviewedAt), updated_at = :updatedAt
+WHERE invoice.id = :id;
+
+selectInvoiceById:
+SELECT invoice.id, invoice.source_document_id, invoice.supplier_id, invoice.contract_id,
+       invoice.e_invoice_format, invoice.extraction_source, invoice.invoice_number, invoice.issue_date,
+       invoice.due_date, invoice.delivery_date, invoice.currency, invoice.invoice_type_code,
+       invoice.preceding_invoice_reference, invoice.buyer_reference, invoice.seller_name, invoice.seller_vat_id,
+       invoice.seller_tax_number, invoice.seller_street, invoice.seller_zip, invoice.seller_city,
+       invoice.seller_country, invoice.seller_phone, invoice.seller_email, invoice.payment_iban,
+       invoice.payment_reference, invoice.payment_terms_text, invoice.line_net_total, invoice.tax_exclusive_total,
+       invoice.tax_total, invoice.tax_inclusive_total, invoice.amount_due, invoice.open_amount, invoice.created_at,
+       invoice.updated_at, invoice.reviewed_at
+FROM invoice
+WHERE invoice.id = :id;
+
+selectInvoicesByIds:
+SELECT invoice.id, invoice.source_document_id, invoice.supplier_id, invoice.contract_id,
+       invoice.e_invoice_format, invoice.extraction_source, invoice.invoice_number, invoice.issue_date,
+       invoice.due_date, invoice.delivery_date, invoice.currency, invoice.invoice_type_code,
+       invoice.preceding_invoice_reference, invoice.buyer_reference, invoice.seller_name, invoice.seller_vat_id,
+       invoice.seller_tax_number, invoice.seller_street, invoice.seller_zip, invoice.seller_city,
+       invoice.seller_country, invoice.seller_phone, invoice.seller_email, invoice.payment_iban,
+       invoice.payment_reference, invoice.payment_terms_text, invoice.line_net_total, invoice.tax_exclusive_total,
+       invoice.tax_total, invoice.tax_inclusive_total, invoice.amount_due, invoice.open_amount, invoice.created_at,
+       invoice.updated_at, invoice.reviewed_at
+FROM invoice
+WHERE invoice.id IN ?;
+
+selectAllInvoices:
+SELECT invoice.id, invoice.source_document_id, invoice.supplier_id, invoice.contract_id,
+       invoice.e_invoice_format, invoice.extraction_source, invoice.invoice_number, invoice.issue_date,
+       invoice.due_date, invoice.delivery_date, invoice.currency, invoice.invoice_type_code,
+       invoice.preceding_invoice_reference, invoice.buyer_reference, invoice.seller_name, invoice.seller_vat_id,
+       invoice.seller_tax_number, invoice.seller_street, invoice.seller_zip, invoice.seller_city,
+       invoice.seller_country, invoice.seller_phone, invoice.seller_email, invoice.payment_iban,
+       invoice.payment_reference, invoice.payment_terms_text, invoice.line_net_total, invoice.tax_exclusive_total,
+       invoice.tax_total, invoice.tax_inclusive_total, invoice.amount_due, invoice.open_amount, invoice.created_at,
+       invoice.updated_at, invoice.reviewed_at
+FROM invoice
+ORDER BY invoice.id;
+
+-- Every invoice on the documents, earliest first; the repository keeps the first per document.
+selectInvoicesBySourceDocuments:
+SELECT invoice.id, invoice.source_document_id, invoice.supplier_id, invoice.contract_id,
+       invoice.e_invoice_format, invoice.extraction_source, invoice.invoice_number, invoice.issue_date,
+       invoice.due_date, invoice.delivery_date, invoice.currency, invoice.invoice_type_code,
+       invoice.preceding_invoice_reference, invoice.buyer_reference, invoice.seller_name, invoice.seller_vat_id,
+       invoice.seller_tax_number, invoice.seller_street, invoice.seller_zip, invoice.seller_city,
+       invoice.seller_country, invoice.seller_phone, invoice.seller_email, invoice.payment_iban,
+       invoice.payment_reference, invoice.payment_terms_text, invoice.line_net_total, invoice.tax_exclusive_total,
+       invoice.tax_total, invoice.tax_inclusive_total, invoice.amount_due, invoice.open_amount, invoice.created_at,
+       invoice.updated_at, invoice.reviewed_at
+FROM invoice
+WHERE invoice.source_document_id IN ?
+ORDER BY invoice.id;
+
+-- The allocation residual, recomputed by AllocationWriter from the surviving payment_allocation rows.
+setOpenAmount:
+UPDATE invoice SET open_amount = :openAmount WHERE invoice.id = :id;

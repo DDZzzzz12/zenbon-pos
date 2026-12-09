@@ -4,20 +4,15 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.setup.ShopInfoDto
 import org.example.project.core.utils.DsfinvkFieldLimits
 import org.example.project.export.dsfinvk.model.DsfinvkIndexXml
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.setup.data.repository.ShopInfoRepositoryImpl
-import org.example.project.features.setup.data.service.ShopInfoServiceImpl
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.zBon.domain.FiscalShopIdentityGuard
+import org.example.project.features.setup.domain.repository.ShopInfoRepository
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.adminOrNew
+import org.example.project.testutils.seed.shopInfoService
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -51,16 +46,19 @@ import kotlin.test.assertFailsWith
  * snapshot columns already match the declared widths, so the overflow would occur at
  * snapshot-insert time rather than in the CSV.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K Anhang E field lengths — shop Stammdaten (C7)")
 class DsfinvkFieldLengthTest {
+    private lateinit var db: FiscalTestDb
+
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     // ------------------------------------------------------- the limits are the SPEC's
@@ -108,7 +106,7 @@ class DsfinvkFieldLengthTest {
         }
         assertEquals(
             "Alt GmbH",
-            transaction { ShopInfo.findById(shopId)!!.shopName },
+            db.seed.read { db.seed.repository<ShopInfoRepository>().findById(shopId) }!!.shopName,
             "the rejected value must not have been stored",
         )
     }
@@ -148,7 +146,9 @@ class DsfinvkFieldLengthTest {
         }
         assertEquals(
             DsfinvkFieldLimits.NAME,
-            transaction { ShopInfo.findById(shopId)!!.shopName.length },
+            db.seed
+                .read { db.seed.repository<ShopInfoRepository>().findById(shopId) }!!
+                .shopName.length,
         )
     }
 
@@ -177,9 +177,9 @@ class DsfinvkFieldLengthTest {
         )
 
     private fun seedShop(): Long =
-        transaction {
-            Employee.find { EmployeeTable.username eq "admin" }.firstOrNull() ?: TestData.createAdmin()
-            TestData.createShopInfo(shopName = "Alt GmbH").id.value
+        run {
+            db.seed.adminOrNew()
+            db.seed.shop(shopName = "Alt GmbH").shopId
         }
 
     private suspend fun updateShop(
@@ -187,14 +187,14 @@ class DsfinvkFieldLengthTest {
         request: ShopInfoDto.UpdateShopInfoRequestDto,
     ) {
         val adminId =
-            transaction {
-                Employee
-                    .find { EmployeeTable.username eq "admin" }
-                    .first()
-                    .id.value
+            run {
+                db.seed
+                    .employeeByUsername("admin")
+                    .id
                     .toString()
             }
-        ShopInfoServiceImpl(ShopInfoRepositoryImpl(), FiscalShopIdentityGuard())
+        db.seed
+            .shopInfoService()
             .updateShopInfo(employeeId = adminId, shopId = shopId, request = request)
     }
 }

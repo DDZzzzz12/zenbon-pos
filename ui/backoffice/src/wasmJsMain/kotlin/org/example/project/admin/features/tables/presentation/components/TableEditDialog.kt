@@ -97,7 +97,8 @@ fun TableEditDialog(
         title = title,
         kind = PosDialogKind.Form,
         primary = PosDialogAction(str(CommonKeys.save), submit),
-        startAction = if (table != null) PosDialogAction(str(CommonKeys.delete), onDelete) else null,
+        // No delete for an occupied table: the server refuses it (409 TABLE_HAS_ACTIVE_SESSION).
+        startAction = if (table != null && !table.isOccupied()) PosDialogAction(str(CommonKeys.delete), onDelete) else null,
         startActionIcon = Icons.Default.Delete,
         titleExtras = if (dirty && table != null) ({ PosChangedMarker() }) else null,
     ) {

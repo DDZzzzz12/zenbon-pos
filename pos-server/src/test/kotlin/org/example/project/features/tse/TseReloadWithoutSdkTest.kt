@@ -6,8 +6,9 @@ import org.example.project.features.tse.data.service.mapInitResult
 import org.example.project.features.tse.domain.model.TseInitResult
 import org.example.project.infrastructure.di.TSE_SDK_MISSING_REASON
 import org.example.project.infrastructure.di.reloadTseProviders
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.setTseMode
+import org.example.project.testutils.seed.testDbApp
+import org.junit.jupiter.api.Tag
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -21,10 +22,11 @@ import kotlin.test.assertTrue
  * The test machine has the SDK, so the missing case is driven through `sdkPresent = false`; the
  * point is that the reload never reaches the SDK-typed manager and reports a usable result.
  */
+@Tag("testdb")
 class TseReloadWithoutSdkTest {
     @Test
     fun `a NORMAL config without the SDK reloads as unreachable, naming the SDK`() =
-        testApp(setupData = { TestData.setTseMode(TseMode.NORMAL) }) {
+        testDbApp(setupData = { db -> db.seed.setTseMode(TseMode.NORMAL) }) { _, _ ->
             val result = reloadTseProviders(configure = true, sdkPresent = false)
 
             assertEquals(TseInitResult.Unreachable(TSE_SDK_MISSING_REASON), result)
@@ -35,7 +37,7 @@ class TseReloadWithoutSdkTest {
 
     @Test
     fun `a DISABLED config without the SDK reloads as disabled`() =
-        testApp(setupData = { TestData.setTseMode(TseMode.DISABLED) }) {
+        testDbApp(setupData = { db -> db.seed.setTseMode(TseMode.DISABLED) }) { _, _ ->
             assertEquals(TseInitResult.Disabled, reloadTseProviders(configure = true, sdkPresent = false))
         }
 }

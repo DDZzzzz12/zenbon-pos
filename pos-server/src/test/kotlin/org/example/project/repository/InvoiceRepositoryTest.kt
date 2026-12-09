@@ -2,13 +2,18 @@ package org.example.project.repository
 
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.enums.document.ClearableBookingField
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
-import org.example.project.features.document.domain.repository.DocumentRepository
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.features.document.data.repository.InvoiceRecordRepositoryImpl
+import org.example.project.features.document.domain.models.InvoiceBookingChange
+import org.example.project.features.document.domain.models.InvoiceHeader
+import org.example.project.features.document.domain.repository.AllowanceChargeRow
+import org.example.project.features.document.domain.repository.InvoiceLineRow
+import org.example.project.features.document.domain.repository.InvoiceRecordRepository
+import org.example.project.features.document.domain.repository.VatBreakdownRow
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.documents.createDocument
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -17,25 +22,71 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 
 /**
- * Repository test for the invoice side of [DocumentRepositoryImpl].
+ * Repository test for [InvoiceRecordRepositoryImpl], the normalized invoice aggregate on `:platform-db`, run on
+ * TestDb inside the engine's write transactions (step 5 S4j; the H2 version ran over the Exposed bridge inside
+ * `transaction {}`). Documents go through the production `DocumentRecordRepository`.
  *
- * The invoice aggregate deliberately splits supplier-asserted content ([InvoiceTable] and its
- * children) from our own bookkeeping decisions ([InvoiceBookingTable]). These tests pin that
+ * The invoice aggregate deliberately splits supplier-asserted content (`invoice` and its
+ * children) from our own bookkeeping decisions (`invoice_booking`). These tests pin that
  * split and the "replace, never merge" ownership of the child rows.
  */
+@Tag("testdb")
 class InvoiceRepositoryTest {
-    private val repo = DocumentRepositoryImpl()
+    private lateinit var db: TestDbScope
+    private val repo: InvoiceRecordRepository get() = db.seed.repository()
+
+    private fun scenario(block: () -> Unit) =
+        testDbApp(setupData = {
+            it.seed.shop()
+            it.seed.admin()
+        }) { _, scope ->
+            db = scope
+            block()
+        }
+
+    private fun <T> transaction(block: () -> T): T = db.seed.write(block)
+
+    /** A header with only [invoiceNumber] and [sellerName] set ([InvoiceHeader] has no defaults). */
+    private fun header(
+        invoiceNumber: String?,
+        sellerName: String? = null,
+    ) = InvoiceHeader(
+        eInvoiceFormat = null,
+        extractionSource = "MANUAL",
+        invoiceNumber = invoiceNumber,
+        issueDate = null,
+        dueDate = null,
+        deliveryDate = null,
+        currency = "EUR",
+        invoiceTypeCode = "380",
+        precedingInvoiceReference = null,
+        buyerReference = null,
+        sellerName = sellerName,
+        sellerVatId = null,
+        sellerTaxNumber = null,
+        sellerStreet = null,
+        sellerZip = null,
+        sellerCity = null,
+        sellerCountry = null,
+        sellerPhone = null,
+        sellerEmail = null,
+        paymentIban = null,
+        paymentReference = null,
+        paymentTermsText = null,
+        lineNetTotal = null,
+        taxExclusiveTotal = null,
+        taxTotal = null,
+        taxInclusiveTotal = null,
+        amountDue = null,
+    )
 
     @Test
     fun `an invoice can exist with no source document`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { _ ->
+        scenario {
             transaction {
-                val invoice = repo.createInvoice(sourceDocumentId = null, invoiceNumber = "RE-1")
-                assertNull(invoice.sourceDocument)
-                assertEquals("RE-1", invoice.invoiceNumber)
+                val invoice = repo.create(null, header("RE-1"))
+                assertNull(invoice.sourceDocumentId)
+                assertEquals("RE-1", invoice.header.invoiceNumber)
             }
         }
     }
@@ -44,16 +95,13 @@ class InvoiceRepositoryTest {
     // supplier-asserted content.
     @Test
     fun `writing booking fields leaves supplier content untouched`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { _ ->
+        scenario {
             transaction {
-                val invoice = repo.createInvoice(sourceDocumentId = null, invoiceNumber = "RE-2", sellerName = "ACME")
-                repo.upsertInvoiceBooking(invoice.id.value, accountNo = "3400", bookingText = "Wareneinkauf")
-                assertEquals("ACME", repo.getInvoice(invoice.id.value)?.sellerName)
-                assertEquals("RE-2", repo.getInvoice(invoice.id.value)?.invoiceNumber)
-                assertEquals("3400", repo.getInvoice(invoice.id.value)?.booking?.accountNo)
+                val invoice = repo.create(null, header("RE-2", sellerName = "ACME"))
+                repo.upsertBooking(invoice.id, InvoiceBookingChange(accountNo = "3400", bookingText = "Wareneinkauf"))
+                assertEquals("ACME", repo.findById(invoice.id)?.header?.sellerName)
+                assertEquals("RE-2", repo.findById(invoice.id)?.header?.invoiceNumber)
+                assertEquals("3400", repo.bookingsFor(listOf(invoice.id))[invoice.id]?.accountNo)
             }
         }
     }
@@ -64,21 +112,20 @@ class InvoiceRepositoryTest {
      */
     @Test
     fun `a partial booking update leaves the unmentioned fields intact`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { _ ->
+        scenario {
             transaction {
-                val invoice = repo.createInvoice(sourceDocumentId = null, invoiceNumber = "RE-4")
-                repo.upsertInvoiceBooking(
-                    invoice.id.value,
-                    accountNo = "3400",
-                    bookingText = "Wareneinkauf",
-                    paymentDunningBlock = true,
+                val invoice = repo.create(null, header("RE-4"))
+                repo.upsertBooking(
+                    invoice.id,
+                    InvoiceBookingChange(
+                        accountNo = "3400",
+                        bookingText = "Wareneinkauf",
+                        paymentDunningBlock = true,
+                    ),
                 )
-                repo.upsertInvoiceBooking(invoice.id.value, bpAccountNo = "70001")
+                repo.upsertBooking(invoice.id, InvoiceBookingChange(bpAccountNo = "70001"))
 
-                val booking = repo.getInvoice(invoice.id.value)!!.booking!!
+                val booking = repo.bookingsFor(listOf(invoice.id)).getValue(invoice.id)
                 assertEquals("3400", booking.accountNo)
                 assertEquals("Wareneinkauf", booking.bookingText)
                 assertEquals("70001", booking.bpAccountNo)
@@ -95,33 +142,34 @@ class InvoiceRepositoryTest {
      */
     @Test
     fun `a named field is cleared while the unnamed ones survive`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { _ ->
+        scenario {
             val invoiceId =
                 transaction {
-                    val invoice = repo.createInvoice(sourceDocumentId = null, invoiceNumber = "RE-CLEAR-1")
-                    repo.upsertInvoiceBooking(
-                        invoice.id.value,
-                        accountNo = "3400",
-                        bpAccountNo = "70001",
-                        bookingText = "Wareneinkauf",
-                        costAmount = BigDecimal("10.50"),
-                        paidAt = LocalDateTime(2026, 2, 1, 9, 15, 30),
+                    val invoice = repo.create(null, header("RE-CLEAR-1"))
+                    repo.upsertBooking(
+                        invoice.id,
+                        InvoiceBookingChange(
+                            accountNo = "3400",
+                            bpAccountNo = "70001",
+                            bookingText = "Wareneinkauf",
+                            costAmount = BigDecimal("10.50"),
+                            paidAt = LocalDateTime(2026, 2, 1, 9, 15, 30),
+                        ),
                     )
-                    invoice.id.value
+                    invoice.id
                 }
 
             transaction {
-                repo.upsertInvoiceBooking(
+                repo.upsertBooking(
                     invoiceId,
-                    clearFields = setOf(ClearableBookingField.PAID_AT, ClearableBookingField.COST_AMOUNT),
+                    InvoiceBookingChange(
+                        clearFields = setOf(ClearableBookingField.PAID_AT, ClearableBookingField.COST_AMOUNT),
+                    ),
                 )
             }
 
             transaction {
-                val booking = assertNotNull(repo.getInvoice(invoiceId)?.booking)
+                val booking = assertNotNull(repo.bookingsFor(listOf(invoiceId))[invoiceId])
                 assertNull(booking.paidAt, "PAID_AT was named for clearing")
                 assertNull(booking.costAmount, "COST_AMOUNT was named for clearing")
                 assertEquals("3400", booking.accountNo, "an unnamed field must survive")
@@ -138,28 +186,27 @@ class InvoiceRepositoryTest {
      */
     @Test
     fun `an empty clear set still means leave everything unchanged`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { _ ->
+        scenario {
             val invoiceId =
                 transaction {
-                    val invoice = repo.createInvoice(sourceDocumentId = null, invoiceNumber = "RE-CLEAR-2")
-                    repo.upsertInvoiceBooking(
-                        invoice.id.value,
-                        accountNo = "3400",
-                        bookingText = "Wareneinkauf",
-                        paymentDunningBlock = true,
+                    val invoice = repo.create(null, header("RE-CLEAR-2"))
+                    repo.upsertBooking(
+                        invoice.id,
+                        InvoiceBookingChange(
+                            accountNo = "3400",
+                            bookingText = "Wareneinkauf",
+                            paymentDunningBlock = true,
+                        ),
                     )
-                    invoice.id.value
+                    invoice.id
                 }
 
             transaction {
-                repo.upsertInvoiceBooking(invoiceId, bpAccountNo = "70001", clearFields = emptySet())
+                repo.upsertBooking(invoiceId, InvoiceBookingChange(bpAccountNo = "70001", clearFields = emptySet()))
             }
 
             transaction {
-                val booking = assertNotNull(repo.getInvoice(invoiceId)?.booking)
+                val booking = assertNotNull(repo.bookingsFor(listOf(invoiceId))[invoiceId])
                 assertEquals("3400", booking.accountNo)
                 assertEquals("Wareneinkauf", booking.bookingText)
                 assertEquals("70001", booking.bpAccountNo)
@@ -176,61 +223,54 @@ class InvoiceRepositoryTest {
      */
     @Test
     fun `clearing wins when a field is both set and named for clearing`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { _ ->
+        scenario {
             val invoiceId =
                 transaction {
-                    repo.createInvoice(sourceDocumentId = null, invoiceNumber = "RE-CLEAR-3").id.value
+                    repo.create(null, header("RE-CLEAR-3")).id
                 }
 
             transaction {
-                repo.upsertInvoiceBooking(
+                repo.upsertBooking(
                     invoiceId,
-                    accountNo = "3400",
-                    clearFields = setOf(ClearableBookingField.ACCOUNT_NO),
+                    InvoiceBookingChange(
+                        accountNo = "3400",
+                        clearFields = setOf(ClearableBookingField.ACCOUNT_NO),
+                    ),
                 )
             }
 
             transaction {
-                assertNull(repo.getInvoice(invoiceId)?.booking?.accountNo)
+                assertNull(repo.bookingsFor(listOf(invoiceId))[invoiceId]?.accountNo)
             }
         }
     }
 
     @Test
     fun `an omitted dunning block defaults to false on create`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { _ ->
+        scenario {
             transaction {
-                val invoice = repo.createInvoice(sourceDocumentId = null, invoiceNumber = "RE-5")
-                val booking = repo.upsertInvoiceBooking(invoice.id.value, accountNo = "3400")
+                val invoice = repo.create(null, header("RE-5"))
+                val booking = repo.upsertBooking(invoice.id, InvoiceBookingChange(accountNo = "3400"))
                 assertFalse(booking.paymentDunningBlock)
             }
         }
     }
 
     /**
-     * Deliberately split across two transactions. Within one transaction Exposed's identity map can
+     * Deliberately split across two transactions. within one transaction the former Exposed identity map could
      * serve the entity straight back from memory, which would assert the `BigDecimal` we just wrote
      * rather than what `DECIMAL(19,4)` actually stored. Reopening forces a real read.
      */
     @Test
     fun `vat breakdown rows survive a round trip with four-decimal amounts`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { _ ->
+        scenario {
             val invoiceId =
                 transaction {
-                    val invoice = repo.createInvoice(sourceDocumentId = null, invoiceNumber = "RE-3")
+                    val invoice = repo.create(null, header("RE-3"))
                     repo.replaceVatBreakdown(
-                        invoice.id.value,
+                        invoice.id,
                         listOf(
-                            DocumentRepository.VatBreakdownRow(
+                            VatBreakdownRow(
                                 vatCategoryCode = "S",
                                 vatRate = BigDecimal("19.00"),
                                 taxableAmount = BigDecimal("100.1234"),
@@ -238,11 +278,11 @@ class InvoiceRepositoryTest {
                             ),
                         ),
                     )
-                    invoice.id.value
+                    invoice.id
                 }
 
             transaction {
-                val rows = repo.getInvoice(invoiceId)!!.vatBreakdown.toList()
+                val rows = repo.vatBreakdownFor(listOf(invoiceId)).getValue(invoiceId)
                 assertEquals(1, rows.size)
                 assertEquals(BigDecimal("100.1234"), rows[0].taxableAmount)
                 assertEquals(BigDecimal("19.0234"), rows[0].vatAmount)
@@ -252,27 +292,24 @@ class InvoiceRepositoryTest {
 
     @Test
     fun `replaceVatBreakdown replaces rather than merges`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { _ ->
+        scenario {
             transaction {
-                val invoice = repo.createInvoice(sourceDocumentId = null, invoiceNumber = "RE-6")
+                val invoice = repo.create(null, header("RE-6"))
                 repo.replaceVatBreakdown(
-                    invoice.id.value,
+                    invoice.id,
                     listOf(
-                        DocumentRepository.VatBreakdownRow("S", BigDecimal("19.00"), BigDecimal("100.00"), BigDecimal("19.00")),
-                        DocumentRepository.VatBreakdownRow("S", BigDecimal("7.00"), BigDecimal("50.00"), BigDecimal("3.50")),
+                        VatBreakdownRow("S", BigDecimal("19.00"), BigDecimal("100.00"), BigDecimal("19.00")),
+                        VatBreakdownRow("S", BigDecimal("7.00"), BigDecimal("50.00"), BigDecimal("3.50")),
                     ),
                 )
                 repo.replaceVatBreakdown(
-                    invoice.id.value,
+                    invoice.id,
                     listOf(
-                        DocumentRepository.VatBreakdownRow("Z", BigDecimal("0.00"), BigDecimal("10.00"), BigDecimal("0.00")),
+                        VatBreakdownRow("Z", BigDecimal("0.00"), BigDecimal("10.00"), BigDecimal("0.00")),
                     ),
                 )
 
-                val rows = repo.getInvoice(invoice.id.value)!!.vatBreakdown.toList()
+                val rows = repo.vatBreakdownFor(listOf(invoice.id)).getValue(invoice.id)
                 assertEquals(1, rows.size)
                 assertEquals("Z", rows[0].vatCategoryCode)
             }
@@ -281,16 +318,13 @@ class InvoiceRepositoryTest {
 
     @Test
     fun `replaceInvoiceLines replaces the whole set`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { _ ->
+        scenario {
             transaction {
-                val invoice = repo.createInvoice(sourceDocumentId = null, invoiceNumber = "RE-7")
-                repo.replaceInvoiceLines(
-                    invoice.id.value,
+                val invoice = repo.create(null, header("RE-7"))
+                repo.replaceLines(
+                    invoice.id,
                     listOf(
-                        DocumentRepository.InvoiceLineRow(
+                        InvoiceLineRow(
                             lineId = "1",
                             itemName = "Kaffee",
                             quantity = BigDecimal("2.0000"),
@@ -300,7 +334,7 @@ class InvoiceRepositoryTest {
                             vatCategoryCode = "S",
                             vatRate = BigDecimal("19.00"),
                         ),
-                        DocumentRepository.InvoiceLineRow(
+                        InvoiceLineRow(
                             lineId = "2",
                             itemName = "Tee",
                             quantity = BigDecimal("1.0000"),
@@ -313,10 +347,10 @@ class InvoiceRepositoryTest {
                     ),
                 )
                 // Same lineId "1" again — a merge would collide on the (invoiceId, lineId) unique index.
-                repo.replaceInvoiceLines(
-                    invoice.id.value,
+                repo.replaceLines(
+                    invoice.id,
                     listOf(
-                        DocumentRepository.InvoiceLineRow(
+                        InvoiceLineRow(
                             lineId = "1",
                             itemName = "Kakao",
                             quantity = BigDecimal("1.0000"),
@@ -329,7 +363,7 @@ class InvoiceRepositoryTest {
                     ),
                 )
 
-                val lines = repo.getInvoice(invoice.id.value)!!.lines.toList()
+                val lines = repo.linesFor(listOf(invoice.id)).getValue(invoice.id)
                 assertEquals(1, lines.size)
                 assertEquals("Kakao", lines[0].itemName)
                 assertEquals(BigDecimal("3.3333"), lines[0].netUnitPrice)
@@ -339,21 +373,18 @@ class InvoiceRepositoryTest {
 
     /**
      * Split across two transactions for the same reason as the VAT-breakdown round trip: within one
-     * transaction Exposed's identity map can serve the entity from memory rather than the DB.
+     * transaction the former Exposed identity map could serve the entity from memory rather than the DB.
      */
     @Test
     fun `allowance and charge rows survive a round trip`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { _ ->
+        scenario {
             val invoiceId =
                 transaction {
-                    val invoice = repo.createInvoice(sourceDocumentId = null, invoiceNumber = "RE-AC-1")
+                    val invoice = repo.create(null, header("RE-AC-1"))
                     repo.replaceAllowancesCharges(
-                        invoice.id.value,
+                        invoice.id,
                         listOf(
-                            DocumentRepository.AllowanceChargeRow(
+                            AllowanceChargeRow(
                                 isCharge = false,
                                 amount = BigDecimal("5.0000"),
                                 vatCategoryCode = "S",
@@ -363,7 +394,7 @@ class InvoiceRepositoryTest {
                                 reasonCode = "95",
                                 reasonText = "Skonto",
                             ),
-                            DocumentRepository.AllowanceChargeRow(
+                            AllowanceChargeRow(
                                 isCharge = true,
                                 amount = BigDecimal("9.9900"),
                                 vatCategoryCode = "S",
@@ -372,11 +403,11 @@ class InvoiceRepositoryTest {
                             ),
                         ),
                     )
-                    invoice.id.value
+                    invoice.id
                 }
 
             transaction {
-                val rows = repo.getInvoice(invoiceId)!!.allowancesCharges.sortedBy { it.id.value }
+                val rows = repo.allowancesChargesFor(listOf(invoiceId)).getValue(invoiceId).sortedBy { it.id }
                 assertEquals(2, rows.size)
 
                 assertEquals(false, rows[0].isCharge)
@@ -400,24 +431,21 @@ class InvoiceRepositoryTest {
 
     @Test
     fun `replaceAllowancesCharges replaces the whole set`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { _ ->
+        scenario {
             val invoiceId =
                 transaction {
-                    val invoice = repo.createInvoice(sourceDocumentId = null, invoiceNumber = "RE-AC-2")
+                    val invoice = repo.create(null, header("RE-AC-2"))
                     repo.replaceAllowancesCharges(
-                        invoice.id.value,
+                        invoice.id,
                         listOf(
-                            DocumentRepository.AllowanceChargeRow(
+                            AllowanceChargeRow(
                                 isCharge = false,
                                 amount = BigDecimal("5.0000"),
                                 vatCategoryCode = "S",
                                 vatRate = BigDecimal("19.00"),
                                 reasonText = "Skonto",
                             ),
-                            DocumentRepository.AllowanceChargeRow(
+                            AllowanceChargeRow(
                                 isCharge = true,
                                 amount = BigDecimal("9.9900"),
                                 vatCategoryCode = "S",
@@ -427,9 +455,9 @@ class InvoiceRepositoryTest {
                         ),
                     )
                     repo.replaceAllowancesCharges(
-                        invoice.id.value,
+                        invoice.id,
                         listOf(
-                            DocumentRepository.AllowanceChargeRow(
+                            AllowanceChargeRow(
                                 isCharge = true,
                                 amount = BigDecimal("1.5000"),
                                 vatCategoryCode = "Z",
@@ -438,11 +466,11 @@ class InvoiceRepositoryTest {
                             ),
                         ),
                     )
-                    invoice.id.value
+                    invoice.id
                 }
 
             transaction {
-                val rows = repo.getInvoice(invoiceId)!!.allowancesCharges.toList()
+                val rows = repo.allowancesChargesFor(listOf(invoiceId)).getValue(invoiceId)
                 assertEquals(1, rows.size)
                 assertEquals(true, rows[0].isCharge)
                 assertEquals(BigDecimal("1.5000"), rows[0].amount)
@@ -453,27 +481,24 @@ class InvoiceRepositoryTest {
     }
 
     @Test
-    fun `getInvoiceBySourceDocument finds the invoice for its document`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { _ ->
+    fun `firstBySourceDocument finds the invoice for its document`() {
+        scenario {
+            val admin = db.seed.employeeByUsername("admin")
+            val document =
+                db.seed.createDocument(
+                    filename = "re-8.pdf",
+                    fileType = "INVOICE",
+                    filePath = "/tmp/re-8.pdf",
+                    fileSize = 1024L,
+                    uploadedAt = currentTimeStamp(),
+                    uploadedBy = admin.id,
+                    contentHash = "hash-re-8",
+                )
             transaction {
-                val admin = Employee.all().first()
-                val document =
-                    repo.create(
-                        filename = "re-8.pdf",
-                        fileType = "INVOICE",
-                        filePath = "/tmp/re-8.pdf",
-                        fileSize = 1024L,
-                        uploadedAt = currentTimeStamp(),
-                        uploadedBy = admin.id.value,
-                        contentHash = "hash-re-8",
-                    )
-                val invoice = repo.createInvoice(sourceDocumentId = document.id.value, invoiceNumber = "RE-8")
+                val invoice = repo.create(document.id, header("RE-8"))
 
-                assertEquals(invoice.id.value, repo.getInvoiceBySourceDocument(document.id.value)?.id?.value)
-                assertNull(repo.getInvoiceBySourceDocument(999_999L))
+                assertEquals(invoice.id, repo.firstBySourceDocument(document.id)?.id)
+                assertNull(repo.firstBySourceDocument(999_999L))
             }
         }
     }

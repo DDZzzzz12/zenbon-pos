@@ -1,0 +1,8 @@
+{
+    "transferId": "<uuid#1>",
+    "fromLegHeaderId": 26,
+    "toLegHeaderId": 27,
+    "fromBelegNr": "2026-03-0024",
+    "toBelegNr": "2026-03-0003",
+    "amount": "50.0000"
+}

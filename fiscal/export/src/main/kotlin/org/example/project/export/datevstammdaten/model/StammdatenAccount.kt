@@ -3,7 +3,7 @@ package org.example.project.export.datevstammdaten.model
 /**
  * One DATEV Personenkonto, ready to be written.
  *
- * Database-free on purpose: `:fiscal-export` has no Exposed dependency, and the party→account
+ * Database-free on purpose: `:fiscal-export` has no database dependency, and the party→account
  * resolution — which is where the interesting decisions are — lives in the server service.
  */
 data class StammdatenAccount(

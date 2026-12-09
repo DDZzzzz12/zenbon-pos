@@ -5,8 +5,7 @@ import org.example.project.core.domain.dto.debtor.DebtorDto
 /**
  * Debtor master data as the HTTP layer sees it: DTOs out, `PosException` on refusal.
  *
- * Mapping happens inside the service's own `dbQuery` — the entity's fields are lazy and unavailable
- * once the transaction closes.
+ * Each call runs in one transaction of its own and maps the records to DTOs there.
  */
 interface DebtorService {
     /**

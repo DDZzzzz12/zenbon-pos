@@ -4,15 +4,12 @@ import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.get
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
 import org.example.project.testutils.assertStatus
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.util.UUID
 import kotlin.test.assertEquals
@@ -28,21 +25,19 @@ import kotlin.test.assertTrue
  * authority. Sharing `AccessDecision` makes drift unlikely; this makes it *visible*.
  */
 @DisplayName("Permission diagnostics")
+@Tag("testdb")
 class PermissionDiagnosticsRoutesTest {
     private val effective = "/api/admin/permissions/effective"
     private val explain = "/api/admin/permissions/explain"
 
-    private fun idOf(username: String) =
-        transaction {
-            Employee
-                .find { EmployeeTable.username eq username }
-                .first()
-                .id.value
-        }
+    private fun idOf(
+        db: TestDbScope,
+        username: String,
+    ) = db.seed.employeeByUsername(username).id
 
     @Test
     fun `effective access reports what a group reaches and what it does not`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val body = client.get("$effective?group=ORDER_ONLY") { bearerAuth(token) }.bodyAsText()
 
@@ -58,7 +53,7 @@ class PermissionDiagnosticsRoutesTest {
 
     @Test
     fun `a station mask shows up as capabilities the group holds but the station does not`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
 
             val unbound = client.get("$effective?group=TERMINAL_DEVICE") { bearerAuth(token) }.bodyAsText()
@@ -76,7 +71,7 @@ class PermissionDiagnosticsRoutesTest {
 
     @Test
     fun `an unknown group is a 404 and an unnamed one a 400`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             assertStatus(HttpStatusCode.NotFound) { client.get("$effective?group=NOPE") { bearerAuth(token) } }
             assertStatus(HttpStatusCode.BadRequest) { client.get(effective) { bearerAuth(token) } }
@@ -84,14 +79,14 @@ class PermissionDiagnosticsRoutesTest {
 
     @Test
     fun `explain names the missing capability`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createCashier()
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.cashier()
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
-            val cashier = idOf("cashier")
+            val cashier = idOf(db, "cashier")
 
             val body =
                 client
@@ -106,9 +101,9 @@ class PermissionDiagnosticsRoutesTest {
 
     @Test
     fun `explain names deny-by-default when no rule is registered`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
-            val admin = idOf("admin")
+            val admin = idOf(db, "admin")
 
             // An admin holds every capability and is still refused, because the route carries no
             // rule at all. Nothing in the group's capability list explains that, which makes it the
@@ -125,9 +120,9 @@ class PermissionDiagnosticsRoutesTest {
 
     @Test
     fun `explain flags that an ownership route is only a floor`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
-            val admin = idOf("admin")
+            val admin = idOf(db, "admin")
 
             val body =
                 client
@@ -142,7 +137,7 @@ class PermissionDiagnosticsRoutesTest {
 
     @Test
     fun `a malformed employee id is rejected rather than answered`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             assertStatus(HttpStatusCode.BadRequest) {
                 client.get("$explain?employeeId=not-a-uuid&path=/api/employees/me") { bearerAuth(token) }
@@ -154,28 +149,28 @@ class PermissionDiagnosticsRoutesTest {
 
     @Test
     fun `a manager cannot read the diagnostics`() =
-        testApp(setupData = { TestData.createManager() }) { client ->
+        testDbApp(setupData = { db -> db.seed.manager() }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
 
             // The rule table maps the whole attack surface; the diagnostics say precisely which
             // account is missing which capability. Both are PERMISSION_ADMIN and nothing weaker.
             assertStatus(HttpStatusCode.Forbidden) { client.get("$effective?group=CASHIER") { bearerAuth(token) } }
             assertStatus(HttpStatusCode.Forbidden) {
-                client.get("$explain?employeeId=${idOf("manager")}&path=/api/employees/me") { bearerAuth(token) }
+                client.get("$explain?employeeId=${idOf(db, "manager")}&path=/api/employees/me") { bearerAuth(token) }
             }
         }
 
     @Test
     fun `explain agrees with what the server actually does`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createCashier()
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.cashier()
             },
-        ) { client ->
+        ) { client, db ->
             val adminToken = TestAuthHelper.loginAsAdmin(client)
             val staffToken = TestAuthHelper.loginAsCashier(client)
-            val cashier = idOf("cashier")
+            val cashier = idOf(db, "cashier")
 
             // Plain `Cap` GETs only: an ownership route's verdict is a floor, so a 403 from the
             // handler would look like a disagreement when it is the design.

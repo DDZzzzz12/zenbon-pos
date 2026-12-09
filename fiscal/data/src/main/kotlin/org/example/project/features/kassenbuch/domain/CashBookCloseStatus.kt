@@ -9,7 +9,7 @@ import java.math.BigDecimal
  *
  * Two different mechanisms close a cash book — see [CloseKind] — and this type is the unified
  * read model a caller reaches for instead of asking "which kind of book is this" itself. Produced
- * by `CashBookCloseStatusResolver` (`pos-server`); this module only defines the shape.
+ * by `CashBookCloseStatusResolver` (`:fiscal-server`); this module only defines the shape.
  */
 data class CashBookCloseStatus(
     val cashBookId: Long,

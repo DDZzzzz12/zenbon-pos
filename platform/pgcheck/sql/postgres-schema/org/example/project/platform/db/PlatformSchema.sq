@@ -1,0 +1,367 @@
+import kotlin.time.Instant;
+import kotlin.uuid.Uuid;
+import kotlinx.datetime.LocalDate;
+import kotlinx.datetime.LocalDateTime;
+import org.example.project.money.Decimal;
+
+-- PostgreSQL schema of the platform tables, as Exposed creates them on a fresh install
+-- (SchemaUtils.createStatements of ChangelogReleaseTable, UpdateSettingsTable, ScheduledJobs,
+-- JobExecutions, RefreshTokenTable, EntryLogTable, TransactionAuditLogTable, ShopInfoTable, ShopConfigurationTable): same types, lengths, defaults and constraint/index names. Only used
+-- to validate the shared queries against PostgreSQL and as the scratch schema of the Postgres contract
+-- legs; no code runs against it. The jsonb columns carry no type annotation: ScratchDdl strips
+-- annotations of a single word only, and the generated code of this module is never used.
+
+-- Exposed: varchar(60) primary key and CURRENT_TIMESTAMP / 'current_user' defaults, where the migration
+-- (V79) declares TEXT, NOW(), '[]'::jsonb and the current_user function. A fresh install has this shape.
+CREATE TABLE changelog_release (
+    release_version VARCHAR(60) PRIMARY KEY,
+    release_date TIMESTAMP AS LocalDateTime DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    title_en TEXT NOT NULL,
+    title_de TEXT NOT NULL,
+    title_zh TEXT NOT NULL,
+    summary_en TEXT NOT NULL,
+    summary_de TEXT NOT NULL,
+    summary_zh TEXT NOT NULL,
+    highlights_en JSONB NOT NULL,
+    highlights_de JSONB NOT NULL,
+    highlights_zh JSONB NOT NULL,
+    known_issues_en JSONB NOT NULL,
+    known_issues_de JSONB NOT NULL,
+    known_issues_zh JSONB NOT NULL,
+    applied_at TIMESTAMP AS LocalDateTime DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    applied_by TEXT DEFAULT 'current_user' NOT NULL,
+    created_at TIMESTAMP AS LocalDateTime DEFAULT CURRENT_TIMESTAMP NOT NULL
+);
+
+-- The CHECK constraints come from V87__schema_app_update.sql (the shipped artifact on an upgraded
+-- install); Exposed does not model them. Columns, types and defaults match both.
+CREATE TABLE update_settings (
+    id SMALLINT DEFAULT 1 PRIMARY KEY,
+    channel TEXT DEFAULT 'PUBLIC' NOT NULL,
+    api_base_url TEXT DEFAULT 'https://api.github.com' NOT NULL,
+    auto_apply BOOLEAN DEFAULT FALSE NOT NULL,
+    token_ciphertext TEXT NULL,
+    token_nonce TEXT NULL,
+    token_set_at TIMESTAMP WITH TIME ZONE AS Instant NULL,
+    last_checked_at TIMESTAMP WITH TIME ZONE AS Instant NULL,
+    last_check_outcome TEXT NULL,
+    last_blocked_reason TEXT NULL,
+    available_version TEXT NULL,
+    available_notes TEXT NULL,
+    available_asset_id BIGINT NULL,
+    staged_path TEXT NULL,
+    updated_at TIMESTAMP WITH TIME ZONE AS Instant DEFAULT now() NOT NULL,
+    CONSTRAINT update_settings_singleton_chk CHECK (id = 1),
+    CONSTRAINT update_settings_channel_chk CHECK (channel IN ('PUBLIC', 'PRIVATE')),
+    CONSTRAINT update_settings_token_pair_chk CHECK ((token_ciphertext IS NULL) = (token_nonce IS NULL))
+);
+
+-- Exposed quotes "name" and "type"; shared queries must quote them too.
+CREATE TABLE scheduled_jobs (
+    id UUID AS Uuid PRIMARY KEY,
+    "name" TEXT NOT NULL,
+    "type" TEXT NOT NULL,
+    enabled BOOLEAN DEFAULT TRUE NOT NULL,
+    frequency TEXT NOT NULL,
+    time_of_day TEXT NOT NULL,
+    day_of_week INT NULL,
+    day_of_month INT NULL,
+    parameters_json TEXT DEFAULT '{}' NOT NULL,
+    timezone TEXT DEFAULT 'Europe/Berlin' NOT NULL,
+    next_run_at TIMESTAMP AS LocalDateTime NOT NULL,
+    last_run_at TIMESTAMP AS LocalDateTime NULL,
+    last_status TEXT NULL,
+    created_at TIMESTAMP AS LocalDateTime NOT NULL,
+    updated_at TIMESTAMP AS LocalDateTime NOT NULL
+);
+
+CREATE TABLE job_executions (
+    id UUID AS Uuid PRIMARY KEY,
+    job_id UUID AS Uuid NOT NULL,
+    started_at TIMESTAMP AS LocalDateTime NOT NULL,
+    finished_at TIMESTAMP AS LocalDateTime NULL,
+    status TEXT NOT NULL,
+    trigger_source TEXT NOT NULL,
+    result_message TEXT NULL,
+    error_message TEXT NULL,
+    CONSTRAINT fk_job_executions_job_id__id FOREIGN KEY (job_id) REFERENCES scheduled_jobs(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+-- slice E: employee
+-- CostCenterTable (UUIDTable): client-generated id.
+CREATE TABLE cost_center (
+    id UUID AS Uuid PRIMARY KEY,
+    code VARCHAR(20) NOT NULL,
+    name VARCHAR(100) NOT NULL,
+    is_active BOOLEAN DEFAULT TRUE NOT NULL,
+    CONSTRAINT cost_center_code_unique UNIQUE (code)
+);
+
+-- slice E: employee
+-- EmployeeTable (UUIDTable): created_at/updated_at are client-stamped; role is VARCHAR(50) (customEnumeration).
+-- info_id carries no FK here (decision 2): it forms a cycle with employee_info.employee_id, and the
+-- SQLDelight Postgres dialect refuses ALTER TABLE outside migration files ("Alter table statements are
+-- forbidden outside of migration files"), so the back-reference cannot be added after employee_info. In
+-- production it is fk_employees_info_id__employee_info_id, ON DELETE SET NULL (V84); the parity test does
+-- not compare FKs, and the repository detaches the back-reference explicitly.
+CREATE TABLE employees (
+    employee_id UUID AS Uuid PRIMARY KEY,
+    username VARCHAR(50) NOT NULL,
+    password_hash VARCHAR(255) NOT NULL,
+    employee_number VARCHAR(20) NOT NULL,
+    employment_status VARCHAR(50) DEFAULT 'ACTIVE' NOT NULL,
+    info_id INT NULL,
+    role VARCHAR(50) NOT NULL,
+    pin VARCHAR(10) NULL,
+    created_at TIMESTAMP AS LocalDateTime NOT NULL,
+    updated_at TIMESTAMP AS LocalDateTime NOT NULL,
+    last_login TIMESTAMP AS LocalDateTime NULL,
+    notes TEXT NULL,
+    language_preference VARCHAR(10) DEFAULT 'DE' NOT NULL,
+    training_mode BOOLEAN DEFAULT FALSE NOT NULL,
+    default_cost_center_id UUID AS Uuid NULL,
+    personnel_number VARCHAR(20) NULL,
+    in_rotation_pool BOOLEAN DEFAULT FALSE NOT NULL,
+    CONSTRAINT employees_username_unique UNIQUE (username),
+    CONSTRAINT employees_employee_number_unique UNIQUE (employee_number),
+    CONSTRAINT fk_employees_default_cost_center_id__id FOREIGN KEY (default_cost_center_id) REFERENCES cost_center(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+-- slice E: employee
+-- EmployeeInfoTable (IntIdTable): created_at/updated_at are client-stamped.
+CREATE TABLE employee_info (
+    employee_info_id SERIAL PRIMARY KEY,
+    employee_id UUID AS Uuid NOT NULL,
+    first_name VARCHAR(100) NOT NULL,
+    last_name VARCHAR(100) NOT NULL,
+    email VARCHAR(100) NULL,
+    phone_number VARCHAR(20) NULL,
+    date_of_birth DATE AS LocalDate NULL,
+    street VARCHAR(200) NULL,
+    city VARCHAR(100) NULL,
+    state VARCHAR(50) NULL,
+    zip_code VARCHAR(20) NULL,
+    country VARCHAR(50) DEFAULT 'DE' NULL,
+    hire_date DATE AS LocalDate NULL,
+    job_title VARCHAR(100) NULL,
+    hourly_rate DECIMAL(10, 2) AS Decimal NULL,
+    salary DECIMAL(12, 2) AS Decimal NULL,
+    contracted_hours DECIMAL(5, 2) AS Decimal NULL,
+    contracted_hours_period VARCHAR(10) DEFAULT 'WEEKLY' NULL,
+    created_at TIMESTAMP AS LocalDateTime NOT NULL,
+    updated_at TIMESTAMP AS LocalDateTime NOT NULL,
+    CONSTRAINT employee_info_employee_id_unique UNIQUE (employee_id),
+    CONSTRAINT employee_info_email_unique UNIQUE (email),
+    CONSTRAINT fk_employee_info_employee_id__employee_id FOREIGN KEY (employee_id) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE TABLE refresh_tokens (
+    id UUID AS Uuid PRIMARY KEY,
+    jti VARCHAR(36) NOT NULL,
+    token_hash VARCHAR(64) NOT NULL,
+    employee_id UUID AS Uuid NOT NULL,
+    device_id VARCHAR(255) NOT NULL,
+    issued_at TIMESTAMP AS LocalDateTime NOT NULL,
+    expires_at TIMESTAMP AS LocalDateTime NOT NULL,
+    revoked_at TIMESTAMP AS LocalDateTime NULL,
+    replaced_by_jti VARCHAR(36) NULL,
+    last_used_at TIMESTAMP AS LocalDateTime NULL,
+    CONSTRAINT ux_refresh_tokens_jti UNIQUE (jti),
+    CONSTRAINT fk_refresh_tokens_employee_id__employee_id FOREIGN KEY (employee_id) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE INDEX ix_refresh_tokens_employee ON refresh_tokens (employee_id);
+
+CREATE INDEX ix_refresh_tokens_expires ON refresh_tokens (expires_at);
+
+-- EntryLogTable: type/operation are customEnumeration columns, VARCHAR(50); created_at is client-stamped.
+CREATE TABLE entry_log (
+    id BIGSERIAL PRIMARY KEY,
+    "type" VARCHAR(50) NOT NULL,
+    operation VARCHAR(50) NOT NULL,
+    entity_id VARCHAR(50) NOT NULL,
+    entity_name VARCHAR(50) NOT NULL,
+    message VARCHAR(500) NULL,
+    employee_id UUID AS Uuid NULL,
+    created_at TIMESTAMP AS LocalDateTime NOT NULL,
+    CONSTRAINT fk_entry_log_employee_id__employee_id FOREIGN KEY (employee_id) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_entry_log_created_at ON entry_log (created_at);
+
+CREATE INDEX idx_entry_log_type_op_created ON entry_log (type, operation, created_at);
+
+CREATE INDEX idx_entry_log_entity_id ON entry_log (entity_id);
+
+-- TransactionAuditLogTable: "timestamp" and created_at are application-written varchar(50) strings.
+CREATE TABLE transaction_audit_log (
+    id BIGSERIAL PRIMARY KEY,
+    transaction_id VARCHAR(100) NOT NULL,
+    employee_id VARCHAR(100) NOT NULL,
+    employee_number VARCHAR(50) NOT NULL,
+    authorization_type VARCHAR(50) NOT NULL,
+    authorizing_manager_id VARCHAR(100) NULL,
+    authorizing_manager_name VARCHAR(255) NULL,
+    operation VARCHAR(100) NOT NULL,
+    entity_type VARCHAR(50) NOT NULL,
+    entity_id VARCHAR(50) NOT NULL,
+    entity_name VARCHAR(255) NULL,
+    before_state TEXT NULL,
+    after_state TEXT NULL,
+    changes_summary TEXT NULL,
+    device_id VARCHAR(100) NULL,
+    ip_address VARCHAR(50) NULL,
+    reason TEXT NULL,
+    amount_impact DECIMAL(10, 2) AS Decimal NULL,
+    currency_code VARCHAR(3) DEFAULT 'EUR' NOT NULL,
+    metadata TEXT NULL,
+    "timestamp" VARCHAR(50) NOT NULL,
+    fiscal_record_id VARCHAR(100) NULL,
+    trace_id VARCHAR(64) NULL,
+    created_at VARCHAR(50) NOT NULL,
+    CONSTRAINT transaction_audit_log_transaction_id_unique UNIQUE (transaction_id)
+);
+
+CREATE INDEX transaction_audit_log_employee_id ON transaction_audit_log (employee_id);
+
+CREATE INDEX transaction_audit_log_authorizing_manager_id ON transaction_audit_log (authorizing_manager_id);
+
+CREATE INDEX transaction_audit_log_operation ON transaction_audit_log (operation);
+
+CREATE INDEX transaction_audit_log_entity_type ON transaction_audit_log (entity_type);
+
+CREATE INDEX transaction_audit_log_entity_id ON transaction_audit_log (entity_id);
+
+CREATE INDEX transaction_audit_log_device_id ON transaction_audit_log (device_id);
+
+CREATE INDEX transaction_audit_log_timestamp ON transaction_audit_log (timestamp);
+
+CREATE INDEX idx_transaction_audit_log_trace_id ON transaction_audit_log (trace_id);
+
+-- ShopInfoTable (LongIdTable): create_at is client-stamped.
+CREATE TABLE shop_info (
+    shop_id BIGSERIAL PRIMARY KEY,
+    shop_name VARCHAR(255) NOT NULL,
+    company_name VARCHAR(255) NULL,
+    shop_address VARCHAR(500) NOT NULL,
+    shop_city VARCHAR(100) NOT NULL,
+    zip_code INT NOT NULL,
+    ust_id_nr VARCHAR(15) NULL,
+    shop_country VARCHAR(100) NOT NULL,
+    shop_phone VARCHAR(50) NOT NULL,
+    shop_tax_number VARCHAR(50) NULL,
+    shop_bank_name VARCHAR(50) NULL,
+    shop_bank_bic VARCHAR(50) NULL,
+    shop_bank_iban VARCHAR(50) NULL,
+    shop_email VARCHAR(255) NULL,
+    shop_timezone VARCHAR(50) DEFAULT 'Europe/Berlin' NOT NULL,
+    shop_website VARCHAR(500) NULL,
+    restaurant_mode BOOLEAN DEFAULT TRUE NOT NULL,
+    kiosk_mode BOOLEAN DEFAULT FALSE NOT NULL,
+    logo_url VARCHAR(500) NULL,
+    create_at TIMESTAMP AS LocalDateTime NOT NULL
+);
+
+-- ShopConfigurationTable: composite primary key plus the redundant unique index Exposed adds.
+CREATE TABLE shop_configuration (
+    shop_id BIGINT NOT NULL,
+    "key" VARCHAR(100) NOT NULL,
+    "value" JSONB NOT NULL,
+    description TEXT NULL,
+    updated_at TIMESTAMP AS LocalDateTime NULL,
+    CONSTRAINT pk_shop_configuration PRIMARY KEY (shop_id, key),
+    CONSTRAINT fk_shop_configuration_shop_id__shop_id FOREIGN KEY (shop_id) REFERENCES shop_info(shop_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE UNIQUE INDEX shop_configuration_shop_id_key_unique ON shop_configuration (shop_id, key);
+
+-- slice D: terminal
+-- TerminalTable: one row per client device registration; device_id is NULL while unbound.
+CREATE TABLE terminals (
+    id BIGSERIAL PRIMARY KEY,
+    device_id VARCHAR(100) NULL,
+    terminal_id VARCHAR(50) NOT NULL,
+    name VARCHAR(100) NULL,
+    terminal_brand VARCHAR(100) NULL,
+    terminal_model VARCHAR(100) NULL,
+    terminal_serial_nr VARCHAR(100) NULL,
+    terminal_sw_brand VARCHAR(100) DEFAULT 'POS-KMP' NOT NULL,
+    terminal_sw_version VARCHAR(50) NULL,
+    is_active BOOLEAN DEFAULT TRUE NOT NULL,
+    tse_client_registered BOOLEAN DEFAULT FALSE NOT NULL,
+    role VARCHAR(40) DEFAULT 'CASHIER' NOT NULL,
+    client_kind VARCHAR(10) DEFAULT 'NATIVE' NOT NULL,
+    fiscal BOOLEAN DEFAULT TRUE NOT NULL,
+    device_token_hash VARCHAR(128) NULL,
+    device_token_expires_at TIMESTAMP AS LocalDateTime NULL,
+    bound_at TIMESTAMP AS LocalDateTime NULL,
+    location VARCHAR(150) NULL,
+    display_config TEXT NULL,
+    shop_info_id BIGINT NULL,
+    registered_at TIMESTAMP AS LocalDateTime NOT NULL,
+    last_seen_at TIMESTAMP AS LocalDateTime NOT NULL,
+    CONSTRAINT ux_terminals_device_id UNIQUE (device_id),
+    CONSTRAINT uq_terminals_terminal_id UNIQUE (terminal_id),
+    CONSTRAINT fk_terminals_shop_info_id__shop_id FOREIGN KEY (shop_info_id) REFERENCES shop_info(shop_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+-- TerminalPairingCodeTable: short-lived, single-use pairing codes.
+CREATE TABLE terminal_pairing_codes (
+    id BIGSERIAL PRIMARY KEY,
+    terminal_id BIGINT NOT NULL,
+    code VARCHAR(12) NOT NULL,
+    expires_at TIMESTAMP AS LocalDateTime NOT NULL,
+    consumed_at TIMESTAMP AS LocalDateTime NULL,
+    admin_session_epoch BIGINT NULL,
+    register_tse_client BOOLEAN DEFAULT FALSE NOT NULL,
+    created_at TIMESTAMP AS LocalDateTime NOT NULL,
+    CONSTRAINT fk_terminal_pairing_codes_terminal_id__id FOREIGN KEY (terminal_id) REFERENCES terminals(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_terminal_pairing_codes_code ON terminal_pairing_codes (code);
+-- slice E: employee
+-- PermissionGroupTable (IntIdTable): no defaults.
+CREATE TABLE permission_group (
+    id SERIAL PRIMARY KEY,
+    code VARCHAR(50) NOT NULL,
+    name VARCHAR(100) NOT NULL,
+    description VARCHAR(500) NULL,
+    is_system BOOLEAN NOT NULL,
+    is_deletable BOOLEAN NOT NULL,
+    created_at TIMESTAMP AS LocalDateTime NOT NULL,
+    updated_at TIMESTAMP AS LocalDateTime NOT NULL,
+    CONSTRAINT permission_group_code_key UNIQUE (code)
+);
+
+-- slice E: employee
+-- PermissionGroupCapabilityTable: capability has no FK (the Capability enum is the authority).
+CREATE TABLE permission_group_capability (
+    group_id INT NOT NULL,
+    capability VARCHAR(64) NOT NULL,
+    CONSTRAINT permission_group_capability_pkey PRIMARY KEY (group_id, capability),
+    CONSTRAINT fk_permission_group_capability_group_id__id FOREIGN KEY (group_id) REFERENCES permission_group(id) ON DELETE CASCADE ON UPDATE RESTRICT
+);
+
+-- slice E: employee
+-- EmployeePermissionGroupTable: primary key employee_id alone (one group per employee).
+CREATE TABLE employee_permission_group (
+    employee_id UUID AS Uuid NOT NULL,
+    group_id INT NOT NULL,
+    CONSTRAINT pk_employee_permission_group PRIMARY KEY (employee_id),
+    CONSTRAINT fk_employee_permission_group_employee_id__employee_id FOREIGN KEY (employee_id) REFERENCES employees(employee_id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_employee_permission_group_group_id__id FOREIGN KEY (group_id) REFERENCES permission_group(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+-- slice E: employee
+-- WorkSchedules (UUIDTable): no index on employee_id.
+CREATE TABLE work_schedules (
+    id UUID AS Uuid PRIMARY KEY,
+    employee_id UUID AS Uuid NOT NULL,
+    day_of_week INT NOT NULL,
+    start_time VARCHAR(5) NOT NULL,
+    end_time VARCHAR(5) NOT NULL,
+    break_duration INT DEFAULT 30 NOT NULL,
+    created_at TIMESTAMP AS LocalDateTime NOT NULL,
+    updated_at TIMESTAMP AS LocalDateTime NOT NULL,
+    CONSTRAINT fk_work_schedules_employee_id__employee_id FOREIGN KEY (employee_id) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);

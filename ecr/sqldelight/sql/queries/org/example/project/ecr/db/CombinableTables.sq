@@ -1,0 +1,25 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- A pair is stored once, as (table_a_id, table_b_id) = (min, max). Every read is ordered by the primary key
+-- so a list reads the same on every engine. An empty IN list is guarded in Kotlin, never sent.
+
+selectPartnersAsA:
+SELECT table_b_id FROM combinable_tables WHERE table_a_id = :tableId ORDER BY table_b_id;
+
+selectPartnersAsB:
+SELECT table_a_id FROM combinable_tables WHERE table_b_id = :tableId ORDER BY table_a_id;
+
+selectAll:
+SELECT table_a_id, table_b_id FROM combinable_tables ORDER BY table_a_id, table_b_id;
+
+selectAmong:
+SELECT table_a_id, table_b_id FROM combinable_tables
+WHERE table_a_id IN :aIds AND table_b_id IN :bIds
+ORDER BY table_a_id, table_b_id;
+
+insert:
+INSERT INTO combinable_tables(table_a_id, table_b_id) VALUES (?, ?);
+
+deleteForTable:
+DELETE FROM combinable_tables WHERE table_a_id = :tableId OR table_b_id = :tableId;

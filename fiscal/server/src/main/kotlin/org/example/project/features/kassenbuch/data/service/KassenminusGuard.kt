@@ -2,9 +2,8 @@ package org.example.project.features.kassenbuch.data.service
 
 import io.ktor.http.HttpStatusCode
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.kassenbuch.domain.models.CashBook
-import org.example.project.features.kassenbuch.domain.repository.KassenbuchRepository
-import org.example.project.features.zBon.domain.DrawerCashDerivation
+import org.example.project.features.kassenbuch.domain.models.CashBookRecord
+import org.example.project.features.kassenbuch.domain.repository.KassenbuchRecordRepository
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.utils.formatter.toDecimalString
 import java.math.BigDecimal
@@ -26,7 +25,7 @@ import java.math.BigDecimal
  * - **a non-fiscal book** (Tresor, Hauptkasse, Nebenkasse): its running balance. Nothing reaches it
  *   except Kassenbuch entries.
  * - **the fiscal Ladenkasse, outside a closing**: its running balance PLUS the cash takings of the
- *   bills no Z-Bon has closed yet ([DrawerCashDerivation.unbookedCashTakings]). Cash sales reach the
+ *   bills no Z-Bon has closed yet (`DrawerCashDerivation.unbookedCashTakings`). Cash sales reach the
  *   book only as the next closing's CASH_SALE aggregate, but the money is in the drawer from the
  *   moment the bill is paid — a till that sold 300 € in cash this morning can pay a 40 € expense at
  *   noon with an empty book. It is the very figure the pre-closing drawer count compares against, so
@@ -35,10 +34,12 @@ import java.math.BigDecimal
  *   alone. By the time the closing books its top-up, payouts and Geldtransit, its aggregate has
  *   already booked those same takings; adding them again would count them twice.
  *
- * Must be evaluated inside the booking's transaction AFTER `pg_advisory_xact_lock(1)` — every
+ * Must be evaluated inside the booking's transaction AFTER `FiscalLocks.CASH_LEDGER` — every
  * Kassenbuch write and every closing takes that lock first, so the balance read here includes every
  * booking committed before this one, and two concurrent withdrawals cannot both pass on the same
- * balance. Every function needs an ambient transaction.
+ * balance. Every function runs in the caller's transaction. The book's balance is read from the records
+ * ([KassenbuchRecordRepository.currentBalance], shop and book); the fiscal drawer's unbooked takings come from the
+ * `unbookedCashTakings` function the caller passes: its injected `DrawerCashDerivation.unbookedCashTakings`.
  *
  * ## Exempt
  *
@@ -71,14 +72,15 @@ internal object KassenminusGuard {
     }
 
     fun available(
-        kassenbuchRepository: KassenbuchRepository,
-        book: CashBook,
+        records: KassenbuchRecordRepository,
+        book: CashBookRecord,
         takings: Takings,
+        unbookedCashTakings: () -> BigDecimal,
     ): Available {
-        val bookBalance = kassenbuchRepository.getCurrentBalance(book.shop, book.id.value)
+        val bookBalance = records.currentBalance(book.shopId, book.id)
         val unbooked =
             if (book.isFiscal && takings == Takings.UNBOOKED_IN_DRAWER) {
-                DrawerCashDerivation.unbookedCashTakings()
+                unbookedCashTakings()
             } else {
                 BigDecimal.ZERO
             }
@@ -90,19 +92,20 @@ internal object KassenminusGuard {
      * would leave [book] below zero. The detail names the available amount, at scale 2.
      */
     fun requireCovered(
-        kassenbuchRepository: KassenbuchRepository,
-        book: CashBook,
+        records: KassenbuchRecordRepository,
+        book: CashBookRecord,
         outflow: BigDecimal,
         takings: Takings,
+        unbookedCashTakings: () -> BigDecimal,
     ) {
         if (outflow.signum() <= 0) return
-        val available = available(kassenbuchRepository, book, takings).total
+        val available = available(records, book, takings, unbookedCashTakings).total
         if (available >= outflow) return
         throw insufficient(book, available, outflow)
     }
 
     fun insufficient(
-        book: CashBook,
+        book: CashBookRecord,
         available: BigDecimal,
         outflow: BigDecimal,
     ) = PosException(

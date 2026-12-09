@@ -157,12 +157,13 @@ interface KassenbuchService {
     suspend fun getFiscalBookBalanceAt(at: kotlinx.datetime.LocalDateTime): java.math.BigDecimal
 
     /**
-     * The shop's FISCAL cash book headers whose createdAt falls in [start, end).
+     * The shop's FISCAL cash book entries whose createdAt falls in [start, end), by createdAt, then id, as views
+     * (header, lines, books, TSE row): read in the call's own transaction, so they need none to be mapped.
      */
     suspend fun findFiscalBookEntriesInWindow(
         start: kotlinx.datetime.LocalDateTime,
         end: kotlinx.datetime.LocalDateTime,
-    ): List<org.example.project.features.kassenbuch.domain.models.KassenbuchHeader>
+    ): List<org.example.project.features.kassenbuch.domain.models.KassenbuchEntryView>
 
     /**
      * Replaces the linked PDF document on a Kassenbuch header.

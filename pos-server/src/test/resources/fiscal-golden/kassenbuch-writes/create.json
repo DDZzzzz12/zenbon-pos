@@ -1,0 +1,38 @@
+{
+    "belegNr": "2026-03-0019",
+    "totalGrossAmount": "30.00",
+    "entries": [
+        {
+            "id": 21,
+            "shopId": 1,
+            "entryType": "CASH_DEPOSIT",
+            "currentBalance": "77.00",
+            "waehrung": "EUR",
+            "vorzBetrag": "30.00",
+            "belegNr": "2026-03-0019",
+            "belegDatum": "04.03.2026",
+            "belegtext": "Wechselgeld",
+            "uStSatz": "0",
+            "bu": null,
+            "gegenkonto": null,
+            "kost1": null,
+            "kost2": null,
+            "kostmenge": null,
+            "skonto": null,
+            "nachricht": null,
+            "employeeNumber": "GOLD_ADM",
+            "createdAt": "2026-03-04T09:10",
+            "isLocked": false,
+            "tseTransactionId": null,
+            "tseSignature": null,
+            "tseTransactionNumber": null,
+            "tseSignedAt": null,
+            "datevAmountString": "+30,00",
+            "datevDateString": "0403",
+            "formattedBookingText": "Wechselgeld | RechNr: 2026-03-0019",
+            "canBeExported": true,
+            "datevExportLine": "EUR;+30,00;2026-03-0019;0403;Wechselgeld;0;;;;;;;",
+            "lateBookingReason": null
+        }
+    ]
+}

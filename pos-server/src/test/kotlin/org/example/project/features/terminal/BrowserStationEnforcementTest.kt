@@ -19,10 +19,14 @@ import org.example.project.core.error.ProblemDetail
 import org.example.project.features.terminal.data.service.PairAttemptLimiter
 import org.example.project.features.tse.domain.session.TseAdminSession
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.platform.setBrowserStationRoles
+import org.example.project.testutils.seed.setTseMode
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 
@@ -30,6 +34,7 @@ import kotlin.test.assertEquals
  * The browser-station refusal matrix: pair, station-session exchange, employee login and refresh.
  * `ShopConfigurationManager` is a process-wide cache, so every test sets the roles explicitly.
  */
+@Tag("testdb")
 class BrowserStationEnforcementTest {
     @BeforeEach
     fun resetState() {
@@ -84,19 +89,19 @@ class BrowserStationEnforcementTest {
     ): HttpResponse =
         client.post("/api/auth/login") {
             header("X-Device-ID", deviceId)
-            setBody(TextContent("""{"identifier":"admin","secret":"${TestData.DEFAULT_PASSWORD}"}""", ContentType.Application.Json))
+            setBody(TextContent("""{"identifier":"admin","secret":"${TestSeed.DEFAULT_PASSWORD}"}""", ContentType.Application.Json))
         }
 
-    private fun setup() {
-        TestData.createAdmin()
-        TestData.createTerminalDeviceEmployee()
-        TestData.setTseMode(TseMode.SIMULATION)
+    /** The terminal-device employee comes with the boot defaults. */
+    private fun TestDbScope.setup() {
+        seed.admin()
+        seed.setTseMode(TseMode.SIMULATION)
     }
 
     @Test
     fun `pair from BROWSER is refused 403 when the role is not enabled`() =
-        testApp(setupData = { setup() }) { client ->
-            TestData.setBrowserStationRoles(emptySet())
+        testDbApp(setupData = { it.setup() }) { client, db ->
+            db.seed.setBrowserStationRoles(emptySet())
             val admin = TestAuthHelper.loginAsAdmin(client)
             val (_, code) = provision(client, admin, "CASHIER")
 
@@ -105,14 +110,14 @@ class BrowserStationEnforcementTest {
             assertEquals("BROWSER_STATION_DISABLED", errorCode(refused))
 
             // The code was not consumed: once the role is enabled the same code pairs.
-            TestData.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
+            db.seed.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
             deviceToken(pair(client, code, "browser-dev-1", "BROWSER"))
         }
 
     @Test
     fun `pair from BROWSER succeeds when the role is enabled`() =
-        testApp(setupData = { setup() }) { client ->
-            TestData.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
+        testDbApp(setupData = { it.setup() }) { client, db ->
+            db.seed.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
             val admin = TestAuthHelper.loginAsAdmin(client)
             val (_, code) = provision(client, admin, "CASHIER")
 
@@ -121,8 +126,8 @@ class BrowserStationEnforcementTest {
 
     @Test
     fun `NATIVE pairing is unaffected by the setting`() =
-        testApp(setupData = { setup() }) { client ->
-            TestData.setBrowserStationRoles(emptySet())
+        testDbApp(setupData = { it.setup() }) { client, db ->
+            db.seed.setBrowserStationRoles(emptySet())
             val admin = TestAuthHelper.loginAsAdmin(client)
             val (_, code) = provision(client, admin, "CASHIER")
 
@@ -131,8 +136,8 @@ class BrowserStationEnforcementTest {
 
     @Test
     fun `a pos-preview device is BROWSER even when it claims NATIVE`() =
-        testApp(setupData = { setup() }) { client ->
-            TestData.setBrowserStationRoles(emptySet())
+        testDbApp(setupData = { it.setup() }) { client, db ->
+            db.seed.setBrowserStationRoles(emptySet())
             val admin = TestAuthHelper.loginAsAdmin(client)
             val (_, code) = provision(client, admin, "CASHIER")
 
@@ -143,8 +148,8 @@ class BrowserStationEnforcementTest {
 
     @Test
     fun `a refused pairing does not count against the rate limiter`() =
-        testApp(setupData = { setup() }) { client ->
-            TestData.setBrowserStationRoles(emptySet())
+        testDbApp(setupData = { it.setup() }) { client, db ->
+            db.seed.setBrowserStationRoles(emptySet())
             val admin = TestAuthHelper.loginAsAdmin(client)
             val (_, code) = provision(client, admin, "CASHIER")
 
@@ -152,14 +157,14 @@ class BrowserStationEnforcementTest {
                 assertEquals(HttpStatusCode.Forbidden, pair(client, code, "browser-dev-3", "BROWSER").status)
             }
 
-            TestData.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
+            db.seed.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
             deviceToken(pair(client, code, "browser-dev-3", "BROWSER"))
         }
 
     @Test
     fun `ORDER_STATION session exchange is refused when browser stations of that role are off`() =
-        testApp(setupData = { setup() }) { client ->
-            TestData.setBrowserStationRoles(setOf(TerminalRole.ORDER_STATION))
+        testDbApp(setupData = { it.setup() }) { client, db ->
+            db.seed.setBrowserStationRoles(setOf(TerminalRole.ORDER_STATION))
             val admin = TestAuthHelper.loginAsAdmin(client)
             val (_, code) = provision(client, admin, "ORDER_STATION")
             val token = deviceToken(pair(client, code, "browser-station-1", "BROWSER"))
@@ -168,7 +173,7 @@ class BrowserStationEnforcementTest {
                 client.post("/api/v1/terminals/session") { header("X-Device-Token", token) }
             assertEquals(HttpStatusCode.OK, open.status, open.bodyAsText())
 
-            TestData.setBrowserStationRoles(emptySet())
+            db.seed.setBrowserStationRoles(emptySet())
             val refused =
                 client.post("/api/v1/terminals/session") { header("X-Device-Token", token) }
             assertEquals(HttpStatusCode.Forbidden, refused.status)
@@ -177,15 +182,15 @@ class BrowserStationEnforcementTest {
 
     @Test
     fun `employee login from a disabled browser cashier is refused`() =
-        testApp(setupData = { setup() }) { client ->
-            TestData.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
+        testDbApp(setupData = { it.setup() }) { client, db ->
+            db.seed.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
             val admin = TestAuthHelper.loginAsAdmin(client)
             val (_, code) = provision(client, admin, "CASHIER")
             deviceToken(pair(client, code, "browser-dev-4", "BROWSER"))
 
             assertEquals(HttpStatusCode.OK, login(client, "browser-dev-4").status)
 
-            TestData.setBrowserStationRoles(emptySet())
+            db.seed.setBrowserStationRoles(emptySet())
             val refused = login(client, "browser-dev-4")
             assertEquals(HttpStatusCode.Forbidden, refused.status)
             assertEquals("BROWSER_STATION_DISABLED", errorCode(refused))
@@ -193,8 +198,8 @@ class BrowserStationEnforcementTest {
 
     @Test
     fun `refresh from a disabled browser cashier is refused`() =
-        testApp(setupData = { setup() }) { client ->
-            TestData.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
+        testDbApp(setupData = { it.setup() }) { client, db ->
+            db.seed.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
             val admin = TestAuthHelper.loginAsAdmin(client)
             val (_, code) = provision(client, admin, "CASHIER")
             deviceToken(pair(client, code, "browser-dev-5", "BROWSER"))
@@ -203,7 +208,7 @@ class BrowserStationEnforcementTest {
             assertEquals(HttpStatusCode.OK, loggedIn.status)
             val refreshToken = testJson.decodeFromString<LoginResponse>(loggedIn.bodyAsText()).token.refreshToken
 
-            TestData.setBrowserStationRoles(emptySet())
+            db.seed.setBrowserStationRoles(emptySet())
             val refused =
                 client.post("/api/auth/refresh") {
                     header("X-Device-ID", "browser-dev-5")
@@ -215,8 +220,8 @@ class BrowserStationEnforcementTest {
 
     @Test
     fun `admin-web and unknown devices are unaffected`() =
-        testApp(setupData = { setup() }) { client ->
-            TestData.setBrowserStationRoles(emptySet())
+        testDbApp(setupData = { it.setup() }) { client, db ->
+            db.seed.setBrowserStationRoles(emptySet())
 
             assertEquals(HttpStatusCode.OK, login(client, "admin-web-1").status)
             assertEquals(HttpStatusCode.OK, login(client, "unknown").status)
@@ -233,8 +238,8 @@ class BrowserStationEnforcementTest {
 
     @Test
     fun `device token alone is refused on a transactional route once the role is disabled`() =
-        testApp(setupData = { setup() }) { client ->
-            TestData.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
+        testDbApp(setupData = { it.setup() }) { client, db ->
+            db.seed.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
             val admin = TestAuthHelper.loginAsAdmin(client)
             val (_, code) = provision(client, admin, "CASHIER")
             val token = deviceToken(pair(client, code, "browser-dev-6", "BROWSER"))
@@ -243,7 +248,7 @@ class BrowserStationEnforcementTest {
             val before = postOrderWithDeviceToken(client, token)
             assertEquals(false, errorCode(before) == "BROWSER_STATION_DISABLED", before.bodyAsText())
 
-            TestData.setBrowserStationRoles(emptySet())
+            db.seed.setBrowserStationRoles(emptySet())
             val refused = postOrderWithDeviceToken(client, token)
             assertEquals(HttpStatusCode.Forbidden, refused.status)
             assertEquals("BROWSER_STATION_DISABLED", errorCode(refused))
@@ -256,15 +261,15 @@ class BrowserStationEnforcementTest {
             assertEquals(false, errorCode(me) == "BROWSER_STATION_DISABLED", me.bodyAsText())
 
             // Re-enabling restores it.
-            TestData.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
+            db.seed.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
             val restored = postOrderWithDeviceToken(client, token)
             assertEquals(false, errorCode(restored) == "BROWSER_STATION_DISABLED", restored.bodyAsText())
         }
 
     @Test
     fun `a station JWT minted before disabling is refused on a transactional route afterwards`() =
-        testApp(setupData = { setup() }) { client ->
-            TestData.setBrowserStationRoles(setOf(TerminalRole.ORDER_STATION))
+        testDbApp(setupData = { it.setup() }) { client, db ->
+            db.seed.setBrowserStationRoles(setOf(TerminalRole.ORDER_STATION))
             val admin = TestAuthHelper.loginAsAdmin(client)
             val (_, code) = provision(client, admin, "ORDER_STATION")
             val token = deviceToken(pair(client, code, "browser-station-2", "BROWSER"))
@@ -272,7 +277,7 @@ class BrowserStationEnforcementTest {
             assertEquals(HttpStatusCode.OK, session.status, session.bodyAsText())
             val jwt = testJson.decodeFromString<TerminalDto.StationSessionResponseDto>(session.bodyAsText()).accessToken
 
-            TestData.setBrowserStationRoles(emptySet())
+            db.seed.setBrowserStationRoles(emptySet())
             val refused =
                 client.post("/api/orders") {
                     bearerAuth(jwt)
@@ -284,8 +289,8 @@ class BrowserStationEnforcementTest {
 
     @Test
     fun `a NATIVE device token is unaffected on a transactional route`() =
-        testApp(setupData = { setup() }) { client ->
-            TestData.setBrowserStationRoles(emptySet())
+        testDbApp(setupData = { it.setup() }) { client, db ->
+            db.seed.setBrowserStationRoles(emptySet())
             val admin = TestAuthHelper.loginAsAdmin(client)
             val (_, code) = provision(client, admin, "CASHIER")
             val token = deviceToken(pair(client, code, "android-2", "NATIVE"))
@@ -308,26 +313,26 @@ class BrowserStationEnforcementTest {
 
     @Test
     fun `a station JWT minted before disabling is refused on a plain read route and restored on re-enable`() =
-        testApp(setupData = { setup() }) { client ->
-            TestData.setBrowserStationRoles(setOf(TerminalRole.ORDER_STATION))
+        testDbApp(setupData = { it.setup() }) { client, db ->
+            db.seed.setBrowserStationRoles(setOf(TerminalRole.ORDER_STATION))
             val admin = TestAuthHelper.loginAsAdmin(client)
             val (_, jwt) = stationJwt(client, admin, "browser-station-3")
 
             assertEquals(HttpStatusCode.OK, client.get("/api/auth/me") { bearerAuth(jwt) }.status)
 
-            TestData.setBrowserStationRoles(emptySet())
+            db.seed.setBrowserStationRoles(emptySet())
             val refused = client.get("/api/auth/me") { bearerAuth(jwt) }
             assertEquals(HttpStatusCode.Forbidden, refused.status)
             assertEquals("BROWSER_STATION_DISABLED", errorCode(refused))
 
-            TestData.setBrowserStationRoles(setOf(TerminalRole.ORDER_STATION))
+            db.seed.setBrowserStationRoles(setOf(TerminalRole.ORDER_STATION))
             assertEquals(HttpStatusCode.OK, client.get("/api/auth/me") { bearerAuth(jwt) }.status)
         }
 
     @Test
     fun `a browser cashier person JWT minted before disabling is refused on a plain read route`() =
-        testApp(setupData = { setup() }) { client ->
-            TestData.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
+        testDbApp(setupData = { it.setup() }) { client, db ->
+            db.seed.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
             val admin = TestAuthHelper.loginAsAdmin(client)
             val (_, code) = provision(client, admin, "CASHIER")
             deviceToken(pair(client, code, "browser-dev-7", "BROWSER"))
@@ -335,7 +340,7 @@ class BrowserStationEnforcementTest {
 
             assertEquals(HttpStatusCode.OK, client.get("/api/auth/me") { bearerAuth(jwt) }.status)
 
-            TestData.setBrowserStationRoles(emptySet())
+            db.seed.setBrowserStationRoles(emptySet())
             val refused = client.get("/api/auth/me") { bearerAuth(jwt) }
             assertEquals(HttpStatusCode.Forbidden, refused.status)
             assertEquals("BROWSER_STATION_DISABLED", errorCode(refused))
@@ -343,8 +348,8 @@ class BrowserStationEnforcementTest {
 
     @Test
     fun `NATIVE admin-web and unknown device JWTs stay usable on a plain read route`() =
-        testApp(setupData = { setup() }) { client ->
-            TestData.setBrowserStationRoles(emptySet())
+        testDbApp(setupData = { it.setup() }) { client, db ->
+            db.seed.setBrowserStationRoles(emptySet())
             val admin = TestAuthHelper.loginAsAdmin(client)
             val (_, code) = provision(client, admin, "CASHIER")
             deviceToken(pair(client, code, "android-3", "NATIVE"))
@@ -358,14 +363,14 @@ class BrowserStationEnforcementTest {
 
     @Test
     fun `a disabled station can still reach logout, the notification stream gate and me-by-device`() =
-        testApp(setupData = { setup() }) { client ->
-            TestData.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
+        testDbApp(setupData = { it.setup() }) { client, db ->
+            db.seed.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
             val admin = TestAuthHelper.loginAsAdmin(client)
             val (_, code) = provision(client, admin, "CASHIER")
             val deviceToken = deviceToken(pair(client, code, "browser-dev-8", "BROWSER"))
             val jwt = testJson.decodeFromString<LoginResponse>(login(client, "browser-dev-8").bodyAsText()).token.accessToken
 
-            TestData.setBrowserStationRoles(emptySet())
+            db.seed.setBrowserStationRoles(emptySet())
 
             val me = client.get("/api/v1/terminals/me-by-device") { header("X-Device-Token", deviceToken) }
             assertEquals(false, errorCode(me) == "BROWSER_STATION_DISABLED", me.bodyAsText())

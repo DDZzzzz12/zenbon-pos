@@ -27,6 +27,7 @@ import org.example.project.core.presentation.strings.keys.TemporarySessionKeys
 import org.example.project.features.auth.data.remote.TemporarySessionApiClient
 import org.example.project.features.auth.presentation.state.TemporarySessionUiState
 import kotlin.time.Clock
+import kotlin.time.TimeSource
 
 /**
  * ViewModel for managing temporary manager session lifecycle.
@@ -59,6 +60,7 @@ class TemporarySessionManager(
 
     private var countdownJob: Job? = null
     private var syncJob: Job? = null
+    private var lastActivityExtend: TimeSource.Monotonic.ValueTimeMark? = null
 
     /**
      * Parent of everything an active step-up runs (countdown, server sync, extends), so ending it
@@ -77,6 +79,7 @@ class TemporarySessionManager(
         private const val COUNTDOWN_INTERVAL_MS = 1000L
         private const val SYNC_INTERVAL_MS = 30_000L
         private const val AUTO_EXTEND_THRESHOLD_SECONDS = 30
+        private const val ACTIVITY_EXTEND_INTERVAL_MS = 20_000L
     }
 
     init {
@@ -361,6 +364,21 @@ class TemporarySessionManager(
             logger.d { "Navigation detected, extending session" }
             extendSession()
         }
+    }
+
+    /**
+     * Real user interaction (any touch, also inside dialogs): keeps an active step-up alive, which
+     * the dialog promises as "automatic extension on activity". Throttled so a stream of pointer
+     * events costs at most one server call per [ACTIVITY_EXTEND_INTERVAL_MS]. The server still
+     * enforces the hard cap.
+     */
+    fun onUserActivity() {
+        if (!_uiState.value.hasActiveSession) return
+        val now = TimeSource.Monotonic.markNow()
+        val last = lastActivityExtend
+        if (last != null && last.elapsedNow().inWholeMilliseconds < ACTIVITY_EXTEND_INTERVAL_MS) return
+        lastActivityExtend = now
+        extendSession()
     }
 
     /**

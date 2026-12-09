@@ -9,9 +9,9 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 
@@ -20,6 +20,7 @@ import kotlin.test.assertEquals
  * rewrites its bookkeeping fields. Both were reachable by any authenticated employee while upload,
  * linking and the type-specific metadata PUTs were already MANAGER-gated.
  */
+@Tag("testdb")
 @DisplayName("Document routes — manager gate on destructive and metadata writes")
 class DocumentRoutePermissionTest {
     private val metadataBody =
@@ -27,13 +28,13 @@ class DocumentRoutePermissionTest {
 
     @Test
     fun cashierCannotDeleteADocument() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createCashier()
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.cashier()
             },
-        ) { client ->
+        ) { client, _ ->
             val token = TestAuthHelper.loginAsCashier(client)
             assertEquals(
                 HttpStatusCode.Forbidden,
@@ -43,13 +44,13 @@ class DocumentRoutePermissionTest {
 
     @Test
     fun cashierCannotUpdateDocumentMetadata() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createCashier()
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.cashier()
             },
-        ) { client ->
+        ) { client, _ ->
             val token = TestAuthHelper.loginAsCashier(client)
             assertEquals(
                 HttpStatusCode.Forbidden,
@@ -67,13 +68,13 @@ class DocumentRoutePermissionTest {
     // a 500 from a broken route) that would also happen to satisfy a mere assertNotEquals(Forbidden).
     @Test
     fun managerPassesTheGate() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
             },
-        ) { client ->
+        ) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             assertEquals(
                 HttpStatusCode.NotFound,
@@ -86,13 +87,13 @@ class DocumentRoutePermissionTest {
 
     @Test
     fun cashierCannotCreateAnInvoiceByHand() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createCashier()
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.cashier()
             },
-        ) { client ->
+        ) { client, _ ->
             val token = TestAuthHelper.loginAsCashier(client)
             val response =
                 client.post("/api/documents/1/invoice") {
@@ -104,13 +105,13 @@ class DocumentRoutePermissionTest {
 
     @Test
     fun cashierCannotEditInvoiceSupplierContent() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createCashier()
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.cashier()
             },
-        ) { client ->
+        ) { client, _ ->
             val token = TestAuthHelper.loginAsCashier(client)
             val response =
                 client.put("/api/invoices/1") {
@@ -125,13 +126,13 @@ class DocumentRoutePermissionTest {
     // request actually reached the service layer instead of failing for some unrelated reason.
     @Test
     fun managerPassesTheInvoiceGate() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
             },
-        ) { client ->
+        ) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             val response =
                 client.put("/api/invoices/999999") {
@@ -144,13 +145,13 @@ class DocumentRoutePermissionTest {
     // FO-03: the adminApp hides "Beleg hochladen" below DOCUMENT_WRITE; the route must refuse it too.
     @Test
     fun cashierCannotUploadADocument() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createCashier()
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.cashier()
             },
-        ) { client ->
+        ) { client, _ ->
             val token = TestAuthHelper.loginAsCashier(client)
             assertEquals(
                 HttpStatusCode.Forbidden,

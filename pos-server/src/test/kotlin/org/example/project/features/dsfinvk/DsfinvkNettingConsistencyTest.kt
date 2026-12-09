@@ -7,24 +7,17 @@ import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchLineKind
 import org.example.project.core.domain.enums.order.ItemStatus
-import org.example.project.features.bill.domain.models.Bill
 import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.payment.domain.models.Vat
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
-import org.example.project.testutils.testKassenbuchDocuments
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.kassenbuchEntry
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -47,18 +40,21 @@ import kotlin.test.assertEquals
  * `applyLineVatGroupResidual`. F43 moved the businesscases netting from the closing to the bill.
  * The several-bills-per-rate case is pinned in `DsfinvkComplianceGateTest`.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K netting consistency — KB Bonkopf_USt vs lines_vat, businesscases vs BillVatDetail (INV-F6)")
 class DsfinvkNettingConsistencyTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     private fun export(): ByteArray =
@@ -78,29 +74,25 @@ class DsfinvkNettingConsistencyTest {
      */
     @Test
     fun `all three KB producers net 12,00 at 7 percent to 11,21 (transactions_vat, lines_vat, businesscases)`() {
-        transaction {
-            val shop = TestData.createShopInfo()
-            val employee = TestData.createAdmin()
-            val zBon = TestData.createZBonFullDay(shop, employee)
-            KassenbuchRepositoryImpl(testKassenbuchDocuments()).createEntry(
-                shop = shop,
-                employee = employee,
-                headerData =
-                    KassenbuchDto.KassenbuchData(
-                        entryType = KassenbuchEntryType.CASH_EXPENSE,
-                        belegNr = "INVF6-A",
-                        vorzBetrag = "12.00",
-                        belegDatum = "16.07.2026",
-                        belegtext = "Netting fixture",
-                    ),
-                lineItemsData =
-                    listOf(
-                        KassenbuchDto.LineItemData(vorzBetrag = "12.00", ustSatz = "7", kind = KassenbuchLineKind.STANDARD),
-                    ),
-            )
-            // Reference the zBon so closingFor is not the only linkage (also validates the day window).
-            zBon.zbonNummer
-        }
+        val shop = db.seed.shop()
+        val employee = db.seed.admin()
+        val zBon = db.fiscal.zBonFullDay(shop.shopId, employee.id)
+        db.seed.kassenbuchEntry(
+            shopId = shop.shopId,
+            employeeId = employee.id,
+            headerData =
+                KassenbuchDto.KassenbuchData(
+                    entryType = KassenbuchEntryType.CASH_EXPENSE,
+                    belegNr = "INVF6-A",
+                    vorzBetrag = "12.00",
+                    belegDatum = "16.07.2026",
+                    belegtext = "Netting fixture",
+                ),
+            lineItemsData =
+                listOf(
+                    KassenbuchDto.LineItemData(vorzBetrag = "12.00", ustSatz = "7", kind = KassenbuchLineKind.STANDARD),
+                ),
+        )
 
         val zip = export()
 
@@ -146,59 +138,54 @@ class DsfinvkNettingConsistencyTest {
      */
     @Test
     fun `businesscases Z_UMS_NETTO is single-netted 4,37 for two same-rate items`() {
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            val cash = TestData.createPaymentType("Cash", isCash = true)
-            val tws = TestData.createTableWithSession("INVF6B")
-            val category = TestData.createCategory("Netting Cat")
-            val product = TestData.createProduct(category.id.value, "Netting Product", "NET001")
-            val zBon = TestData.createZBonFullDay(shop, admin)
-            val session = TableSession.findById(tws.session.id)!!
-            val now = currentTimeStamp()
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val cash = db.seed.paymentType("Cash", isCash = true)
+        val tws = db.seed.tableSession("INVF6B")
+        val category = db.seed.category("Netting Cat")
+        val product = db.seed.createProduct(category.id, "Netting Product", "NET001")
+        val zBon = db.fiscal.zBonFullDay(shop.shopId, admin.id)
+        val session = tws.sessionId
+        val now = currentTimeStamp()
 
-            val vat19 =
-                Vat.findById("A") ?: Vat.new("A") {
-                    this.vatClass = "Normal"
-                    this.vatRate = BigDecimal("0.1900")
-                }
+        val vat19 =
+            db.seed.vat("A", "Normal", "0.1900")
 
-            val bill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "INVF6-B"
-                    this.billAmount = BigDecimal("5.20")
-                    this.paidAmount = BigDecimal("5.20")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
+        val bill =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "INVF6-B",
+                billAmount = BigDecimal("5.20"),
+                paidAmount = BigDecimal("5.20"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
 
-            repeat(2) {
-                OrderItem.new {
-                    this.session = session
-                    this.bill = bill
-                    this.product = product
-                    this.unitPrice = BigDecimal("2.60")
-                    this.finalPrice = BigDecimal("2.60")
-                    this.discount = BigDecimal.ONE // no discount -> gross = finalPrice
-                    this.vat = vat19
-                    this.itemStatus = ItemStatus.PAID
-                    this.takeAway = false
-                }
-            }
-
-            Payment.new {
-                this.bill = bill
-                this.paymentType = cash
-                this.amount = BigDecimal("5.20")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
+        repeat(2) {
+            db.fiscal.orderItem(
+                sessionId = session,
+                billId = bill,
+                productId = product.id,
+                unitPrice = BigDecimal("2.60"),
+                finalPrice = BigDecimal("2.60"),
+                discount = BigDecimal.ONE, // no discount -> gross = finalPrice
+                vatId = vat19,
+                itemStatus = ItemStatus.PAID,
+                takeAway = false,
+            )
         }
+
+        db.fiscal.payment(
+            billId = bill,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("5.20"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
         val zip = export()
 

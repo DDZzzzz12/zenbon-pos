@@ -1,93 +1,80 @@
 /**
- * Database factory responsible for managing database connections and initialization.
+ * Database factory: owns the server's one connection pool and the one database engine on it.
  *
- * This factory handles PostgreSQL database connections using Exposed ORM framework
- * and provides methods for database initialization, migration, and connection management.
- * Supports both development and production configurations.
+ * Since step 5 S6 (the boot switch) there is no Exposed `Database`, no transaction manager and no bridge here: the pool
+ * is a Hikari pool built through [DatabasePool] (`stringtype=unspecified`, auto-commit on), and every repository, the
+ * `Transactor` and the write lock run on the [PostgresEngine] over it. Schema preparation and the boot seeds are the
+ * business of `initDB`, not of this object.
  *
  * @since 1.0.0
- * @author Generated with Claude Code
  */
 package org.example.project.database
 
 import com.zaxxer.hikari.HikariConfig
 import com.zaxxer.hikari.HikariDataSource
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import org.example.project.database.boot.StartupRefused
+import org.example.project.db.DatabaseEngine
+import org.example.project.db.EngineKind
+import org.example.project.db.postgres.PostgresEngine
+import org.example.project.db.sqlite.SqliteMigrationStep
 import org.example.project.infrastructure.plugins.createDataSource
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.jdbc.Database
-import org.jetbrains.exposed.v1.jdbc.transactions.suspendTransaction
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.utils.OsUtils
 import org.slf4j.LoggerFactory
-import java.sql.Connection
+import java.io.File
 
 /**
- * Singleton factory for managing database connections and operations.
+ * Singleton holder of the connection pool and the [DatabaseEngine].
  *
- * Provides centralized database connection management using HikariCP connection pooling
- * and Exposed ORM for database operations. Handles connection lifecycle and provides
- * utility methods for database transactions.
+ * Shutdown order is the caller's: stop the workers and the scheduler, stop the server, then [close] (engine, then pool).
+ * A process runs on one factory for its whole life; an in-process stop/start is not a supported path.
  */
 object DatabaseFactory {
     private val logger = LoggerFactory.getLogger(DatabaseFactory::class.java)
-    private lateinit var database: Database
-    private lateinit var dataSource: HikariDataSource
+
+    @Volatile
+    private var dataSource: HikariDataSource? = null
+
+    @Volatile
+    private var engine: DatabaseEngine? = null
+
+    /** The SQLite file [initSqlite] opened, null on PostgreSQL; the update rollback advice names its `.pre-v` copy. */
+    @Volatile
+    private var sqliteFile: File? = null
+
+    /** The SQLite file the process runs on, or null when the engine is not SQLite or was adopted. */
+    fun sqliteFile(): File? = sqliteFile
+
+    /** False for a pool and engine [adopt]ed from a test, which stay the test's to close. */
+    @Volatile
+    private var owned: Boolean = true
 
     /**
-     * Initializes the database connection with the provided configuration.
+     * Opens the pool and the engine. [hikariConfig] is passed through [DatabasePool.configure], so a caller cannot
+     * forget `stringtype=unspecified` or leave auto-commit off (the engine's driver refuses a pool without it).
+     * Closes a pool of an earlier initialisation first. When the engine cannot be built (for instance a URL-borne
+     * `stringtype=varchar`) the pool is closed again and the error is rethrown.
      *
-     * Sets up HikariCP connection pool with PostgreSQL driver and creates
-     * the database connection using Exposed ORM. Runs Flyway migrations
-     * before Exposed schema initialization to ensure database is up-to-date.
-     *
-     * @param hikariConfig HikariCP configuration for database connection
-     * @param runMigrations Whether to run Flyway migrations (default: true)
+     * @param hikariConfig the pool configuration; the YAML one when null
      */
-    fun init(
-        hikariConfig: HikariConfig? = null,
-        runMigrations: Boolean = true,
-    ) {
+    @Synchronized
+    fun init(hikariConfig: HikariConfig? = null) {
+        if (isInitialized()) {
+            logger.info("Closing existing database connection before re-initialization")
+            close()
+        }
         try {
-            // Close existing connection if already initialized
-            if (::dataSource.isInitialized && !dataSource.isClosed) {
-                logger.info("Closing existing database connection before re-initialization")
-                dataSource.close()
-            }
-
-            if (hikariConfig == null) {
-                dataSource = HikariDataSource(createDataSource())
-            } else {
-                // Create HikariCP data source
-                dataSource = HikariDataSource(hikariConfig)
-            }
-
-            // Run Flyway migrations BEFORE Exposed schema initialization
-            if (runMigrations) {
-                logger.info("Running Flyway database migrations...")
-                FlywayConfig.migrate(dataSource)
-            }
-
-            // Create Exposed database connection
-            database = Database.connect(datasource = dataSource)
-
-            // Register with platform/server-common's shared transaction manager
-            // so feature modules can use dbQuery() without depending on pos-server
-            DatabaseTransactionManager.register(database)
-
-            logger.info("Database connection initialized successfully")
-
-            // Test the connection and configure SQL logging
-            transaction(database) {
-                // Enable SQL logging for debugging
-                addLogger(StdOutSqlLogger)
-
-                exec("SELECT 1") { rs ->
-                    if (rs.next()) {
-                        logger.info("Database connection test successful")
-                    }
+            val pool = HikariDataSource(DatabasePool.configure(hikariConfig ?: createDataSource()))
+            val newEngine =
+                try {
+                    PostgresEngine(pool)
+                } catch (e: Exception) {
+                    pool.close()
+                    throw e
                 }
-            }
+            dataSource = pool
+            engine = newEngine
+            owned = true
+            logger.info("Database connection initialized successfully")
         } catch (e: Exception) {
             logger.error("Failed to initialize database connection", e)
             throw e
@@ -95,120 +82,142 @@ object DatabaseFactory {
     }
 
     /**
-     * Executes a database query within a suspended transaction context.
+     * Opens the SQLite demo file (test and demo only; see [DatabaseEngineSetting]) and makes its engine the process's
+     * database; there is no pool. Closes an earlier initialisation first. The file is inspected read-only before it is
+     * opened, so a refused file is never modified: a file with tables but no version marker is refused with S5, one below the baseline with S4, one newer than the server with S12, an unusable place with S3. A newly created file gets owner-only permissions
+     * where POSIX allows.
      *
-     * Provides coroutine-safe database operations using Exposed's suspended
-     * transaction support. All database operations should use this method
-     * to ensure proper transaction management and context switching.
-     *
-     * Isolation Levels (from weakest to strongest):
-     * - TRANSACTION_READ_COMMITTED (2) - Default. Prevents dirty reads.
-     * - TRANSACTION_REPEATABLE_READ (4) - Also prevents non-repeatable reads.
-     * - TRANSACTION_SERIALIZABLE (8) - Full isolation. Use for critical operations like bill/order creation.
-     *
-     * @param T Return type of the database operation
-     * @param transactionIsolation Transaction isolation level. Defaults to READ_COMMITTED (2).
-     *        Use SERIALIZABLE (8) for critical financial operations to prevent race conditions.
-     * @param block Suspend function containing database operations
-     * @return Result of the database operation
-     * @throws TransactionRollbackException if transaction fails and is rolled back
-     *
-     * @see java.sql.Connection.TRANSACTION_READ_COMMITTED
-     * @see java.sql.Connection.TRANSACTION_REPEATABLE_READ
-     * @see java.sql.Connection.TRANSACTION_SERIALIZABLE
+     * @param path the configured path, blank for the standard location
+     * @param appDataDirectory the application data directory the standard location hangs off
+     * @param postgresDataDirectory the configured embedded PostgreSQL data directory, blank for the standard one
+     * @throws StartupRefused with the German text S3, S4, S5, S12 or S14
      */
-    suspend fun <T> dbQuery(
-        transactionIsolation: Int = Connection.TRANSACTION_READ_COMMITTED,
-        block: suspend () -> T,
-    ): T =
-        withContext(Dispatchers.IO) {
-            suspendTransaction(db = database, transactionIsolation = transactionIsolation) {
-                block()
+    @Synchronized
+    fun initSqlite(
+        path: String,
+        appDataDirectory: String = OsUtils.getAppDataDirectory(),
+        steps: List<SqliteMigrationStep> = SqliteMigrationResources.load(),
+        current: Int = DatabaseSchemaVersion.CURRENT,
+        postgresDataDirectory: String = "",
+    ) {
+        if (isInitialized()) {
+            logger.info("Closing existing database connection before re-initialization")
+            close()
+        }
+        val file = SqliteLocation.resolve(path, appDataDirectory)
+        val existed = file.exists() && file.length() > 0L
+        EngineSwitchGuard.checkBeforeSqlite(file, EngineSwitchGuard.postgresDataDirectory(postgresDataDirectory, appDataDirectory))
+        checkInspection(file, current)
+        val newEngine =
+            try {
+                InstallationSqliteSchema.open(file.path, steps, current)
+            } catch (e: StartupRefused) {
+                throw e
+            } catch (e: Exception) {
+                logger.error("Failed to open the SQLite database {}", file.path, e)
+                throw StartupRefused(SqliteRefusalMessage.unusable(file.path, e.message ?: e.javaClass.simpleName), emptyList())
+            }
+        if (!existed) OwnerOnlyFile.restrict(file)
+        dataSource = null
+        engine = newEngine
+        owned = true
+        sqliteFile = file
+        logger.info("SQLite database opened: {}", file.path)
+    }
+
+    private fun checkInspection(
+        file: File,
+        expected: Int,
+    ) {
+        val inspection =
+            try {
+                InstallationSqliteSchema.inspect(file.path)
+            } catch (e: Exception) {
+                throw StartupRefused(SqliteRefusalMessage.unusable(file.path, e.message ?: e.javaClass.simpleName), emptyList())
+            }
+        val found = inspection.userVersion
+        when {
+            found == 0 && inspection.hasTables -> throw StartupRefused(SqliteRefusalMessage.foreignFile(file.path), emptyList())
+            found != 0 && found < InstallationSqliteSchema.BASELINE_VERSION ->
+                throw StartupRefused(SqliteRefusalMessage.tooOld(file.path, found, InstallationSqliteSchema.BASELINE_VERSION), emptyList())
+            found > expected -> throw StartupRefused(SqliteRefusalMessage.tooNew(file.path, found, expected), emptyList())
+        }
+    }
+
+    /** The kind of the database engine in use. @throws IllegalStateException when nothing is initialised */
+    fun kind(): EngineKind = engine().kind
+
+    /**
+     * Makes [pool] and [databaseEngine] the process's database without owning them: the host test harness (`testApp`)
+     * runs the application on a test's own database, and that test closes both. [close] then only forgets them.
+     * [pool] may be null when a test has no pool to hand over (then [getDataSource] fails with a clear message).
+     */
+    @Synchronized
+    fun adopt(
+        pool: HikariDataSource?,
+        databaseEngine: DatabaseEngine,
+    ) {
+        if (isInitialized()) close()
+        dataSource = pool
+        engine = databaseEngine
+        owned = false
+    }
+
+    /**
+     * The database engine every repository and the transactor run on.
+     *
+     * @throws IllegalStateException when [init] has not run (a Koin binding evaluated before `initDB`)
+     */
+    fun engine(): DatabaseEngine = checkNotNull(engine) { "Database not initialized. Call initDB() (DatabaseFactory.init) first." }
+
+    /**
+     * Closes the engine and then the pool (an adopted pair is only forgotten), and clears both. Idempotent.
+     * Call it last at shutdown, after the workers, the scheduler and the server have stopped.
+     */
+    @Synchronized
+    fun close() {
+        val pool = dataSource
+        val current = engine
+        val wasOwned = owned
+        dataSource = null
+        engine = null
+        sqliteFile = null
+        owned = true
+        if (!wasOwned || (pool == null && current == null)) return
+        logger.info("Closing database connection")
+        runCatching { current?.close() }.onFailure { logger.warn("Closing the database engine failed", it) }
+        pool?.close()
+        logger.info("Database connection closed")
+    }
+
+    /** True while an engine is held and its pool is open. */
+    fun isInitialized(): Boolean = engine != null && dataSource?.isClosed != true
+
+    /**
+     * The pool's data source, for Flyway, the baseline, the drift check, backup and restore (raw JDBC).
+     *
+     * @throws IllegalStateException if the data source is not initialized
+     */
+    fun getDataSource(): HikariDataSource =
+        checkNotNull(dataSource) {
+            if (engine?.kind == EngineKind.SQLITE) {
+                "The database engine is SQLite (test/demo only): there is no JDBC connection pool."
+            } else {
+                "DataSource not initialized. Call init() first."
             }
         }
 
-    /**
-     * Executes a blocking database operation within a transaction.
-     *
-     * For non-suspend operations that need database access. Use dbQuery()
-     * for coroutine-based operations when possible.
-     *
-     * @param T Return type of the database operation
-     * @param block Function containing database operations
-     * @return Result of the database operation
-     */
-    fun <T> blockingQuery(block: () -> T): T = transaction(database) { block() }
-
-    /**
-     * Gets the current database instance.
-     *
-     * @return Exposed Database instance
-     * @throws IllegalStateException if database is not initialized
-     */
-    fun getDatabase(): Database {
-        if (!::database.isInitialized) {
-            throw IllegalStateException("Database not initialized. Call init() first.")
-        }
-        return database
-    }
-
-    /**
-     * Closes the database connection and releases all resources.
-     *
-     * Should be called during application shutdown to properly clean up
-     * database connections and prevent resource leaks. After calling this
-     * method, the database will need to be re-initialized.
-     */
-    fun close() {
-        if (::dataSource.isInitialized) {
-            logger.info("Closing database connection pool")
-            dataSource.close()
-            logger.info("Database connection pool closed")
-        }
-    }
-
-    /**
-     * Checks if the database connection is currently initialized and active.
-     *
-     * @return true if database is initialized and connection pool is not closed
-     */
-    fun isInitialized(): Boolean = ::database.isInitialized && !dataSource.isClosed
-
-    /**
-     * Returns the underlying HikariCP data source.
-     *
-     * Used by FlywayConfig to run migrations on the same connection pool.
-     *
-     * @return The active [HikariDataSource]
-     * @throws IllegalStateException if the data source is not initialized
-     */
-    fun getDataSource(): HikariDataSource {
-        if (!::dataSource.isInitialized) {
-            throw IllegalStateException("DataSource not initialized. Call init() first.")
-        }
-        return dataSource
-    }
-
-    /**
-     * Gets current connection pool statistics for monitoring.
-     *
-     * Provides insights into connection pool usage for performance monitoring
-     * and debugging purposes.
-     *
-     * @return Map containing pool statistics (active connections, idle connections, etc.)
-     */
+    /** Current connection pool statistics for monitoring; empty before [init]. */
     fun getConnectionPoolStats(): Map<String, Any> {
-        if (!::dataSource.isInitialized) {
-            return emptyMap()
-        }
-
+        val pool = dataSource ?: return emptyMap()
+        val mxBean = pool.hikariPoolMXBean ?: return emptyMap()
         return mapOf(
-            "activeConnections" to dataSource.hikariPoolMXBean.activeConnections,
-            "idleConnections" to dataSource.hikariPoolMXBean.idleConnections,
-            "totalConnections" to dataSource.hikariPoolMXBean.totalConnections,
-            "threadsAwaitingConnection" to dataSource.hikariPoolMXBean.threadsAwaitingConnection,
-            "maximumPoolSize" to dataSource.maximumPoolSize,
-            "poolName" to dataSource.poolName,
+            "activeConnections" to mxBean.activeConnections,
+            "idleConnections" to mxBean.idleConnections,
+            "totalConnections" to mxBean.totalConnections,
+            "threadsAwaitingConnection" to mxBean.threadsAwaitingConnection,
+            "maximumPoolSize" to pool.maximumPoolSize,
+            "poolName" to pool.poolName,
         )
     }
 }

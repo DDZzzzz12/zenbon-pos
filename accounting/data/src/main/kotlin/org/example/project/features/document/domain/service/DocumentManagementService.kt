@@ -20,6 +20,9 @@ import java.util.UUID
 
 /**
  * Service interface for document management operations.
+ *
+ * Transactions are the implementation's own: every method opens (and commits) what it needs, so a caller
+ * must not hold a transaction across a call. File IO and parsing run outside those transactions.
  */
 interface DocumentManagementService {
     /**
@@ -217,9 +220,4 @@ interface DocumentManagementService {
         documentId: Long,
         status: ProcessingStatus,
     ): DocumentDto.DocumentResponseDto
-
-    /**
-     * Retrieves a normalized bank statement with its transactions.
-     */
-    suspend fun getBankStatement(id: Long): DocumentDto.BankStatementDto
 }

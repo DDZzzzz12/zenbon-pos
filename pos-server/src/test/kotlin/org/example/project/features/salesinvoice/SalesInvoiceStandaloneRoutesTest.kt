@@ -6,18 +6,20 @@ import io.ktor.client.statement.*
 import io.ktor.http.*
 import org.example.project.core.domain.dto.datevxml.DatevArExportDto
 import org.example.project.core.domain.dto.salesinvoice.SalesInvoiceDto
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.invoicing.invoicingTestApp
+import org.example.project.testutils.seed.invoicing.salesInvoices
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
+/** On TestDb since step 5 S4j; issuing archives into a temp storage directory ([invoicingTestApp]). */
+@Tag("testdb")
 @DisplayName("Standalone sales invoice routes")
 class SalesInvoiceStandaloneRoutesTest {
     private fun request() =
@@ -40,10 +42,10 @@ class SalesInvoiceStandaloneRoutesTest {
 
     @Test
     fun `POST standalone returns 201 with a STANDALONE draft`() =
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { client ->
+        invoicingTestApp(setupData = {
+            it.seed.shop()
+            it.seed.admin()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
 
             val response =
@@ -63,10 +65,10 @@ class SalesInvoiceStandaloneRoutesTest {
 
     @Test
     fun `POST standalone with a blank buyer is a 400`() =
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { client ->
+        invoicingTestApp(setupData = {
+            it.seed.shop()
+            it.seed.admin()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
 
             val response =
@@ -81,10 +83,10 @@ class SalesInvoiceStandaloneRoutesTest {
 
     @Test
     fun `PUT replaces the draft content and DELETE removes it`() =
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { client ->
+        invoicingTestApp(setupData = {
+            it.seed.shop()
+            it.seed.admin()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val created: SalesInvoiceDto.ResponseDto =
                 client
@@ -129,10 +131,10 @@ class SalesInvoiceStandaloneRoutesTest {
 
     @Test
     fun `PUT with a negative VAT rate is a 4xx, never a 500 and never a stored draft`() =
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { client ->
+        invoicingTestApp(setupData = {
+            it.seed.shop()
+            it.seed.admin()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val created: SalesInvoiceDto.ResponseDto =
                 client
@@ -177,10 +179,10 @@ class SalesInvoiceStandaloneRoutesTest {
 
     @Test
     fun `PUT on an issued invoice is a 409`() =
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { client ->
+        invoicingTestApp(setupData = {
+            it.seed.shop()
+            it.seed.admin()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val created: SalesInvoiceDto.ResponseDto =
                 client
@@ -210,10 +212,10 @@ class SalesInvoiceStandaloneRoutesTest {
 
     @Test
     fun `the open filter returns an issued STANDALONE invoice`() =
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { client ->
+        invoicingTestApp(setupData = {
+            it.seed.shop()
+            it.seed.admin()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val created: SalesInvoiceDto.ResponseDto =
                 client
@@ -233,10 +235,10 @@ class SalesInvoiceStandaloneRoutesTest {
 
     @Test
     fun `overdue alone implies open, so a draft is never returned`() =
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { client ->
+        invoicingTestApp(setupData = {
+            it.seed.shop()
+            it.seed.admin()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             // A draft exists; an overdue-only request must not degrade to an unfiltered list.
             client.post("/api/v1/sales-invoices/standalone") {
@@ -253,10 +255,10 @@ class SalesInvoiceStandaloneRoutesTest {
 
     @Test
     fun `unauthenticated requests are refused`() =
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { client ->
+        invoicingTestApp(setupData = {
+            it.seed.shop()
+            it.seed.admin()
+        }) { client, db ->
             val response =
                 client.post("/api/v1/sales-invoices/standalone") {
                     contentType(ContentType.Application.Json)
@@ -267,12 +269,12 @@ class SalesInvoiceStandaloneRoutesTest {
 
     @Test
     fun `POST settle-at-till with a non-positive amount is a 400`() =
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { client ->
+        invoicingTestApp(setupData = {
+            it.seed.shop()
+            it.seed.admin()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
-            val cash = TestData.createPaymentType("Bar", isCash = true)
+            val cash = db.seed.paymentType("Bar", isCash = true)
 
             val created: SalesInvoiceDto.ResponseDto =
                 client
@@ -286,7 +288,7 @@ class SalesInvoiceStandaloneRoutesTest {
                 client.post("/api/v1/sales-invoices/${created.id}/settle-at-till") {
                     bearerAuth(token)
                     contentType(ContentType.Application.Json)
-                    setBody(SalesInvoiceDto.SettleAtTillRequestDto(paymentTypeId = cash.id.value, amount = "0"))
+                    setBody(SalesInvoiceDto.SettleAtTillRequestDto(paymentTypeId = cash.id, amount = "0"))
                 }
 
             assertEquals(HttpStatusCode.BadRequest, response.status, response.bodyAsText())
@@ -294,12 +296,12 @@ class SalesInvoiceStandaloneRoutesTest {
 
     @Test
     fun `POST settle-at-till on a STANDALONE invoice is a 409`() =
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { client ->
+        invoicingTestApp(setupData = {
+            it.seed.shop()
+            it.seed.admin()
+        }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
-            val cash = TestData.createPaymentType("Bar", isCash = true)
+            val cash = db.seed.paymentType("Bar", isCash = true)
 
             val created: SalesInvoiceDto.ResponseDto =
                 client
@@ -315,7 +317,7 @@ class SalesInvoiceStandaloneRoutesTest {
                 client.post("/api/v1/sales-invoices/${created.id}/settle-at-till") {
                     bearerAuth(token)
                     contentType(ContentType.Application.Json)
-                    setBody(SalesInvoiceDto.SettleAtTillRequestDto(paymentTypeId = cash.id.value, amount = "119.00"))
+                    setBody(SalesInvoiceDto.SettleAtTillRequestDto(paymentTypeId = cash.id, amount = "119.00"))
                 }
 
             assertEquals(HttpStatusCode.Conflict, response.status, response.bodyAsText())
@@ -326,19 +328,17 @@ class SalesInvoiceStandaloneRoutesTest {
     @DisplayName("The DATEV AR export routes")
     inner class DatevExportRoutes {
         /** Writes account numbers straight onto the booking row so the export resolver is satisfied. */
-        private fun makeResolvable(invoiceId: Long) =
-            transaction {
-                val booking = SalesInvoice.findById(invoiceId)!!.booking.first()
-                booking.bpAccountNo = "10001"
-                booking.revenueAccountNo = "8400"
-            }
+        private fun TestDbScope.makeResolvable(invoiceId: Long) {
+            val booking = salesInvoices.bookings(invoiceId).first()
+            seed.rows.update("sales_invoice_booking", mapOf("bp_account_no" to "10001", "revenue_account_no" to "8400"), mapOf("id" to booking.id))
+        }
 
         @Test
         fun `GET export datev statistics returns 200 with the resolvable invoice counted`() =
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-            }) { client ->
+            invoicingTestApp(setupData = {
+                it.seed.shop()
+                it.seed.admin()
+            }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val created: SalesInvoiceDto.ResponseDto =
                     client
@@ -348,7 +348,7 @@ class SalesInvoiceStandaloneRoutesTest {
                             setBody(request())
                         }.body()
                 client.post("/api/v1/sales-invoices/${created.id}/issue") { bearerAuth(token) }
-                makeResolvable(created.id)
+                db.makeResolvable(created.id)
 
                 val response =
                     client.get("/api/v1/sales-invoices/export/datev/statistics?start=2000-01-01&end=2100-01-01") {
@@ -362,10 +362,10 @@ class SalesInvoiceStandaloneRoutesTest {
 
         @Test
         fun `GET export datev returns 200 with a non-empty ZIP body`() =
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-            }) { client ->
+            invoicingTestApp(setupData = {
+                it.seed.shop()
+                it.seed.admin()
+            }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val created: SalesInvoiceDto.ResponseDto =
                     client
@@ -375,7 +375,7 @@ class SalesInvoiceStandaloneRoutesTest {
                             setBody(request())
                         }.body()
                 client.post("/api/v1/sales-invoices/${created.id}/issue") { bearerAuth(token) }
-                makeResolvable(created.id)
+                db.makeResolvable(created.id)
 
                 val response =
                     client.get("/api/v1/sales-invoices/export/datev?start=2000-01-01&end=2100-01-01") {
@@ -388,10 +388,10 @@ class SalesInvoiceStandaloneRoutesTest {
 
         @Test
         fun `both export routes are 401 without auth`() =
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-            }) { client ->
+            invoicingTestApp(setupData = {
+                it.seed.shop()
+                it.seed.admin()
+            }) { client, db ->
                 val stats = client.get("/api/v1/sales-invoices/export/datev/statistics?start=2000-01-01&end=2100-01-01")
                 assertEquals(HttpStatusCode.Unauthorized, stats.status)
 

@@ -5,14 +5,15 @@ import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.document.DocumentDto
 import org.example.project.core.domain.enums.document.ClearableBookingField
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
 import org.example.project.features.document.domain.service.DocumentManagementService
 import org.example.project.features.document.domain.service.PdfGenerationService
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.documents.bookingOf
+import org.example.project.testutils.seed.documents.invoice
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
@@ -29,25 +30,27 @@ import kotlin.test.assertNull
  * date parse, the booking's visibility on the returned [DocumentDto.InvoiceDto], and the
  * null-means-unchanged contract as seen from the service boundary.
  */
+@Tag("testdb")
 @DisplayName("DocumentManagementService.updateInvoiceBooking")
 class InvoiceBookingServiceTest {
-    private val repo = DocumentRepositoryImpl()
+    private lateinit var repo: TestSeed
 
     @Test
     fun `a booking write is visible on the returned invoice and survives a partial second update`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { _ ->
-            // PdfGenerationServiceImpl is built by a reflective singleOf and gained a constructor
-            // parameter; resolving it here proves the Koin graph still satisfies it.
+        testDbApp(setupData = { db ->
+            repo = db.seed
+            db.seed.shop()
+            db.seed.admin()
+        }) { _, db ->
+            // PdfGenerationServiceImpl is built by a reflective singleOf; resolving it here proves the
+            // Koin graph satisfies its constructor.
             assertNotNull(GlobalContext.get().get<PdfGenerationService>())
 
             val service = GlobalContext.get().get<DocumentManagementService>()
 
             val invoiceId =
-                transaction {
-                    repo.createInvoice(sourceDocumentId = null, invoiceNumber = "RE-BOOK-1").id.value
+                run {
+                    repo.invoice(sourceDocumentId = null, invoiceNumber = "RE-BOOK-1").id
                 }
 
             val afterFirst =
@@ -90,14 +93,12 @@ class InvoiceBookingServiceTest {
             assertEquals("2024-02-01T09:15:30", secondBooking.paidAt)
 
             // Read back in its own transaction so the assertion sees the stored columns, not the
-            // entity the write left in Exposed's identity map.
-            transaction {
-                val stored = assertNotNull(repo.getInvoice(invoiceId)?.booking)
-                assertEquals(0, BigDecimal("10.5").compareTo(stored.costAmount))
-                assertEquals(LocalDateTime(2024, 2, 1, 9, 15, 30), stored.paidAt)
-                assertEquals("70001", stored.bpAccountNo)
-                assertEquals("3400", stored.accountNo)
-            }
+            // entity the write left in the former Exposed identity map.
+            val stored = assertNotNull(repo.bookingOf(invoiceId))
+            assertEquals(0, BigDecimal("10.5").compareTo(stored.costAmount))
+            assertEquals(LocalDateTime(2024, 2, 1, 9, 15, 30), stored.paidAt)
+            assertEquals("70001", stored.bpAccountNo)
+            assertEquals("3400", stored.accountNo)
 
             // And the read path agrees with what the write returned.
             val fetched = runBlocking { service.getInvoice(invoiceId) }
@@ -107,15 +108,16 @@ class InvoiceBookingServiceTest {
 
     @Test
     fun `a named clear field is nulled through the service`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { _ ->
+        testDbApp(setupData = { db ->
+            repo = db.seed
+            db.seed.shop()
+            db.seed.admin()
+        }) { _, db ->
             val service = GlobalContext.get().get<DocumentManagementService>()
 
             val invoiceId =
-                transaction {
-                    repo.createInvoice(sourceDocumentId = null, invoiceNumber = "RE-BOOK-CLEAR").id.value
+                run {
+                    repo.invoice(sourceDocumentId = null, invoiceNumber = "RE-BOOK-CLEAR").id
                 }
 
             runBlocking {
@@ -149,15 +151,16 @@ class InvoiceBookingServiceTest {
 
     @Test
     fun `setting and clearing the same field is rejected rather than resolved silently`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { _ ->
+        testDbApp(setupData = { db ->
+            repo = db.seed
+            db.seed.shop()
+            db.seed.admin()
+        }) { _, db ->
             val service = GlobalContext.get().get<DocumentManagementService>()
 
             val invoiceId =
-                transaction {
-                    repo.createInvoice(sourceDocumentId = null, invoiceNumber = "RE-BOOK-CONFLICT").id.value
+                run {
+                    repo.invoice(sourceDocumentId = null, invoiceNumber = "RE-BOOK-CONFLICT").id
                 }
 
             val thrown =

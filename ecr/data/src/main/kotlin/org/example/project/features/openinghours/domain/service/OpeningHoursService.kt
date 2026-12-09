@@ -23,11 +23,7 @@ interface OpeningHoursService {
 
     suspend fun deleteOverride(id: Long)
 
-    /**
-     * Resolve the effective opening hours for a given date.
-     * Must be called within an existing dbQuery transaction context.
-     * Returns null if no hours configured (treat as always open).
-     */
+    /** The effective opening hours of one date; see [resolveForDate]. */
     data class ResolvedHours(
         val isOpen: Boolean,
         val slots: List<TimeSlot> = emptyList(),
@@ -44,5 +40,11 @@ interface OpeningHoursService {
         val closeTime: LocalTime? get() = slots.maxByOrNull { it.closeTime }?.closeTime
     }
 
-    suspend fun resolveForDate(date: LocalDate): ResolvedHours?
+    /**
+     * Resolves the effective opening hours for [date]: an override beats the weekly plan, a closed override
+     * or a day of only closed slots is closed, and a day with nothing configured returns null (treat as
+     * always open). Not suspend and opens no transaction: it reads on the caller's transaction, which
+     * the reservation checks already hold.
+     */
+    fun resolveForDate(date: LocalDate): ResolvedHours?
 }

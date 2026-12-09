@@ -5,45 +5,41 @@ import org.example.project.core.domain.enums.setup.LogOperation
 import org.example.project.core.domain.enums.websocket.ChangeEntityType
 import org.example.project.features.audit.data.repository.EntryLogRepositoryImpl
 import org.example.project.features.audit.data.service.ChangeFeedServiceImpl
-import org.example.project.testutils.TestDatabase
-import org.example.project.utils.dbQuery
-import org.example.project.utils.log.EntryLogHelper
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.services.closeAudited
+import org.example.project.testutils.seed.services.logOperation
+import org.example.project.testutils.seed.services.openAuditedScope
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 
 /**
  * TDD tests for [ChangeFeedServiceImpl].
  * Write first (red), implement (green).
+ * On TestDb.
  */
+@Tag("testdb")
 class ChangeFeedServiceTest {
-    private val repository = EntryLogRepositoryImpl()
-    private val service = ChangeFeedServiceImpl(repository)
+    private lateinit var db: TestDbScope
+    private val repository by lazy { EntryLogRepositoryImpl(db.engine) }
+    private val service by lazy { ChangeFeedServiceImpl(repository, db.engine.transactor) }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = openAuditedScope()
     }
 
     @AfterEach
-    fun tearDown() = TestDatabase.teardown()
+    fun tearDown() = db.closeAudited()
 
-    private suspend fun insertLog(
+    private fun insertLog(
         type: ChangeEntityType,
         operation: LogOperation,
         entityId: String,
-    ) {
-        dbQuery {
-            EntryLogHelper.logOperation(
-                type = type,
-                operation = operation,
-                entityId = entityId,
-                entityName = "$type-$entityId",
-            )
-        }
-    }
+    ) = db.logOperation(type, operation, entityId)
 
     @Test
     fun `getChanges returns 2 entries and correct highWaterSeq for 2 PRODUCT rows`() =

@@ -5,36 +5,32 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.domain.dto.terminal.TerminalDto
 import org.example.project.core.domain.dto.tse.TseDto
-import org.example.project.core.domain.enums.order.OrderStatus
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.domain.enums.tse.TseSigningStatus
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.order.domain.models.Orders
-import org.example.project.features.terminal.data.repository.TerminalPairingCodeRepositoryImpl
-import org.example.project.features.terminal.data.repository.TerminalRepositoryImpl
-import org.example.project.features.terminal.data.service.BrowserStationPolicy
-import org.example.project.features.terminal.data.service.TerminalCapabilityResolver
 import org.example.project.features.terminal.data.service.TerminalServiceImpl
-import org.example.project.features.terminal.database.tables.TerminalPairingCodeTable
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.terminal.domain.models.TerminalPairingCode
-import org.example.project.features.tse.data.service.TseTerminalFiscalGateway
 import org.example.project.features.tse.domain.provider.TseAdminProvider
 import org.example.project.features.tse.domain.session.TseAdminSession
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.bool
+import org.example.project.testutils.seed.fiscal.billRow
+import org.example.project.testutils.seed.fiscal.fiscal
+import org.example.project.testutils.seed.fiscal.orderRow
+import org.example.project.testutils.seed.fiscal.sessionOwner
+import org.example.project.testutils.seed.long
+import org.example.project.testutils.seed.longOrNull
+import org.example.project.testutils.seed.services.closeAudited
+import org.example.project.testutils.seed.services.openAuditedScope
+import org.example.project.testutils.seed.services.terminalService
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.lang.reflect.InvocationHandler
 import java.lang.reflect.Proxy
-import java.math.BigDecimal
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -51,8 +47,9 @@ import kotlin.test.assertTrue
  * to change neither what is refused nor in which order the device is asked.
  *
  * The fake device behaves like `LocalTseAdminProvider`: listing and registering clients need the
- * Admin login and answer 423 while the sitting is locked.
+ * Admin login and answer 423 while the sitting is locked. On TestDb.
  */
+@Tag("testdb")
 @DisplayName("TerminalServiceImpl — TSE client lifecycle characterisation")
 class TerminalFiscalGatewayCharacterisationTest {
     private var mode = TseMode.NORMAL
@@ -67,16 +64,18 @@ class TerminalFiscalGatewayCharacterisationTest {
     /** Every TSE method the service called, in order, with its first argument when it has one. */
     private val tseCalls = mutableListOf<String>()
 
+    private lateinit var db: TestDbScope
+
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = openAuditedScope()
         TseAdminSession.clear()
     }
 
     @AfterEach
     fun teardown() {
         TseAdminSession.clear()
-        TestDatabase.teardown()
+        db.closeAudited()
     }
 
     private fun locked() = PosException(PosErrorCode.TSE_ADMIN_LOCKED, HttpStatusCode.Locked, "locked")
@@ -131,17 +130,7 @@ class TerminalFiscalGatewayCharacterisationTest {
         } as IShopConfigurationManager
 
     /** The only place this class builds the service — the extraction changes how, not what. */
-    private val service: TerminalServiceImpl by lazy {
-        val repository = TerminalRepositoryImpl()
-        TerminalServiceImpl(
-            repository = repository,
-            pairingCodeRepository = TerminalPairingCodeRepositoryImpl(),
-            fiscalGateway = TseTerminalFiscalGateway(device),
-            configManager = config,
-            capabilityResolver = TerminalCapabilityResolver(repository),
-            browserStationPolicy = BrowserStationPolicy(config),
-        )
-    }
+    private val service: TerminalServiceImpl by lazy { db.terminalService(device, config) }
 
     // ---- fixtures -------------------------------------------------------------------------------
 
@@ -149,11 +138,11 @@ class TerminalFiscalGatewayCharacterisationTest {
         fiscal: Boolean = true,
         registered: Boolean = false,
     ): Long =
-        transaction {
-            TerminalRepositoryImpl()
-                .createUnbound("Till", "CASHIER", fiscal)
-                .also { it.tseClientRegistered = registered }
-                .id.value
+        db.seed.write {
+            val repository = db.fiscal.terminalRepository()
+            val id = repository.createUnbound("Till", "CASHIER", fiscal).id
+            repository.setTseClientRegistered(id, registered)
+            id
         }
 
     private fun rawTerminal(
@@ -161,44 +150,36 @@ class TerminalFiscalGatewayCharacterisationTest {
         active: Boolean,
         boundTo: String?,
         registered: Boolean,
-    ): Long =
-        transaction {
-            val now = currentTimeStamp()
-            Terminal
-                .new {
-                    this.deviceId = boundTo
-                    this.clientId = clientId
-                    this.registeredAt = now
-                    this.lastSeenAt = now
-                    this.isActive = active
-                    this.tseClientRegistered = registered
-                    if (boundTo != null) {
-                        this.deviceTokenHash = "hash-$clientId"
-                        this.boundAt = now
-                    }
-                }.id.value
-        }
+    ): Long {
+        val now = currentTimeStamp()
+        val bound = if (boundTo != null) listOf("device_token_hash" to "hash-$clientId", "bound_at" to now) else emptyList()
+        return db.seed.rows.insert(
+            "terminals",
+            "device_id" to boundTo,
+            "terminal_id" to clientId,
+            "registered_at" to now,
+            "last_seen_at" to now,
+            "is_active" to active,
+            "tse_client_registered" to registered,
+            *bound.toTypedArray(),
+        )
+    }
 
     private fun seedBill(
         terminalId: Long,
         status: TseSigningStatus,
         tableNumber: String,
     ) {
-        val session = TestData.createTableWithSession(tableNumber = tableNumber).session
-        transaction {
-            val now = currentTimeStamp()
-            Bill.new {
-                this.employeeId = session.employeeId
-                this.tableSession = session
-                this.billNumber = "CHR-BILL-$tableNumber"
-                this.billAmount = BigDecimal("10.00")
-                this.paidAmount = BigDecimal("10.00")
-                this.startTime = now
-                this.endTime = now
-                this.terminal = Terminal.findById(terminalId)!!
-                this.tseSigningStatus = status
-            }
-        }
+        val sessionId = db.seed.tableWithSession(tableNumber = tableNumber).sessionId
+        db.seed.billRow(
+            employeeId = db.seed.sessionOwner(sessionId),
+            sessionId = sessionId,
+            billNumber = "CHR-BILL-$tableNumber",
+            billAmount = "10.00",
+            startTime = currentTimeStamp(),
+            status = status,
+            terminalId = terminalId,
+        )
     }
 
     private fun seedOrder(
@@ -206,29 +187,31 @@ class TerminalFiscalGatewayCharacterisationTest {
         status: TseSigningStatus,
         tableNumber: String,
     ) {
-        val session = TestData.createTableWithSession(tableNumber = tableNumber).session
-        transaction {
-            val now = currentTimeStamp()
-            Orders.new {
-                this.orderNumber = "CHR-ORDER-$tableNumber"
-                this.employee = session.employeeId
-                this.tableSession = session
-                this.orderTime = now
-                this.orderTotal = BigDecimal("10.00")
-                this.orderStatus = OrderStatus.CONFIRMED
-                this.terminal = Terminal.findById(terminalId)!!
-                this.tseSigningStatus = status
-            }
-        }
+        val sessionId = db.seed.tableWithSession(tableNumber = tableNumber).sessionId
+        db.seed.orderRow(
+            orderNumber = "CHR-ORDER-$tableNumber",
+            employeeId = db.seed.sessionOwner(sessionId),
+            sessionId = sessionId,
+            orderTime = currentTimeStamp(),
+            orderTotal = "10.00",
+            status = status,
+            extra = listOf("terminal_id" to terminalId),
+        )
     }
 
-    private fun clientIdOf(id: Long): String = transaction { Terminal.findById(id)!!.clientId }
+    private fun terminalColumn(
+        id: Long,
+        column: String,
+    ): Any? = db.sql.rows("SELECT $column FROM terminals WHERE id = ?", id).single()[column]
 
-    private fun isRegistered(id: Long): Boolean = transaction { Terminal.findById(id)!!.tseClientRegistered }
+    private fun clientIdOf(id: Long): String = terminalColumn(id, "terminal_id") as String
 
-    private fun boundDevice(id: Long): String? = transaction { Terminal.findById(id)!!.deviceId }
+    private fun isRegistered(id: Long): Boolean = (terminalColumn(id, "tse_client_registered").let { it as? Boolean ?: ((it as Number).toLong() != 0L) })
 
-    private fun storedCode(code: String): TerminalPairingCode = transaction { TerminalPairingCode.find { TerminalPairingCodeTable.code eq code }.single() }
+    private fun boundDevice(id: Long): String? = terminalColumn(id, "device_id") as String?
+
+    /** The stored pairing-code row, column → value. */
+    private fun storedCode(code: String): Map<String, Any?> = db.sql.rows("SELECT * FROM terminal_pairing_codes WHERE code = ?", code).single()
 
     private fun issue(
         id: Long,
@@ -266,7 +249,7 @@ class TerminalFiscalGatewayCharacterisationTest {
             "Registering $clientId at the TSE while pairing needs the TSE admin sitting unlocked",
         )
         assertEquals(listOf("isInitialized", "listClients"), tseCalls, "the device is asked in this order, nothing else")
-        assertEquals(0L, transaction { TerminalPairingCode.all().count() }, "a refused code is never minted")
+        assertEquals(0L, db.sql.long("SELECT COUNT(*) FROM terminal_pairing_codes"), "a refused code is never minted")
     }
 
     @Test
@@ -278,8 +261,8 @@ class TerminalFiscalGatewayCharacterisationTest {
         val code = issue(id)
 
         assertNotNull(epoch)
-        assertEquals(epoch, storedCode(code).adminSessionEpoch)
-        assertTrue(storedCode(code).registerTseClient)
+        assertEquals(epoch, storedCode(code).longOrNull("admin_session_epoch"))
+        assertTrue(storedCode(code).bool("register_tse_client"))
         assertEquals(listOf("isInitialized", "listClients"), tseCalls, "issuing a code registers nothing")
     }
 
@@ -296,7 +279,7 @@ class TerminalFiscalGatewayCharacterisationTest {
         assertRefusal(e, PosErrorCode.PAIRING_CODE_EXPIRED, HttpStatusCode.BadRequest, "Pairing code's admin sitting ended")
         assertEquals(emptyList(), tseCalls, "the stale code is refused before the TSE is asked")
         assertNull(boundDevice(id))
-        assertNull(storedCode(code).consumedAt)
+        assertNull(storedCode(code)["consumed_at"])
     }
 
     @Test
@@ -307,7 +290,7 @@ class TerminalFiscalGatewayCharacterisationTest {
 
         val code = issue(id)
 
-        assertNull(storedCode(code).adminSessionEpoch)
+        assertNull(storedCode(code)["admin_session_epoch"])
         assertTrue(isRegistered(id), "the listed client is recorded when the code is issued")
     }
 
@@ -319,7 +302,7 @@ class TerminalFiscalGatewayCharacterisationTest {
         tseCalls.clear()
         pair(code)
 
-        assertNull(storedCode(code).adminSessionEpoch)
+        assertNull(storedCode(code)["admin_session_epoch"])
         assertEquals("device-1", boundDevice(id))
         assertEquals(listOf("isInitialized", "listClients"), tseCalls, "the unreadable list leaves the flag standing; no register")
     }
@@ -397,7 +380,7 @@ class TerminalFiscalGatewayCharacterisationTest {
 
         assertEquals(listOf("isInitialized", "listClients", "registerClient($clientId)"), tseCalls)
         assertTrue(isRegistered(id))
-        assertNotNull(storedCode(code).consumedAt)
+        assertNotNull(storedCode(code)["consumed_at"])
     }
 
     @Test
@@ -731,7 +714,7 @@ class TerminalFiscalGatewayCharacterisationTest {
 
         val code = issue(id)
 
-        assertNull(storedCode(code).adminSessionEpoch, "the unreadable list leaves the recorded registration standing")
+        assertNull(storedCode(code)["admin_session_epoch"], "the unreadable list leaves the recorded registration standing")
     }
 
     @Test
@@ -739,12 +722,10 @@ class TerminalFiscalGatewayCharacterisationTest {
         TseAdminSession.unlock("123456")
         val id = rawTerminal("TER-030", active = false, boundTo = null, registered = false)
         val actor =
-            transaction {
-                TestData
-                    .createAdmin()
-                    .id.value
-                    .toString()
-            }
+            db.seed
+                .admin()
+                .id
+                .toString()
         knownClients += "TER-030"
 
         runBlocking { service.reactivateTerminal(actor, id) }
@@ -752,7 +733,7 @@ class TerminalFiscalGatewayCharacterisationTest {
         assertTrue(isRegistered(id), "a listed client is flagged on reactivation")
         assertEquals(listOf("listClients"), tseCalls)
 
-        transaction { Terminal.findById(id)!!.isActive = false }
+        check(db.seed.rows.update("terminals", mapOf("is_active" to false), mapOf("id" to id)) == 1L)
         TseAdminSession.clear()
         knownClients.clear()
         runBlocking { service.reactivateTerminal(actor, id) }

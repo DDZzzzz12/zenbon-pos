@@ -1,39 +1,24 @@
 package org.example.project.features.cardTerminal.domain.repository
 
 import kotlinx.datetime.LocalDateTime
-import org.example.project.features.cardTerminal.domain.models.CardSettlement
+import org.example.project.features.cardTerminal.domain.models.CardSettlementRecord
+import org.example.project.features.cardTerminal.domain.models.NewCardSettlement
+import org.example.project.features.cardTerminal.domain.models.NewCardSettlementDetail
 
 /**
- * Repository interface for CardSettlement data operations.
- *
- * Defines the contract for end-of-day settlement data access.
- * Returns plain entities or nullable types; exceptions propagate to the service layer.
+ * End-of-day card settlements as records. Runs in the caller's transaction and never opens one. An unknown terminal or
+ * Z-Bon id is a database foreign-key violation, not a lookup failure.
  */
 interface CardSettlementRepository {
-    fun getById(id: Long): CardSettlement?
+    /** The Z-Bon's settlements in id order, each with its details in id order. */
+    fun listByZbon(zbonId: Long): List<CardSettlementRecord>
 
-    fun getByZbonId(zbonId: Long): List<CardSettlement>
+    /** The latest `settlement_time` among the terminal's successful settlements; null when there is none. */
+    fun lastSuccessfulSettlementTime(terminalId: Long): LocalDateTime?
 
-    fun getByTerminalId(terminalId: Long): List<CardSettlement>
-
-    fun getLastSettlementTime(terminalId: Long): LocalDateTime?
-
+    /** Writes the header and [details] in the caller's transaction; returns the stored settlement. */
     fun create(
-        cardTerminalId: Long,
-        zbonId: Long?,
-        settlementTime: LocalDateTime,
-        success: Boolean,
-        resultCode: Int,
-        receiptText: String?,
-        totalAmountCents: Long,
-        totalTransactionCount: Int,
-    ): CardSettlement
-
-    fun createDetail(
-        cardSettlementId: Long,
-        cardType: Int,
-        cardTypeName: String,
-        transactionCount: Int,
-        totalAmountCents: Long,
-    )
+        new: NewCardSettlement,
+        details: List<NewCardSettlementDetail>,
+    ): CardSettlementRecord
 }

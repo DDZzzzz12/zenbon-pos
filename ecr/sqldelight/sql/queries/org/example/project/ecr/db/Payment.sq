@@ -1,0 +1,56 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- A payment carries its type's names and the voucher/cash flags (JOIN payment_type; "name" is quoted, see
+-- PaymentType.sq) and rows come by id. amount is numeric(19,4); no query sums it. A Storno Beleg's refunded
+-- payments are found by refunded_bill_id. An empty IN list is guarded in Kotlin.
+
+selectByBill:
+SELECT payment.id, payment.bill_id, payment.payment_type_id, payment_type."name", payment_type.en_name,
+       payment_type.ch_name, payment_type.is_voucher, payment_type.is_cash, payment.amount, payment.payment_status,
+       payment.payment_time, payment.refunded_bill_id, payment.refund_time, payment.currency,
+       payment.creates_receivable, payment.transaction_id
+FROM payment
+JOIN payment_type ON payment_type.id = payment.payment_type_id
+WHERE payment.bill_id = ?
+ORDER BY payment.id;
+
+selectByBills:
+SELECT payment.id, payment.bill_id, payment.payment_type_id, payment_type."name", payment_type.en_name,
+       payment_type.ch_name, payment_type.is_voucher, payment_type.is_cash, payment.amount, payment.payment_status,
+       payment.payment_time, payment.refunded_bill_id, payment.refund_time, payment.currency,
+       payment.creates_receivable, payment.transaction_id
+FROM payment
+JOIN payment_type ON payment_type.id = payment.payment_type_id
+WHERE payment.bill_id IN ?
+ORDER BY payment.id;
+
+selectRefundsOf:
+SELECT payment.id, payment.bill_id, payment.payment_type_id, payment_type."name", payment_type.en_name,
+       payment_type.ch_name, payment_type.is_voucher, payment_type.is_cash, payment.amount, payment.payment_status,
+       payment.payment_time, payment.refunded_bill_id, payment.refund_time, payment.currency,
+       payment.creates_receivable, payment.transaction_id
+FROM payment
+JOIN payment_type ON payment_type.id = payment.payment_type_id
+WHERE payment.refunded_bill_id IN ?
+ORDER BY payment.id;
+
+-- The bill of each given payment (the Z-Bon report names a redemption's bill by its payment).
+selectBillIdsOf:
+SELECT payment.id, payment.bill_id
+FROM payment
+WHERE payment.id IN ?
+ORDER BY payment.id;
+
+-- A new payment on a bill (no refund yet). The generated id is read back with EngineSql.lastInsertId().
+insert:
+INSERT INTO payment(bill_id, payment_type_id, amount, payment_status, payment_time, currency, creates_receivable)
+VALUES (:billId, :paymentTypeId, :amount, :paymentStatus, :paymentTime, :currency, :createsReceivable);
+
+-- A Storno refunds the named payments: REFUNDED, stamped with the Storno Beleg and the refund time.
+refund:
+UPDATE payment
+SET payment_status = 'REFUNDED',
+    refunded_bill_id = :reverseBillId,
+    refund_time = :refundTime
+WHERE payment.id IN :ids;

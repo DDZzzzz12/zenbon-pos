@@ -28,7 +28,9 @@ import org.example.project.core.domain.enums.setup.Language
 import org.example.project.core.presentation.components.notification.DisplayMode
 import org.example.project.core.presentation.components.notification.GlobalOverlayViewModel
 import org.example.project.core.presentation.components.notification.LocalGlobalOverlayViewModel
+import org.example.project.core.presentation.error.UiError
 import org.example.project.core.presentation.error.displayMessage
+import org.example.project.core.presentation.error.serverDetailFallback
 import org.example.project.core.presentation.navigation.ErrorState
 import org.example.project.core.presentation.navigation.LoadingState
 import org.example.project.core.presentation.strings.getString
@@ -658,6 +660,18 @@ private fun TseLoadingEffects(
                         message = result.message,
                         displayMode = DisplayMode.TOAST,
                     )
+                is OperationResult.Localized ->
+                    if (result.success) {
+                        overlay.showSuccess(title = "TSE", message = getString(result.key, language), displayMode = DisplayMode.TOAST)
+                    } else {
+                        overlay.showWarning(title = "TSE", message = getString(result.key, language), displayMode = DisplayMode.TOAST)
+                    }
+                is OperationResult.Error ->
+                    overlay.showWarning(
+                        title = "TSE",
+                        message = result.error.errorText(language),
+                        displayMode = DisplayMode.TOAST,
+                    )
             }
             viewModel.clearOperationResult()
         }
@@ -773,3 +787,6 @@ private fun TseLoadingEffects(
     // live on the shared slot, because one callback cannot know which of save / export / verify /
     // delete produced the error; the export sections carry their own retriggers.
 }
+
+/** [displayMessage] for a non-composable caller: the server's detail where it is the more useful line, else the localized message. */
+private fun UiError.errorText(language: Language): String = serverDetailFallback() ?: getString(messageKey, language, *messageArgs.toTypedArray())

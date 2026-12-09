@@ -3,10 +3,8 @@ package org.example.project.features.zBon.domain
 import kotlinx.serialization.json.Json
 import org.example.project.BuildConfig
 import org.example.project.core.domain.dto.setup.ShopConfigurationDto
-import org.example.project.features.setup.data.repository.ConfigurationRepository
+import org.example.project.db.Transactor
 import org.example.project.features.setup.database.tables.ConfigKey
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.utils.dbQuery
 import org.slf4j.LoggerFactory
 
 /**
@@ -29,19 +27,26 @@ import org.slf4j.LoggerFactory
  * historical (or just restored) closing keeps exporting exactly the bytes it exported before.
  */
 class KassenSwVersionSync(
-    private val configRepository: ConfigurationRepository,
+    private val tx: Transactor,
+    /** The configuration, the shops, the closings and the terminals the freeze and the rewrite read and write. */
+    private val sources: KassenStammdatenSnapshot.Sources,
     private val runningVersion: String = BuildConfig.APP_VERSION,
 ) {
     private val logger = LoggerFactory.getLogger(KassenSwVersionSync::class.java)
 
+    private val configRepository = sources.config
+
     /** Returns how many shops had their Kassenmeldung version rewritten. */
     suspend fun syncToRunningBinary(): Int =
-        dbQuery {
-            KassenStammdatenSnapshot.freezeUnsnapshottedClosings(newSwVersion = runningVersion)
-            ShopInfo.all().toList().count { shop -> rewriteIfStale(shop.id.value) }
+        tx.run(write = true) {
+            KassenStammdatenSnapshot.freezeUnsnapshottedClosings(newSwVersion = runningVersion, sources = sources)
+            sources.shops
+                .findAll()
+                .sortedBy { it.shopId }
+                .count { shop -> rewriteIfStale(shop.shopId) }
         }
 
-    private suspend fun rewriteIfStale(shopId: Long): Boolean {
+    private fun rewriteIfStale(shopId: Long): Boolean {
         val existing = loadConfig(shopId)
         if (existing.kasseSwVersion == runningVersion) return false
         configRepository.setSetting(
@@ -54,7 +59,7 @@ class KassenSwVersionSync(
         return true
     }
 
-    private suspend fun loadConfig(shopId: Long): ShopConfigurationDto.KassenMeldungConfigDto {
+    private fun loadConfig(shopId: Long): ShopConfigurationDto.KassenMeldungConfigDto {
         val raw =
             configRepository.getSettingAsString(shopId, ConfigKey.KASSEN_MELDUNG_CONFIG.key)
                 ?: return ShopConfigurationDto.KassenMeldungConfigDto()

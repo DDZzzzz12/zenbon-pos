@@ -1,0 +1,2 @@
+id|zbon_id|tse_transaction_id|tse_signing_status
+1|1|12|SIGNED

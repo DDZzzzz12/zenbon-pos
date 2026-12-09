@@ -28,8 +28,8 @@ import kotlin.test.assertTrue
  * with no later migration able to repair it — so there the same index is created PLAIN with a
  * NOTICE, and the duplicates are explained afterwards. BOTH branches are proven below.
  *
- * **PostgreSQL only.** The index is partial, which H2 does not support, and the H2 suite builds its
- * schema from the Exposed objects — so this is the ONLY coverage the constraint has, and a green
+ * **PostgreSQL only.** The index is partial, which H2 did not support, and the default suite builds its
+ * schema from the fresh-install baseline, not from the migration — so this is the ONLY coverage the migration's DDL has, and a green
  * `:pos-server:test` says nothing about it. Run it with `:pos-server:postgresTest`.
  *
  * The DDL is extracted from the migration itself rather than restated here: a copy would keep
@@ -63,7 +63,13 @@ class TseOneLiveRowPerVorgangIndexTest {
             checkNotNull(File(dir.toURI()).listFiles { f: File -> f.name.endsWith(".sql") }) {
                 "db/migration is not a readable directory"
             }
-        val carriers = scripts.sortedBy { it.name }.map { it to it.readText() }.filter { (_, sql) -> INDEX_NAME in sql }
+        // V142 (step 5 S5) names the index too, to align upgraded installs; the migration that creates it is V82.
+        val carriers =
+            scripts
+                .sortedBy { it.name }
+                .filterNot { it.name.contains("align_upgraded_schema_with_fresh_install") }
+                .map { it to it.readText() }
+                .filter { (_, sql) -> INDEX_NAME in sql }
         assertEquals(
             1,
             carriers.size,

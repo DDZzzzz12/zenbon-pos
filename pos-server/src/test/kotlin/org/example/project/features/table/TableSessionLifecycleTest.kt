@@ -11,23 +11,26 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
-import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.constants.WellKnownLocationTypes
 import org.example.project.core.domain.dto.table.RTableDto
 import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.rTable.TableStatus
-import org.example.project.features.table.domain.models.RTable
-import org.example.project.features.table.domain.models.TableSession
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.bool
+import org.example.project.testutils.seed.fiscalTerminal
+import org.example.project.testutils.seed.longOrNull
+import org.example.project.testutils.seed.orderItemInSession
+import org.example.project.testutils.seed.setRoundRobinAssignment
+import org.example.project.testutils.seed.testDbApp
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-/** 2026-09-18 e2e finding #3, plus the read-only GET (finding #4). */
+/** 2026-09-18 e2e finding #3, plus the read-only GET (finding #4). On TestDb. */
+@Tag("testdb")
 class TableSessionLifecycleTest {
     private val deviceId = "table-lifecycle-device"
     private var tableId = 0L
@@ -35,40 +38,46 @@ class TableSessionLifecycleTest {
     private var targetTableId = 0L
     private var virtualId = 0L
 
-    private fun setupBase() {
-        TestData.createShopInfo()
+    private fun TestDbScope.setupBase() {
+        seed.shop()
         // ShopConfigurationManager's cache is process-wide; rotation tests can leave round-robin ON for the next class.
-        runBlocking { TestData.setRoundRobinAssignment(false) }
-        TestData.createManager(employeeNumber = "TSL_MGR", username = "tsl_mgr")
-        TestData.createFiscalRegisteredTerminal(deviceId = deviceId, clientId = "TERM-TSL")
+        seed.setRoundRobinAssignment(false)
+        seed.manager(employeeNumber = "TSL_MGR", username = "tsl_mgr")
+        seed.fiscalTerminal(deviceId = deviceId, clientId = "TERM-TSL")
     }
 
-    private fun setupEmptySession() {
+    private fun TestDbScope.setupEmptySession() {
         setupBase()
-        val tws = TestData.createTableWithSession("TSL1")
-        tableId = tws.table.id.value
-        sessionId = tws.session.id.value
+        val tws = seed.tableWithSession("TSL1")
+        tableId = tws.tableId
+        sessionId = tws.sessionId
     }
 
-    private fun setupPaidOnlySession() {
+    private fun TestDbScope.setupPaidOnlySession() {
         setupEmptySession()
-        TestData.createOrderItemInSession(transaction { TableSession.findById(sessionId)!! }, ItemStatus.PAID)
+        seed.orderItemInSession(sessionId, ItemStatus.PAID)
     }
 
-    private fun setupTransferPair() {
+    private fun TestDbScope.setupTransferPair() {
         setupEmptySession()
-        val source = transaction { TableSession.findById(sessionId)!! }
-        TestData.createOrderItemInSession(source, ItemStatus.PAID)
-        TestData.createOrderItemInSession(source, ItemStatus.OPEN)
-        val target = TestData.createTableWithSession("TSL2")
-        targetTableId = target.table.id.value
+        seed.orderItemInSession(sessionId, ItemStatus.PAID)
+        seed.orderItemInSession(sessionId, ItemStatus.OPEN)
+        targetTableId = seed.tableWithSession("TSL2").tableId
     }
 
-    private fun setupFreeTable() {
+    private fun TestDbScope.setupFreeTable() {
         setupBase()
-        tableId = TestData.createTable("TSL_FREE").id.value
-        virtualId = TestData.createTable("TSL_QS", locationTypeId = WellKnownLocationTypes.QUICK_SALE).id.value
+        tableId = seed.table("TSL_FREE").id
+        virtualId = seed.table("TSL_QS", locationTypeId = WellKnownLocationTypes.QUICK_SALE).id
     }
+
+    private fun TestDbScope.status(table: Long): String? = sql.string("SELECT table_status FROM r_table WHERE table_id = ?", table)
+
+    private fun TestDbScope.currentSession(table: Long): Long? =
+        sql.rows("SELECT current_table_session_id FROM r_table WHERE table_id = ?", table).single().longOrNull("current_table_session_id")
+
+    private fun TestDbScope.completed(session: Long): Boolean =
+        sql.rows("SELECT completed FROM table_session WHERE table_session_id = ?", session).single().bool("completed")
 
     private suspend fun transferTable(
         client: HttpClient,
@@ -85,34 +94,31 @@ class TableSessionLifecycleTest {
 
     @Test
     fun `deleting an item-less session completes it and frees the table`() =
-        testApp(setupData = { setupEmptySession() }) { client ->
+        testDbApp(setupData = { it.setupEmptySession() }) { client, db ->
             val token = TestAuthHelper.loginAs(client, "tsl_mgr", deviceId = deviceId)
 
             val response = client.delete("/api/tables/$tableId/session?reason=Test") { bearerAuth(token) }
 
             assertEquals(HttpStatusCode.OK, response.status, response.bodyAsText())
-            transaction {
-                val table = RTable.findById(tableId)!!
-                assertEquals(TableStatus.FREE, table.tableStatus)
-                assertNull(table.currentSession)
-                assertTrue(TableSession.findById(sessionId)!!.completed)
-            }
+            assertEquals(TableStatus.FREE.name, db.status(tableId))
+            assertNull(db.currentSession(tableId))
+            assertTrue(db.completed(sessionId))
         }
 
     @Test
     fun `deleting a session whose lines are all paid closes it`() =
-        testApp(setupData = { setupPaidOnlySession() }) { client ->
+        testDbApp(setupData = { it.setupPaidOnlySession() }) { client, db ->
             val token = TestAuthHelper.loginAs(client, "tsl_mgr", deviceId = deviceId)
 
             val response = client.delete("/api/tables/$tableId/session?reason=Test") { bearerAuth(token) }
 
             assertEquals(HttpStatusCode.OK, response.status, response.bodyAsText())
-            transaction { assertTrue(TableSession.findById(sessionId)!!.completed) }
+            assertTrue(db.completed(sessionId))
         }
 
     @Test
     fun `deleting when the table has no session is a 409, not a silent 200`() =
-        testApp(setupData = { setupEmptySession() }) { client ->
+        testDbApp(setupData = { it.setupEmptySession() }) { client, _ ->
             val token = TestAuthHelper.loginAs(client, "tsl_mgr", deviceId = deviceId)
             client.delete("/api/tables/$tableId/session?reason=Test") { bearerAuth(token) }
 
@@ -124,50 +130,48 @@ class TableSessionLifecycleTest {
 
     @Test
     fun `moving a table with a paid round onto an occupied table closes the source`() =
-        testApp(setupData = { setupTransferPair() }) { client ->
+        testDbApp(setupData = { it.setupTransferPair() }) { client, db ->
             val token = TestAuthHelper.loginAs(client, "tsl_mgr", deviceId = deviceId)
 
             val response = transferTable(client, token, from = tableId, to = targetTableId, toEmployee = "TBL_TSL2")
 
             assertEquals(HttpStatusCode.OK, response.status, response.bodyAsText())
-            transaction {
-                assertTrue(TableSession.findById(sessionId)!!.completed, "source kept a paid line and nothing open")
-                assertEquals(TableStatus.FREE, RTable.findById(tableId)!!.tableStatus)
-            }
+            assertTrue(db.completed(sessionId), "source kept a paid line and nothing open")
+            assertEquals(TableStatus.FREE.name, db.status(tableId))
         }
 
     @Test
     fun `GET currentSession from a non-terminal caller never creates a session`() =
-        testApp(setupData = { setupFreeTable() }) { client ->
+        testDbApp(setupData = { it.setupFreeTable() }) { client, db ->
             val token = TestAuthHelper.loginAs(client, "tsl_mgr") // no deviceId → not a paired terminal
 
             val response = client.get("/api/tables/$tableId/currentSession") { bearerAuth(token) }
 
             assertEquals(HttpStatusCode.NotFound, response.status, response.bodyAsText())
             assertTrue(response.bodyAsText().contains("TABLE_HAS_NO_SESSION"))
-            transaction { assertEquals(TableStatus.FREE, RTable.findById(tableId)!!.tableStatus) }
+            assertEquals(TableStatus.FREE.name, db.status(tableId))
         }
 
     @Test
     fun `GET currentSession from a paired terminal still opens the table (one-release legacy)`() =
-        testApp(setupData = { setupFreeTable() }) { client ->
+        testDbApp(setupData = { it.setupFreeTable() }) { client, db ->
             val token = TestAuthHelper.loginAs(client, "tsl_mgr", deviceId = deviceId)
 
             val response = client.get("/api/tables/$tableId/currentSession") { bearerAuth(token) }
 
             assertEquals(HttpStatusCode.OK, response.status, response.bodyAsText())
-            transaction { assertEquals(TableStatus.OCCUPIED, RTable.findById(tableId)!!.tableStatus) }
+            assertEquals(TableStatus.OCCUPIED.name, db.status(tableId))
         }
 
     @Test
     fun `the legacy GET never opens the QUICK_SALE virtual table`() =
-        testApp(setupData = { setupFreeTable() }) { client ->
+        testDbApp(setupData = { it.setupFreeTable() }) { client, db ->
             val token = TestAuthHelper.loginAs(client, "tsl_mgr", deviceId = deviceId)
 
             val response = client.get("/api/tables/$virtualId/currentSession") { bearerAuth(token) }
 
             assertEquals(HttpStatusCode.Conflict, response.status, response.bodyAsText())
             assertTrue(response.bodyAsText().contains("TABLE_VIRTUAL_NOT_ORDERABLE"))
-            transaction { assertEquals(TableStatus.FREE, RTable.findById(virtualId)!!.tableStatus) }
+            assertEquals(TableStatus.FREE.name, db.status(virtualId))
         }
 }

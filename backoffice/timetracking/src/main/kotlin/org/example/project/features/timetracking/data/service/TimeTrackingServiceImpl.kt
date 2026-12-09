@@ -10,10 +10,11 @@ import org.example.project.core.domain.enums.employee.isTerminal
 import org.example.project.core.domain.enums.timetracking.TimeEntryStatus
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.utils.durationBetween
-import org.example.project.features.employee.domain.models.Employee
+import org.example.project.db.Transactor
 import org.example.project.features.employee.domain.repository.EmployeeInfoRepository
 import org.example.project.features.employee.domain.repository.EmployeeRepository
-import org.example.project.features.timetracking.domain.models.TimeBreak
+import org.example.project.features.timetracking.domain.repository.CostCenterRepository
+import org.example.project.features.timetracking.domain.repository.TimeBreakRepository
 import org.example.project.features.timetracking.domain.repository.TimeEntryRepository
 import org.example.project.features.timetracking.domain.service.TimeTrackingService
 import org.example.project.features.timetracking.domain.service.TimeValidationService
@@ -21,29 +22,41 @@ import org.example.project.features.timetracking.mapper.toActiveShift
 import org.example.project.features.timetracking.mapper.toResponse
 import org.example.project.features.timetracking.mapper.toSummary
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
-import org.example.project.utils.errorHandling.ExceptionConverter
+import org.example.project.utils.errorHandling.AuditSpec
+import org.example.project.utils.errorHandling.OperationAuditor
 import org.example.project.utils.formatter.currentTimeStamp
 import org.slf4j.LoggerFactory
 import java.math.BigDecimal
 import java.util.UUID
 
+/**
+ * Time tracking on `Transactor`. The audited operations (clock-in/out, breaks, manual entries, deletion)
+ * write their audit row through [OperationAuditor.audited], the body in one write transaction. Employees
+ * and cost centers are read through their own repositories inside that transaction.
+ */
 class TimeTrackingServiceImpl(
     private val timeEntryRepository: TimeEntryRepository,
+    private val timeBreakRepository: TimeBreakRepository,
     private val employeeRepository: EmployeeRepository,
     private val employeeInfoRepository: EmployeeInfoRepository,
+    costCenterRepository: CostCenterRepository,
     private val timeValidationService: TimeValidationService,
+    private val tx: Transactor,
+    private val auditor: OperationAuditor,
 ) : TimeTrackingService {
     private val logger = LoggerFactory.getLogger(TimeTrackingServiceImpl::class.java)
+    private val views = TimeEntryViewAssembler(timeBreakRepository, employeeRepository, costCenterRepository)
 
     override suspend fun clockIn(request: TimeEntryDto.ClockInRequestDto): TimeEntryDto.ActiveShiftDto =
-        ExceptionConverter.catchingThrows(
-            context = "clockIn(employeeNumber=${request.employeeNumber})",
-            operation = "CLOCK_IN",
-            entityType = "TIME_ENTRY",
-            employeeId = request.employeeNumber,
+        auditor.audited(
+            AuditSpec(
+                context = "clockIn(employeeNumber=${request.employeeNumber})",
+                employeeId = request.employeeNumber,
+                operation = "CLOCK_IN",
+                entityType = "TIME_ENTRY",
+            ),
         ) {
-            dbQuery {
+            tx.run(write = true) {
                 val employee =
                     employeeRepository.getEmployeeByEmployeeNumber(request.employeeNumber)
                         ?: throw employeeNotFoundByNumber(request.employeeNumber)
@@ -60,7 +73,7 @@ class TimeTrackingServiceImpl(
                     throw invalidCredentials()
                 }
 
-                val existing = timeEntryRepository.findActiveByEmployeeId(employee.id.value)
+                val existing = timeEntryRepository.findActiveByEmployeeId(employee.id)
                 if (existing != null) {
                     throw PosException(
                         PosErrorCode.INVALID_REQUEST,
@@ -72,9 +85,9 @@ class TimeTrackingServiceImpl(
                 val now = currentTimeStamp()
                 val costCenterId =
                     request.costCenterId?.let { UUID.fromString(it) }
-                        ?: employee.defaultCostCenterId?.value
+                        ?: employee.defaultCostCenterId
 
-                val warnings = timeValidationService.validateRestPeriod(employee.id.value, now)
+                val warnings = timeValidationService.validateRestPeriod(employee.id, now)
                 if (warnings.isNotEmpty()) {
                     logger.warn(
                         "TimeTrackingServiceImpl.clockIn: clock-in warnings for employeeNumber={}, warnings={}",
@@ -85,7 +98,7 @@ class TimeTrackingServiceImpl(
 
                 val entry =
                     timeEntryRepository.create(
-                        employeeId = employee.id.value,
+                        employeeId = employee.id,
                         date = now.date,
                         clockIn = now,
                         manualEntry = false,
@@ -93,18 +106,20 @@ class TimeTrackingServiceImpl(
                         comment = request.comment,
                     )
 
-                entry.toActiveShift()
+                views.view(entry).toActiveShift()
             }
         }
 
     override suspend fun clockOut(request: TimeEntryDto.ClockOutRequestDto): TimeEntryDto.TimeEntryResponseDto =
-        ExceptionConverter.catchingThrows(
-            context = "clockOut(employeeNumber=${request.employeeNumber})",
-            operation = "CLOCK_OUT",
-            entityType = "TIME_ENTRY",
-            employeeId = request.employeeNumber,
+        auditor.audited(
+            AuditSpec(
+                context = "clockOut(employeeNumber=${request.employeeNumber})",
+                employeeId = request.employeeNumber,
+                operation = "CLOCK_OUT",
+                entityType = "TIME_ENTRY",
+            ),
         ) {
-            dbQuery {
+            tx.run(write = true) {
                 val employee =
                     employeeRepository.getEmployeeByEmployeeNumber(request.employeeNumber)
                         ?: throw employeeNotFoundByNumber(request.employeeNumber)
@@ -114,39 +129,40 @@ class TimeTrackingServiceImpl(
                 }
 
                 val activeEntry =
-                    timeEntryRepository.findActiveByEmployeeId(employee.id.value)
+                    timeEntryRepository.findActiveByEmployeeId(employee.id)
                         ?: throw PosException(
                             PosErrorCode.RESOURCE_NOT_FOUND,
                             HttpStatusCode.NotFound,
                             "No active shift found",
                         )
 
-                // End any active break
-                val activeBreak = activeEntry.breaks.firstOrNull { it.breakEnd == null }
-                activeBreak?.let { it.breakEnd = currentTimeStamp() }
+                // End any active break (Review Focus 1: the clock-out closes it, and the response counts it)
+                timeBreakRepository.findOpen(activeEntry.id)?.let { timeBreakRepository.end(it.id, currentTimeStamp()) }
 
                 val now = currentTimeStamp()
-                request.comment?.let { activeEntry.comment = it }
+                request.comment?.let { timeEntryRepository.updateComment(activeEntry.id, it) }
                 val updated =
-                    timeEntryRepository.updateClockOut(activeEntry.id.value, now)
+                    timeEntryRepository.updateClockOut(activeEntry.id, now)
                         ?: throw PosException(
                             PosErrorCode.INTERNAL_ERROR,
                             HttpStatusCode.InternalServerError,
                             "Failed to update clock out",
                         )
 
-                updated.toResponse(timeValidationService)
+                views.view(updated).toResponse(timeValidationService)
             }
         }
 
     override suspend fun startBreak(request: TimeEntryDto.BreakStartRequestDto): TimeEntryDto.ActiveShiftDto =
-        ExceptionConverter.catchingThrows(
-            context = "startBreak(employeeNumber=${request.employeeNumber})",
-            operation = "START_BREAK",
-            entityType = "TIME_ENTRY",
-            employeeId = request.employeeNumber,
+        auditor.audited(
+            AuditSpec(
+                context = "startBreak(employeeNumber=${request.employeeNumber})",
+                employeeId = request.employeeNumber,
+                operation = "START_BREAK",
+                entityType = "TIME_ENTRY",
+            ),
         ) {
-            dbQuery {
+            tx.run(write = true) {
                 val employee =
                     employeeRepository.getEmployeeByEmployeeNumber(request.employeeNumber)
                         ?: throw employeeNotFoundByNumber(request.employeeNumber)
@@ -156,14 +172,14 @@ class TimeTrackingServiceImpl(
                 }
 
                 val activeEntry =
-                    timeEntryRepository.findActiveByEmployeeId(employee.id.value)
+                    timeEntryRepository.findActiveByEmployeeId(employee.id)
                         ?: throw PosException(
                             PosErrorCode.RESOURCE_NOT_FOUND,
                             HttpStatusCode.NotFound,
                             "No active shift found",
                         )
 
-                val existingBreak = activeEntry.breaks.firstOrNull { it.breakEnd == null }
+                val existingBreak = timeBreakRepository.findOpen(activeEntry.id)
                 if (existingBreak != null) {
                     throw PosException(
                         PosErrorCode.INVALID_REQUEST,
@@ -172,23 +188,22 @@ class TimeTrackingServiceImpl(
                     )
                 }
 
-                TimeBreak.new {
-                    this.timeEntry = activeEntry
-                    this.breakStart = currentTimeStamp()
-                }
+                timeBreakRepository.create(activeEntry.id, currentTimeStamp())
 
-                activeEntry.toActiveShift()
+                views.view(activeEntry).toActiveShift()
             }
         }
 
     override suspend fun endBreak(request: TimeEntryDto.BreakEndRequestDto): TimeEntryDto.ActiveShiftDto =
-        ExceptionConverter.catchingThrows(
-            context = "endBreak(employeeNumber=${request.employeeNumber})",
-            operation = "END_BREAK",
-            entityType = "TIME_ENTRY",
-            employeeId = request.employeeNumber,
+        auditor.audited(
+            AuditSpec(
+                context = "endBreak(employeeNumber=${request.employeeNumber})",
+                employeeId = request.employeeNumber,
+                operation = "END_BREAK",
+                entityType = "TIME_ENTRY",
+            ),
         ) {
-            dbQuery {
+            tx.run(write = true) {
                 val employee =
                     employeeRepository.getEmployeeByEmployeeNumber(request.employeeNumber)
                         ?: throw employeeNotFoundByNumber(request.employeeNumber)
@@ -198,7 +213,7 @@ class TimeTrackingServiceImpl(
                 }
 
                 val activeEntry =
-                    timeEntryRepository.findActiveByEmployeeId(employee.id.value)
+                    timeEntryRepository.findActiveByEmployeeId(employee.id)
                         ?: throw PosException(
                             PosErrorCode.RESOURCE_NOT_FOUND,
                             HttpStatusCode.NotFound,
@@ -206,16 +221,16 @@ class TimeTrackingServiceImpl(
                         )
 
                 val activeBreak =
-                    activeEntry.breaks.firstOrNull { it.breakEnd == null }
+                    timeBreakRepository.findOpen(activeEntry.id)
                         ?: throw PosException(
                             PosErrorCode.RESOURCE_NOT_FOUND,
                             HttpStatusCode.NotFound,
                             "No active break found",
                         )
 
-                activeBreak.breakEnd = currentTimeStamp()
+                timeBreakRepository.end(activeBreak.id, currentTimeStamp())
 
-                activeEntry.toActiveShift()
+                views.view(activeEntry).toActiveShift()
             }
         }
 
@@ -223,9 +238,9 @@ class TimeTrackingServiceImpl(
         employeeId: String,
         seesEveryone: Boolean,
     ): List<TimeEntryDto.ActiveShiftDto> =
-        dbQuery {
+        tx.run {
             val employee =
-                Employee.findById(UUID.fromString(employeeId))
+                employeeRepository.getEmployeeById(UUID.fromString(employeeId))
                     ?: throw employeeNotFoundById(employeeId)
             // TIMETRACKING_ALL_READ is what "everyone's entries" means — the capability the
             // shop-wide `/api/timetracking/all` route is gated by. It replaces
@@ -240,9 +255,9 @@ class TimeTrackingServiceImpl(
                 if (employee.role == EmployeeRole.TERMINAL_DEVICE || seesEveryone) {
                     timeEntryRepository.findAllActive()
                 } else {
-                    listOfNotNull(timeEntryRepository.findActiveByEmployeeId(employee.id.value))
+                    listOfNotNull(timeEntryRepository.findActiveByEmployeeId(employee.id))
                 }
-            entries.map { it.toActiveShift() }
+            views.views(entries).map { it.toActiveShift() }
         }
 
     override suspend fun getMyEntries(
@@ -250,9 +265,9 @@ class TimeTrackingServiceImpl(
         year: Int,
         month: Int,
     ): List<TimeEntryDto.TimeEntrySummaryDto> =
-        dbQuery {
+        tx.run {
             val entries = timeEntryRepository.findByEmployeeAndMonth(UUID.fromString(employeeId), year, month)
-            entries.map { it.toSummary(timeValidationService) }
+            views.views(entries).map { it.toSummary(timeValidationService) }
         }
 
     override suspend fun getMonthlyOverview(
@@ -260,19 +275,20 @@ class TimeTrackingServiceImpl(
         year: Int,
         month: Int,
     ): TimeEntryDto.MonthlyOverviewDto =
-        dbQuery {
+        tx.run {
             val empId = UUID.fromString(employeeId)
             val employee =
                 employeeRepository.getEmployeeById(empId)
                     ?: throw employeeNotFoundById(employeeId)
 
             val entries = timeEntryRepository.findByEmployeeAndMonth(empId, year, month)
+            val breaks = timeBreakRepository.findByEntryIds(entries.map { it.id })
             val totalWork =
                 entries.sumOf { entry ->
                     val clockOut = entry.clockOut ?: currentTimeStamp()
                     val grossMinutes = minutesBetween(entry.clockIn, clockOut)
                     val stempledBreak =
-                        entry.breaks.sumOf { b ->
+                        breaks[entry.id].orEmpty().sumOf { b ->
                             val bEnd = b.breakEnd ?: currentTimeStamp()
                             minutesBetween(b.breakStart, bEnd)
                         }
@@ -285,7 +301,7 @@ class TimeTrackingServiceImpl(
                     val clockOut = entry.clockOut ?: currentTimeStamp()
                     val grossMinutes = minutesBetween(entry.clockIn, clockOut)
                     val stempledBreak =
-                        entry.breaks.sumOf { b ->
+                        breaks[entry.id].orEmpty().sumOf { b ->
                             val bEnd = b.breakEnd ?: currentTimeStamp()
                             minutesBetween(b.breakStart, bEnd)
                         }
@@ -296,7 +312,9 @@ class TimeTrackingServiceImpl(
             val weeklyHours = info?.contractedWeeklyHours
             val minutesPerHour = BigDecimal(60)
             val targetMonthly =
-                info?.contractedHours?.let { hours ->
+                info?.contractedHours?.let { contracted ->
+                    // The record carries a Decimal; the target is computed in BigDecimal, as before.
+                    val hours = BigDecimal(contracted.toPlainString())
                     val monthlyHours =
                         when (info.contractedHoursPeriod) {
                             ContractedHoursPeriod.MONTHLY -> hours
@@ -329,18 +347,20 @@ class TimeTrackingServiceImpl(
         request: TimeEntryDto.ManualEntryRequestDto,
         createdByEmployeeId: String,
     ): TimeEntryDto.TimeEntryResponseDto =
-        ExceptionConverter.catchingThrows(
-            context = "createManualEntry(employeeId=${request.employeeId}, createdBy=$createdByEmployeeId)",
-            employeeId = createdByEmployeeId,
-            operation = "CREATE_MANUAL_TIME_ENTRY",
-            entityType = "TIME_ENTRY",
+        auditor.audited(
+            AuditSpec(
+                context = "createManualEntry(employeeId=${request.employeeId}, createdBy=$createdByEmployeeId)",
+                employeeId = createdByEmployeeId,
+                operation = "CREATE_MANUAL_TIME_ENTRY",
+                entityType = "TIME_ENTRY",
+            ),
         ) {
             try {
                 request.validate()
             } catch (e: IllegalArgumentException) {
                 throw validationFailed(e.message ?: "Invalid request")
             }
-            dbQuery {
+            tx.run(write = true) {
                 val date = LocalDate.parse(request.date)
                 val startTime = LocalDateTime.parse(request.startTime)
                 val endTime = LocalDateTime.parse(request.endTime)
@@ -354,10 +374,11 @@ class TimeTrackingServiceImpl(
                         manualEntry = true,
                         costCenterId = costCenterId,
                         comment = request.comment,
+                        clockOut = endTime,
                     )
-                entry.clockOut = endTime
 
-                // Create break if specified
+                // Create break if specified. Kept for parity (plan decision 7): a break that overflows the
+                // start's hour (minute + breakMinutes >= 60) throws from LocalTime.
                 if (request.breakMinutes > 0) {
                     val breakEnd =
                         LocalDateTime(
@@ -367,14 +388,10 @@ class TimeTrackingServiceImpl(
                                 startTime.minute + request.breakMinutes,
                             ),
                         )
-                    TimeBreak.new {
-                        this.timeEntry = entry
-                        this.breakStart = startTime
-                        this.breakEnd = breakEnd
-                    }
+                    timeBreakRepository.create(entry.id, startTime, breakEnd)
                 }
 
-                entry.toResponse(timeValidationService)
+                views.view(entry).toResponse(timeValidationService)
             }
         }
 
@@ -382,7 +399,7 @@ class TimeTrackingServiceImpl(
         entryId: String,
         request: TimeEntryDto.UpdateEntryRequestDto,
     ): TimeEntryDto.TimeEntryResponseDto =
-        dbQuery {
+        tx.run(write = true) {
             val id = UUID.fromString(entryId)
             val entry =
                 timeEntryRepository.findById(id)
@@ -413,16 +430,19 @@ class TimeTrackingServiceImpl(
                     "Update failed",
                 )
 
-            updated.toResponse(timeValidationService)
+            views.view(updated).toResponse(timeValidationService)
         }
 
     override suspend fun deleteEntry(entryId: String) {
-        ExceptionConverter.catchingThrows(
-            context = "deleteEntry(entryId=$entryId)",
-            operation = "DELETE_TIME_ENTRY",
-            entityType = "TIME_ENTRY",
+        auditor.audited(
+            AuditSpec(
+                context = "deleteEntry(entryId=$entryId)",
+                operation = "DELETE_TIME_ENTRY",
+                entityType = "TIME_ENTRY",
+            ),
         ) {
-            dbQuery {
+            // An entry with breaks is refused by the time_break foreign key, as it always was.
+            tx.run(write = true) {
                 val id = UUID.fromString(entryId)
                 val entry =
                     timeEntryRepository.findById(id)
@@ -449,9 +469,9 @@ class TimeTrackingServiceImpl(
         year: Int,
         month: Int,
     ): List<TimeEntryDto.TimeEntrySummaryDto> =
-        dbQuery {
+        tx.run {
             val entries = timeEntryRepository.findByMonth(year, month)
-            entries.map { it.toSummary(timeValidationService) }
+            views.views(entries).map { it.toSummary(timeValidationService) }
         }
 
     override suspend fun getAllEntries(
@@ -460,7 +480,7 @@ class TimeTrackingServiceImpl(
     ): List<TimeEntryDto.TimeEntrySummaryDto> = getTeamEntries(year, month)
 
     override suspend fun getAuthenticatedEntries(request: TimeEntryDto.AuthenticatedEntriesRequestDto): List<TimeEntryDto.TimeEntrySummaryDto> =
-        dbQuery {
+        tx.run {
             val employee =
                 employeeRepository.getEmployeeByEmployeeNumber(request.employeeNumber)
                     ?: throw employeeNotFoundByNumber(request.employeeNumber)
@@ -469,8 +489,8 @@ class TimeTrackingServiceImpl(
                 throw invalidCredentials()
             }
 
-            val entries = timeEntryRepository.findByEmployeeAndMonth(employee.id.value, request.year, request.month)
-            entries.map { it.toSummary(timeValidationService) }
+            val entries = timeEntryRepository.findByEmployeeAndMonth(employee.id, request.year, request.month)
+            views.views(entries).map { it.toSummary(timeValidationService) }
         }
 
     private fun minutesBetween(

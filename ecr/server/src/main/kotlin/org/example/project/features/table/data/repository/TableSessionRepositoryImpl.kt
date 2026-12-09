@@ -1,315 +1,167 @@
 package org.example.project.features.table.data.repository
 
 import kotlinx.datetime.LocalDateTime
-import org.example.project.core.domain.enums.employee.isTerminal
-import org.example.project.core.domain.enums.order.ItemStatus
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.table.database.tables.TableSessionTable
-import org.example.project.features.table.domain.models.RTable
-import org.example.project.features.table.domain.models.TableSession
+import org.example.project.db.DatabaseEngine
+import org.example.project.ecr.db.EcrDatabases
+import org.example.project.features.table.domain.models.TableSessionFilter
+import org.example.project.features.table.domain.models.TableSessionRecord
 import org.example.project.features.table.domain.repository.TableSessionRepository
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.core.Op
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.core.greaterEq
-import org.jetbrains.exposed.v1.core.lessEq
-import org.slf4j.LoggerFactory
+import org.example.project.utils.formatter.currentTimeStamp
+import org.example.project.utils.readInChunks
+import org.example.project.utils.writeInChunks
 import java.util.UUID
+import kotlin.uuid.Uuid
+import kotlin.uuid.toJavaUuid
+import kotlin.uuid.toKotlinUuid
 
-class TableSessionRepositoryImpl : TableSessionRepository {
-    private val logger = LoggerFactory.getLogger(TableSessionRepositoryImpl::class.java)
+/**
+ * [TableSessionRepository] on any [DatabaseEngine] (SQLite or PostgreSQL): one
+ * set of shared queries (`TableSession.sq`). Never opens a transaction; the calling service owns it.
+ *
+ * [now] supplies the start and end times the lifecycle writes set.
+ */
+class TableSessionRepositoryImpl(
+    private val engine: DatabaseEngine,
+    private val now: () -> LocalDateTime = ::currentTimeStamp,
+) : TableSessionRepository {
+    private val queries = EcrDatabases.create(engine.driver).tableSessionQueries
 
-    override fun getAllSessions(
+    override fun list(
+        filter: TableSessionFilter,
         limit: Int,
         offset: Int,
-        tableId: Long?,
-        employeeId: UUID?,
-        completed: Boolean?,
-        startDate: LocalDateTime?,
-        endDate: LocalDateTime?,
-    ): List<TableSession> {
-        var query = TableSession.Companion.all()
+    ): List<TableSessionRecord> =
+        queries
+            .selectList(
+                tableId = filter.tableId,
+                anyEmployee = filter.employeeId == null,
+                // Ignored while anyEmployee is true; the nil UUID only fills the non-null parameter.
+                employeeId = (filter.employeeId ?: NO_EMPLOYEE).toKotlinUuid(),
+                anyCompletion = filter.completed == null,
+                completed = filter.completed ?: false,
+                startDate = filter.startDate,
+                // The end of the window applies only together with its start, as the former Exposed read did.
+                endDate = filter.endDate.takeIf { filter.startDate != null },
+                limit = limit.toLong(),
+                offset = offset.toLong(),
+                mapper = ::record,
+            ).executeAsList()
 
-        // Apply table filter if provided
-        tableId?.let {
-            query = TableSession.Companion.find { TableSessionTable.table eq it }
+    override fun findById(id: Long): TableSessionRecord? = queries.selectById(id, ::record).executeAsOneOrNull()
+
+    override fun byIds(ids: Collection<Long>): List<TableSessionRecord> =
+        ids.readInChunks { chunk -> queries.selectByIds(chunk, ::record).executeAsList() }.sortedBy {
+            it.id
         }
 
-        // Apply employee filter if provided
-        employeeId?.let { empId ->
-            val baseQuery =
-                if (tableId != null) {
-                    (TableSessionTable.table eq tableId) and (TableSessionTable.employeeId eq empId)
-                } else {
-                    TableSessionTable.employeeId eq empId
-                }
-            query = TableSession.Companion.find { baseQuery }
-        }
+    override fun openItemIds(sessionId: Long): List<Long> = queries.selectOpenItemIds(sessionId).executeAsList()
 
-        // Apply completion status filter if provided
-        completed?.let { isCompleted ->
-            val previousCondition =
-                when {
-                    tableId != null && employeeId != null ->
-                        (TableSessionTable.table eq tableId) and (TableSessionTable.employeeId eq employeeId) and
-                            (TableSessionTable.completed eq isCompleted)
-
-                    tableId != null ->
-                        (TableSessionTable.table eq tableId) and (TableSessionTable.completed eq isCompleted)
-
-                    employeeId != null ->
-                        (TableSessionTable.employeeId eq employeeId) and (TableSessionTable.completed eq isCompleted)
-
-                    else ->
-                        TableSessionTable.completed eq isCompleted
-                }
-            query = TableSession.Companion.find { previousCondition }
-        }
-
-        // Apply date filters if provided
-        startDate?.let { start ->
-            val dateCondition = buildDateCondition(tableId, employeeId, completed, start, endDate)
-            query = TableSession.Companion.find { dateCondition }
-        }
-
-        val sessions =
-            query
-                .limit(limit)
-                .offset(offset.toLong())
-                .orderBy(TableSessionTable.id to SortOrder.DESC)
-                .toList()
-        logger.debug("Retrieved ${sessions.size} sessions with filters: tableId=$tableId, employeeNumber=$employeeId, completed=$completed")
-        return sessions
-    }
-
-    private fun buildDateCondition(
-        tableId: Long?,
-        employeeId: UUID?,
-        completed: Boolean?,
-        startDate: LocalDateTime,
-        endDate: LocalDateTime?,
-    ): Op<Boolean> {
-        var condition: Op<Boolean> = TableSessionTable.startTime greaterEq startDate
-
-        endDate?.let { end ->
-            condition = condition and (TableSessionTable.startTime lessEq end)
-        }
-
-        tableId?.let { tId ->
-            condition = condition and (TableSessionTable.table eq tId)
-        }
-
-        employeeId?.let { eId ->
-            condition = condition and (TableSessionTable.employeeId eq eId)
-        }
-
-        completed?.let { comp ->
-            condition = condition and (TableSessionTable.completed eq comp)
-        }
-
-        return condition
-    }
-
-    override fun getSessionById(id: Long): TableSession? {
-        val session = TableSession.Companion.findById(id)
-        if (session != null) {
-            logger.debug("Found session with id: $id")
-        } else {
-            logger.warn("Session not found with id: $id")
-        }
-        return session
-    }
-
-    override fun getActiveSessionByTableId(tableId: Long): TableSession? {
-        val session =
-            TableSession.Companion
-                .find {
-                    (TableSessionTable.table eq tableId) and (TableSessionTable.completed eq false)
-                }.firstOrNull()
-
-        logger.debug("Active session for table $tableId: ${session?.id?.value}")
-        return session
-    }
-
-    override fun getSessionsByTableId(
-        tableId: Long,
-        limit: Int,
-        offset: Int,
-    ): List<TableSession> {
-        val sessions =
-            TableSession.Companion
-                .find { TableSessionTable.table eq tableId }
-                .limit(limit)
-                .offset(offset.toLong())
-                .orderBy(TableSessionTable.startTime to SortOrder.DESC)
-                .toList()
-
-        logger.debug("Found ${sessions.size} sessions for table: $tableId")
-        return sessions
-    }
-
-    override fun getSessionsByEmployeeId(
-        employeeId: UUID,
-        limit: Int,
-        offset: Int,
-    ): List<TableSession> {
-        val sessions =
-            TableSession.Companion
-                .find { TableSessionTable.employeeId eq employeeId }
-                .limit(limit)
-                .offset(offset.toLong())
-                .orderBy(TableSessionTable.startTime to SortOrder.DESC)
-                .toList()
-
-        logger.debug("Found ${sessions.size} sessions for employee: $employeeId")
-        return sessions
-    }
-
-    override fun getOrCreateSession(
-        table: RTable,
-        employee: Employee,
-    ): Pair<Boolean, TableSession> {
-        // Check if table already has an active session
-        val activeSession =
-            TableSession
-                .find {
-                    (TableSessionTable.table eq table.id) and (TableSessionTable.completed eq false)
-                }.firstOrNull()
-
-        if (activeSession != null) {
-            // Validate training mode compatibility
-            if (activeSession.isTraining != employee.trainingMode) {
-                throw IllegalStateException(
-                    "Training mode mismatch: employee training=${employee.trainingMode}, " +
-                        "session training=${activeSession.isTraining} on table ${table.tableNumber}",
-                )
-            }
-            // The normal path when a table that already has an open session is opened again: reuse, not a fault.
-            logger.debug("Reusing active session ${activeSession.id.value} for table ${table.id.value}")
-            return Pair(false, activeSession)
-        }
-
-        // Spec 2026-09-14 §4.2: the last line behind TableSessionOwnerPolicy. A terminal account (an order
-        // station's shared terminal-device employee) never owns a NEW session; the policy answers every
-        // legitimate case with a 409 before reaching here, so this only fires for a path that bypassed it.
-        check(!employee.role.isTerminal()) {
-            "A terminal account cannot own a new session on table ${table.tableNumber}; " +
-                "sessions are opened through TableSessionOwnerPolicy"
-        }
-        val session = table.startSession(employee)
-
-        logger.info("Created new session: ${session.id} for table ${table.tableNumber} by employee ${employee.username}")
-
-        return Pair(true, session)
-    }
-
-    override fun completeSession(id: Long): TableSession {
-        val session =
-            TableSession.Companion.findById(id)
-                ?: throw NoSuchElementException("Session not found: $id")
-
-        if (session.completed) {
-            logger.warn("Attempt to complete already completed session: $id")
-            throw IllegalStateException("Session is already completed")
-        }
-
-        if (session.orderItems.any { it.itemStatus == ItemStatus.OPEN }) {
-            throw IllegalStateException("Session has open order items")
-        }
-
-        session.table.reset()
-
-        // Use the entity's end method
-        session.end()
-        logger.info("Completed session: $id")
-
-        return session
-    }
-
-    override fun completeIfNoOpenItems(id: Long): TableSession? {
-        val session = TableSession.findById(id) ?: return null
-        if (session.completed) return null
-        if (session.orderItems.any { it.itemStatus == ItemStatus.OPEN }) return null
-        return completeSession(id)
-    }
-
-    override fun assignCustomerAndAddress(
-        sessionId: Long,
+    override fun assignCustomer(
+        id: Long,
         customerId: UUID,
-        deliveryAddressId: UUID?,
-        isDelivery: Boolean,
+        delivery: Boolean,
         deliveryPhoneNumber: String?,
-    ): TableSession? {
-        logger.debug("Assigning customer $customerId to session $sessionId (delivery: $isDelivery)")
+    ): Boolean =
+        queries
+            .assignCustomer(
+                customerId = customerId.toKotlinUuid(),
+                delivery = delivery,
+                deliveryPhoneNumber = deliveryPhoneNumber,
+                id = id,
+            ).value == 1L
 
-        // Find the session
-        val session = TableSession.findById(sessionId) ?: return null
+    override fun setDeliveryAddress(
+        id: Long,
+        addressId: UUID,
+    ): Boolean = queries.setDeliveryAddress(addressId = addressId.toKotlinUuid(), id = id).value == 1L
 
-        // Check if session is still active
-        if (session.completed) {
-            logger.warn("Cannot assign customer to completed session $sessionId")
-            throw IllegalStateException("Cannot assign customer to a completed session")
-        }
+    override fun clearCustomer(id: Long): Boolean = queries.clearCustomer(id).value == 1L
 
-        // Find the customer
-        val customer =
-            org.example.project.features.customer.domain.models.Customer
-                .findById(customerId)
-                ?: throw NoSuchElementException("Customer not found: $customerId")
+    override fun lockRow(id: Long): Boolean = queries.lockRow(id).value == 1L
 
-        // If delivery mode, validate and set delivery address
-        if (isDelivery) {
-            if (deliveryAddressId == null) {
-                logger.warn("Delivery address required for delivery session")
-                throw IllegalArgumentException("Delivery address is required for delivery sessions")
-            }
+    override fun activeByTable(tableId: Long): TableSessionRecord? = queries.selectActiveByTable(tableId, ::record).executeAsOneOrNull()
 
-            // Find and validate delivery address
-            val address =
-                org.example.project.features.customer.domain.models.CustomerAddress
-                    .findById(deliveryAddressId)
-                    ?: throw NoSuchElementException("Address not found: $deliveryAddressId")
-
-            // Verify address belongs to customer
-            if (address.customer.id.value != customerId) {
-                logger.warn("Address $deliveryAddressId does not belong to customer $customerId")
-                throw IllegalArgumentException("Delivery address does not belong to the specified customer")
-            }
-
-            // Assign delivery information
-            session.deliveryAddress = address
-        }
-
-        // Assign customer to session
-        session.customer = customer
-        session.delivery = isDelivery
-        session.deliveryPhoneNumber = deliveryPhoneNumber
-
-        logger.info("Successfully assigned customer $customerId to session $sessionId (delivery: $isDelivery)")
-        return session
+    override fun open(
+        tableId: Long,
+        employeeId: UUID,
+        isTraining: Boolean,
+    ): Long {
+        queries.insert(tableId = tableId, employeeId = employeeId.toKotlinUuid(), startTime = now(), isTraining = isTraining)
+        return engine.sql.lastInsertId()
     }
 
-    override fun removeCustomerAndAddress(sessionId: Long): TableSession? {
-        logger.debug("Removing customer assignment from session $sessionId")
+    override fun complete(
+        id: Long,
+        note: String?,
+    ): Boolean = queries.complete(endTime = now(), note = note, id = id).value == 1L
 
-        // Find the session
-        val session = TableSession.findById(sessionId) ?: return null
+    override fun reopen(id: Long): Boolean = queries.reopen(id = id).value == 1L
 
-        // Check if session is still active
-        if (session.completed) {
-            logger.warn("Cannot modify completed session $sessionId")
-            throw IllegalStateException("Cannot modify a completed session")
-        }
+    override fun setNote(
+        id: Long,
+        note: String,
+    ): Boolean = queries.setNote(note = note, id = id).value == 1L
 
-        // Clear customer and delivery information
-        session.customer = null
-        session.deliveryAddress = null
-        session.delivery = false
-        session.deliveryPhoneNumber = null
+    override fun setSessionType(
+        id: Long,
+        type: String,
+    ): Boolean = queries.setSessionType(sessionType = type, id = id).value == 1L
 
-        logger.info("Successfully removed customer assignment from session $sessionId")
-        return session
+    override fun moveToTable(
+        id: Long,
+        tableId: Long,
+        employeeId: UUID,
+    ): Boolean = queries.moveToTable(tableId = tableId, employeeId = employeeId.toKotlinUuid(), id = id).value == 1L
+
+    @Suppress("LongParameterList") // the column list of a table_session row
+    private fun record(
+        id: Long,
+        tableId: Long,
+        tableNumber: String,
+        employeeId: Uuid,
+        startTime: LocalDateTime,
+        endTime: LocalDateTime?,
+        completed: Boolean,
+        zBonId: Long?,
+        note: String?,
+        sessionType: String,
+        isTraining: Boolean,
+        delivery: Boolean,
+        customerId: Uuid?,
+        deliveryAddressId: Uuid?,
+        deliveryPhoneNumber: String?,
+    ) = TableSessionRecord(
+        id = id,
+        tableId = tableId,
+        tableNumber = tableNumber,
+        employeeId = employeeId.toJavaUuid(),
+        startTime = startTime,
+        endTime = endTime,
+        completed = completed,
+        zBonId = zBonId,
+        note = note,
+        sessionType = sessionType,
+        isTraining = isTraining,
+        delivery = delivery,
+        customerId = customerId?.toJavaUuid(),
+        deliveryAddressId = deliveryAddressId?.toJavaUuid(),
+        deliveryPhoneNumber = deliveryPhoneNumber,
+    )
+
+    override fun openNonTraining(): List<TableSessionRecord> = queries.selectOpenNonTraining(::record).executeAsList()
+
+    override fun completedUnclosedIds(): List<Long> = queries.selectCompletedUnclosedIds().executeAsList()
+
+    override fun stampZBon(
+        ids: Collection<Long>,
+        zBonId: Long,
+    ): Int = ids.writeInChunks { chunk -> queries.stampZBon(zBonId = zBonId, ids = chunk).value }
+
+    override fun first(): TableSessionRecord? = queries.selectFirst(::record).executeAsOneOrNull()
+
+    override fun countOpen(): Long = queries.countOpen().executeAsOne()
+
+    private companion object {
+        val NO_EMPLOYEE: UUID = UUID(0L, 0L)
     }
 }

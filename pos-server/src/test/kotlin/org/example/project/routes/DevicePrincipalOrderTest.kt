@@ -9,17 +9,14 @@ import kotlinx.datetime.toLocalDateTime
 import org.example.project.core.domain.enums.auth.Capability
 import org.example.project.core.domain.enums.employee.EmployeeRole
 import org.example.project.features.auth.data.TemporarySessionStore
-import org.example.project.features.order.domain.models.Orders
-import org.example.project.features.terminal.database.tables.TerminalTable
-import org.example.project.features.terminal.domain.models.Terminal
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.platform.terminalDeviceEmployee
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentInstant
 import org.example.project.utils.formatter.getTimeZone
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.time.Duration.Companion.days
@@ -34,6 +31,7 @@ import kotlin.time.ExperimentalTime
  */
 @OptIn(ExperimentalTime::class)
 @DisplayName("Device-Principal Order Creation (A4 Task 5+6)")
+@Tag("testdb")
 class DevicePrincipalOrderTest {
     private data class PairedStation(
         val clientId: String,
@@ -76,28 +74,28 @@ class DevicePrincipalOrderTest {
 
     @Test
     fun `POST orders with a valid X-Device-Token and no JWT creates the order as the terminal-employee`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createTerminalDeviceEmployee()
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.terminalDeviceEmployee()
             },
-        ) { client ->
+        ) { client, db ->
             val adminToken = TestAuthHelper.loginAsAdmin(client)
             val station = pairOrderStation(client, adminToken, deviceId)
 
-            val category = TestData.createCategory(name = "DP_Cat")
+            val category = db.seed.category(name = "DP_Cat")
             val product =
-                TestData.createProduct(
-                    categoryId = category.id.value,
+                db.seed.createProduct(
+                    categoryId = category.id,
                     productName = "DP_Prod",
                     productNumber = "DP_P",
                 )
-            TestData.createDefaultVatRates()
-            val tws = TestData.createTableWithSession(tableNumber = "DP_T1")
+            db.seed.defaultVatRates()
+            val tws = db.seed.tableWithSession(tableNumber = "DP_T1")
 
             val orderJson =
                 """
-                {"tableInfoId": ${tws.session.id.value}, "orderItems": [{"productId": ${product.id.value}, "unitPrice": 9.99, "quantity": 1}]}
+                {"tableInfoId": ${tws.sessionId}, "orderItems": [{"productId": ${product.id}, "unitPrice": 9.99, "quantity": 1}]}
                 """.trimIndent()
 
             val response =
@@ -111,11 +109,16 @@ class DevicePrincipalOrderTest {
             // CRITICAL: catches the deviceId/clientId swap — the order's terminal must be the
             // PAIRED STATION (resolved via the physical deviceId), and the attributed employee
             // must be the shared terminal-employee, not some other principal.
-            val (terminalClientId, employeeUsername, employeeRole) =
-                transaction {
-                    val order = Orders.all().maxByOrNull { it.id.value }!!
-                    Triple(order.terminal?.clientId, order.employee.username, order.employee.role)
-                }
+            val order =
+                db.sql
+                    .rows(
+                        "SELECT t.terminal_id AS client_id, e.username, e.role FROM t_order o " +
+                            "LEFT JOIN terminals t ON t.id = o.terminal_id JOIN employees e ON e.employee_id = o.employee_id " +
+                            "ORDER BY o.id DESC LIMIT 1",
+                    ).single()
+            val terminalClientId = order["client_id"] as String?
+            val employeeUsername = order["username"] as String
+            val employeeRole = EmployeeRole.valueOf(order["role"] as String)
             assertEquals(station.clientId, terminalClientId)
             assertEquals("terminal-device", employeeUsername)
             assertEquals(EmployeeRole.TERMINAL_DEVICE, employeeRole)
@@ -123,16 +126,16 @@ class DevicePrincipalOrderTest {
 
     @Test
     fun `a live device-scoped manager step-up session does NOT elevate a device-principal order`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createTerminalDeviceEmployee()
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.terminalDeviceEmployee()
             },
-        ) { client ->
+        ) { client, db ->
             val adminToken = TestAuthHelper.loginAsAdmin(client)
             val stationDeviceId = "device-principal-station-elevation"
             val station = pairOrderStation(client, adminToken, stationDeviceId)
-            val manager = TestData.createManager()
+            val manager = db.seed.manager()
 
             // Simulate a live cashier step-up session KEYED ON THE SAME PHYSICAL DEVICE ID as the
             // shared login-less station — this is exactly the MAJOR-bug scenario: any concurrent
@@ -141,7 +144,7 @@ class DevicePrincipalOrderTest {
             TemporarySessionStore.addSession(
                 TemporarySessionStore.SessionInfo(
                     sessionId = "SESSION-device-elevation-test",
-                    managerId = transaction { manager.id.value.toString() },
+                    managerId = manager.id.toString(),
                     managerName = "Test Manager",
                     managerRole = EmployeeRole.MANAGER,
                     deviceId = stationDeviceId,
@@ -152,19 +155,19 @@ class DevicePrincipalOrderTest {
                 ),
             )
 
-            val category = TestData.createCategory(name = "DP_Cat_Elev")
+            val category = db.seed.category(name = "DP_Cat_Elev")
             val product =
-                TestData.createProduct(
-                    categoryId = category.id.value,
+                db.seed.createProduct(
+                    categoryId = category.id,
                     productName = "DP_Prod_Elev",
                     productNumber = "DP_P_ELEV",
                 )
-            TestData.createDefaultVatRates()
-            val tws = TestData.createTableWithSession(tableNumber = "DP_T_ELEV")
+            db.seed.defaultVatRates()
+            val tws = db.seed.tableWithSession(tableNumber = "DP_T_ELEV")
 
             val orderJson =
                 """
-                {"tableInfoId": ${tws.session.id.value}, "orderItems": [{"productId": ${product.id.value}, "unitPrice": 9.99, "quantity": 1}]}
+                {"tableInfoId": ${tws.sessionId}, "orderItems": [{"productId": ${product.id}, "unitPrice": 9.99, "quantity": 1}]}
                 """.trimIndent()
 
             val response =
@@ -177,23 +180,24 @@ class DevicePrincipalOrderTest {
 
             // The order must STILL be attributed to the shared terminal-employee, NOT the manager
             // who stepped up elsewhere on the same physical device.
-            val (employeeUsername, employeeRole) =
-                transaction {
-                    val order = Orders.all().maxByOrNull { it.id.value }!!
-                    order.employee.username to order.employee.role
-                }
+            val order =
+                db.sql
+                    .rows("SELECT e.username, e.role FROM t_order o JOIN employees e ON e.employee_id = o.employee_id ORDER BY o.id DESC LIMIT 1")
+                    .single()
+            val employeeUsername = order["username"] as String
+            val employeeRole = EmployeeRole.valueOf(order["role"] as String)
             assertEquals("terminal-device", employeeUsername)
             assertEquals(EmployeeRole.TERMINAL_DEVICE, employeeRole)
         }
 
     @Test
     fun `POST orders with an unknown X-Device-Token is rejected`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createTerminalDeviceEmployee()
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.terminalDeviceEmployee()
             },
-        ) { client ->
+        ) { client, db ->
             val response =
                 client.post("/api/orders") {
                     header("X-Device-Token", "totally-bogus-token")
@@ -207,12 +211,12 @@ class DevicePrincipalOrderTest {
 
     @Test
     fun `POST orders with no X-Device-Token and no JWT is rejected`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createTerminalDeviceEmployee()
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.terminalDeviceEmployee()
             },
-        ) { client ->
+        ) { client, db ->
             val response =
                 client.post("/api/orders") {
                     setBody(TextContent("{}", ContentType.Application.Json))
@@ -222,20 +226,18 @@ class DevicePrincipalOrderTest {
 
     @Test
     fun `a valid device token that is expired is rejected with 401`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createTerminalDeviceEmployee()
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.terminalDeviceEmployee()
             },
-        ) { client ->
+        ) { client, db ->
             val adminToken = TestAuthHelper.loginAsAdmin(client)
             val station = pairOrderStation(client, adminToken, "device-principal-expired")
 
             // Force the just-issued token to be expired, bypassing the pairing TTL default.
-            transaction {
-                val terminal = Terminal.find { TerminalTable.clientId eq station.clientId }.first()
-                terminal.deviceTokenExpiresAt = currentInstant().minus(1.days).toLocalDateTime(getTimeZone())
-            }
+            val expired = currentInstant().minus(1.days).toLocalDateTime(getTimeZone())
+            check(db.seed.rows.update("terminals", mapOf("device_token_expires_at" to expired), mapOf("terminal_id" to station.clientId)) == 1L)
 
             val response =
                 client.post("/api/orders") {

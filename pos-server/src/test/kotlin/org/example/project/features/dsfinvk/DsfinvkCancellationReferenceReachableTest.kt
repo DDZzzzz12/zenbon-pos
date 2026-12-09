@@ -7,21 +7,18 @@ import org.example.project.core.domain.dto.order.OrderDto
 import org.example.project.core.domain.dto.order.OrderItemDto
 import org.example.project.core.domain.dto.tse.TseConfigDto
 import org.example.project.core.domain.enums.setup.TseMode
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.order.database.tables.CancellationTable
-import org.example.project.features.order.domain.models.Cancellation
 import org.example.project.features.order.domain.service.OrderItemService
 import org.example.project.features.order.domain.service.OrderService
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.testutils.TestData
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.tableSession
 import org.example.project.testutils.testApp
-import org.example.project.testutils.testJson
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.io.ByteArrayInputStream
@@ -50,36 +47,46 @@ import kotlin.test.assertTrue
  * This test deliberately drives the REAL service path — create an order, cancel its open items —
  * so it cannot pass against an unreachable branch.
  */
+@Tag("testdb")
 @DisplayName("Cancellation Vorgang references the order it reverses (M3)")
 class DsfinvkCancellationReferenceReachableTest {
+    private lateinit var db: FiscalTestDb
+
+    @BeforeEach
+    fun openDb() {
+        db = FiscalTestDb.open()
+    }
+
+    @AfterEach
+    fun closeDb() = db.close()
+
     private val deviceId = "cancel-ref-device"
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @Test
     fun `a cancelled order line emits a Transaktion reference to its order`() =
         testApp(
+            engine = { db.engine },
             setupData = {
-                val manager = TestData.createManager(employeeNumber = "CR_MGR", username = "cr_mgr")
-                val shop = TestData.createShopInfo()
-                TestData.createDefaultVatRates()
-                val tws = TestData.createTableWithSession("CREF")
-                val category = TestData.createCategory("CancelRef Cat")
+                val manager = db.seed.manager(employeeNumber = "CR_MGR", username = "cr_mgr")
+                val shop = db.seed.shop()
+                db.seed.defaultVatRates()
+                val tws = db.seed.tableSession("CREF")
+                val category = db.seed.category("CancelRef Cat")
                 val product =
-                    TestData.createProduct(
-                        categoryId = category.id.value,
+                    db.seed.createProduct(
+                        categoryId = category.id,
                         productName = "CancelRef Product",
                         productNumber = "CREF",
                         price = BigDecimal("5.0000"),
                     )
-                transaction {
-                    val now = currentTimeStamp()
-                    Terminal.new {
-                        this.deviceId = this@DsfinvkCancellationReferenceReachableTest.deviceId
-                        this.clientId = "TERM-CREF"
-                        this.registeredAt = now
-                        this.lastSeenAt = now
-                    }
-                }
+                val now = currentTimeStamp()
+                db.fiscal.terminal(
+                    deviceId = this@DsfinvkCancellationReferenceReachableTest.deviceId,
+                    clientId = "TERM-CREF",
+                    registeredAt = now,
+                    lastSeenAt = now,
+                )
                 runBlocking {
                     ShopConfigurationManager.setTseConfig(
                         TseConfigDto.TseConfig(
@@ -95,14 +102,14 @@ class DsfinvkCancellationReferenceReachableTest {
                         GlobalContext.get().get<OrderService>().createOrder(
                             request =
                                 OrderDto.CreateOrderRequestDto(
-                                    tableInfoId = tws.session.id.value,
+                                    tableInfoId = tws.sessionId,
                                     orderItems =
                                         listOf(
-                                            OrderItemDto.CreateOrderItemRequestDto(productId = product.id.value, unitPrice = "5.0"),
-                                            OrderItemDto.CreateOrderItemRequestDto(productId = product.id.value, unitPrice = "5.0"),
+                                            OrderItemDto.CreateOrderItemRequestDto(productId = product.id, unitPrice = "5.0"),
+                                            OrderItemDto.CreateOrderItemRequestDto(productId = product.id, unitPrice = "5.0"),
                                         ),
                                 ),
-                            employeeId = manager.id.value.toString(),
+                            employeeId = manager.id.toString(),
                             deviceId = deviceId,
                             actorCapabilities = emptySet(),
                         )
@@ -113,24 +120,18 @@ class DsfinvkCancellationReferenceReachableTest {
                 runBlocking {
                     GlobalContext.get().get<OrderItemService>().cancelOrderItems(
                         item = itemIds,
-                        employeeId = manager.id.value.toString(),
+                        employeeId = manager.id.toString(),
                         deviceId = deviceId,
                         reason = "M3 test",
-                        sourceTableId = tws.table.id.value,
+                        sourceTableId = tws.tableId,
                     )
                 }
 
                 // The export is closing-driven. Cancellations are selected by Z-Bon association
                 // (CancellationTable.zBonId inList zBonIds), which ZBonServiceImpl.createReport sets;
                 // this fixture does the same attach so the Vorgang is in scope.
-                val zbon = TestData.createZBonFullDay(shop, manager)
-                transaction {
-                    itemIds.forEach { id ->
-                        Cancellation
-                            .find { CancellationTable.orderItemId eq id }
-                            .forEach { it.zBon = zbon }
-                    }
-                }
+                val zbon = db.fiscal.zBonFullDay(shop.shopId, manager.id)
+                itemIds.forEach { id -> db.seed.rows.update("cancellation", mapOf("zbon_id" to zbon), mapOf("order_item_id" to id)) }
 
                 val zip =
                     runBlocking {

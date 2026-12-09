@@ -12,7 +12,7 @@ import java.math.BigDecimal
  * a statement about how things stand right now, so it disappears by itself when the situation is
  * resolved and there is nothing for an operator to tick off.
  *
- * Pure — plain values in, plain values out, no Exposed and no clock: [asOf] is an argument, so every
+ * Pure — plain values in, plain values out, no database and no clock: [asOf] is an argument, so every
  * case is a few lines of test.
  *
  * One instalment can raise more than one alert; they answer different questions and suppressing the

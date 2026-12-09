@@ -1,0 +1,142 @@
+-- debtor (the receivable role) and the debtor side of business_partner (the company). Every debtor read joins its
+-- party (one debtor role per party, idx_debtor_partner_unique), with both column lists written out in the order
+-- DebtorRepositoryImpl maps them. "name" is the only quoted identifier: bare as an INSERT column and SET target,
+-- business_partner."name" everywhere else. VAT ids are stored canonical by BusinessPartnerRepository, so equality
+-- here is a plain comparison. The party itself is written only through BusinessPartner.sq; this file writes the
+-- debtor role and reads the party. debtor_no is deliberately not unique (the service checks before it writes), so
+-- the single-row lookups take the lowest debtor id.
+
+insertDebtor:
+INSERT INTO debtor (shop_id, partner_id, debtor_no, default_revenue_account_no, default_bu_code, payment_terms_days,
+                    notes, einvoice_format, created_at)
+VALUES (:shopId, :partnerId, :debtorNo, :defaultRevenueAccountNo, :defaultBuCode, :paymentTermsDays, :notes,
+        :einvoiceFormat, :createdAt);
+
+updateRole:
+UPDATE debtor
+SET debtor_no = :debtorNo, payment_terms_days = :paymentTermsDays,
+    default_revenue_account_no = :defaultRevenueAccountNo, default_bu_code = :defaultBuCode, notes = :notes,
+    is_active = :isActive, einvoice_format = :einvoiceFormat, updated_at = :updatedAt
+WHERE debtor.id = :id;
+
+-- A partner merge re-points the losing party's debtor role at the survivor.
+movePartner:
+UPDATE debtor SET partner_id = :partnerId, updated_at = :updatedAt WHERE debtor.id = :id;
+
+delete:
+DELETE FROM debtor WHERE debtor.id = :id;
+
+selectById:
+SELECT debtor.id, debtor.shop_id, debtor.partner_id, debtor.customer_id, debtor.debtor_no,
+       debtor.default_revenue_account_no, debtor.default_bu_code, debtor.payment_terms_days, debtor.is_active,
+       debtor.notes, debtor.einvoice_format, debtor.created_at, debtor.updated_at,
+       business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM debtor JOIN business_partner ON business_partner.id = debtor.partner_id
+WHERE debtor.id = :id;
+
+-- business_partner.vat_id is deliberately not unique: the lowest debtor id wins.
+selectByVatId:
+SELECT debtor.id, debtor.shop_id, debtor.partner_id, debtor.customer_id, debtor.debtor_no,
+       debtor.default_revenue_account_no, debtor.default_bu_code, debtor.payment_terms_days, debtor.is_active,
+       debtor.notes, debtor.einvoice_format, debtor.created_at, debtor.updated_at,
+       business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM debtor JOIN business_partner ON business_partner.id = debtor.partner_id
+WHERE business_partner.vat_id = :vatId
+ORDER BY debtor.id
+LIMIT 1;
+
+selectByDebtorNo:
+SELECT debtor.id, debtor.shop_id, debtor.partner_id, debtor.customer_id, debtor.debtor_no,
+       debtor.default_revenue_account_no, debtor.default_bu_code, debtor.payment_terms_days, debtor.is_active,
+       debtor.notes, debtor.einvoice_format, debtor.created_at, debtor.updated_at,
+       business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM debtor JOIN business_partner ON business_partner.id = debtor.partner_id
+WHERE debtor.debtor_no = :debtorNo
+ORDER BY debtor.id
+LIMIT 1;
+
+selectByPartnerId:
+SELECT debtor.id, debtor.shop_id, debtor.partner_id, debtor.customer_id, debtor.debtor_no,
+       debtor.default_revenue_account_no, debtor.default_bu_code, debtor.payment_terms_days, debtor.is_active,
+       debtor.notes, debtor.einvoice_format, debtor.created_at, debtor.updated_at,
+       business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM debtor JOIN business_partner ON business_partner.id = debtor.partner_id
+WHERE debtor.partner_id = :partnerId;
+
+selectByPartnerIds:
+SELECT debtor.id, debtor.shop_id, debtor.partner_id, debtor.customer_id, debtor.debtor_no,
+       debtor.default_revenue_account_no, debtor.default_bu_code, debtor.payment_terms_days, debtor.is_active,
+       debtor.notes, debtor.einvoice_format, debtor.created_at, debtor.updated_at,
+       business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM debtor JOIN business_partner ON business_partner.id = debtor.partner_id
+WHERE debtor.partner_id IN ?
+ORDER BY debtor.id;
+
+selectActive:
+SELECT debtor.id, debtor.shop_id, debtor.partner_id, debtor.customer_id, debtor.debtor_no,
+       debtor.default_revenue_account_no, debtor.default_bu_code, debtor.payment_terms_days, debtor.is_active,
+       debtor.notes, debtor.einvoice_format, debtor.created_at, debtor.updated_at,
+       business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM debtor JOIN business_partner ON business_partner.id = debtor.partner_id
+WHERE debtor.is_active = TRUE
+ORDER BY business_partner."name", debtor.id;
+
+-- The list page: one filter, written out in both queries (optionally active only, optional lower-cased search
+-- pattern over name, city, VAT id and debtor no.), ordered by name then id. :activeOnly is 'Y' or NULL; it is
+-- also compared with 'Y' because SQLDelight cannot type a parameter that appears only under IS NULL.
+selectPage:
+SELECT debtor.id, debtor.shop_id, debtor.partner_id, debtor.customer_id, debtor.debtor_no,
+       debtor.default_revenue_account_no, debtor.default_bu_code, debtor.payment_terms_days, debtor.is_active,
+       debtor.notes, debtor.einvoice_format, debtor.created_at, debtor.updated_at,
+       business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM debtor JOIN business_partner ON business_partner.id = debtor.partner_id
+WHERE (CAST(:activeOnly AS TEXT) IS NULL OR (CAST(:activeOnly AS TEXT) = 'Y' AND debtor.is_active = TRUE))
+  AND (CAST(:pattern AS TEXT) IS NULL
+       OR lower(business_partner."name") LIKE CAST(:pattern AS TEXT)
+       OR lower(business_partner.city) LIKE CAST(:pattern AS TEXT)
+       OR lower(business_partner.vat_id) LIKE CAST(:pattern AS TEXT)
+       OR lower(debtor.debtor_no) LIKE CAST(:pattern AS TEXT))
+ORDER BY business_partner."name", debtor.id
+LIMIT :limit OFFSET :offset;
+
+countFiltered:
+SELECT COUNT(*)
+FROM debtor JOIN business_partner ON business_partner.id = debtor.partner_id
+WHERE (CAST(:activeOnly AS TEXT) IS NULL OR (CAST(:activeOnly AS TEXT) = 'Y' AND debtor.is_active = TRUE))
+  AND (CAST(:pattern AS TEXT) IS NULL
+       OR lower(business_partner."name") LIKE CAST(:pattern AS TEXT)
+       OR lower(business_partner.city) LIKE CAST(:pattern AS TEXT)
+       OR lower(business_partner.vat_id) LIKE CAST(:pattern AS TEXT)
+       OR lower(debtor.debtor_no) LIKE CAST(:pattern AS TEXT));
+
+-- Every sales_invoice row of the debtor, cancelled ones included (retention data under section 147 AO).
+countSalesInvoices:
+SELECT COUNT(*) FROM sales_invoice WHERE sales_invoice.debtor_id = :debtorId;

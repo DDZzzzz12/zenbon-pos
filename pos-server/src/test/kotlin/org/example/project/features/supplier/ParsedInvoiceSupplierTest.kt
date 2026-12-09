@@ -4,13 +4,14 @@ import kotlinx.datetime.LocalDate
 import org.example.project.einvoice.model.EInvoice
 import org.example.project.einvoice.model.EInvoiceFormat
 import org.example.project.einvoice.model.EInvoiceParty
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
 import org.example.project.features.document.data.service.ParsedInvoiceWriter
-import org.example.project.features.document.domain.models.Invoice
-import org.example.project.features.supplier.domain.models.Supplier
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.features.document.domain.repository.InvoiceRecordRepository
+import org.example.project.features.partner.domain.repository.BusinessPartnerRepository
+import org.example.project.features.supplier.data.service.InvoiceSupplierAssignment
+import org.example.project.features.supplier.data.service.SupplierResolver
+import org.example.project.features.supplier.domain.repository.SupplierRepository
+import org.example.project.testutils.seed.accounting.AccountingScopeTest
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -18,17 +19,30 @@ import kotlin.test.assertNotNull
 /**
  * The parse path must leave every invoice linked to a creditor.
  *
- * Goes through [ParsedInvoiceWriter.write] rather than calling the resolver directly — the point of
+ * Goes through [ParsedInvoiceWriter.write] and [ParsedInvoiceWriter.linkSupplier] rather than calling the resolver directly — the point of
  * this task is the *wiring*, so a test that bypassed the writer would pass whether or not the
  * wiring exists.
  *
  * Each assertion runs in its own transaction, following [ParsedInvoiceWriter]'s own test: inside one
- * transaction Exposed's identity map can serve back the entity just written rather than what the
+ * transaction the former Exposed identity map could serve back the entity just written rather than what the
  * columns actually stored.
  */
-class ParsedInvoiceSupplierTest {
-    private val repo = DocumentRepositoryImpl()
-    private val writer = ParsedInvoiceWriter(repo)
+@Tag("testdb")
+class ParsedInvoiceSupplierTest : AccountingScopeTest() {
+    private val invoices by lazy { repository<InvoiceRecordRepository>() }
+    private val writer by lazy {
+        ParsedInvoiceWriter(
+            invoices,
+            InvoiceSupplierAssignment(SupplierResolver(repository<SupplierRepository>(), repository<BusinessPartnerRepository>()), invoices),
+        )
+    }
+
+    /** The parse path's two steps, each in its own transaction, as the upload runs them. */
+    private fun writeAndLink(invoice: EInvoice): Long {
+        val invoiceId = tx { writer.write(invoice, sourceDocumentId = null) }
+        tx { writer.linkSupplier(invoiceId) }
+        return invoiceId
+    }
 
     private fun parsed(
         invoiceNumber: String,
@@ -54,41 +68,34 @@ class ParsedInvoiceSupplierTest {
 
     @Test
     fun `writing a parsed invoice links a supplier`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            val invoiceId = transaction { writer.write(parsed("RE-1"), sourceDocumentId = null) }
+        val invoiceId = writeAndLink(parsed("RE-1"))
 
-            transaction {
-                val stored = Invoice.findById(invoiceId)!!
-                assertNotNull(stored.supplier, "the parse path must resolve a creditor")
-                assertEquals("Metro AG", stored.supplier?.partner?.name)
-                assertEquals("DE123456789", stored.supplier?.partner?.vatId)
-                assertEquals(1, Supplier.all().count())
-            }
+        tx {
+            val stored = fx.invoices.findById(invoiceId)!!
+            val supplier = stored.supplierId?.let { fx.suppliers.findById(it) }
+            assertNotNull(supplier, "the parse path must resolve a creditor")
+            assertEquals("Metro AG", supplier?.partner?.name)
+            assertEquals("DE123456789", supplier?.partner?.vatId)
+            assertEquals(1, fx.suppliers.all().count())
         }
     }
 
     @Test
     fun `a second invoice from the same VAT id does not create a second supplier`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            transaction { writer.write(parsed("RE-1"), sourceDocumentId = null) }
-            transaction { writer.write(parsed("RE-2"), sourceDocumentId = null) }
+        writeAndLink(parsed("RE-1"))
+        writeAndLink(parsed("RE-2"))
 
-            transaction { assertEquals(1, Supplier.all().count()) }
-        }
+        tx { assertEquals(1, fx.suppliers.all().count()) }
     }
 
     @Test
     fun `the parsed payment IBAN joins the supplier's known set`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            val invoiceId =
-                transaction {
-                    writer.write(parsed("RE-1", iban = "DE89370400440532013000"), sourceDocumentId = null)
-                }
+        val invoiceId = writeAndLink(parsed("RE-1", iban = "DE89370400440532013000"))
 
-            transaction {
-                val supplier = Invoice.findById(invoiceId)!!.supplier!!
-                assertEquals(listOf("DE89370400440532013000"), supplier.partner.bankAccounts.map { it.iban })
-            }
+        tx {
+            val supplier = fx.suppliers.findById(fx.invoices.findById(invoiceId)!!.supplierId!!)!!
+            val ibans = fx.rowsOf("supplier_bank_account", "partner_id" to supplier.partner.id).map { it["iban"] }
+            assertEquals(listOf("DE89370400440532013000"), ibans)
         }
     }
 }

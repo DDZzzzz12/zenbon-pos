@@ -1,27 +1,19 @@
 package org.example.project.features.customexport
 
-import kotlinx.coroutines.runBlocking
 import kotlinx.datetime.LocalDate
-import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.customexport.CustomExportDto
+import org.example.project.core.domain.dto.employee.EmployeeInfoDto
 import org.example.project.core.domain.enums.auth.Capability
 import org.example.project.features.customexport.data.service.CustomExportServiceImpl
-import org.example.project.features.customexport.domain.models.ExportDefinition
-import org.example.project.features.customexport.domain.models.ExportDefinitionField
-import org.example.project.features.employee.database.tables.EmployeeInfoTable
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.setup.domain.models.ShopInfo
+import org.example.project.features.customexport.domain.models.ExportDefinitionFieldRecord
+import org.example.project.features.customexport.domain.models.NewExportDefinition
+import org.example.project.features.customexport.domain.repository.ExportDefinitionRepository
+import org.example.project.features.employee.domain.repository.EmployeeInfoRepository
 import org.example.project.features.terminal.domain.TerminalEmployee
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.dao.id.EntityID
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
-import org.jetbrains.exposed.v1.jdbc.update
+import org.example.project.testutils.seed.TestDbScope
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.util.UUID
 import kotlin.test.assertEquals
@@ -39,42 +31,40 @@ import kotlin.test.assertTrue
  *  - the file carries no pay, no date of birth, no address and no login name, which is asserted as
  *    the **whole** heading row rather than as a set of absences.
  */
+@Tag("testdb")
 @DisplayName("Personal, end to end")
 class StaffRunTest {
-    private val service = CustomExportServiceImpl()
-
     @Test
     fun `a Personal export writes the staff list and leaves a missing personnel record blank`() {
         val held = setOf(Capability.EMPLOYEE_READ)
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                val manager = TestData.createManager(employeeNumber = "MGR-1", username = "berger").id.value
-                TestData.createCashier(employeeNumber = "CSH-1", username = "claus")
-                personnelRecord(
-                    manager,
-                    first = "Anna",
-                    last = "Berger",
-                    jobTitle = "Filialleitung",
-                    hireDate = LocalDate.parse("2024-04-01"),
-                )
+        exportTest { shop ->
+            val service = customExportService()
+            val manager = seed.manager(employeeNumber = "MGR-1", username = "berger").id
+            seed.cashier(employeeNumber = "CSH-1", username = "claus")
+            personnelRecord(
+                manager,
+                first = "Anna",
+                last = "Berger",
+                jobTitle = "Filialleitung",
+                hireDate = LocalDate.parse("2024-04-01"),
+            )
 
-                val saved = service.save(staffRequest(), held, "admin")
-                val result = service.run(saved.id, held)
-                val lines = result.bytes.asCsvLines()
+            val saved = service.save(staffRequest(), held, "admin")
+            val result = service.run(saved.id, held)
+            val lines = result.bytes.asCsvLines()
 
-                assertEquals(2, result.rowCount, "one row per member of staff, personnel record or not")
-                assertEquals(3, lines.size, "heading plus two data rows, counted in the produced file")
-                assertEquals("Personalnummer;Rolle;Status;Vorname;Nachname;Position;Eintritt", lines.first())
-                assertEquals(
-                    setOf(
-                        "MGR-1;MANAGER;ACTIVE;Anna;Berger;Filialleitung;2024-04-01",
-                        "CSH-1;CASHIER;ACTIVE;;;;",
-                    ),
-                    lines.drop(1).toSet(),
-                    "the colleague with no personnel record is still on the list, with the four cells " +
-                        "that come from it left empty rather than the row dropped",
-                )
-            }
+            assertEquals(2, result.rowCount, "one row per member of staff, personnel record or not")
+            assertEquals(3, lines.size, "heading plus two data rows, counted in the produced file")
+            assertEquals("Personalnummer;Rolle;Status;Vorname;Nachname;Position;Eintritt", lines.first())
+            assertEquals(
+                setOf(
+                    "MGR-1;MANAGER;ACTIVE;Anna;Berger;Filialleitung;2024-04-01",
+                    "CSH-1;CASHIER;ACTIVE;;;;",
+                ),
+                lines.drop(1).toSet(),
+                "the colleague with no personnel record is still on the list, with the four cells " +
+                    "that come from it left empty rather than the row dropped",
+            )
         }
     }
 
@@ -89,24 +79,23 @@ class StaffRunTest {
     @Test
     fun `a definition naming a withheld staff column cannot be saved`() {
         val held = setOf(Capability.EMPLOYEE_READ)
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                listOf("personal.username", "employee_info:by:employee_id.salary", "personal.password_hash").forEach { key ->
-                    val thrown =
-                        runCatching {
-                            service.save(
-                                CustomExportDto.SaveDefinitionRequestDto(
-                                    name = "Verboten",
-                                    subjectKey = "personal",
-                                    fields = listOf(CustomExportDto.DefinitionFieldDto(key, 0, "Spalte")),
-                                ),
-                                held,
-                                "admin",
-                            )
-                        }.exceptionOrNull()
+        exportTest { shop ->
+            val service = customExportService()
+            listOf("personal.username", "employee_info:by:employee_id.salary", "personal.password_hash").forEach { key ->
+                val thrown =
+                    runCatching {
+                        service.save(
+                            CustomExportDto.SaveDefinitionRequestDto(
+                                name = "Verboten",
+                                subjectKey = "personal",
+                                fields = listOf(CustomExportDto.DefinitionFieldDto(key, 0, "Spalte")),
+                            ),
+                            held,
+                            "admin",
+                        )
+                    }.exceptionOrNull()
 
-                    assertTrue(thrown != null, "'$key' was accepted as an export column")
-                }
+                assertTrue(thrown != null, "'$key' was accepted as an export column")
             }
         }
     }
@@ -129,37 +118,36 @@ class StaffRunTest {
     @Test
     fun `a definition naming a per-head figure is refused at save`() {
         val held = setOf(Capability.EMPLOYEE_READ, Capability.INVOICE_READ, Capability.CASHBOOK_READ, Capability.BILL_READ)
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                listOf(
-                    "sales_invoice:by:issued_by~sum@period",
-                    "sales_invoice:by:issued_by~count",
-                    "sales_invoice:by:cancelled_by~last",
-                    "kassenbuch_header:by:employee_id.kassenbuch_line_item:by:header_id~sum",
-                ).forEach { key ->
-                    val thrown =
-                        runCatching {
-                            service.save(
-                                CustomExportDto.SaveDefinitionRequestDto(
-                                    name = "Leistung",
-                                    subjectKey = "personal",
-                                    fields =
-                                        listOf(
-                                            CustomExportDto.DefinitionFieldDto("personal.employee_number", 0, "Nr"),
-                                            CustomExportDto.DefinitionFieldDto(key, 1, "Umsatz"),
-                                        ),
-                                ),
-                                held,
-                                "admin",
-                            )
-                        }.exceptionOrNull()
+        exportTest { shop ->
+            val service = customExportService()
+            listOf(
+                "sales_invoice:by:issued_by~sum@period",
+                "sales_invoice:by:issued_by~count",
+                "sales_invoice:by:cancelled_by~last",
+                "kassenbuch_header:by:employee_id.kassenbuch_line_item:by:header_id~sum",
+            ).forEach { key ->
+                val thrown =
+                    runCatching {
+                        service.save(
+                            CustomExportDto.SaveDefinitionRequestDto(
+                                name = "Leistung",
+                                subjectKey = "personal",
+                                fields =
+                                    listOf(
+                                        CustomExportDto.DefinitionFieldDto("personal.employee_number", 0, "Nr"),
+                                        CustomExportDto.DefinitionFieldDto(key, 1, "Umsatz"),
+                                    ),
+                            ),
+                            held,
+                            "admin",
+                        )
+                    }.exceptionOrNull()
 
-                    assertTrue(thrown is PosException, "'$key' was accepted onto a staff export: $thrown")
-                    assertTrue(
-                        thrown.message.orEmpty().contains("Leistungsdaten"),
-                        "the refusal must say why rather than read as a missing column: ${thrown.message}",
-                    )
-                }
+                assertTrue(thrown is PosException, "'$key' was accepted onto a staff export: $thrown")
+                assertTrue(
+                    thrown.message.orEmpty().contains("Leistungsdaten"),
+                    "the refusal must say why rather than read as a missing column: ${thrown.message}",
+                )
             }
         }
     }
@@ -174,41 +162,38 @@ class StaffRunTest {
     @Test
     fun `a definition stored before the suppression is refused at run`() {
         val held = setOf(Capability.EMPLOYEE_READ, Capability.INVOICE_READ)
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                TestData.createManager(employeeNumber = "MGR-9", username = "vogel")
-                val definitionId =
-                    transaction {
-                        val definition =
-                            ExportDefinition.new {
-                                shop = ShopInfo.all().first()
-                                name = "Umsatz je Mitarbeiter"
-                                subjectKey = "personal"
-                                createdByEmployeeId = "admin"
-                            }
-                        ExportDefinitionField.new {
-                            this.definition = definition
-                            fieldKey = "personal.employee_number"
-                            position = 0
-                            heading = "Personalnummer"
-                        }
-                        ExportDefinitionField.new {
-                            this.definition = definition
-                            fieldKey = "sales_invoice:by:issued_by~sum"
-                            position = 1
-                            heading = "Umsatz"
-                        }
-                        definition.id.value
-                    }
+        exportTest { shop ->
+            val service = customExportService()
+            seed.manager(employeeNumber = "MGR-9", username = "vogel")
+            val definitionId =
+                seed.write {
+                    seed
+                        .repository<ExportDefinitionRepository>()
+                        .create(
+                            NewExportDefinition(
+                                shopId = shop,
+                                name = "Umsatz je Mitarbeiter",
+                                subjectKey = "personal",
+                                createdByEmployeeId = "admin",
+                                dateFrom = null,
+                                dateTo = null,
+                                enabledToggles = null,
+                                fields =
+                                    listOf(
+                                        ExportDefinitionFieldRecord("personal.employee_number", 0, "Personalnummer"),
+                                        ExportDefinitionFieldRecord("sales_invoice:by:issued_by~sum", 1, "Umsatz"),
+                                    ),
+                            ),
+                        ).id
+                }
 
-                val thrown = runCatching { service.run(definitionId, held) }.exceptionOrNull()
+            val thrown = runCatching { service.run(definitionId, held) }.exceptionOrNull()
 
-                assertTrue(thrown is PosException, "the stored per-head figure ran: $thrown")
-                assertTrue(
-                    thrown.message.orEmpty().contains("Leistungsdaten"),
-                    "the refusal must name the reason, not report a broken definition: ${thrown.message}",
-                )
-            }
+            assertTrue(thrown is PosException, "the stored per-head figure ran: $thrown")
+            assertTrue(
+                thrown.message.orEmpty().contains("Leistungsdaten"),
+                "the refusal must name the reason, not report a broken definition: ${thrown.message}",
+            )
         }
     }
 
@@ -227,27 +212,24 @@ class StaffRunTest {
     @Test
     fun `the shared terminal-device account is not exported as staff`() {
         val held = setOf(Capability.EMPLOYEE_READ)
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                val seeded =
-                    transaction {
-                        Employee.find { EmployeeTable.username eq TerminalEmployee.USERNAME }.count()
-                    }
-                assertEquals(1, seeded, "the device account must exist for this test to mean anything")
+        exportTest { shop ->
+            val service = customExportService()
+            val seeded =
+                sql.long("SELECT count(*) FROM employees WHERE username = ?", TerminalEmployee.USERNAME)
+            assertEquals(1L, seeded, "the device account must exist for this test to mean anything")
 
-                TestData.createCashier(employeeNumber = "CSH-2", username = "moor")
+            seed.cashier(employeeNumber = "CSH-2", username = "moor")
 
-                val saved = service.save(staffRequest(), held, "admin")
-                val result = service.run(saved.id, held)
-                val lines = result.bytes.asCsvLines()
+            val saved = service.save(staffRequest(), held, "admin")
+            val result = service.run(saved.id, held)
+            val lines = result.bytes.asCsvLines()
 
-                assertEquals(1, result.rowCount, "the cashier, and nothing standing in for a device")
-                assertEquals(listOf("CSH-2;CASHIER;ACTIVE;;;;"), lines.drop(1))
-                assertTrue(
-                    lines.none { it.contains(TerminalEmployee.EMPLOYEE_NUMBER) || it.contains("TERMINAL_DEVICE") },
-                    "the device account was written into the staff export: $lines",
-                )
-            }
+            assertEquals(1, result.rowCount, "the cashier, and nothing standing in for a device")
+            assertEquals(listOf("CSH-2;CASHIER;ACTIVE;;;;"), lines.drop(1))
+            assertTrue(
+                lines.none { it.contains(TerminalEmployee.EMPLOYEE_NUMBER) || it.contains("TERMINAL_DEVICE") },
+                "the device account was written into the staff export: $lines",
+            )
         }
     }
 
@@ -269,31 +251,24 @@ class StaffRunTest {
                 ),
         )
 
-    /** The personnel record, written on both sides exactly as `EmployeeInfoRepositoryImpl` does. */
-    private fun personnelRecord(
+    /** The personnel record, written on both sides by `EmployeeInfoRepository.createEmployeeInfo`. */
+    private fun TestDbScope.personnelRecord(
         employee: UUID,
         first: String,
         last: String,
         jobTitle: String,
         hireDate: LocalDate,
     ) {
-        transaction {
-            val infoId: EntityID<Int> =
-                EmployeeInfoTable.insert {
-                    it[EmployeeInfoTable.employeeId] = employee
-                    it[EmployeeInfoTable.firstName] = first
-                    it[EmployeeInfoTable.lastName] = last
-                    it[EmployeeInfoTable.jobTitle] = jobTitle
-                    it[EmployeeInfoTable.hireDate] = hireDate
-                    it[EmployeeInfoTable.createdAt] = STAMP
-                    it[EmployeeInfoTable.updatedAt] = STAMP
-                }[EmployeeInfoTable.id]
-
-            EmployeeTable.update({ EmployeeTable.id eq employee }) { it[EmployeeTable.infoId] = infoId }
+        seed.write {
+            seed.repository<EmployeeInfoRepository>().createEmployeeInfo(
+                EmployeeInfoDto.CreateEmployeeInfoRequestDto(
+                    employeeId = employee.toString(),
+                    firstName = first,
+                    lastName = last,
+                    jobTitle = jobTitle,
+                    hireDate = hireDate.toString(),
+                ),
+            )
         }
-    }
-
-    private companion object {
-        val STAMP: LocalDateTime = LocalDateTime.parse("2026-03-01T10:00")
     }
 }

@@ -13,17 +13,23 @@
 package org.example.project.features.cardTerminal.data.service
 
 import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.cardTerminal.CardSettlementDto
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.cardTerminal.domain.models.CardSettlement
-import org.example.project.features.cardTerminal.domain.models.CardSettlementDetail
+import org.example.project.db.Transactor
+import org.example.project.features.cardTerminal.domain.models.CardSettlementDetailRecord
+import org.example.project.features.cardTerminal.domain.models.CardSettlementRecord
+import org.example.project.features.cardTerminal.domain.models.NewCardSettlement
+import org.example.project.features.cardTerminal.domain.models.NewCardSettlementDetail
 import org.example.project.features.cardTerminal.domain.repository.CardSettlementRepository
 import org.example.project.features.cardTerminal.domain.repository.CardTerminalRepository
 import org.example.project.features.cardTerminal.domain.repository.CardTransactionRepository
 import org.example.project.features.cardTerminal.domain.service.CardSettlementService
 import org.example.project.features.cardTerminal.zvt.models.ZvtTransactionResult
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 import org.example.project.utils.formatter.currentTimeStamp
 import org.slf4j.LoggerFactory
 
@@ -31,19 +37,21 @@ import org.slf4j.LoggerFactory
  * Implementation of [CardSettlementService].
  *
  * Drives end-of-day settlement through the ZVT client, then persists
- * [CardSettlement] and [CardSettlementDetail] records. Supports
+ * [CardSettlementRecord] and [CardSettlementDetailRecord] records. Supports
  * reconciliation by comparing terminal totals against POS transaction records.
  *
  * @property terminalService Provides access to active ZvtClient instances
  * @property terminalRepository For reading terminal metadata
  * @property transactionRepository For reading unsettled card transactions
  * @property settlementRepository For persisting settlement records
+ * @property tx The transaction boundary; the terminal I/O (print totals, end of day) runs outside it
  */
 class CardSettlementServiceImpl(
     private val terminalService: CardTerminalServiceImpl,
     private val terminalRepository: CardTerminalRepository,
     private val transactionRepository: CardTransactionRepository,
     private val settlementRepository: CardSettlementRepository,
+    private val tx: Transactor,
 ) : CardSettlementService {
     private val logger = LoggerFactory.getLogger(CardSettlementServiceImpl::class.java)
 
@@ -51,7 +59,7 @@ class CardSettlementServiceImpl(
         val client = terminalService.getClient(terminalId) ?: throw cardTerminalDisconnected(terminalId)
 
         val terminalName =
-            dbQuery {
+            tx.run {
                 terminalRepository.getById(terminalId)?.name ?: "Unknown"
             }
 
@@ -68,9 +76,9 @@ class CardSettlementServiceImpl(
             }
 
         val posTotals =
-            dbQuery {
-                val lastSettlement = settlementRepository.getLastSettlementTime(terminalId)
-                val txs = transactionRepository.getByTerminalIdSinceLastSettlement(terminalId, lastSettlement)
+            tx.run {
+                val lastSettlement = settlementRepository.lastSuccessfulSettlementTime(terminalId)
+                val txs = transactionRepository.listByTerminalSince(terminalId, lastSettlement)
                 txs
                     .groupBy { Pair(it.cardType ?: 0, it.cardTypeName ?: "Unknown") }
                     .map { (key, group) ->
@@ -107,19 +115,24 @@ class CardSettlementServiceImpl(
         val r =
             try {
                 client.endOfDay()
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 // Store a failed settlement record so history is preserved.
                 try {
-                    dbQuery {
+                    tx.run(write = true) {
                         settlementRepository.create(
-                            cardTerminalId = terminalId,
-                            zbonId = zbonId,
-                            settlementTime = now,
-                            success = false,
-                            resultCode = -1,
-                            receiptText = null,
-                            totalAmountCents = 0,
-                            totalTransactionCount = 0,
+                            NewCardSettlement(
+                                cardTerminalId = terminalId,
+                                zbonId = zbonId,
+                                settlementTime = now,
+                                success = false,
+                                resultCode = -1,
+                                receiptText = null,
+                                totalAmountCents = 0,
+                                totalTransactionCount = 0,
+                            ),
+                            emptyList(),
                         )
                     }
                 } catch (storeErr: Exception) {
@@ -130,39 +143,54 @@ class CardSettlementServiceImpl(
             }
 
         val totals = parseTerminalTotals(r)
-        return dbQuery {
-            val settlement =
-                settlementRepository.create(
-                    cardTerminalId = terminalId,
-                    zbonId = zbonId,
-                    settlementTime = now,
-                    success = r.approved,
-                    resultCode = r.resultCode,
-                    receiptText = r.receiptText.joinToString("\n").takeIf { it.isNotBlank() },
-                    totalAmountCents = r.amountCents,
-                    totalTransactionCount = totals.sumOf { it.transactionCount },
-                )
-            totals.forEach { total ->
-                settlementRepository.createDetail(
-                    cardSettlementId = settlement.id.value,
-                    cardType = total.cardType,
-                    cardTypeName = total.cardTypeName,
-                    transactionCount = total.transactionCount,
-                    totalAmountCents = total.totalAmountCents,
-                )
-            }
-            settlement.toResponse()
-        }
+        return recordSettlement(terminalId, zbonId, now, r, totals)
     }
 
+    /**
+     * Stores the settlement and its details in one transaction, [NonCancellable]: once the terminal has closed its day, a
+     * caller that goes away must not leave that day without its `card_settlement` row. The device call stays cancellable.
+     */
+    private suspend fun recordSettlement(
+        terminalId: Long,
+        zbonId: Long?,
+        now: LocalDateTime,
+        r: ZvtTransactionResult,
+        totals: List<CardSettlementDto.CardTypeTotalsDto>,
+    ): CardSettlementDto.CardSettlementResponseDto =
+        withContext(NonCancellable) {
+            tx.run(write = true) {
+                settlementRepository
+                    .create(
+                        NewCardSettlement(
+                            cardTerminalId = terminalId,
+                            zbonId = zbonId,
+                            settlementTime = now,
+                            success = r.approved,
+                            resultCode = r.resultCode,
+                            receiptText = r.receiptText.joinToString("\n").takeIf { it.isNotBlank() },
+                            totalAmountCents = r.amountCents,
+                            totalTransactionCount = totals.sumOf { it.transactionCount },
+                        ),
+                        totals.map {
+                            NewCardSettlementDetail(
+                                cardType = it.cardType,
+                                cardTypeName = it.cardTypeName,
+                                transactionCount = it.transactionCount,
+                                totalAmountCents = it.totalAmountCents,
+                            )
+                        },
+                    ).toResponse()
+            }
+        }
+
     override suspend fun getSettlementsByZbon(zbonId: Long): List<CardSettlementDto.CardSettlementResponseDto> =
-        dbQuery {
-            settlementRepository.getByZbonId(zbonId).map { it.toResponse() }
+        tx.run {
+            settlementRepository.listByZbon(zbonId).map { it.toResponse() }
         }
 
     override suspend fun getReconciliationReport(zbonId: Long): CardSettlementDto.ReconciliationReportDto =
-        dbQuery {
-            val settlements = settlementRepository.getByZbonId(zbonId)
+        tx.run {
+            val settlements = settlementRepository.listByZbon(zbonId)
             val dtos = settlements.map { it.toResponse() }
             val totalAmount = settlements.sumOf { it.totalAmountCents }
             val totalCount = settlements.sumOf { it.totalTransactionCount }
@@ -231,11 +259,11 @@ class CardSettlementServiceImpl(
 
     // ===== Mapping =====
 
-    private fun CardSettlement.toResponse(): CardSettlementDto.CardSettlementResponseDto =
+    private fun CardSettlementRecord.toResponse(): CardSettlementDto.CardSettlementResponseDto =
         CardSettlementDto.CardSettlementResponseDto(
-            id = id.value,
-            cardTerminalId = cardTerminal.id.value,
-            zbonId = zbon?.id?.value,
+            id = id,
+            cardTerminalId = cardTerminalId,
+            zbonId = zbonId,
             settlementTime = settlementTime.toString(),
             success = success,
             resultCode = resultCode,
@@ -246,10 +274,10 @@ class CardSettlementServiceImpl(
             createdAt = createdAt.toString(),
         )
 
-    private fun CardSettlementDetail.toDetailDto(): CardSettlementDto.CardSettlementDetailDto =
+    private fun CardSettlementDetailRecord.toDetailDto(): CardSettlementDto.CardSettlementDetailDto =
         CardSettlementDto.CardSettlementDetailDto(
-            id = id.value,
-            cardSettlementId = cardSettlement.id.value,
+            id = id,
+            cardSettlementId = cardSettlementId,
             cardType = cardType,
             cardTypeName = cardTypeName,
             transactionCount = transactionCount,

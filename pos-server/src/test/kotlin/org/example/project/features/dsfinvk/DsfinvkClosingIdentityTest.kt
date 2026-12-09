@@ -3,21 +3,15 @@ package org.example.project.features.dsfinvk
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.bill.PaymentStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.payment.domain.models.PaymentType
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.features.payment.domain.models.PaymentTypeRecord
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -30,73 +24,74 @@ import kotlin.test.assertTrue
  * non-training Bons) == Z_SE_ZAHLUNGEN, and Σ(Bar rows) == Z_SE_BARZAHLUNGEN — by
  * construction, because payment.csv derives from the emitted datapayment rows.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K closing identity: payment.csv from datapayment rows")
 class DsfinvkClosingIdentityTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
     fun `payment csv equals datapayment sums and Z_SE fields, training tender excluded`() {
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            val zBon = TestData.createZBonFullDay(shop, admin, nummer = 1L)
-            val cash = TestData.createPaymentType("Cash", isCash = true)
-            val card = TestData.createPaymentType("Card", isCash = false)
-            val voucher = TestData.createPaymentType("Voucher", isCash = false, isVoucher = true)
-            val tws = TestData.createTableWithSession("CID1")
-            val session = TableSession.findById(tws.session.id)!!
-            val now = currentTimeStamp()
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val zBon = db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
+        val cash = db.seed.paymentType("Cash", isCash = true)
+        val card = db.seed.paymentType("Card", isCash = false)
+        val voucher = db.seed.paymentType("Voucher", isCash = false, isVoucher = true)
+        val tws = db.seed.tableSession("CID1")
+        val session = tws.sessionId
+        val now = currentTimeStamp()
 
-            fun bill(
-                number: String,
-                amount: String,
-                training: Boolean = false,
-            ): Bill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = number
-                    this.billAmount = BigDecimal(amount)
-                    this.paidAmount = BigDecimal(amount)
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                    this.isTraining = training
-                }
+        fun bill(
+            number: String,
+            amount: String,
+            training: Boolean = false,
+        ): Long =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = number,
+                billAmount = BigDecimal(amount),
+                paidAmount = BigDecimal(amount),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+                isTraining = training,
+            )
 
-            fun pay(
-                bill: Bill,
-                type: PaymentType,
-                amount: String,
-            ) {
-                Payment.new {
-                    this.bill = bill
-                    this.paymentType = type
-                    this.amount = BigDecimal(amount)
-                    this.currency = "EUR"
-                    this.paymentStatus = PaymentStatus.COMPLETED
-                    this.paymentTime = now
-                }
-            }
-
-            pay(bill("1001", "50.00"), cash, "50.00") // Bar 50
-            pay(bill("1002", "80.00"), card, "80.00") // Unbar/Karte 80
-            val mixed = bill("1003", "30.00")
-            pay(mixed, voucher, "20.00")
-            pay(mixed, cash, "10.00") // Bar 10, voucher netted
-            pay(bill("1004", "25.00", training = true), cash, "25.00") // AVTraining: tender excluded from closing
+        fun pay(
+            bill: Long,
+            type: PaymentTypeRecord,
+            amount: String,
+        ) {
+            db.fiscal.payment(
+                billId = bill,
+                paymentTypeId = type.id,
+                amount = BigDecimal(amount),
+                currency = "EUR",
+                paymentStatus = PaymentStatus.COMPLETED,
+                paymentTime = now,
+            )
         }
+
+        pay(bill("1001", "50.00"), cash, "50.00") // Bar 50
+        pay(bill("1002", "80.00"), card, "80.00") // Unbar/Karte 80
+        val mixed = bill("1003", "30.00")
+        pay(mixed, voucher, "20.00")
+        pay(mixed, cash, "10.00") // Bar 10, voucher netted
+        pay(bill("1004", "25.00", training = true), cash, "25.00") // AVTraining: tender excluded from closing
 
         val zip =
             runBlocking {

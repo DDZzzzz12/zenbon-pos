@@ -1,0 +1,72 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<LedgerImport xmlns="http://xml.datev.de/bedi/tps/ledger/v060" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://xml.datev.de/bedi/tps/ledger/v060 Belegverwaltung_online_ledger_import_v060.xsd" version="6.0" generator_info="Test Shop" generating_system="POS-KMP" xml_data="Kopie nur zur Verbuchung berechtigt nicht zum Vorsteuerabzug">
+  <consolidate consolidatedAmount="154.60" consolidatedDate="2026-03-02" consolidatedCurrencyCode="EUR">
+    <cashLedger>
+      <date>2026-03-02</date>
+      <amount>148.35</amount>
+      <accountNo>8400</accountNo>
+      <tax>19.00</tax>
+      <currencyCode>EUR</currencyCode>
+      <bookingText>TE19%</bookingText>
+    </cashLedger>
+    <cashLedger>
+      <date>2026-03-02</date>
+      <amount>0.25</amount>
+      <accountNo>8400</accountNo>
+      <tax>19.00</tax>
+      <currencyCode>EUR</currencyCode>
+      <bookingText>TEPfand19%</bookingText>
+    </cashLedger>
+    <cashLedger>
+      <date>2026-03-02</date>
+      <amount>-0.15</amount>
+      <accountNo>8400</accountNo>
+      <tax>19.00</tax>
+      <currencyCode>EUR</currencyCode>
+      <bookingText>TELeergut19%</bookingText>
+    </cashLedger>
+    <cashLedger>
+      <date>2026-03-02</date>
+      <amount>10.91</amount>
+      <accountNo>8300</accountNo>
+      <tax>7.00</tax>
+      <currencyCode>EUR</currencyCode>
+      <bookingText>TE7%</bookingText>
+    </cashLedger>
+    <cashLedger>
+      <date>2026-03-02</date>
+      <amount>30.00</amount>
+      <accountNo>8100</accountNo>
+      <currencyCode>EUR</currencyCode>
+      <bookingText>TE0%</bookingText>
+    </cashLedger>
+    <cashLedger>
+      <date>2026-03-02</date>
+      <amount>6.50</amount>
+      <accountNo>1590</accountNo>
+      <currencyCode>EUR</currencyCode>
+      <bookingText>TE:Trinkgeld (AN)</bookingText>
+    </cashLedger>
+    <cashLedger>
+      <date>2026-03-02</date>
+      <amount>-22.00</amount>
+      <accountNo>1360</accountNo>
+      <currencyCode>EUR</currencyCode>
+      <bookingText>TE:Unbare Zahlung: Card_GOLD</bookingText>
+    </cashLedger>
+    <cashLedger>
+      <date>2026-03-02</date>
+      <amount>-9.26</amount>
+      <accountNo>1360</accountNo>
+      <currencyCode>EUR</currencyCode>
+      <bookingText>TE:Unbare Zahlung: EC MIX</bookingText>
+    </cashLedger>
+    <cashLedger>
+      <date>2026-03-02</date>
+      <amount>-10.00</amount>
+      <accountNo>1700</accountNo>
+      <currencyCode>EUR</currencyCode>
+      <bookingText>TE:Unbare Zahlung: Gutschein VOU</bookingText>
+    </cashLedger>
+  </consolidate>
+</LedgerImport>

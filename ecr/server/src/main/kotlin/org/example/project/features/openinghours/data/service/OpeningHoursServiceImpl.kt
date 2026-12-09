@@ -8,34 +8,38 @@ import org.example.project.core.domain.enums.websocket.ChangeEntityType
 import org.example.project.core.domain.enums.websocket.DataChangeOperation
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.websocket.NotificationService
+import org.example.project.db.Transactor
+import org.example.project.features.openinghours.domain.models.NewOpeningHoursOverride
+import org.example.project.features.openinghours.domain.models.NewOpeningHoursSlot
+import org.example.project.features.openinghours.domain.models.OpeningHoursOverrideChange
 import org.example.project.features.openinghours.domain.repository.OpeningHoursRepository
 import org.example.project.features.openinghours.domain.service.OpeningHoursService
 import org.example.project.features.openinghours.mapper.toResponse
 import org.example.project.features.setup.domain.repository.ShopInfoRepository
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 import org.slf4j.LoggerFactory
 
 class OpeningHoursServiceImpl(
     private val repository: OpeningHoursRepository,
-    private val shopInfoRepository: ShopInfoRepository,
+    private val shops: ShopInfoRepository,
+    private val tx: Transactor,
 ) : OpeningHoursService {
     private val logger = LoggerFactory.getLogger(OpeningHoursServiceImpl::class.java)
 
     private fun resolveShopId(): Long {
         val shopInfo =
-            shopInfoRepository.findAll().firstOrNull()
+            shops.first()
                 ?: throw PosException(
                     PosErrorCode.VALIDATION_FAILED,
                     HttpStatusCode.BadRequest,
                     "No shop info configured",
                 )
-        return shopInfo.id.value
+        return shopInfo.shopId
     }
 
     override suspend fun getAll(): List<OpeningHoursDto.WeeklyResponseDto> {
         logger.info("getAll: fetching all weekly schedules")
-        return dbQuery {
+        return tx.run {
             val shopId = resolveShopId()
             repository.getAll(shopId).map { it.toResponse() }
         }
@@ -49,7 +53,7 @@ class OpeningHoursServiceImpl(
             throw validationFailed(e.message ?: "Invalid request")
         }
         val dtos =
-            dbQuery {
+            tx.run(write = true) {
                 val shopId = resolveShopId()
                 repository.deleteAll(shopId)
                 request.days
@@ -57,7 +61,7 @@ class OpeningHoursServiceImpl(
                         val openTime = LocalTime.parse(day.openTime)
                         val closeTime = LocalTime.parse(day.closeTime)
                         requireOpenBeforeClose(openTime, closeTime, day.isClosed)
-                        repository.createSlot(day.dayOfWeek, openTime, closeTime, day.isClosed, shopId)
+                        repository.createSlot(NewOpeningHoursSlot(day.dayOfWeek, openTime, closeTime, day.isClosed, shopId))
                     }.map { it.toResponse() }
             }
         NotificationService.notifyDataChange(ChangeEntityType.OPENING_HOURS, DataChangeOperation.UPDATED)
@@ -81,7 +85,7 @@ class OpeningHoursServiceImpl(
             } catch (e: IllegalArgumentException) {
                 throw validationFailed("Invalid endDate; expected ISO format")
             }
-        return dbQuery {
+        return tx.run {
             val shopId = resolveShopId()
             repository.getOverridesByDateRange(start, end, shopId).map { it.toResponse() }
         }
@@ -120,13 +124,13 @@ class OpeningHoursServiceImpl(
         requireOpenBeforeClose(openTime, closeTime, request.isClosed)
 
         val dto =
-            dbQuery {
+            tx.run(write = true) {
                 val shopId = resolveShopId()
                 val existing = repository.getOverrideByDate(date, shopId)
                 if (existing != null) {
                     throw duplicateOverride(date.toString())
                 }
-                repository.createOverride(date, openTime, closeTime, request.isClosed, request.reason, shopId).toResponse()
+                repository.createOverride(NewOpeningHoursOverride(date, openTime, closeTime, request.isClosed, request.reason, shopId)).toResponse()
             }
         NotificationService.notifyDataChange(ChangeEntityType.OPENING_HOURS, DataChangeOperation.CREATED, dto.id)
         return dto
@@ -143,29 +147,19 @@ class OpeningHoursServiceImpl(
             throw validationFailed(e.message ?: "Invalid request")
         }
         val dto =
-            dbQuery {
+            tx.run(write = true) {
                 val existing = repository.getOverrideById(id) ?: throw overrideNotFound(id)
-                request.openTime?.let {
-                    existing.openTime =
-                        try {
-                            LocalTime.parse(it)
-                        } catch (e: IllegalArgumentException) {
-                            throw validationFailed("Invalid openTime; expected ISO format")
-                        }
-                }
-                request.closeTime?.let {
-                    existing.closeTime =
-                        try {
-                            LocalTime.parse(it)
-                        } catch (e: IllegalArgumentException) {
-                            throw validationFailed("Invalid closeTime; expected ISO format")
-                        }
-                }
-                request.isClosed?.let { existing.isClosed = it }
-                request.reason?.let { existing.reason = it }
+                // `null` in the request keeps the stored value; the reason cannot be cleared.
+                val merged =
+                    OpeningHoursOverrideChange(
+                        openTime = request.openTime?.let { parseTime(it, "openTime") } ?: existing.openTime,
+                        closeTime = request.closeTime?.let { parseTime(it, "closeTime") } ?: existing.closeTime,
+                        isClosed = request.isClosed ?: existing.isClosed,
+                        reason = request.reason ?: existing.reason,
+                    )
                 // Checked on the merged result: an update may move only one end of the slot.
-                requireOpenBeforeClose(existing.openTime, existing.closeTime, existing.isClosed)
-                repository.updateOverride(existing).toResponse()
+                requireOpenBeforeClose(merged.openTime, merged.closeTime, merged.isClosed)
+                repository.updateOverride(id, merged)?.toResponse() ?: throw overrideNotFound(id)
             }
         NotificationService.notifyDataChange(ChangeEntityType.OPENING_HOURS, DataChangeOperation.UPDATED, id)
         return dto
@@ -173,39 +167,27 @@ class OpeningHoursServiceImpl(
 
     override suspend fun deleteOverride(id: Long) {
         logger.info("deleteOverride: id=$id")
-        dbQuery {
-            repository.getOverrideById(id) ?: throw overrideNotFound(id)
-            repository.deleteOverride(id)
+        tx.run(write = true) {
+            if (!repository.deleteOverride(id)) throw overrideNotFound(id)
         }
         NotificationService.notifyDataChange(ChangeEntityType.OPENING_HOURS, DataChangeOperation.DELETED, id)
     }
 
-    /**
-     * Must be called within an existing dbQuery transaction context.
-     * Callers (checkAvailability, autoAssign) already wrap in dbQuery.
-     */
-    override suspend fun resolveForDate(date: LocalDate): OpeningHoursService.ResolvedHours? {
+    /** Runs on the caller's transaction (the reservation checks already hold one); opens none of its own. */
+    override fun resolveForDate(date: LocalDate): OpeningHoursService.ResolvedHours? {
         logger.info("resolveForDate: date=$date")
         val shopId = resolveShopId()
 
         // Check override first
         val override = repository.getOverrideByDate(date, shopId)
         if (override != null) {
-            return if (override.isClosed) {
-                OpeningHoursService.ResolvedHours(isOpen = false, reason = override.reason)
-            } else {
-                OpeningHoursService.ResolvedHours(
-                    isOpen = true,
-                    slots =
-                        listOfNotNull(
-                            if (override.openTime != null && override.closeTime != null) {
-                                OpeningHoursService.ResolvedHours.TimeSlot(override.openTime!!, override.closeTime!!)
-                            } else {
-                                null
-                            },
-                        ),
-                )
+            if (override.isClosed) {
+                return OpeningHoursService.ResolvedHours(isOpen = false, reason = override.reason)
             }
+            val open = override.openTime
+            val close = override.closeTime
+            val slot = if (open != null && close != null) OpeningHoursService.ResolvedHours.TimeSlot(open, close) else null
+            return OpeningHoursService.ResolvedHours(isOpen = true, slots = listOfNotNull(slot))
         }
 
         // Fall back to weekly schedule
@@ -245,6 +227,16 @@ class OpeningHoursServiceImpl(
             "openTime ($openTime) must be before closeTime ($closeTime); overnight slots are not supported — split them at midnight",
         )
     }
+
+    private fun parseTime(
+        text: String,
+        field: String,
+    ): LocalTime =
+        try {
+            LocalTime.parse(text)
+        } catch (e: IllegalArgumentException) {
+            throw validationFailed("Invalid $field; expected ISO format")
+        }
 
     private fun overrideNotFound(id: Long) =
         PosException(

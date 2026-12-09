@@ -1,50 +1,23 @@
 package org.example.project.features.payment.domain.repository
 
-import org.example.project.features.payment.domain.models.PaymentType
+import kotlinx.datetime.LocalDateTime
+import org.example.project.features.payment.domain.models.PaymentTypeRecord
 
 /**
- * Repository interface for PaymentType data access.
- *
- * Defines the contract for all PaymentType database operations including
- * CRUD operations, querying, and business-specific data access patterns.
- * Returns plain entities or nullable types; exceptions propagate naturally
- * to the service layer.
+ * Data access for payment types. Returns [PaymentTypeRecord]s; never opens a transaction (the calling
+ * service owns it) and lets storage exceptions propagate.
  */
 interface PaymentTypeRepository {
-    /**
-     * Retrieves all payment types from the database.
-     *
-     * @param includeInactive Whether to include inactive payment types
-     * @return List of PaymentType entities
-     */
-    fun getAllPaymentTypes(includeInactive: Boolean = false): List<PaymentType>
+    /** All payment types ordered by name; inactive ones only when [includeInactive]. */
+    fun getAllPaymentTypes(includeInactive: Boolean = false): List<PaymentTypeRecord>
 
-    /**
-     * Retrieves a payment type by its unique identifier.
-     *
-     * @param id The unique identifier of the payment type
-     * @return PaymentType entity or null if not found
-     */
-    fun getPaymentTypeById(id: Long): PaymentType?
+    /** The payment type with this [id], or null. */
+    fun getPaymentTypeById(id: Long): PaymentTypeRecord?
 
-    /**
-     * Retrieves a payment type by its name.
-     *
-     * @param name The name of the payment type
-     * @return PaymentType entity or null if not found
-     */
-    fun getPaymentTypeByName(name: String): PaymentType?
+    /** The payment type named exactly [name], active or not, or null. */
+    fun findByName(name: String): PaymentTypeRecord?
 
-    /**
-     * Creates a new payment type in the database.
-     *
-     * @param name The name of the payment type
-     * @param en Optional English name for the payment type
-     * @param ch Optional Chinese name for the payment type
-     * @param isCash Whether this is a cash-related payment type
-     * @param isActive Whether the payment type is initially active
-     * @return Created PaymentType entity
-     */
+    /** Creates a payment type and returns it as stored; [isVoucher] marks the voucher tender. A duplicate name is a unique violation. */
     fun createPaymentType(
         name: String,
         en: String? = null,
@@ -52,19 +25,10 @@ interface PaymentTypeRepository {
         isCash: Boolean = false,
         isActive: Boolean,
         createsReceivable: Boolean = false,
-    ): PaymentType
+        isVoucher: Boolean = false,
+    ): PaymentTypeRecord
 
-    /**
-     * Updates an existing payment type in the database.
-     *
-     * @param id The unique identifier of the payment type to update
-     * @param name Optional new name for the payment type
-     * @param en Optional new English name for the payment type
-     * @param ch Optional new Chinese name for the payment type
-     * @param isCash Optional new cash-related flag for the payment type
-     * @param isActive Optional new active status for the payment type
-     * @return Updated PaymentType entity or null if not found
-     */
+    /** Updates the given fields (null keeps the stored value) and stamps `updated_at`; null for an unknown id. */
     fun updatePaymentType(
         id: Long,
         name: String? = null,
@@ -73,56 +37,27 @@ interface PaymentTypeRepository {
         isCash: Boolean? = null,
         isActive: Boolean? = null,
         createsReceivable: Boolean? = null,
-    ): PaymentType?
+        isVoucher: Boolean? = null,
+    ): PaymentTypeRecord?
 
-    /**
-     * Deletes a payment type from the database (soft delete - deactivates).
-     *
-     * @param id The unique identifier of the payment type to delete
-     * @throws NoSuchElementException if the payment type is not found
-     */
-    fun deletePaymentType(id: Long)
+    /** Soft delete: deactivates the type and leaves `updated_at`. False for an unknown id. */
+    fun deletePaymentType(id: Long): Boolean
 
-    /**
-     * Checks if a payment type name already exists.
-     *
-     * @param name The name to check for uniqueness
-     * @param excludeId Optional ID to exclude from the check (for updates)
-     * @return true if the name exists, false otherwise
-     */
+    /** Whether a payment type has this [name], ignoring the row [excludeId]. */
     fun existsByName(
         name: String,
         excludeId: Long? = null,
     ): Boolean
 
-    /**
-     * Retrieves active payment types only.
-     *
-     * @return List of active PaymentType entities
-     */
-    fun getActivePaymentTypes(): List<PaymentType>
+    /** The active payment types ordered by name. */
+    fun getActivePaymentTypes(): List<PaymentTypeRecord>
 
-    /**
-     * Counts total number of payment types.
-     *
-     * @param activeOnly Whether to count only active payment types
-     * @return Count as Long
-     */
+    /** The number of payment types; only active ones when [activeOnly]. */
     fun countPaymentTypes(activeOnly: Boolean = false): Long
 
-    /**
-     * Checks if a payment type is currently in use by any payments.
-     *
-     * @param id The unique identifier of the payment type
-     * @return true if the payment type is in use
-     */
-    fun isPaymentTypeInUse(id: Long): Boolean
+    /** Active payment types stamped strictly after [since] (microsecond precision), ordered `updated_at, id`. */
+    fun getPaymentTypesUpdatedAfter(since: LocalDateTime): List<PaymentTypeRecord>
 
-    /**
-     * Retrieves payment types updated after a specific timestamp.
-     *
-     * @param lastSyncTime ISO-8601 timestamp string
-     * @return List of PaymentType entities
-     */
-    fun getPaymentTypesUpdatedAfter(lastSyncTime: String): List<PaymentType>
+    /** Removes every payment type (system reset). */
+    fun deleteAll()
 }

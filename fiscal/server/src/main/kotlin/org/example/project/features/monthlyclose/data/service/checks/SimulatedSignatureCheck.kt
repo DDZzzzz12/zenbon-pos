@@ -3,7 +3,7 @@ package org.example.project.features.monthlyclose.data.service.checks
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.monthlyclose.MonthlyCloseDetailCodes
 import org.example.project.core.domain.dto.monthlyclose.MonthlyCloseDto
-import org.example.project.features.monthlyclose.data.repository.SimulatedSignatureRepository
+import org.example.project.features.monthlyclose.domain.repository.SimulatedSignatureRepository
 
 /**
  * FAILS when a Vorgang in the period is marked SIGNED but carries a simulated signature — the state

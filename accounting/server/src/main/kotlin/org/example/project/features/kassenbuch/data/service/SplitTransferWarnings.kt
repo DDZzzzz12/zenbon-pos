@@ -8,12 +8,12 @@
  * accountant handed an unbalanced Buchungsstapel without warning is the real problem this guards
  * against. Detection is informational only: it never fails the export.
  *
- * Shared by every DATEV export service that filters [KassenbuchHeader] rows by cash book, so the
+ * Shared by every DATEV export service that filters Kassenbuch entries by cash book, so the
  * "which transfers got split" logic lives in exactly one place.
  */
 package org.example.project.features.kassenbuch.data.service
 
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
+import org.example.project.features.kassenbuch.domain.models.KassenbuchHeaderRecord
 
 object SplitTransferWarnings {
     /** The DATEV account every Geldtransit leg books against — see class doc. */
@@ -24,7 +24,7 @@ object SplitTransferWarnings {
      * @return A single-element warning list naming how many transfers were split, or empty if
      *         none were (including when [entries] contains no transfers at all).
      */
-    fun detect(entries: List<KassenbuchHeader>): List<String> {
+    fun detect(entries: List<KassenbuchHeaderRecord>): List<String> {
         val splitTransferCount =
             entries
                 .filter { it.transferId != null }

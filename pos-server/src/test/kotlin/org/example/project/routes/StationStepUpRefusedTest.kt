@@ -15,19 +15,18 @@ import org.example.project.core.auth.ElevationScope
 import org.example.project.core.domain.dto.terminal.TerminalDto
 import org.example.project.core.domain.enums.auth.Capability
 import org.example.project.features.auth.data.TemporarySessionStore
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
 import org.example.project.features.terminal.data.service.PairAttemptLimiter
 import org.example.project.features.tse.domain.session.TseAdminSession
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.setPin
+import org.example.project.testutils.seed.platform.terminalDeviceEmployee
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -51,6 +50,7 @@ import kotlin.test.assertTrue
  * cannot be the credential check. The till cashier leg is the control.
  */
 @DisplayName("Manager sign-in on a station: who may open one")
+@Tag("testdb")
 class StationStepUpRefusedTest {
     private val stationDevice = "station-stepup-refused"
     private val tillDevice = "till-stepup-control"
@@ -71,11 +71,10 @@ class StationStepUpRefusedTest {
 
     /** The fixtures create no PIN, and a step-up is authorised by PIN. */
     private fun setPin(
+        db: TestDbScope,
         username: String,
         pin: String,
-    ) = transaction {
-        Employee.find { EmployeeTable.username eq username }.first().pin = pin
-    }
+    ) = db.seed.setPin(db.seed.employeeByUsername(username).id, pin)
 
     /** Pairs an ORDER_STATION to [stationDevice]; returns its device token. */
     private suspend fun pairStation(
@@ -141,17 +140,17 @@ class StationStepUpRefusedTest {
             )
         }
 
-    private fun seed() {
-        TestData.createAdmin()
-        TestData.createManager()
-        TestData.createCashier()
-        TestData.createTerminalDeviceEmployee()
+    private fun seed(db: TestDbScope) {
+        db.seed.admin()
+        db.seed.manager()
+        db.seed.cashier()
+        db.seed.terminalDeviceEmployee()
     }
 
     @Test
     fun `the station JWT gets a manager sign-in, scoped to Storno and transfer`() =
-        testApp(setupData = { seed() }) { client ->
-            setPin("manager", "4321")
+        testDbApp(setupData = { db -> seed(db) }) { client, db ->
+            setPin(db, "manager", "4321")
             val exchange = client.post("/api/v1/terminals/session") { header("X-Device-Token", pairStation(client, TestAuthHelper.loginAsAdmin(client))) }
             val station = testJson.decodeFromString<TerminalDto.StationSessionResponseDto>(exchange.bodyAsText())
             assertFalse(Capability.SELF_WRITE.name in station.capabilities, "the station still holds no SELF_WRITE of its own")
@@ -166,8 +165,8 @@ class StationStepUpRefusedTest {
 
     @Test
     fun `a station cannot open a sign-in for another device`() =
-        testApp(setupData = { seed() }) { client ->
-            setPin("manager", "4321")
+        testDbApp(setupData = { db -> seed(db) }) { client, db ->
+            setPin(db, "manager", "4321")
             val jwt = stationJwt(client, pairStation(client, TestAuthHelper.loginAsAdmin(client)))
 
             val response = requestStepUpFor(client, tillDevice, jwt)
@@ -179,8 +178,8 @@ class StationStepUpRefusedTest {
 
     @Test
     fun `the bare station device token is refused a step-up and nothing is created`() =
-        testApp(setupData = { seed() }) { client ->
-            setPin("manager", "4321")
+        testDbApp(setupData = { db -> seed(db) }) { client, db ->
+            setPin(db, "manager", "4321")
             val deviceToken = pairStation(client, TestAuthHelper.loginAsAdmin(client))
 
             val response = requestStepUp(client, stationDevice) { header("X-Device-Token", deviceToken) }
@@ -197,8 +196,8 @@ class StationStepUpRefusedTest {
 
     @Test
     fun `a till cashier sending the same request gets the step-up`() =
-        testApp(setupData = { seed() }) { client ->
-            setPin("manager", "4321")
+        testDbApp(setupData = { db -> seed(db) }) { client, db ->
+            setPin(db, "manager", "4321")
             val cashier = TestAuthHelper.loginAs(client, "cashier", deviceId = tillDevice)
 
             val response = requestStepUp(client, tillDevice) { bearerAuth(cashier) }

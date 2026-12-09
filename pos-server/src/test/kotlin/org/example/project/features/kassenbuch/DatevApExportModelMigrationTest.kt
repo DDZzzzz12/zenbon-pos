@@ -1,13 +1,13 @@
 package org.example.project.features.kassenbuch
 
 import kotlinx.datetime.LocalDateTime
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
-import org.example.project.features.document.domain.repository.DocumentRepository.VatBreakdownRow
+import org.example.project.features.document.domain.repository.VatBreakdownRow
 import org.example.project.features.kassenbuch.domain.service.DatevApExportService
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.ClosingDocuments
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.io.File
@@ -42,7 +42,10 @@ import kotlin.test.assertTrue
  * an escape hatch for a deliberate, reviewed export-format change — never delete the golden file
  * to make a failing run pass.
  */
+@Tag("testdb")
 class DatevApExportModelMigrationTest {
+    private lateinit var db: TestDbScope
+
     companion object {
         private val goldenFile = File("src/test/resources/datev-ap-golden.xml")
         private const val START_DATE = "2026-01-01"
@@ -53,14 +56,15 @@ class DatevApExportModelMigrationTest {
 
     @Test
     fun `AP export output matches the pre-migration golden capture`() =
-        testApp(
+        testDbApp(
             setupData = {
-                TestData.createShopInfo()
-                val admin = TestData.createAdmin()
-                adminId = admin.id.value
+                db = it
+                db.seed.shop()
+                val admin = db.seed.admin()
+                adminId = admin.id
 
-                val documentRepository = DocumentRepositoryImpl()
-                transaction {
+                val documentRepository = ClosingDocuments(db.seed)
+                run {
                     // Fixture 1: two VAT breakdown rows -> exercises the split-tax path, which emits
                     // one accountsPayableLedger entry per breakdown row, each with its own booking
                     // text taken from the row description.
@@ -77,7 +81,7 @@ class DatevApExportModelMigrationTest {
                         )
                     val splitTaxInvoice =
                         documentRepository.createInvoice(
-                            sourceDocumentId = splitTaxDoc.id.value,
+                            sourceDocumentId = splitTaxDoc.id,
                             invoiceNumber = "INV-SPLIT-0001",
                             issueDate = LocalDateTime(2026, 1, 15, 0, 0),
                             dueDate = LocalDateTime(2026, 2, 14, 0, 0),
@@ -92,7 +96,7 @@ class DatevApExportModelMigrationTest {
                             taxInclusiveTotal = BigDecimal("166.50"),
                         )
                     documentRepository.replaceVatBreakdown(
-                        invoiceId = splitTaxInvoice.id.value,
+                        invoiceId = splitTaxInvoice.id,
                         rows =
                             listOf(
                                 VatBreakdownRow(
@@ -112,7 +116,7 @@ class DatevApExportModelMigrationTest {
                             ),
                     )
                     documentRepository.upsertInvoiceBooking(
-                        invoiceId = splitTaxInvoice.id.value,
+                        invoiceId = splitTaxInvoice.id,
                         accountNo = "70000",
                         bpAccountNo = "70001",
                         buCode = "9",
@@ -135,7 +139,7 @@ class DatevApExportModelMigrationTest {
                         )
                     val singleTaxInvoice =
                         documentRepository.createInvoice(
-                            sourceDocumentId = singleTaxDoc.id.value,
+                            sourceDocumentId = singleTaxDoc.id,
                             invoiceNumber = "INV-SINGLE-0002",
                             issueDate = LocalDateTime(2026, 1, 20, 0, 0),
                             dueDate = LocalDateTime(2026, 2, 19, 0, 0),
@@ -150,7 +154,7 @@ class DatevApExportModelMigrationTest {
                             taxInclusiveTotal = BigDecimal("238.00"),
                         )
                     documentRepository.replaceVatBreakdown(
-                        invoiceId = singleTaxInvoice.id.value,
+                        invoiceId = singleTaxInvoice.id,
                         rows =
                             listOf(
                                 VatBreakdownRow(
@@ -162,7 +166,7 @@ class DatevApExportModelMigrationTest {
                             ),
                     )
                     documentRepository.upsertInvoiceBooking(
-                        invoiceId = singleTaxInvoice.id.value,
+                        invoiceId = singleTaxInvoice.id,
                         accountNo = "70000",
                         bpAccountNo = "70002",
                         buCode = "9",
@@ -171,7 +175,7 @@ class DatevApExportModelMigrationTest {
                     )
                 }
             },
-        ) { _ ->
+        ) { _, _ ->
             val exportService = GlobalContext.get().get<DatevApExportService>()
             val result = exportService.exportTransient(START_DATE, END_DATE, adminId)
 

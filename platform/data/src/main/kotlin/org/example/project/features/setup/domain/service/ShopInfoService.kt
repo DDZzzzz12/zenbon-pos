@@ -13,6 +13,9 @@ interface ShopInfoService {
     /** Retrieves all shop information records. */
     suspend fun getAllShopInfo(): List<ShopInfoDto.ShopInfoResponseDto>
 
+    /** The name of the first shop, or null when there is none. Quiet read for the anonymous start page. */
+    suspend fun firstShopName(): String?
+
     /** Retrieves shop information by shop ID; returns null if not found. */
     suspend fun getShopInfoById(shopId: Long): ShopInfoDto.ShopInfoResponseDto?
 

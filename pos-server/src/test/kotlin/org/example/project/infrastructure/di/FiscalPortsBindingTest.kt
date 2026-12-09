@@ -1,6 +1,10 @@
 package org.example.project.infrastructure.di
 
+import org.example.project.db.DatabaseEngine
+import org.example.project.db.Transactor
+import org.example.project.features.bill.data.service.BillSigner
 import org.example.project.features.bill.domain.service.BillInvoiceLink
+import org.example.project.features.bill.domain.service.BillService
 import org.example.project.features.bill.domain.service.SaleSigningGateway
 import org.example.project.features.datevexportlog.data.service.MonthlyCloseDatevStatusImpl
 import org.example.project.features.datevexportlog.domain.service.DatevExportLogService
@@ -8,7 +12,8 @@ import org.example.project.features.document.data.service.KassenbuchDocumentsImp
 import org.example.project.features.document.domain.service.DocumentManagementService
 import org.example.project.features.document.domain.service.PdfGenerationService
 import org.example.project.features.dsfinvk.domain.service.DsfinvkExportService
-import org.example.project.features.kassenbuch.domain.repository.KassenbuchRepository
+import org.example.project.features.kassenbuch.data.service.KassenbuchTseSigner
+import org.example.project.features.kassenbuch.domain.repository.KassenbuchRecordRepository
 import org.example.project.features.kassenbuch.domain.service.CashBookCloseService
 import org.example.project.features.kassenbuch.domain.service.CashBookTransferService
 import org.example.project.features.kassenbuch.domain.service.DatevApExportService
@@ -17,21 +22,26 @@ import org.example.project.features.kassenbuch.domain.service.KassenbuchService
 import org.example.project.features.monthlyclose.domain.service.MonthlyCloseDatevStatus
 import org.example.project.features.monthlyclose.domain.service.MonthlyCloseFinancials
 import org.example.project.features.monthlyclose.domain.service.MonthlyCloseService
+import org.example.project.features.salesinvoice.data.service.ClearingBillWriter
 import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
 import org.example.project.features.salesinvoice.data.service.SalesInvoiceServiceImpl
 import org.example.project.features.salesinvoice.domain.service.SalesInvoiceService
 import org.example.project.features.statistics.data.service.MonthlyCloseFinancialsImpl
 import org.example.project.features.statistics.domain.service.StatisticsService
 import org.example.project.features.tse.data.service.TseSaleSigningGateway
+import org.example.project.features.tse.data.service.TseVorgangSigner
 import org.example.project.features.tse.domain.provider.TseAdminProvider
 import org.example.project.features.tse.domain.provider.TseSignProvider
+import org.example.project.features.tse.domain.service.TseSigningQueueService
 import org.example.project.features.zBon.domain.service.ZBonService
-import org.example.project.testutils.TestDatabase
 import org.example.project.testutils.injectedValue
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.services.closeAudited
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.Koin
 import org.koin.core.context.GlobalContext
@@ -57,23 +67,31 @@ import kotlin.test.assertTrue
  * build their TSE factory from it), so the test checks the document wiring, not the device.
  */
 @DisplayName("Fiscal ports are bound by the production Koin modules")
+@Tag("testdb")
 class FiscalPortsBindingTest {
+    private lateinit var scope: TestDbScope
     private lateinit var koin: Koin
 
     @BeforeEach
     fun start() {
-        TestDatabase.setup()
+        scope = TestDbScope.open()
         koin =
             koinApplication(createEagerInstances = false) {
                 allowOverride(true)
-                modules(serializationModule, httpClientModule, reposModule, servicesModule, module { single<TseSignProvider> { inertDevice() } })
+                modules(
+                    serializationModule,
+                    httpClientModule,
+                    reposModuleOn { scope.engine },
+                    servicesModule,
+                    module { single<TseSignProvider> { inertDevice() } },
+                )
             }.koin
     }
 
     @AfterEach
     fun stop() {
         koin.close()
-        TestDatabase.teardown()
+        scope.closeAudited()
     }
 
     @Test
@@ -85,18 +103,18 @@ class FiscalPortsBindingTest {
     }
 
     /**
-     * Every fiscal consumer — the Kassenbuch service, both cash-book services, the Z-Bon closing and
-     * the Kassenbuch repository (its link guard) — must hold the Koin singleton.
+     * Every fiscal consumer — the Kassenbuch service, both cash-book services and the Z-Bon closing — must hold the
+     * Koin singleton. The entity Kassenbuch repository no longer holds the port: its link guard moved to
+     * `KassenbuchDocumentLinks`.
      */
     @Test
-    fun `Kassenbuch, cash-book, Z-Bon services and the Kassenbuch repository use the KassenbuchDocuments singleton`() {
+    fun `Kassenbuch, cash-book and Z-Bon services use the KassenbuchDocuments singleton`() {
         val documents = koin.get<KassenbuchDocuments>()
         listOf<Any>(
             koin.get<KassenbuchService>(),
             koin.get<CashBookCloseService>(),
             koin.get<CashBookTransferService>(),
             koin.get<ZBonService>(),
-            koin.get<KassenbuchRepository>(),
         ).forEach { consumer ->
             val injected = injectedValue(consumer, "documents")
             assertNotNull(injected, "${consumer::class.simpleName} has no documents")
@@ -115,7 +133,7 @@ class FiscalPortsBindingTest {
         koin.loadModules(listOf(module { single<TseAdminProvider> { inert() } }), allowOverride = true)
         val link = koin.get<BillInvoiceLink>()
         assertIs<SalesInvoiceBillInvoiceLink>(link)
-        listOf<Any>(koin.get<DsfinvkExportService>(), koin.get<ZBonService>()).forEach { consumer ->
+        listOf(exportSources(koin.get<DsfinvkExportService>()), koin.get<ZBonService>()).forEach { consumer ->
             val injected = injectedValue(consumer, "invoices")
             assertNotNull(injected, "${consumer::class.simpleName} has no invoices")
             assertSame(link, injected, "${consumer::class.simpleName} must use the Koin BillInvoiceLink singleton")
@@ -123,27 +141,33 @@ class FiscalPortsBindingTest {
     }
 
     /**
-     * B2-4 A3: the till clearing signs its clearing bill through the fiscal sale-signing port, never
-     * through the TSE factory, and must hold the one fiscal implementation Koin binds.
+     * B2-4 A3, slice 7 Task 8: the till clearing signs its clearing bill through ecr's [BillSigner] (the one bill
+     * signing path, the same instance the bill service holds), which signs through the fiscal sale-signing port,
+     * never the TSE factory; every hop is the Koin singleton.
      */
     @Test
-    fun `the sales-invoice service signs through the SaleSigningGateway singleton`() {
+    fun `the sales-invoice service signs its clearing bill through BillSigner over the SaleSigningGateway singleton`() = assertClearingSigningChain(koin)
+
+    /** The same wiring holds in the global graph every `testApp` test runs against (B2-3 A5 trap). */
+    @Test
+    fun `testApp signs the clearing bill through BillSigner over the SaleSigningGateway singleton`() =
+        testDbApp { _, _ -> assertClearingSigningChain(GlobalContext.get()) }
+
+    /** The DSFinV-K export holds its ports in its `DsfinvkSources` parameter object. */
+    private fun exportSources(export: DsfinvkExportService): Any = checkNotNull(injectedValue(export, "sources")) { "the export has no sources" }
+
+    private fun assertClearingSigningChain(koin: Koin) {
         val gateway = koin.get<SaleSigningGateway>()
         assertIs<TseSaleSigningGateway>(gateway)
         val invoices = koin.get<SalesInvoiceService>()
         assertIs<SalesInvoiceServiceImpl>(invoices)
-        assertSame(gateway, injectedValue(invoices, "saleSigning"))
+        val writer = koin.get<ClearingBillWriter>()
+        assertSame(writer, injectedValue(invoices, "clearingBills"))
+        val signer = koin.get<BillSigner>()
+        assertSame(signer, injectedValue(writer, "signer"))
+        assertSame(signer, injectedValue(koin.get<BillService>(), "signer"), "one bill signing path")
+        assertSame(gateway, injectedValue(signer, "saleSigning"))
     }
-
-    /** The same wiring holds in the global graph every `testApp` test runs against (B2-3 A5 trap). */
-    @Test
-    fun `testApp provides the SaleSigningGateway to the sales-invoice service`() =
-        testApp { _ ->
-            val global = GlobalContext.get()
-            val gateway = global.get<SaleSigningGateway>()
-            assertIs<TseSaleSigningGateway>(gateway)
-            assertSame(gateway, injectedValue(global.get<SalesInvoiceService>(), "saleSigning"))
-        }
 
     /**
      * The other fiscal-to-accounting ports, checked the same way in the global graph `testApp` starts (the
@@ -153,7 +177,7 @@ class FiscalPortsBindingTest {
      */
     @Test
     fun `testApp provides every fiscal port to its consumers`() =
-        testApp { _ ->
+        testDbApp { _, _ ->
             val global = GlobalContext.get()
 
             val documents = global.get<KassenbuchDocuments>()
@@ -163,14 +187,13 @@ class FiscalPortsBindingTest {
                 global.get<CashBookCloseService>(),
                 global.get<CashBookTransferService>(),
                 global.get<ZBonService>(),
-                global.get<KassenbuchRepository>(),
             ).forEach { consumer ->
                 assertSame(documents, injectedValue(consumer, "documents"), "${consumer::class.simpleName} documents")
             }
 
             val link = global.get<BillInvoiceLink>()
             assertIs<SalesInvoiceBillInvoiceLink>(link)
-            listOf<Any>(global.get<DsfinvkExportService>(), global.get<ZBonService>()).forEach { consumer ->
+            listOf(exportSources(global.get<DsfinvkExportService>()), global.get<ZBonService>()).forEach { consumer ->
                 assertSame(link, injectedValue(consumer, "invoices"), "${consumer::class.simpleName} invoices")
             }
 
@@ -181,6 +204,40 @@ class FiscalPortsBindingTest {
             val monthlyClose = global.get<MonthlyCloseService>()
             assertSame(financials, injectedValue(monthlyClose, "financials"))
             assertSame(datev, injectedValue(monthlyClose, "datevStatus"))
+        }
+
+    /**
+     * The fiscal services and signers take their engine, transactor and stores from Koin, none of them a default of
+     * its own: each resolves in the global graph `testApp` starts, and every engine and transactor it holds is the one
+     * Koin singleton, never a second bridge engine built by the service.
+     */
+    @Test
+    fun `fiscal services resolve with one engine`() =
+        testDbApp { _, _ ->
+            val global = GlobalContext.get()
+            val engine = global.get<DatabaseEngine>()
+            val tx = global.get<Transactor>()
+            assertSame(engine.transactor, tx, "the Koin transactor is the engine's")
+
+            val zBons = global.get<ZBonService>()
+            val kassenbuch = global.get<KassenbuchService>()
+            val queue = global.get<TseSigningQueueService>()
+            val kassenbuchSigner = global.get<KassenbuchTseSigner>()
+            val vorgangSigner = global.get<TseVorgangSigner>()
+
+            assertSame(engine, injectedValue(zBons, "engine"), "ZBonServiceImpl engine")
+            val closingSigner = checkNotNull(injectedValue(zBons, "tseSigner")) { "the Z-Bon service has no tseSigner" }
+            assertSame(tx, injectedValue(closingSigner, "tx"), "ZBonServiceImpl's KassenbuchTseSigner tx")
+            val closingKassenbuch = injectedValue(zBons, "kassenbuchRecords")
+            assertSame(global.get<KassenbuchRecordRepository>(), closingKassenbuch, "ZBonServiceImpl kassenbuchRecords")
+            assertSame(closingKassenbuch, injectedValue(closingSigner, "kassenbuch"), "ZBonServiceImpl's KassenbuchTseSigner kassenbuch")
+            assertSame(engine, injectedValue(kassenbuch, "engine"), "KassenbuchServiceImpl engine")
+            assertSame(tx, injectedValue(kassenbuch, "tx"), "KassenbuchServiceImpl tx")
+            assertSame(tx, injectedValue(queue, "tx"), "TseSigningQueueServiceImpl tx")
+            assertSame(vorgangSigner, injectedValue(queue, "signer"), "TseSigningQueueServiceImpl signer")
+            assertSame(tx, injectedValue(kassenbuchSigner, "tx"), "KassenbuchTseSigner tx")
+            assertSame(kassenbuchSigner, injectedValue(kassenbuch, "signer"), "KassenbuchServiceImpl signer")
+            assertSame(tx, injectedValue(vorgangSigner, "tx"), "TseVorgangSigner tx")
         }
 
     @Test
@@ -221,7 +278,13 @@ class FiscalPortsBindingTest {
             val app =
                 koinApplication(createEagerInstances = false) {
                     allowOverride(true)
-                    modules(serializationModule, httpClientModule, reposModule, servicesModule, module { single<TseSignProvider> { inertDevice() } })
+                    modules(
+                        serializationModule,
+                        httpClientModule,
+                        reposModuleOn { scope.engine },
+                        servicesModule,
+                        module { single<TseSignProvider> { inertDevice() } },
+                    )
                 }
             try {
                 app.koin.loadModules(listOf(standIn), allowOverride = true)

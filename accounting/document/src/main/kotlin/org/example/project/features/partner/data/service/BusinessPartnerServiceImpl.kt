@@ -4,65 +4,86 @@ import io.ktor.http.HttpStatusCode
 import org.example.project.core.domain.dto.audit.TransactionAuditDto
 import org.example.project.core.domain.dto.partner.BusinessPartnerDto
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
 import org.example.project.features.audit.domain.service.TransactionAuditService
-import org.example.project.features.debtor.database.tables.DebtorTable
-import org.example.project.features.debtor.domain.models.Debtor
-import org.example.project.features.employee.domain.models.Employee
+import org.example.project.features.debtor.domain.repository.DebtorRepository
+import org.example.project.features.employee.domain.repository.EmployeeRepository
 import org.example.project.features.partner.domain.mapper.toDto
-import org.example.project.features.partner.domain.models.BusinessPartner
+import org.example.project.features.partner.domain.models.BusinessPartnerRecord
+import org.example.project.features.partner.domain.models.PartnerRoleFlags
 import org.example.project.features.partner.domain.repository.BusinessPartnerRepository
 import org.example.project.features.partner.domain.service.BusinessPartnerService
-import org.example.project.features.supplier.database.tables.SupplierBankAccountTable
-import org.example.project.features.supplier.database.tables.SupplierTable
-import org.example.project.features.supplier.domain.models.Supplier
-import org.example.project.features.supplier.domain.models.SupplierBankAccount
+import org.example.project.features.supplier.domain.repository.SupplierRepository
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
 import org.slf4j.MDC
 import java.util.UUID
 
-/** See [BusinessPartnerService]. Every method maps inside its own [dbQuery]. */
+/**
+ * See [BusinessPartnerService]. Every method runs in one [Transactor.run]; the repositories open none and
+ * the mapper runs no query. Role flags and IBANs are read batched for all parties of a response.
+ *
+ * **The merge's statement order is kept** (slice 2 Decision 12): all reads, then all refusals, then the writes —
+ * the debtor role re-pointed first, then the creditor role and the IBANs, then the merge pointer. Every write is
+ * shared SQL, so the merge joins a caller's open transaction and a read after it sees the merged state.
+ */
 class BusinessPartnerServiceImpl(
     private val partners: BusinessPartnerRepository,
+    private val suppliers: SupplierRepository,
+    private val debtors: DebtorRepository,
+    private val employees: EmployeeRepository,
     private val auditService: TransactionAuditService,
+    private val tx: Transactor,
 ) : BusinessPartnerService {
     override suspend fun duplicates(limit: Int): BusinessPartnerDto.DuplicateListResponseDto =
-        dbQuery {
+        tx.run {
+            val groups = partners.findDuplicateGroups(limit)
+            val dtos = toDtos(groups.flatMap { it.partners })
             BusinessPartnerDto.DuplicateListResponseDto(
                 groups =
-                    partners.findDuplicateGroups(limit).map { group ->
+                    groups.map { group ->
                         BusinessPartnerDto.DuplicateGroupDto(
                             key = group.key,
-                            partners = group.partners.map { it.toDto() },
+                            partners = group.partners.map { dtos.getValue(it.id) },
                         )
                     },
             )
         }
 
-    override suspend fun get(id: Long): BusinessPartnerDto.ResponseDto? = dbQuery { partners.findByIdFollowingMerges(id)?.toDto() }
+    override suspend fun get(id: Long): BusinessPartnerDto.ResponseDto? =
+        tx.run {
+            partners.findByIdFollowingMerges(id)?.let { party -> toDtos(listOf(party)).getValue(party.id) }
+        }
 
     override suspend fun merge(
         survivorId: Long,
         losingId: Long,
         actingEmployeeId: String?,
     ) {
-        // Captured HERE, before the dbQuery — same discipline and same reason as the TSE queue's
+        // Captured HERE, before any transaction — same discipline and same reason as the TSE queue's
         // request-backed entry points. A merge is request-backed too: its only caller is
         // `PartnerRoutes`' POST /merge. MDC is thread-local and `recordMerge` opens its own
         // transaction two steps down, where reading it can find another thread's context, or none.
         val traceId = MDC.get(TRACE_ID_MDC_KEY)
-        val summary = dbQuery { applyMerge(survivorId, losingId) }
-        val actorNumber = actingEmployeeId?.let { dbQuery { employeeNumberOf(it) } }
+        requireDistinct(survivorId, losingId)
+        val summary = tx.run(write = true) { applyMerge(survivorId, losingId) }
+        val actorNumber = actingEmployeeId?.let { id -> tx.run { employeeNumberOf(id) } }
         recordMerge(survivorId, losingId, actingEmployeeId, actorNumber, summary, traceId)
     }
 
-    /** The whole write, inside one transaction. Returns what the audit entry needs. */
-    private fun applyMerge(
+    /** The DTOs of [parties], keyed by id, with role flags and IBANs read in one batch each. */
+    private fun toDtos(parties: List<BusinessPartnerRecord>): Map<Long, BusinessPartnerDto.ResponseDto> {
+        val ids = parties.map { it.id }
+        val flags = partners.roleFlagsFor(ids)
+        val ibans = suppliers.bankAccountsFor(ids)
+        return parties.associate { party ->
+            party.id to party.toDto(flags[party.id] ?: PartnerRoleFlags.NONE, ibans[party.id].orEmpty().map { it.iban })
+        }
+    }
+
+    private fun requireDistinct(
         survivorId: Long,
         losingId: Long,
-    ): MergeSummary {
+    ) {
         if (survivorId == losingId) {
             throw PosException(
                 PosErrorCode.INVALID_REQUEST,
@@ -70,41 +91,27 @@ class BusinessPartnerServiceImpl(
                 "A partner cannot be merged into itself",
             )
         }
-        val survivor = requirePartner(survivorId)
-        val loser = requirePartner(losingId)
-
-        // Merging into or out of an already-merged party would build a chain that no screen shows
-        // and that the pointer-following read has to walk. One hop stays legible.
-        if (survivor.mergedInto != null || loser.mergedInto != null) {
-            throw PosException(
-                PosErrorCode.INVALID_REQUEST,
-                HttpStatusCode.BadRequest,
-                "An already-merged partner cannot be merged again",
-            )
-        }
-
-        moveCreditorRole(survivor, loser)
-        moveDebtorRole(survivor, loser)
-        moveBankAccounts(survivor, loser)
-
-        loser.mergedInto = survivor
-        loser.updatedAt = currentTimeStamp()
-
-        return MergeSummary(survivorName = survivor.name, losingName = loser.name)
     }
 
     /**
-     * `supplier` carries `UNIQUE (partner_id)`, so two creditor roles cannot both survive.
-     *
-     * Which one does decides the creditor number the DATEV export writes and which invoices stay
-     * attached — a judgement with fiscal reach, so it is refused rather than guessed.
+     * The whole write, inside one transaction, in Decision 12's order (see the class KDoc): every read,
+     * then every refusal, then the writes. Returns what the audit entry needs.
      */
-    private fun moveCreditorRole(
-        survivor: BusinessPartner,
-        loser: BusinessPartner,
-    ) {
-        val survivorCreditor = Supplier.find { SupplierTable.partnerId eq survivor.id.value }.firstOrNull()
-        val losingCreditor = Supplier.find { SupplierTable.partnerId eq loser.id.value }.firstOrNull()
+    private fun applyMerge(
+        survivorId: Long,
+        losingId: Long,
+    ): MergeSummary {
+        val survivor = requirePartner(survivorId)
+        val loser = requirePartner(losingId)
+        val survivorCreditor = suppliers.creditorRoleFor(survivorId)
+        val losingCreditor = suppliers.creditorRoleFor(losingId)
+        val survivorDebtor = debtors.findByPartnerId(survivorId)
+        val losingDebtor = debtors.findByPartnerId(losingId)
+
+        requireUnmerged(survivor, loser)
+        // `supplier` carries `UNIQUE (partner_id)`, so two creditor roles cannot both survive. Which one
+        // does decides the creditor number the DATEV export writes and which invoices stay attached — a
+        // judgement with fiscal reach, so it is refused rather than guessed.
         if (survivorCreditor != null && losingCreditor != null) {
             throw PosException(
                 PosErrorCode.PARTNER_MERGE_CREDITOR_CONFLICT,
@@ -112,20 +119,8 @@ class BusinessPartnerServiceImpl(
                 "Both partners carry a creditor role; merge the creditors first",
             )
         }
-        losingCreditor?.partner = survivor
-    }
-
-    /**
-     * `debtor.partner_id` is unique too, so two debtor roles cannot both survive either. Refused
-     * like the creditor case, before any write — it used to fail on the unique index as a 500
-     * (E2E round 4, R4-11).
-     */
-    private fun moveDebtorRole(
-        survivor: BusinessPartner,
-        loser: BusinessPartner,
-    ) {
-        val survivorDebtor = Debtor.find { DebtorTable.partnerId eq survivor.id.value }.firstOrNull()
-        val losingDebtor = Debtor.find { DebtorTable.partnerId eq loser.id.value }.firstOrNull()
+        // `debtor.partner_id` is unique too. Refused like the creditor case, before any write — it used
+        // to fail on the unique index as a 500 (E2E round 4, R4-11).
         if (survivorDebtor != null && losingDebtor != null) {
             throw PosException(
                 PosErrorCode.PARTNER_MERGE_DEBTOR_CONFLICT,
@@ -133,23 +128,31 @@ class BusinessPartnerServiceImpl(
                 "Both partners carry a debtor role; merge the debtors first",
             )
         }
-        losingDebtor?.partner = survivor
+
+        losingDebtor?.let { debtors.movePartner(it.id, survivorId) }
+        losingCreditor?.let { suppliers.movePartner(it.id, survivorId) }
+        // The same IBAN entered on both sides is one account: the loser's copy is dropped, the rest move.
+        suppliers.moveBankAccounts(fromPartnerId = losingId, toPartnerId = survivorId)
+        partners.markMerged(losingId = losingId, survivorId = survivorId)
+
+        return MergeSummary(survivorName = survivor.name, losingName = loser.name)
     }
 
-    private fun moveBankAccounts(
-        survivor: BusinessPartner,
-        loser: BusinessPartner,
+    /**
+     * Merging into or out of an already-merged party would build a chain that no screen shows and that
+     * the pointer-following read has to walk. One hop stays legible.
+     */
+    private fun requireUnmerged(
+        survivor: BusinessPartnerRecord,
+        loser: BusinessPartnerRecord,
     ) {
-        val known = survivor.bankAccounts.map { it.iban }.toMutableSet()
-        SupplierBankAccount
-            .find { SupplierBankAccountTable.partnerId eq loser.id.value }
-            .toList()
-            .forEach { account ->
-                // The same IBAN entered on both sides is one account. Keeping the duplicate would
-                // leave a row pointing at a party that is about to be hidden — and
-                // `(partner_id, iban)` is unique, so moving it would fail outright.
-                if (!known.add(account.iban)) account.delete() else account.partner = survivor
-            }
+        if (survivor.mergedIntoPartnerId != null || loser.mergedIntoPartnerId != null) {
+            throw PosException(
+                PosErrorCode.INVALID_REQUEST,
+                HttpStatusCode.BadRequest,
+                "An already-merged partner cannot be merged again",
+            )
+        }
     }
 
     /**
@@ -198,10 +201,10 @@ class BusinessPartnerServiceImpl(
     private fun employeeNumberOf(employeeId: String): String? =
         runCatching { UUID.fromString(employeeId) }
             .getOrNull()
-            ?.let { Employee.findById(it)?.employeeNumber }
+            ?.let { employees.getEmployeeById(it)?.employeeNumber }
 
-    private fun requirePartner(id: Long): BusinessPartner =
-        BusinessPartner.findById(id)
+    private fun requirePartner(id: Long): BusinessPartnerRecord =
+        partners.findById(id)
             ?: throw PosException(
                 PosErrorCode.RESOURCE_NOT_FOUND,
                 HttpStatusCode.NotFound,

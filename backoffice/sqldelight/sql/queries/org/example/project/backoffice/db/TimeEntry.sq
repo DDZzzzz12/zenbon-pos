@@ -1,0 +1,84 @@
+-- time_entry (TimeEntryTable). Shared SQL: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). On H2, Exposed
+-- quotes "date" (an H2 keyword, stored lower-case) but not comment or status (stored upper-case), so "date" is
+-- written quoted and table-qualified and comment/status are not. A month is the half-open date range
+-- [:start, :end), computed by the repository; month lists are ordered by date, clock_in, id and the open-entry
+-- queries by clock_in (deterministic where the Exposed version had no ORDER BY). update is partial: a NULL
+-- parameter keeps the stored value (COALESCE).
+
+selectById:
+SELECT time_entry.id, time_entry.employee_id, time_entry."date", time_entry.clock_in, time_entry.clock_out,
+       time_entry.manual_entry, time_entry.cost_center_id, time_entry.comment, time_entry.status,
+       time_entry.created_at, time_entry.updated_at
+FROM time_entry
+WHERE time_entry.id = :id;
+
+selectActiveByEmployee:
+SELECT time_entry.id, time_entry.employee_id, time_entry."date", time_entry.clock_in, time_entry.clock_out,
+       time_entry.manual_entry, time_entry.cost_center_id, time_entry.comment, time_entry.status,
+       time_entry.created_at, time_entry.updated_at
+FROM time_entry
+WHERE time_entry.employee_id = :employeeId AND time_entry.clock_out IS NULL
+ORDER BY time_entry.clock_in DESC, time_entry.id DESC
+LIMIT 1;
+
+selectAllActive:
+SELECT time_entry.id, time_entry.employee_id, time_entry."date", time_entry.clock_in, time_entry.clock_out,
+       time_entry.manual_entry, time_entry.cost_center_id, time_entry.comment, time_entry.status,
+       time_entry.created_at, time_entry.updated_at
+FROM time_entry
+WHERE time_entry.clock_out IS NULL
+ORDER BY time_entry.clock_in ASC, time_entry.id ASC;
+
+selectByEmployeeAndRange:
+SELECT time_entry.id, time_entry.employee_id, time_entry."date", time_entry.clock_in, time_entry.clock_out,
+       time_entry.manual_entry, time_entry.cost_center_id, time_entry.comment, time_entry.status,
+       time_entry.created_at, time_entry.updated_at
+FROM time_entry
+WHERE time_entry.employee_id = :employeeId AND time_entry."date" >= :start AND time_entry."date" < :end
+ORDER BY time_entry."date" ASC, time_entry.clock_in ASC, time_entry.id ASC;
+
+selectByRange:
+SELECT time_entry.id, time_entry.employee_id, time_entry."date", time_entry.clock_in, time_entry.clock_out,
+       time_entry.manual_entry, time_entry.cost_center_id, time_entry.comment, time_entry.status,
+       time_entry.created_at, time_entry.updated_at
+FROM time_entry
+WHERE time_entry."date" >= :start AND time_entry."date" < :end
+ORDER BY time_entry."date" ASC, time_entry.clock_in ASC, time_entry.id ASC;
+
+insert:
+INSERT INTO time_entry (id, employee_id, "date", clock_in, clock_out, manual_entry, cost_center_id, comment, status,
+                        created_at, updated_at)
+VALUES (:id, :employeeId, :date, :clockIn, :clockOut, :manualEntry, :costCenterId, :comment, :status,
+        :createdAt, :updatedAt);
+
+updateClockOut:
+UPDATE time_entry
+SET clock_out = :clockOut, updated_at = :updatedAt
+WHERE time_entry.id = :id;
+
+update:
+UPDATE time_entry
+SET clock_in = COALESCE(:clockIn, time_entry.clock_in),
+    clock_out = COALESCE(:clockOut, time_entry.clock_out),
+    cost_center_id = COALESCE(:costCenterId, time_entry.cost_center_id),
+    comment = COALESCE(CAST(:comment AS TEXT), time_entry.comment),
+    updated_at = :updatedAt
+WHERE time_entry.id = :id;
+
+updateComment:
+UPDATE time_entry
+SET comment = :comment, updated_at = :updatedAt
+WHERE time_entry.id = :id;
+
+updateStatus:
+UPDATE time_entry
+SET status = :status, updated_at = :updatedAt
+WHERE time_entry.id = :id;
+
+updateStatusByEmployeeAndRange:
+UPDATE time_entry
+SET status = :status, updated_at = :updatedAt
+WHERE time_entry.employee_id = :employeeId AND time_entry."date" >= :start AND time_entry."date" < :end;
+
+deleteById:
+DELETE FROM time_entry WHERE time_entry.id = :id;

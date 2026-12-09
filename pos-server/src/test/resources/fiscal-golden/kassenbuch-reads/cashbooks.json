@@ -1,0 +1,32 @@
+[
+    {
+        "id": 1,
+        "name": "Tresor",
+        "isFiscal": false,
+        "datevAccount": "1010",
+        "kost1": null,
+        "kost2": null,
+        "closeInterval": "MANUAL",
+        "isActive": true,
+        "sortOrder": 0,
+        "currentBalance": "385.05",
+        "currency": "EUR",
+        "signingTerminalId": null,
+        "signingTerminalName": null
+    },
+    {
+        "id": 2,
+        "name": "Ladenkasse",
+        "isFiscal": true,
+        "datevAccount": "1000",
+        "kost1": null,
+        "kost2": null,
+        "closeInterval": "MANUAL",
+        "isActive": true,
+        "sortOrder": 0,
+        "currentBalance": "47.00",
+        "currency": "EUR",
+        "signingTerminalId": null,
+        "signingTerminalName": null
+    }
+]

@@ -1,0 +1,8 @@
+id|filename|file_type|file_path|is_active|media_type
+1|Eigenbeleg_Nr2026-03-0002_<rundate>_<pdfhash4>.pdf|EIGENBELEG|EIGENBELEGE/<runmonth>/Eigenbeleg_Nr2026-03-0002_<rundate>_<pdfhash4>.pdf|TRUE|application/pdf
+2|Eigenbeleg_Nr2026-03-0003_<rundate>_<pdfhash4>.pdf|EIGENBELEG|EIGENBELEGE/<runmonth>/Eigenbeleg_Nr2026-03-0003_<rundate>_<pdfhash4>.pdf|TRUE|application/pdf
+3|Eigenbeleg_Nr2026-03-0004_<rundate>_<pdfhash4>.pdf|EIGENBELEG|EIGENBELEGE/<runmonth>/Eigenbeleg_Nr2026-03-0004_<rundate>_<pdfhash4>.pdf|TRUE|application/pdf
+4|Eigenbeleg_Nr2026-03-0005_<rundate>_<pdfhash4>.pdf|EIGENBELEG|EIGENBELEGE/<runmonth>/Eigenbeleg_Nr2026-03-0005_<rundate>_<pdfhash4>.pdf|TRUE|application/pdf
+5|Eigenbeleg_Nr2026-03-0006_<rundate>_<pdfhash4>.pdf|EIGENBELEG|EIGENBELEGE/<runmonth>/Eigenbeleg_Nr2026-03-0006_<rundate>_<pdfhash4>.pdf|TRUE|application/pdf
+6|Eigenbeleg_Nr2026-03-0003_<rundate>_<pdfhash4>.pdf|EIGENBELEG|EIGENBELEGE/<runmonth>/Eigenbeleg_Nr2026-03-0003_<rundate>_<pdfhash4>.pdf|TRUE|application/pdf
+7|ZBon_Nr1_<rundate>_<pdfhash4>.pdf|ZBON_REPORT|Z-BON/<runmonth>/ZBon_Nr1_<rundate>_<pdfhash4>.pdf|TRUE|application/pdf

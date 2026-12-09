@@ -1,7 +1,7 @@
 package org.example.project.features.terminal.domain
 
 import org.example.project.core.domain.enums.setup.TseMode
-import org.example.project.features.terminal.domain.models.Terminal
+import org.example.project.features.terminal.domain.models.TerminalRecord
 
 /**
  * Why a terminal may not TSE-sign, or null when it may. The single definition shared by
@@ -30,7 +30,7 @@ enum class SigningDefect {
             }
 
         fun of(
-            terminal: Terminal,
+            terminal: TerminalRecord,
             mode: TseMode,
         ): SigningDefect? = of(terminal.isActive, terminal.fiscal, terminal.tseClientRegistered, mode)
     }

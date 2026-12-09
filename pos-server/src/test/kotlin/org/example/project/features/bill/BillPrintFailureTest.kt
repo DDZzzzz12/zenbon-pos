@@ -14,14 +14,16 @@ import org.example.project.core.domain.enums.setup.Language
 import org.example.project.core.error.PosErrorCode
 import org.example.project.features.bill.data.service.BillNumberTracker
 import org.example.project.features.bill.data.service.BillServiceImpl
-import org.example.project.features.employee.domain.models.Employee
+import org.example.project.features.bill.domain.service.SaleSigningGateway
 import org.example.project.features.printer.domain.service.PrinterService
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
 import org.example.project.features.tse.data.service.TseSaleSigningGateway
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.sales.SeededRebookFixture
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import kotlin.test.assertEquals
@@ -33,9 +35,12 @@ import kotlin.test.assertTrue
  * `BillServiceImpl.printBill` (the handler of `POST /api/v1/bills/{id}/print`) instead of a silent
  * 200. A successful print stays silent. Only the printer hardware is replaced.
  */
+@Tag("testdb")
 @DisplayName("Bill print failure reaches the caller")
 class BillPrintFailureTest {
-    private val fixture = RebookFixture("bill-print-failure-device")
+    private val fixtureDeviceId = "bill-print-failure-device"
+    private lateinit var db: TestDbScope
+    private lateinit var fixture: SeededRebookFixture
 
     @AfterEach
     fun resetBillNumberTracker() = BillNumberTracker.clearAll()
@@ -48,7 +53,7 @@ class BillPrintFailureTest {
 
         override suspend fun printBill(
             bill: BillDto.BillResponseDto,
-            employee: Employee,
+            printedBy: String,
             printerId: Long?,
             bewirtungsbeleg: Boolean,
         ): PrinterDto.PrintResponseDto {
@@ -94,21 +99,20 @@ class BillPrintFailureTest {
 
     private fun billServiceWith(printer: PrinterService): BillServiceImpl {
         val koin = GlobalContext.get()
-        return BillServiceImpl(
-            repository = koin.get(),
-            tableSessionRepository = koin.get(),
-            printerService = printer,
-            saleSigning = TseSaleSigningGateway(koin.get(), koin.get(), PrintingEnabled, koin.get()),
-            terminalRepository = koin.get(),
-            configManager = PrintingEnabled,
-            tableRepository = koin.get(),
-            invoices = SalesInvoiceBillInvoiceLink(),
+        return BillServiceRig.billService(
+            mapOf(
+                PrinterService::class.java to printer,
+                IShopConfigurationManager::class.java to PrintingEnabled,
+                SaleSigningGateway::class.java to TseSaleSigningGateway(koin.get(), koin.get(), PrintingEnabled, koin.get(), koin.get()),
+            ),
         )
     }
 
     @Test
     fun `a printer that reports failure makes the print answer 502 PRINTER_UNAVAILABLE`() =
-        testApp { _ ->
+        testDbApp { _, scope ->
+            db = scope
+            fixture = SeededRebookFixture(scope.seed, fixtureDeviceId)
             val printer = StubPrinter(success = false)
             fixture.withSimulationTse {
                 val sale = fixture.closeSale(TipRecipient.EMPLOYEE)
@@ -128,7 +132,9 @@ class BillPrintFailureTest {
 
     @Test
     fun `a successful print is still silent`() =
-        testApp { _ ->
+        testDbApp { _, scope ->
+            db = scope
+            fixture = SeededRebookFixture(scope.seed, fixtureDeviceId)
             val printer = StubPrinter(success = true)
             fixture.withSimulationTse {
                 val sale = fixture.closeSale(TipRecipient.EMPLOYEE)

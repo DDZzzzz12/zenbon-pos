@@ -1,78 +1,51 @@
 package org.example.project.features.tse
 
-import kotlinx.datetime.LocalDateTime
-import org.example.project.core.domain.enums.setup.TseMode
-import org.example.project.features.tse.domain.models.TseTransaction
+import org.example.project.features.tse.domain.models.NewTseTransaction
+import org.example.project.features.tse.domain.models.TseTransactionRecord
+import org.example.project.features.tse.domain.models.TseTransactionResult
 import org.example.project.features.tse.domain.repository.TseTransactionRepository
 
 /**
- * A repository whose creates and/or updates fail like a lost database connection.
+ * A repository whose inserts and/or result writes fail like a lost database connection.
  *
- * The failure is PERMANENT for the lifetime of this instance rather than a one-shot counter,
- * because `dbQuery` runs inside Exposed, which RETRIES a transaction that throws
- * [java.sql.SQLException] (three attempts by default). A fake that failed only once would be
- * retried straight into success, and the test would silently prove nothing. A caller that must
- * survive the failure uses a second, real repository — which is what a genuine retry after an
- * outage looks like.
+ * [failCreates]/[failUpdates] fail PERMANENTLY for the lifetime of this instance, because the signer repeats a
+ * write that failed with an [java.sql.SQLException]: a fake that failed only once would be repeated straight into
+ * success. A caller that must survive the failure uses a second, real repository — which is what a genuine retry
+ * after an outage looks like. [failCreatesOnce]/[failUpdatesOnce] fail the first call only: the transient fault the
+ * signer's repeat must absorb.
  */
 class FailingWritesRepository(
     private val delegate: TseTransactionRepository,
     private val failCreates: Boolean = false,
     private val failUpdates: Boolean = false,
+    private var failCreatesOnce: Boolean = false,
+    private var failUpdatesOnce: Boolean = false,
 ) : TseTransactionRepository by delegate {
-    override suspend fun create(
-        tseSerialNumber: String?,
-        transactionNumber: Long,
-        processType: String?,
-        processDataHash: String?,
-        signature: String?,
-        startTime: LocalDateTime?,
-        clientId: String?,
-        tseMode: TseMode?,
-        tseStartTimestamp: Long?,
-        referenceId: String?,
-        entityType: String?,
-    ): TseTransaction {
+    var inserts = 0
+        private set
+    var results = 0
+        private set
+
+    override fun insert(new: NewTseTransaction): TseTransactionRecord {
+        inserts++
         if (failCreates) throw java.sql.SQLException("connection lost")
-        return delegate.create(
-            tseSerialNumber = tseSerialNumber,
-            transactionNumber = transactionNumber,
-            processType = processType,
-            processDataHash = processDataHash,
-            signature = signature,
-            startTime = startTime,
-            clientId = clientId,
-            tseMode = tseMode,
-            tseStartTimestamp = tseStartTimestamp,
-            referenceId = referenceId,
-            entityType = entityType,
-        )
+        if (failCreatesOnce) {
+            failCreatesOnce = false
+            throw java.sql.SQLException("connection lost once")
+        }
+        return delegate.insert(new)
     }
 
-    override suspend fun update(
-        tseTransactionId: Long,
-        processDataHash: String?,
-        signature: String?,
-        endTime: LocalDateTime?,
-        exportedFileReference: String?,
-        tseTimestamp: Long?,
-        signatureCounter: Long?,
-        signatureAlgorithm: String?,
-        publicKey: String?,
-        certificate: String?,
-    ): TseTransaction? {
+    override fun recordResult(
+        id: Long,
+        result: TseTransactionResult,
+    ): TseTransactionRecord? {
+        results++
         if (failUpdates) throw java.sql.SQLException("connection lost")
-        return delegate.update(
-            tseTransactionId = tseTransactionId,
-            processDataHash = processDataHash,
-            signature = signature,
-            endTime = endTime,
-            exportedFileReference = exportedFileReference,
-            tseTimestamp = tseTimestamp,
-            signatureCounter = signatureCounter,
-            signatureAlgorithm = signatureAlgorithm,
-            publicKey = publicKey,
-            certificate = certificate,
-        )
+        if (failUpdatesOnce) {
+            failUpdatesOnce = false
+            throw java.sql.SQLException("connection lost once")
+        }
+        return delegate.recordResult(id, result)
     }
 }

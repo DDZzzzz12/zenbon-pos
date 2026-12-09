@@ -7,7 +7,7 @@
  *
  * Implementation notes:
  * - Returns DTOs (PrinterLocationResponseDto), not entities
- * - All database operations wrapped in transactions (dbQuery)
+ * - Reads run in one Transactor transaction; writes in OperationAuditor.mutate or a write transaction
  * - Throws [org.example.project.infrastructure.errors.PosException] on errors;
  *   the global StatusPages handler converts to application/problem+json.
  *   Migrated from Result<T, Error> in Stage B Batch 5.
@@ -42,11 +42,6 @@ interface PrinterLocationService {
     suspend fun getAllPrinterLocations(includeInactive: Boolean = false): List<PrinterDto.PrinterLocationResponseDto>
 
     /**
-     * Gets all active printer locations.
-     */
-    suspend fun getActivePrinterLocations(): List<PrinterDto.PrinterLocationResponseDto>
-
-    /**
      * Updates an existing printer location.
      */
     suspend fun updatePrinterLocation(
@@ -67,15 +62,4 @@ interface PrinterLocationService {
      * Activates a previously deactivated printer location.
      */
     suspend fun activatePrinterLocation(id: Long)
-
-    /**
-     * Assigns product categories to a printer location.
-     *
-     * Replaces all existing category assignments with the new list.
-     * Empty list removes all category assignments.
-     */
-    suspend fun assignCategoriesToLocation(
-        id: Long,
-        request: PrinterDto.AssignCategoriesToLocationRequestDto,
-    )
 }

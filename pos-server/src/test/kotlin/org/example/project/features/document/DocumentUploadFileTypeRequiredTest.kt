@@ -14,9 +14,9 @@ import io.ktor.http.contentType
 import kotlinx.serialization.json.Json
 import org.example.project.core.error.ProblemDetail
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -25,17 +25,18 @@ import kotlin.test.assertEquals
  * `fileType` used to default to "CUSTOM", which is not a [org.example.project.core.domain.enums.document.DocumentType],
  * so an upload that left it out failed later with "Invalid fileType: CUSTOM". It is now required and refused up front.
  */
+@Tag("testdb")
 @DisplayName("Document upload — fileType is required")
 class DocumentUploadFileTypeRequiredTest {
     @Test
     fun `an upload without fileType is a 400 problem+json saying so`() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
             },
-        ) { client ->
+        ) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
 
             val response =

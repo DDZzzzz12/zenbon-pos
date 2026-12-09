@@ -1,0 +1,182 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- original_value/remaining_value are numeric(10,2): the adapter writes them at scale 2 on every engine.
+-- No query sums a money column; the statistics read the rows and the repository adds them exactly.
+--
+-- Every voucher read carries the issuing employee: the employee of the line's order, else of the bill the
+-- line was paid on, else of the bill it was duplicated from (OrderItem.getEmployee). employees holds only
+-- the id here, so the number is resolved by the platform employee repository; each id is cast to text
+-- before COALESCE (one type for its arguments: t_order.employee_id is a Uuid, bill.employee_id is not), so
+-- the uuid columns read the same on every engine.
+
+-- "Active" is still ACTIVE, not fully redeemed and with a balance unequal to :zero, bound through the
+-- scale-2 adapter ('0.00'): on SQLite a TEXT value always compares greater than a number, so
+-- `remaining_value > 0` would let a '0.00' balance through. Pages by id.
+selectActive:
+SELECT voucher.id, voucher.order_item_id, voucher.voucher_number, voucher.original_value, voucher.remaining_value,
+       voucher.created_at, voucher.fully_redeemed_at, voucher.zbon_id, voucher.status, voucher.invalidation_reason,
+       voucher.invalidated_at, voucher.invalidation_source,
+       COALESCE(CAST(t_order.employee_id AS TEXT), CAST(ob.employee_id AS TEXT), CAST(db.employee_id AS TEXT)) AS employee_id
+FROM voucher
+JOIN t_order_item ON t_order_item.id = voucher.order_item_id
+LEFT JOIN t_order ON t_order.id = t_order_item.orders_id
+LEFT JOIN bill ob ON ob.id = t_order_item.bill_id
+LEFT JOIN bill db ON db.id = t_order_item.duplicated_from_bill_id
+WHERE voucher.remaining_value <> :zero
+  AND voucher.fully_redeemed_at IS NULL
+  AND voucher.status = 'ACTIVE'
+ORDER BY voucher.id
+LIMIT :limit OFFSET :offset;
+
+selectByNumber:
+SELECT voucher.id, voucher.order_item_id, voucher.voucher_number, voucher.original_value, voucher.remaining_value,
+       voucher.created_at, voucher.fully_redeemed_at, voucher.zbon_id, voucher.status, voucher.invalidation_reason,
+       voucher.invalidated_at, voucher.invalidation_source,
+       COALESCE(CAST(t_order.employee_id AS TEXT), CAST(ob.employee_id AS TEXT), CAST(db.employee_id AS TEXT)) AS employee_id
+FROM voucher
+JOIN t_order_item ON t_order_item.id = voucher.order_item_id
+LEFT JOIN t_order ON t_order.id = t_order_item.orders_id
+LEFT JOIN bill ob ON ob.id = t_order_item.bill_id
+LEFT JOIN bill db ON db.id = t_order_item.duplicated_from_bill_id
+WHERE voucher.voucher_number = ?;
+
+-- :pattern is "%" + lower(term) + "%" (Unicode lower-casing on every engine). Pages by id.
+searchByNumber:
+SELECT voucher.id, voucher.order_item_id, voucher.voucher_number, voucher.original_value, voucher.remaining_value,
+       voucher.created_at, voucher.fully_redeemed_at, voucher.zbon_id, voucher.status, voucher.invalidation_reason,
+       voucher.invalidated_at, voucher.invalidation_source,
+       COALESCE(CAST(t_order.employee_id AS TEXT), CAST(ob.employee_id AS TEXT), CAST(db.employee_id AS TEXT)) AS employee_id
+FROM voucher
+JOIN t_order_item ON t_order_item.id = voucher.order_item_id
+LEFT JOIN t_order ON t_order.id = t_order_item.orders_id
+LEFT JOIN bill ob ON ob.id = t_order_item.bill_id
+LEFT JOIN bill db ON db.id = t_order_item.duplicated_from_bill_id
+WHERE lower(voucher.voucher_number) LIKE :pattern
+ORDER BY voucher.id
+LIMIT :limit OFFSET :offset;
+
+-- Both bounds inclusive; the timestamp text the adapter writes is fixed-width, so the comparison is
+-- chronological on SQLite as well.
+selectCreatedBetween:
+SELECT voucher.id, voucher.order_item_id, voucher.voucher_number, voucher.original_value, voucher.remaining_value,
+       voucher.created_at, voucher.fully_redeemed_at, voucher.zbon_id, voucher.status, voucher.invalidation_reason,
+       voucher.invalidated_at, voucher.invalidation_source,
+       COALESCE(CAST(t_order.employee_id AS TEXT), CAST(ob.employee_id AS TEXT), CAST(db.employee_id AS TEXT)) AS employee_id
+FROM voucher
+JOIN t_order_item ON t_order_item.id = voucher.order_item_id
+LEFT JOIN t_order ON t_order.id = t_order_item.orders_id
+LEFT JOIN bill ob ON ob.id = t_order_item.bill_id
+LEFT JOIN bill db ON db.id = t_order_item.duplicated_from_bill_id
+WHERE voucher.created_at >= :start
+  AND voucher.created_at <= :end
+ORDER BY voucher.created_at, voucher.id;
+
+-- Every voucher's status and amounts, for the statistics the repository sums in Kotlin.
+selectStatisticsRows:
+SELECT status, fully_redeemed_at, original_value, remaining_value
+FROM voucher
+ORDER BY id;
+
+selectById:
+SELECT voucher.id, voucher.order_item_id, voucher.voucher_number, voucher.original_value, voucher.remaining_value,
+       voucher.created_at, voucher.fully_redeemed_at, voucher.zbon_id, voucher.status, voucher.invalidation_reason,
+       voucher.invalidated_at, voucher.invalidation_source,
+       COALESCE(CAST(t_order.employee_id AS TEXT), CAST(ob.employee_id AS TEXT), CAST(db.employee_id AS TEXT)) AS employee_id
+FROM voucher
+JOIN t_order_item ON t_order_item.id = voucher.order_item_id
+LEFT JOIN t_order ON t_order.id = t_order_item.orders_id
+LEFT JOIN bill ob ON ob.id = t_order_item.bill_id
+LEFT JOIN bill db ON db.id = t_order_item.duplicated_from_bill_id
+WHERE voucher.id = ?;
+
+-- A sold voucher: the full value is still on it, status keeps the column default ('ACTIVE').
+insert:
+INSERT INTO voucher(order_item_id, voucher_number, original_value, remaining_value, created_at)
+VALUES (?, ?, ?, ?, ?);
+
+-- Vouchers created in [:start, :until): start inclusive, until exclusive. Feeds the next voucher number.
+countCreatedBetween:
+SELECT COUNT(*)
+FROM voucher
+WHERE voucher.created_at >= :start
+  AND voucher.created_at < :until;
+
+-- Compare-and-set of the balance: changes the row only while it still holds :expected, the balance the
+-- caller read. Both amounts are bound through the scale-2 adapter, so on SQLite the comparison is text
+-- equality with exactly the text that was read. The caller computes :remaining; no arithmetic here.
+compareAndSetBalance:
+UPDATE voucher
+SET remaining_value = :remaining,
+    fully_redeemed_at = :fullyRedeemedAt
+WHERE id = :id
+  AND remaining_value = :expected;
+
+-- Invalidates a voucher only while it is unused: ACTIVE and still holding its original value. Guard and
+-- write are one statement, so a concurrent debit cannot slip between them. Both values are scale-2 adapter
+-- text on SQLite, so the comparison is exact there too. :zero is Decimal.ZERO through the adapter.
+invalidateIfUnused:
+UPDATE voucher
+SET status = 'INVALIDATED',
+    invalidation_reason = :reason,
+    invalidated_at = :invalidatedAt,
+    invalidation_source = :source,
+    remaining_value = :zero
+WHERE id = :id
+  AND status = 'ACTIVE'
+  AND remaining_value = original_value;
+
+-- The vouchers of the given order items; the repository keeps the lowest id per item.
+selectByOrderItemIds:
+SELECT voucher.id, voucher.order_item_id, voucher.voucher_number, voucher.original_value, voucher.remaining_value,
+       voucher.created_at, voucher.fully_redeemed_at, voucher.zbon_id, voucher.status, voucher.invalidation_reason,
+       voucher.invalidated_at, voucher.invalidation_source,
+       COALESCE(CAST(t_order.employee_id AS TEXT), CAST(ob.employee_id AS TEXT), CAST(db.employee_id AS TEXT)) AS employee_id
+FROM voucher
+JOIN t_order_item ON t_order_item.id = voucher.order_item_id
+LEFT JOIN t_order ON t_order.id = t_order_item.orders_id
+LEFT JOIN bill ob ON ob.id = t_order_item.bill_id
+LEFT JOIN bill db ON db.id = t_order_item.duplicated_from_bill_id
+WHERE voucher.order_item_id IN :orderItemIds
+ORDER BY voucher.order_item_id, voucher.id;
+
+relinkOrderItem:
+UPDATE voucher
+SET order_item_id = :orderItemId
+WHERE id = :id;
+
+-- The balance of each given voucher (a bill's redemption shows the voucher's remaining value), by id.
+selectRemainingValues:
+SELECT voucher.id, voucher.remaining_value
+FROM voucher
+WHERE voucher.id IN ?
+ORDER BY voucher.id;
+
+-- The Z-Bon closing's vouchers: in no closing yet, created strictly inside (:start, :end); by id.
+selectUnclosedIdsCreatedIn:
+SELECT voucher.id
+FROM voucher
+WHERE voucher.zbon_id IS NULL
+  AND voucher.created_at > :start
+  AND voucher.created_at < :end
+ORDER BY voucher.id;
+
+-- The closing's stamp: writes zbon_id of exactly the given vouchers and nothing else.
+stampZBon:
+UPDATE voucher
+SET zbon_id = :zBonId
+WHERE voucher.id IN :ids;
+
+-- The vouchers of one closing, by id.
+selectByZBon:
+SELECT voucher.id, voucher.order_item_id, voucher.voucher_number, voucher.original_value, voucher.remaining_value,
+       voucher.created_at, voucher.fully_redeemed_at, voucher.zbon_id, voucher.status, voucher.invalidation_reason,
+       voucher.invalidated_at, voucher.invalidation_source,
+       COALESCE(CAST(t_order.employee_id AS TEXT), CAST(ob.employee_id AS TEXT), CAST(db.employee_id AS TEXT)) AS employee_id
+FROM voucher
+JOIN t_order_item ON t_order_item.id = voucher.order_item_id
+LEFT JOIN t_order ON t_order.id = t_order_item.orders_id
+LEFT JOIN bill ob ON ob.id = t_order_item.bill_id
+LEFT JOIN bill db ON db.id = t_order_item.duplicated_from_bill_id
+WHERE voucher.zbon_id = :zBonId
+ORDER BY voucher.id;

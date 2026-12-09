@@ -6,9 +6,8 @@ import org.example.project.features.supplier.domain.repository.SupplierSort
 /**
  * Creditor master data, as the HTTP layer sees it.
  *
- * Returns DTOs and throws `PosException` on error, per the server's service-layer contract. The
- * entity-to-DTO mapping happens inside the service's own `dbQuery`, because `knownIbans` reads a
- * lazily-loaded Exposed relation that is unavailable once the transaction closes.
+ * Returns DTOs and throws `PosException` on error, per the server's service-layer contract. Each
+ * method reads (or writes) in one transaction of its own and maps records to DTOs.
  */
 interface SupplierService {
     /**

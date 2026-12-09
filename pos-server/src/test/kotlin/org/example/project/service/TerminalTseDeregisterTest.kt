@@ -6,23 +6,20 @@ import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.domain.dto.tse.TseDto
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.audit.domain.models.TransactionAuditLog
-import org.example.project.features.terminal.data.repository.TerminalPairingCodeRepositoryImpl
-import org.example.project.features.terminal.data.repository.TerminalRepositoryImpl
-import org.example.project.features.terminal.data.service.BrowserStationPolicy
-import org.example.project.features.terminal.data.service.TerminalCapabilityResolver
 import org.example.project.features.terminal.data.service.TerminalServiceImpl
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.tse.data.service.TseTerminalFiscalGateway
 import org.example.project.features.tse.domain.provider.TseAdminProvider
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.bool
+import org.example.project.testutils.seed.fiscal.transactionAuditRows
+import org.example.project.testutils.seed.services.closeAudited
+import org.example.project.testutils.seed.services.openAuditedScope
+import org.example.project.testutils.seed.services.terminalService
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Proxy
 import kotlin.test.assertEquals
@@ -33,15 +30,20 @@ import kotlin.test.assertTrue
 /**
  * F68 / rt13 B2: a retired till kept its TSE client registered forever — nothing called
  * `deregisterClient`, and the TSE has a client limit. `tse-deregister` now does, behind guards that
- * keep a terminal that could still sign from losing its identity.
+ * keep a terminal that could still sign from losing its identity. On TestDb.
  */
+@Tag("testdb")
 @DisplayName("tse-deregister — only a retired terminal gives up its TSE client")
 class TerminalTseDeregisterTest {
+    private lateinit var db: TestDbScope
+
     @BeforeEach
-    fun setup() = TestDatabase.setup()
+    fun setup() {
+        db = openAuditedScope()
+    }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.closeAudited()
 
     private val deregistered = mutableListOf<String>()
 
@@ -89,57 +91,50 @@ class TerminalTseDeregisterTest {
     private fun service(
         device: TseAdminProvider,
         mode: TseMode = TseMode.NORMAL,
-    ): TerminalServiceImpl {
-        val repository = TerminalRepositoryImpl()
-        return TerminalServiceImpl(
-            repository = repository,
-            pairingCodeRepository = TerminalPairingCodeRepositoryImpl(),
-            fiscalGateway = TseTerminalFiscalGateway(device),
-            configManager = config(mode),
-            capabilityResolver = TerminalCapabilityResolver(repository),
-            browserStationPolicy = BrowserStationPolicy(config(mode)),
-        )
-    }
+    ): TerminalServiceImpl = db.terminalService(device, config(mode))
 
     private fun terminal(
         active: Boolean = false,
         boundTo: String? = null,
         clientId: String = "TER-004",
-    ): Long =
-        transaction {
-            val now = currentTimeStamp()
-            Terminal
-                .new {
-                    deviceId = boundTo
-                    this.clientId = clientId
-                    registeredAt = now
-                    lastSeenAt = now
-                    isActive = active
-                    tseClientRegistered = true
-                }.id.value
-        }
+    ): Long {
+        val now = currentTimeStamp()
+        return db.seed.rows.insert(
+            "terminals",
+            "device_id" to boundTo,
+            "terminal_id" to clientId,
+            "registered_at" to now,
+            "last_seen_at" to now,
+            "is_active" to active,
+            "tse_client_registered" to true,
+        )
+    }
+
+    private fun registeredFlag(id: Long): Boolean =
+        db.sql
+            .rows("SELECT tse_client_registered FROM terminals WHERE id = ?", id)
+            .single()
+            .bool("tse_client_registered")
 
     private fun refusal(block: suspend () -> Unit): PosException = assertFailsWith<PosException> { runBlocking { block() } }
 
-    private fun auditRows() = transaction { TransactionAuditLog.all().filter { it.operation == "DEREGISTER_TSE_CLIENT" }.toList() }
+    private fun auditRows() = db.transactionAuditRows().filter { it.operation == "DEREGISTER_TSE_CLIENT" }
 
     @Test
     fun `a retired terminal is deregistered, its flag cleared and an audit row written`() {
         val id = terminal()
         // The audit writer resolves the actor against the employee table; an unknown id writes "null".
         val actor =
-            transaction {
-                TestData
-                    .createAdmin()
-                    .id.value
-                    .toString()
-            }
+            db.seed
+                .admin()
+                .id
+                .toString()
 
         val result = runBlocking { service(device(listOf("TER-001", "TER-004"))).deregisterTerminalTse(actor, id) }
 
         assertEquals(listOf("TER-004"), deregistered)
         assertFalse(result.tseClientRegistered)
-        assertFalse(transaction { Terminal.findById(id)!!.tseClientRegistered })
+        assertFalse(registeredFlag(id))
         val row = auditRows().single()
         assertEquals("TERMINAL", row.entityType)
         assertEquals(id.toString(), row.entityId)
@@ -178,7 +173,7 @@ class TerminalTseDeregisterTest {
 
         assertEquals(HttpStatusCode.Locked, e.httpStatus)
         assertTrue(deregistered.isEmpty())
-        assertTrue(transaction { Terminal.findById(id)!!.tseClientRegistered })
+        assertTrue(registeredFlag(id))
     }
 
     @Test

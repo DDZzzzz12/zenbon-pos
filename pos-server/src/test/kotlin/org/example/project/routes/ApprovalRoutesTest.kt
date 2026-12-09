@@ -5,13 +5,14 @@ import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.http.content.*
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 
+@Tag("testdb")
 @DisplayName("Approval Routes")
 class ApprovalRoutesTest {
     @Nested
@@ -19,16 +20,16 @@ class ApprovalRoutesTest {
     inner class GetPending {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/auth/approvals/pending")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 200 with auth`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/auth/approvals/pending") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -40,16 +41,16 @@ class ApprovalRoutesTest {
     inner class ApproveRequest {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.post("/api/auth/approvals/some-request-id/approve")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 404 for non-existent request`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/auth/approvals/non-existent-id/approve") {
@@ -64,7 +65,7 @@ class ApprovalRoutesTest {
     inner class DenyRequest {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/auth/approvals/some-request-id/deny") {
                         setBody(TextContent("""{"reason":"test"}""", ContentType.Application.Json))
@@ -74,9 +75,9 @@ class ApprovalRoutesTest {
 
         @Test
         fun `returns 400 when reason missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/auth/approvals/some-request-id/deny") {
@@ -88,9 +89,9 @@ class ApprovalRoutesTest {
 
         @Test
         fun `returns 404 for non-existent request`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/auth/approvals/non-existent-id/deny") {
@@ -106,16 +107,16 @@ class ApprovalRoutesTest {
     inner class GetRequestStatus {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/auth/approvals/some-request-id/status")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 404 for non-existent request`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/auth/approvals/non-existent-id/status") {
@@ -130,16 +131,16 @@ class ApprovalRoutesTest {
     inner class CancelRequest {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.delete("/api/auth/approvals/some-request-id")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 404 for non-existent request`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.delete("/api/auth/approvals/non-existent-id") {

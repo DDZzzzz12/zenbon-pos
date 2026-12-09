@@ -1,12 +1,8 @@
 package org.example.project.features.customexport
 
 import org.example.project.core.domain.enums.auth.Capability
-import org.example.project.features.auth.database.tables.RefreshTokenTable
 import org.example.project.features.customexport.domain.catalogue.ExportTableRegistry
 import org.example.project.features.customexport.domain.catalogue.ForbiddenExportTargets
-import org.example.project.features.partner.database.tables.BusinessPartnerTable
-import org.example.project.features.salesinvoice.database.tables.SalesInvoiceTable
-import org.example.project.features.supplier.database.tables.SupplierTable
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
@@ -18,10 +14,10 @@ import kotlin.test.assertTrue
 class ExportTableRegistryTest {
     @Test
     fun `a registered table resolves with its label and capability`() {
-        val entry = assertNotNull(ExportTableRegistry.entryFor(SupplierTable))
+        val entry = assertNotNull(ExportTableRegistry.entryFor("supplier"))
         assertEquals("Kreditor-Rolle", entry.label)
         assertEquals(Capability.CREDITOR_READ, entry.capability)
-        assertTrue(entry.columns.any { it.column == SupplierTable.creditorNo })
+        assertTrue(entry.columns.any { it.name == "creditor_no" })
     }
 
     /**
@@ -30,13 +26,13 @@ class ExportTableRegistryTest {
      */
     @Test
     fun `an unregistered table does not resolve`() {
-        assertNull(ExportTableRegistry.entryFor(RefreshTokenTable))
+        assertNull(ExportTableRegistry.entryFor("refresh_tokens"))
     }
 
     @Test
     fun `a registered column carries a german label`() {
-        val entry = assertNotNull(ExportTableRegistry.entryFor(BusinessPartnerTable))
-        val vatId = assertNotNull(entry.columns.firstOrNull { it.column == BusinessPartnerTable.vatId })
+        val entry = assertNotNull(ExportTableRegistry.entryFor("business_partner"))
+        val vatId = assertNotNull(entry.columns.firstOrNull { it.name == "vat_id" })
         assertEquals("USt-IdNr.", vatId.label)
     }
 
@@ -48,7 +44,7 @@ class ExportTableRegistryTest {
     fun `no table is both registered and denied`() {
         val overlap =
             ExportTableRegistry.entries
-                .map { it.table.tableName.lowercase() }
+                .map { it.table.lowercase() }
                 .filter { it in ForbiddenExportTargets.TABLES }
         assertTrue(overlap.isEmpty(), "Registered and denied: $overlap")
     }
@@ -65,7 +61,7 @@ class ExportTableRegistryTest {
         val violations =
             ExportTableRegistry.entries.flatMap { entry ->
                 entry.columns
-                    .map { "${it.column.table.tableName.lowercase()}.${it.column.name.lowercase()}" }
+                    .map { "${entry.table.lowercase()}.${it.name.lowercase()}" }
                     .filter { ForbiddenExportTargets.deniesColumn(it) }
             }
         assertTrue(violations.isEmpty(), "Registered denied columns: $violations")
@@ -82,11 +78,11 @@ class ExportTableRegistryTest {
      */
     @Test
     fun `the outgoing invoice resolves under INVOICE_READ`() {
-        val entry = assertNotNull(ExportTableRegistry.entryFor(SalesInvoiceTable))
+        val entry = assertNotNull(ExportTableRegistry.entryFor("sales_invoice"))
         assertEquals("Ausgangsrechnung", entry.label)
         assertEquals(Capability.INVOICE_READ, entry.capability)
-        assertTrue(entry.columns.any { it.column == SalesInvoiceTable.invoiceNumber })
-        assertEquals(SalesInvoiceTable.issueDate, entry.periodColumn)
+        assertTrue(entry.columns.any { it.name == "invoice_number" })
+        assertEquals("issue_date", entry.periodColumn)
     }
 
     /**
@@ -101,8 +97,8 @@ class ExportTableRegistryTest {
      */
     @Test
     fun `no registered column of the outgoing invoice is TSE signature material`() {
-        val entry = assertNotNull(ExportTableRegistry.entryFor(SalesInvoiceTable))
-        val tse = entry.columns.map { it.column.name.lowercase() }.filter { it.startsWith("tse_") }
+        val entry = assertNotNull(ExportTableRegistry.entryFor("sales_invoice"))
+        val tse = entry.columns.map { it.name.lowercase() }.filter { it.startsWith("tse_") }
         assertTrue(tse.isEmpty(), "TSE columns registered on sales_invoice: $tse")
     }
 
@@ -110,8 +106,8 @@ class ExportTableRegistryTest {
     @Test
     fun `column keys are unique within a table`() {
         ExportTableRegistry.entries.forEach { entry ->
-            val keys = entry.columns.map { it.column.name }
-            assertEquals(keys.size, keys.toSet().size, "Duplicate column in ${entry.table.tableName}: $keys")
+            val keys = entry.columns.map { it.name }
+            assertEquals(keys.size, keys.toSet().size, "Duplicate column in ${entry.table}: $keys")
         }
     }
 }

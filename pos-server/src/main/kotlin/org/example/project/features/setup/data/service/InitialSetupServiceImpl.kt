@@ -9,6 +9,7 @@ package org.example.project.features.setup.data.service
 import io.ktor.http.HttpStatusCode
 import kotlinx.serialization.json.Json
 import org.example.project.BuildConfig
+import org.example.project.catalog.ProductCategoryRepository
 import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.domain.dto.employee.EmployeeDto
 import org.example.project.core.domain.dto.employee.EmployeeInfoDto
@@ -21,44 +22,39 @@ import org.example.project.core.domain.enums.employee.EmployeeRole
 import org.example.project.core.domain.enums.setup.SetupSteps
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.employee.domain.models.EmployeeInfo
+import org.example.project.core.locks.PlatformLocks
+import org.example.project.db.DatabaseEngine
+import org.example.project.db.Transactor
+import org.example.project.ecr.db.ProductCategoryRepositoryImpl
+import org.example.project.features.employee.domain.models.EmployeeInfoRecord
 import org.example.project.features.employee.domain.repository.EmployeeInfoRepository
 import org.example.project.features.employee.domain.repository.EmployeeRepository
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.domain.repository.CashBookRepository
-import org.example.project.features.payment.database.tables.PaymentTypeTable
-import org.example.project.features.payment.database.tables.VatTable
-import org.example.project.features.payment.domain.models.PaymentType
-import org.example.project.features.payment.domain.models.Vat
+import org.example.project.features.kassenbuch.data.repository.CashBookRecordRepositoryImpl
+import org.example.project.features.kassenbuch.domain.repository.CashBookRecordRepository
+import org.example.project.features.payment.domain.models.PaymentTypeRecord
 import org.example.project.features.payment.domain.repository.PaymentTypeRepository
-import org.example.project.features.product.database.tables.ProductCategoryTable
-import org.example.project.features.product.database.tables.ProductExtrasTable
-import org.example.project.features.product.database.tables.ProductTable
-import org.example.project.features.product.domain.models.Product
-import org.example.project.features.product.domain.models.ProductCategory
+import org.example.project.features.product.data.repository.ProductExtrasRepositoryImpl
+import org.example.project.features.product.data.repository.ProductRepositoryImpl
+import org.example.project.features.product.domain.repository.ProductExtrasRepository
+import org.example.project.features.product.domain.repository.ProductRepository
 import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.features.setup.database.tables.ConfigKey
-import org.example.project.features.setup.database.tables.ShopInfoTable
-import org.example.project.features.setup.domain.models.ShopInfo
 import org.example.project.features.setup.domain.repository.ShopInfoRepository
 import org.example.project.features.setup.domain.repository.VatRepository
 import org.example.project.features.setup.domain.service.InitialSetupService
-import org.example.project.features.table.database.tables.RTableTable
-import org.example.project.features.table.domain.models.RTable
-import org.example.project.features.terminal.domain.models.Terminal
+import org.example.project.features.table.data.repository.RTableRepositoryImpl
+import org.example.project.features.table.domain.repository.RTableRepository
+import org.example.project.features.terminal.data.repository.TerminalRepositoryImpl
+import org.example.project.features.terminal.domain.repository.TerminalRepository
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.utils.KasseSerialGenerator
-import org.example.project.utils.dbQuery
+import org.example.project.utils.formatter.currentTimeStamp
 import org.example.project.utils.formatter.hashPassword
 import org.example.project.utils.formatter.toBigDecimal
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.deleteAll
+import org.example.project.utils.toDecimal
 import org.slf4j.LoggerFactory
 import java.util.UUID
 import kotlin.time.Clock
-import kotlin.time.ExperimentalTime
 
 /**
  * Concrete implementation of InitialSetupService interface.
@@ -66,6 +62,9 @@ import kotlin.time.ExperimentalTime
  * Provides complete system initialization functionality with transaction safety
  * and comprehensive error handling. All setup operations are atomic - either
  * all data is created successfully or no changes are made.
+ *
+ * @param engine The engine whose [DatabaseEngine.writeLock] serialises the owner's employee-number
+ *   allocation against `EmployeeServiceImpl.createEmployee` ([PlatformLocks.EMPLOYEE_CREATE]).
  */
 class InitialSetupServiceImpl(
     private val employeeRepository: EmployeeRepository,
@@ -74,8 +73,15 @@ class InitialSetupServiceImpl(
     private val configurationRepository: ConfigurationRepository,
     private val paymentTypeRepository: PaymentTypeRepository,
     private val vatRepository: VatRepository,
+    private val tx: Transactor,
     private val configManager: IShopConfigurationManager,
-    private val cashBookRepository: CashBookRepository = CashBookRepositoryImpl(),
+    private val engine: DatabaseEngine,
+    private val cashBooks: CashBookRecordRepository = CashBookRecordRepositoryImpl(engine, ::currentTimeStamp),
+    private val terminalRepository: TerminalRepository = TerminalRepositoryImpl(engine),
+    private val productRepository: ProductRepository = ProductRepositoryImpl(engine),
+    private val productExtrasRepository: ProductExtrasRepository = ProductExtrasRepositoryImpl(engine),
+    private val categoryRepository: ProductCategoryRepository = ProductCategoryRepositoryImpl(engine, ::currentTimeStamp),
+    private val tableRepository: RTableRepository = RTableRepositoryImpl(engine, ::currentTimeStamp),
 ) : InitialSetupService {
     private val logger = LoggerFactory.getLogger(InitialSetupServiceImpl::class.java)
 
@@ -86,22 +92,19 @@ class InitialSetupServiceImpl(
      * including admin users, shop information, and basic configuration.
      */
     override suspend fun checkInitializationStatus(): InitialSetupDto.InitialSetupStatusDto =
-        dbQuery {
+        tx.run {
             // Check for essential data presence (FIRST + SECOND priorities)
-            val hasAdminUsers =
-                Employee
-                    .find {
-                        EmployeeTable.role eq EmployeeRole.ADMIN
-                    }.count() > 0
+            // Stored role exactly ADMIN, any status — what the DAO count answered.
+            val hasAdminUsers = employeeRepository.countByRole(EmployeeRole.ADMIN) > 0
 
-            val hasShopInfo = ShopInfo.all().count() > 0
+            val hasShopInfo = shopInfoRepository.count() > 0
 
             // Check if shop configuration exists by checking for any settings
             val hasShopConfiguration =
                 if (hasShopInfo) {
-                    val firstShop = ShopInfo.all().limit(1).firstOrNull()
+                    val firstShop = shopInfoRepository.first()
                     firstShop?.let {
-                        configurationRepository.getAllSettings(it.id.value).isNotEmpty()
+                        configurationRepository.getAllSettings(it.shopId).isNotEmpty()
                     } ?: false
                 } else {
                     false
@@ -111,11 +114,11 @@ class InitialSetupServiceImpl(
             val isInitialized = hasAdminUsers && hasShopInfo && hasShopConfiguration
 
             // Collect detailed system state for status response
-            val categoryCount = ProductCategory.all().count()
-            val productCount = Product.all().count()
-            val tableCount = RTable.all().count()
-            val hasVatRates = Vat.all().count() > 0
-            val hasPaymentTypes = PaymentType.all().count() > 0
+            val categoryCount = categoryRepository.count()
+            val productCount = productRepository.count()
+            val tableCount = tableRepository.count()
+            val hasVatRates = vatRepository.count() > 0
+            val hasPaymentTypes = paymentTypeRepository.countPaymentTypes() > 0
 
             val systemState =
                 InitialSetupDto.SystemStateDto(
@@ -157,20 +160,20 @@ class InitialSetupServiceImpl(
             resetRequest.resetReason ?: "Not specified",
         )
 
-        dbQuery {
+        tx.run(write = true) {
             // Clear all tables in reverse dependency order
             if (!resetRequest.preserveShopInfo) {
-                ShopInfoTable.deleteAll()
+                shopInfoRepository.deleteAll()
             }
             if (!resetRequest.preserveAdminUsers) {
-                EmployeeTable.deleteAll()
+                employeeRepository.deleteAll()
             }
-            ProductTable.deleteAll()
-            ProductCategoryTable.deleteAll()
-            ProductExtrasTable.deleteAll()
-            RTableTable.deleteAll()
-            VatTable.deleteAll()
-            PaymentTypeTable.deleteAll()
+            productRepository.deleteAll()
+            categoryRepository.deleteAll()
+            productExtrasRepository.deleteAll()
+            tableRepository.deleteAll()
+            vatRepository.deleteAll()
+            paymentTypeRepository.deleteAll()
             logger.info("resetSystemData: system data reset completed")
         }
 
@@ -273,23 +276,29 @@ class InitialSetupServiceImpl(
      * nothing in the response to say why. A username that is already taken is the one case where
      * re-running the step genuinely has nothing to do.
      */
-    private suspend fun executeOwnerSetup(request: InitialSetupDto.OwnerSetupRequestDto) =
-        dbQuery {
-            if (employeeRepository.getEmployeeByUsername(request.adminUsername) != null) {
-                logger.info("executeOwnerSetup: already completed (employee '{}' exists)", request.adminUsername)
-                return@dbQuery
-            }
+    private suspend fun executeOwnerSetup(request: InitialSetupDto.OwnerSetupRequestDto) {
+        if (ownerExists(request)) return
 
-            try {
-                request.validate()
-            } catch (e: IllegalArgumentException) {
-                throw validationFailed(e.message ?: "Invalid owner setup request")
-            }
+        try {
+            request.validate()
+        } catch (e: IllegalArgumentException) {
+            throw validationFailed(e.message ?: "Invalid owner setup request")
+        }
+
+        // Hashed before the transaction: hashPassword suspends, and a transaction block must not.
+        val hashedPassword = hashPassword(request.adminPassword)
+
+        tx.run(write = true) {
+            // First, as in EmployeeServiceImpl.createEmployee: the owner's number comes from the same
+            // highest-"A"-number read, so a concurrent ADMIN create would otherwise pick the same one.
+            engine.writeLock.lock(PlatformLocks.EMPLOYEE_CREATE)
+            // Re-checked inside the write: another caller may have created the owner meanwhile.
+            if (employeeRepository.getEmployeeByUsername(request.adminUsername) != null) return@run
 
             val ownerUser =
                 EmployeeDto.CreateEmployeeRequestDto(
                     username = request.adminUsername,
-                    password = hashPassword(request.adminPassword),
+                    password = hashedPassword,
                     email = request.adminEmail,
                     // The wizard collects a PIN and it used to be dropped here, so the owner could
                     // never unlock the till with the PIN they had just chosen.
@@ -300,9 +309,16 @@ class InitialSetupServiceImpl(
 
             val employeeNumber = employeeRepository.getNextEmployeeNumber("A")
             val owner = employeeRepository.createEmployee(ownerUser, employeeNumber)
-            owner.employeeInfo = createOwnerPersonalRecord(owner.id.value, request)
+            createOwnerPersonalRecord(owner.id, request)
             logger.info("executeOwnerSetup: step 1 (Owner Setup) completed successfully")
         }
+    }
+
+    private suspend fun ownerExists(request: InitialSetupDto.OwnerSetupRequestDto): Boolean {
+        val exists = tx.run { employeeRepository.getEmployeeByUsername(request.adminUsername) != null }
+        if (exists) logger.info("executeOwnerSetup: already completed (employee '{}' exists)", request.adminUsername)
+        return exists
+    }
 
     /**
      * Writes the owner's name into `employee_info`, which the wizard collected and then dropped.
@@ -313,17 +329,16 @@ class InitialSetupServiceImpl(
      * combined length — it is a fiscal field, and its refusal must reach the operator as a 400
      * rather than a 500 at the end of the wizard.
      *
-     * The caller must also link the returned record as `employee.employeeInfo`: the export reads
-     * the name through `employees.info_id`, so a record that exists but is not linked still exports
-     * the username (E2E round 4, R4-0) — the step `EmployeeInfoServiceImpl` performs on every other
-     * path.
+     * The repository writes both sides of the link: the export reads the name through
+     * `employees.info_id`, so a record that exists but is not linked still exports the username
+     * (E2E round 4, R4-0).
      *
      * Requires an ambient transaction.
      */
     private fun createOwnerPersonalRecord(
         ownerId: UUID,
         request: InitialSetupDto.OwnerSetupRequestDto,
-    ): EmployeeInfo =
+    ): EmployeeInfoRecord =
         try {
             employeeInfoRepository.createEmployeeInfo(
                 EmployeeInfoDto.CreateEmployeeInfoRequestDto(
@@ -340,96 +355,102 @@ class InitialSetupServiceImpl(
     /**
      * Executes Step 2: Shop Information Setup.
      */
-    private suspend fun executeShopSetup(request: InitialSetupDto.ShopSetupRequestDto) =
-        dbQuery {
-            val hasShopInfo = ShopInfo.all().count() > 0
-            if (hasShopInfo) {
-                logger.info("executeShopSetup: already completed (shop info exists)")
-                return@dbQuery
-            }
+    private suspend fun executeShopSetup(request: InitialSetupDto.ShopSetupRequestDto) {
+        val completed =
+            tx.run(write = true) {
+                val hasShopInfo = shopInfoRepository.count() > 0
+                if (hasShopInfo) {
+                    logger.info("executeShopSetup: already completed (shop info exists)")
+                    return@run false
+                }
 
-            try {
-                request.validate()
-            } catch (e: IllegalArgumentException) {
-                throw validationFailed(e.message ?: "Invalid shop setup request")
-            }
+                try {
+                    request.validate()
+                } catch (e: IllegalArgumentException) {
+                    throw validationFailed(e.message ?: "Invalid shop setup request")
+                }
 
-            val shopInfoRequest =
-                ShopInfoDto.CreateShopInfoRequestDto(
-                    shopName = request.shopName,
-                    companyName = request.companyName,
-                    shopAddress = request.shopAddress,
-                    shopCity = request.shopCity,
-                    zipCode = request.zipCode,
-                    shopCountry = request.shopCountry,
-                    shopPhone = request.shopPhone,
-                    shopTaxNumber = request.shopTaxNumber,
-                    ustIdNr = request.ustIdNr,
-                    shopBankName = request.shopBankName,
-                    shopBankBic = request.shopBankBic,
-                    shopBankIBAN = request.shopBankIBAN,
-                    shopEmail = request.shopEmail,
-                    shopTimezone = request.shopTimezone,
-                    shopWebsite = request.shopWebsite,
-                    currencyCode = request.currencyCode,
-                )
+                val shopInfoRequest =
+                    ShopInfoDto.CreateShopInfoRequestDto(
+                        shopName = request.shopName,
+                        companyName = request.companyName,
+                        shopAddress = request.shopAddress,
+                        shopCity = request.shopCity,
+                        zipCode = request.zipCode,
+                        shopCountry = request.shopCountry,
+                        shopPhone = request.shopPhone,
+                        shopTaxNumber = request.shopTaxNumber,
+                        ustIdNr = request.ustIdNr,
+                        shopBankName = request.shopBankName,
+                        shopBankBic = request.shopBankBic,
+                        shopBankIBAN = request.shopBankIBAN,
+                        shopEmail = request.shopEmail,
+                        shopTimezone = request.shopTimezone,
+                        shopWebsite = request.shopWebsite,
+                        currencyCode = request.currencyCode,
+                    )
 
-            val shop = shopInfoRepository.create(shopInfoRequest)
+                val shop = shopInfoRepository.create(shopInfoRequest)
 
-            // The fiscal Ladenkasse exists from the moment the shop does. It used to be created
-            // lazily, the first time something asked for the fiscal book, so a fresh install's
-            // back office listed only e.g. a Tresor until the first sale or Kassenbuch read
-            // (E2E 2026-09-20 observation). Idempotent, and in the same transaction as the shop.
-            cashBookRepository.fiscalBookFor(shop)
+                // The fiscal Ladenkasse exists from the moment the shop does. It used to be created
+                // lazily, the first time something asked for the fiscal book, so a fresh install's
+                // back office listed only e.g. a Tresor until the first sale or Kassenbuch read
+                // (E2E 2026-09-20 observation). Idempotent, and in the same transaction as the shop.
+                cashBooks.fiscalBookFor(shop.shopId)
 
-            // Initialize default configuration for the new shop
-            configurationRepository.initializeDefaults(shop.id.value)
+                // Initialize default configuration for the new shop
+                configurationRepository.initializeDefaults(shop.shopId)
 
-            // Persist the currency the wizard collected. There is no currency column on the shop
-            // table — ShopInfoRepositoryImpl.create() silently drops CreateShopInfoRequestDto's
-            // currencyCode — so ConfigKey.DEFAULT_CURRENCY is where it has to live; that is what
-            // ShopConfigurationManager.getDefaultCurrency() reads, and what money responses carry.
-            // Must run AFTER initializeDefaults, which seeds every key and would overwrite it with
-            // the seeded {"currency": "EUR"}. The value must stay a well-formed JSON object:
-            // setSetting stores unparseable JSON as a JSON *string*, and the later read would then
-            // silently fall back.
-            // Only overwrite the seeded {"currency": "EUR"} when the wizard actually collected a
-            // code. Writing a blank one through would leave every money response currency-less.
-            if (request.currencyCode.isNotBlank()) {
+                // Persist the currency the wizard collected. There is no currency column on the shop
+                // table — ShopInfoRepositoryImpl.create() silently drops CreateShopInfoRequestDto's
+                // currencyCode — so ConfigKey.DEFAULT_CURRENCY is where it has to live; that is what
+                // ShopConfigurationManager.getDefaultCurrency() reads, and what money responses carry.
+                // Must run AFTER initializeDefaults, which seeds every key and would overwrite it with
+                // the seeded {"currency": "EUR"}. The value must stay a well-formed JSON object:
+                // setSetting stores unparseable JSON as a JSON *string*, and the later read would then
+                // silently fall back.
+                // Only overwrite the seeded {"currency": "EUR"} when the wizard actually collected a
+                // code. Writing a blank one through would leave every money response currency-less.
+                if (request.currencyCode.isNotBlank()) {
+                    configurationRepository.setSetting(
+                        shopId = shop.shopId,
+                        configKey = ConfigKey.DEFAULT_CURRENCY,
+                        value = """{"currency": "${request.currencyCode}"}""",
+                    )
+                }
+
+                // Generate Kassenmeldung config with unique serial number
+                val serialNumber = KasseSerialGenerator.generate()
+
+                @Suppress("ktlint:standard:max-line-length") // single-line fiscal kasse config JSON
+                val kassenConfigJson = """{"kasseSeriennr":"$serialNumber","kasseBrand":"${BuildConfig.APP_NAME}","kasseModell":"Desktop/Server POS","kasseSwBrand":"${BuildConfig.APP_NAME}","kasseSwVersion":"${BuildConfig.APP_VERSION}","artDesAufzeichnungssystems":"Computergestützte/PC-Kassensysteme","inbetriebnahme":"${java.time.LocalDate.now()}"}"""
                 configurationRepository.setSetting(
-                    shopId = shop.id.value,
-                    configKey = ConfigKey.DEFAULT_CURRENCY,
-                    value = """{"currency": "${request.currencyCode}"}""",
+                    shopId = shop.shopId,
+                    configKey = ConfigKey.KASSEN_MELDUNG_CONFIG,
+                    value = kassenConfigJson,
                 )
+
+                true
             }
+        if (!completed) return
 
-            // Generate Kassenmeldung config with unique serial number
-            val serialNumber = KasseSerialGenerator.generate()
+        // Drop the 30-minute config cache so the freshly written currency is visible immediately,
+        // as the TSE and server-config steps already do after their own setSetting calls. After the
+        // commit, never inside the transaction: the refresh reads through its own connection.
+        configManager.refreshConfiguration()
 
-            @Suppress("ktlint:standard:max-line-length") // single-line fiscal kasse config JSON
-            val kassenConfigJson = """{"kasseSeriennr":"$serialNumber","kasseBrand":"${BuildConfig.APP_NAME}","kasseModell":"Desktop/Server POS","kasseSwBrand":"${BuildConfig.APP_NAME}","kasseSwVersion":"${BuildConfig.APP_VERSION}","artDesAufzeichnungssystems":"Computergestützte/PC-Kassensysteme","inbetriebnahme":"${java.time.LocalDate.now()}"}"""
-            configurationRepository.setSetting(
-                shopId = shop.id.value,
-                configKey = ConfigKey.KASSEN_MELDUNG_CONFIG,
-                value = kassenConfigJson,
-            )
-
-            // Drop the 30-minute config cache so the freshly written currency is visible immediately,
-            // as the TSE and server-config steps already do after their own setSetting calls.
-            configManager.refreshConfiguration()
-
-            logger.info("executeShopSetup: step 2 (Shop Setup) completed successfully")
-        }
+        logger.info("executeShopSetup: step 2 (Shop Setup) completed successfully")
+    }
 
     /**
      * Executes Step 3: Payment Types Setup.
      */
     private suspend fun executePaymentTypesSetup(request: InitialSetupDto.PaymentTypesSetupRequestDto) =
-        dbQuery {
-            val hasPaymentTypes = PaymentType.all().count() > 0
+        tx.run(write = true) {
+            val hasPaymentTypes = paymentTypeRepository.countPaymentTypes() > 0
             if (hasPaymentTypes) {
                 logger.info("executePaymentTypesSetup: already completed (payment types exist)")
-                return@dbQuery
+                return@run
             }
 
             try {
@@ -478,11 +499,11 @@ class InitialSetupServiceImpl(
      * Executes Step 4: VAT Setup.
      */
     private suspend fun executeVatSetup(request: InitialSetupDto.VatSetupRequestDto) =
-        dbQuery {
-            val hasVatRates = Vat.all().count() > 0
+        tx.run(write = true) {
+            val hasVatRates = vatRepository.count() > 0
             if (hasVatRates) {
                 logger.info("executeVatSetup: already completed (VAT rates exist)")
-                return@dbQuery
+                return@run
             }
 
             try {
@@ -507,7 +528,7 @@ class InitialSetupServiceImpl(
                 vatRepository.create(
                     vatId = customRate.vatClass,
                     vatClass = customRate.description?.uppercase() ?: "CUSTOM",
-                    vatRate = toBigDecimal(customRate.vatRate),
+                    vatRate = toBigDecimal(customRate.vatRate).toDecimal(),
                 )
                 vatRatesCreated++
                 logger.info("executeVatSetup: created custom VAT rate ${customRate.vatClass} at ${customRate.vatRate}")
@@ -518,106 +539,116 @@ class InitialSetupServiceImpl(
     /**
      * Executes Step 5: TSE Mode Setup.
      */
-    private suspend fun executeTseSetup(request: InitialSetupDto.TseSetupRequestDto) =
-        dbQuery {
-            val shop = ShopInfo.all().limit(1).firstOrNull()
-            val hasTseConfig =
-                if (shop != null) {
-                    configurationRepository.getSetting(shop.id.value, ConfigKey.TSE_CONFIG.key) != null
-                } else {
-                    false
+    private suspend fun executeTseSetup(request: InitialSetupDto.TseSetupRequestDto) {
+        val appliedMode =
+            tx.run(write = true) {
+                val shop = shopInfoRepository.first()
+                val hasTseConfig =
+                    if (shop != null) {
+                        configurationRepository.getSetting(shop.shopId, ConfigKey.TSE_CONFIG.key) != null
+                    } else {
+                        false
+                    }
+                if (hasTseConfig) {
+                    logger.info("executeTseSetup: already completed (TSE config exists)")
+                    return@run null
                 }
-            if (hasTseConfig) {
-                logger.info("executeTseSetup: already completed (TSE config exists)")
-                return@dbQuery
-            }
 
-            try {
-                request.validate()
-            } catch (e: IllegalArgumentException) {
-                throw validationFailed(e.message ?: "Invalid TSE setup request")
-            }
-
-            val tseMode =
                 try {
-                    TseMode.valueOf(request.tseMode)
+                    request.validate()
                 } catch (e: IllegalArgumentException) {
-                    throw validationFailed("Invalid TSE mode '${request.tseMode}'. Valid values: SIMULATION, NORMAL, DISABLED")
+                    throw validationFailed(e.message ?: "Invalid TSE setup request")
                 }
 
-            val firstShop =
-                ShopInfo.all().limit(1).firstOrNull()
-                    ?: throw setupIncomplete("No shop found. Complete shop setup first.")
+                val tseMode =
+                    try {
+                        TseMode.valueOf(request.tseMode)
+                    } catch (e: IllegalArgumentException) {
+                        throw validationFailed("Invalid TSE mode '${request.tseMode}'. Valid values: SIMULATION, NORMAL, DISABLED")
+                    }
 
-            logger.debug("executeTseSetup: looking for shop configuration for shop ID: ${firstShop.id}")
+                val firstShop =
+                    shopInfoRepository.first()
+                        ?: throw setupIncomplete("No shop found. Complete shop setup first.")
 
-            val settings = configurationRepository.getAllSettings(firstShop.id.value)
-            if (settings.isEmpty()) {
-                logger.info("executeTseSetup: initializing default configuration for shop ID: ${firstShop.id}")
-                configurationRepository.initializeDefaults(firstShop.id.value)
-            }
+                logger.debug("executeTseSetup: looking for shop configuration for shop ID: ${firstShop.shopId}")
 
-            val tseConfig =
-                TseConfigDto.TseConfig(
-                    mode = tseMode,
-                    timeAdminPin = "12345",
+                val settings = configurationRepository.getAllSettings(firstShop.shopId)
+                if (settings.isEmpty()) {
+                    logger.info("executeTseSetup: initializing default configuration for shop ID: ${firstShop.shopId}")
+                    configurationRepository.initializeDefaults(firstShop.shopId)
+                }
+
+                val tseConfig =
+                    TseConfigDto.TseConfig(
+                        mode = tseMode,
+                        timeAdminPin = "12345",
+                    )
+                val tseConfigJson = Json.encodeToString(TseConfigDto.TseConfig.serializer(), tseConfig)
+
+                configurationRepository.setSetting(
+                    shopId = firstShop.shopId,
+                    configKey = ConfigKey.TSE_CONFIG,
+                    value = tseConfigJson,
                 )
-            val tseConfigJson = Json.encodeToString(TseConfigDto.TseConfig.serializer(), tseConfig)
 
-            configurationRepository.setSetting(
-                shopId = firstShop.id.value,
-                configKey = ConfigKey.TSE_CONFIG,
-                value = tseConfigJson,
-            )
+                logger.info(
+                    "executeTseSetup: updated shop '${firstShop.shopName}' configuration with TSE mode: ${tseMode.name}",
+                )
 
-            logger.info(
-                "executeTseSetup: updated shop '${firstShop.shopName}' configuration with TSE mode: ${tseMode.name}",
-            )
+                tseMode
+            }
+        if (appliedMode == null) return
 
-            configManager.refreshConfiguration()
-            logger.info("executeTseSetup: step 5 (TSE Mode Setup) completed with mode: ${tseMode.name}")
-        }
+        configManager.refreshConfiguration()
+        logger.info("executeTseSetup: step 5 (TSE Mode Setup) completed with mode: ${appliedMode.name}")
+    }
 
     /**
      * Executes Step 6: Server Configuration Setup.
      */
-    private suspend fun executeServerConfigSetup(request: InitialSetupDto.ServerConfigSetupRequestDto) =
-        dbQuery {
-            val firstShop = ShopInfo.all().limit(1).firstOrNull()
-            val hasServerConfig =
-                if (firstShop != null) {
-                    configurationRepository.getSetting(firstShop.id.value, ConfigKey.SERVER_PORT.key) != null
-                } else {
-                    false
+    private suspend fun executeServerConfigSetup(request: InitialSetupDto.ServerConfigSetupRequestDto) {
+        val completed =
+            tx.run(write = true) {
+                val firstShop = shopInfoRepository.first()
+                val hasServerConfig =
+                    if (firstShop != null) {
+                        configurationRepository.getSetting(firstShop.shopId, ConfigKey.SERVER_PORT.key) != null
+                    } else {
+                        false
+                    }
+
+                if (hasServerConfig) {
+                    logger.info("executeServerConfigSetup: already completed (server port configured)")
+                    return@run false
                 }
 
-            if (hasServerConfig) {
-                logger.info("executeServerConfigSetup: already completed (server port configured)")
-                return@dbQuery
+                try {
+                    request.validate()
+                } catch (e: IllegalArgumentException) {
+                    throw validationFailed(e.message ?: "Invalid server configuration")
+                }
+
+                if (firstShop == null) {
+                    throw setupIncomplete("No shop found. Complete shop setup first.")
+                }
+
+                logger.info("executeServerConfigSetup: configuring server settings for shop ID: ${firstShop.shopId}")
+
+                configurationRepository.setSetting(
+                    shopId = firstShop.shopId,
+                    configKey = ConfigKey.SERVER_PORT,
+                    value = """{"port":${request.serverPort}}""",
+                )
+                logger.info("executeServerConfigSetup: set server port: ${request.serverPort}")
+
+                true
             }
+        if (!completed) return
 
-            try {
-                request.validate()
-            } catch (e: IllegalArgumentException) {
-                throw validationFailed(e.message ?: "Invalid server configuration")
-            }
-
-            if (firstShop == null) {
-                throw setupIncomplete("No shop found. Complete shop setup first.")
-            }
-
-            logger.info("executeServerConfigSetup: configuring server settings for shop ID: ${firstShop.id}")
-
-            configurationRepository.setSetting(
-                shopId = firstShop.id.value,
-                configKey = ConfigKey.SERVER_PORT,
-                value = """{"port":${request.serverPort}}""",
-            )
-            logger.info("executeServerConfigSetup: set server port: ${request.serverPort}")
-
-            configManager.refreshConfiguration()
-            logger.info("executeServerConfigSetup: step 6 (Server Configuration) completed")
-        }
+        configManager.refreshConfiguration()
+        logger.info("executeServerConfigSetup: step 6 (Server Configuration) completed")
+    }
 
     /**
      * Executes a complete atomic system setup from the UI wizard.
@@ -655,7 +686,7 @@ class InitialSetupServiceImpl(
         executeShopSetup(request.shop)
         logger.info("executeCompleteSetup: shop info created with defaults")
 
-        dbQuery {
+        tx.run(write = true) {
             // Step 3: Create default payment types
             createSamplePaymentType()
             logger.info("executeCompleteSetup: default payment types created")
@@ -680,9 +711,9 @@ class InitialSetupServiceImpl(
         )
     }
 
-    private fun createSamplePaymentType(): List<PaymentType> {
+    private fun createSamplePaymentType(): List<PaymentTypeRecord> {
         val defaultPaymentTypes = PaymentDto.getDefaultPaymentTypes()
-        val paymentTypes = mutableListOf<PaymentType>()
+        val paymentTypes = mutableListOf<PaymentTypeRecord>()
         defaultPaymentTypes.forEach { payment ->
             val paymentType =
                 paymentTypeRepository.createPaymentType(
@@ -738,27 +769,22 @@ class InitialSetupServiceImpl(
      */
     override suspend fun checkReadiness(): SetupReadinessDto {
         // Read outside the transaction: getTseMode() is a suspend call on the config manager, and
-        // suspending inside dbQuery would hold a connection across it.
+        // suspending inside a transaction would hold a connection across it.
         val tseMode = configManager.getTseMode()
 
-        return dbQuery {
-            val terminals = Terminal.all().toList()
+        return tx.run {
+            val terminals = terminalRepository.getAll()
             val hasFiscalTerminal = terminals.any { it.fiscal && it.isActive }
             val hasRegisteredTseClient = terminals.any { it.tseClientRegistered }
 
             SetupReadinessDto(
                 hasFiscalTerminal = hasFiscalTerminal,
                 tseCommissioned = tseMode != TseMode.DISABLED && hasRegisteredTseClient,
-                hasVatRates = Vat.all().count() > 0,
-                hasPaymentTypes = PaymentType.all().count() > 0,
-                productCount = Product.all().count(),
-                tableCount = RTable.all().count(),
-                restaurantMode =
-                    ShopInfo
-                        .all()
-                        .limit(1)
-                        .firstOrNull()
-                        ?.restaurantMode ?: true,
+                hasVatRates = vatRepository.count() > 0,
+                hasPaymentTypes = paymentTypeRepository.countPaymentTypes() > 0,
+                productCount = productRepository.count(),
+                tableCount = tableRepository.count(),
+                restaurantMode = shopInfoRepository.first()?.restaurantMode ?: true,
             )
         }
     }

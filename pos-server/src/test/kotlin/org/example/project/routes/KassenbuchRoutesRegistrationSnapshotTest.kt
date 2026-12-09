@@ -5,15 +5,10 @@ import io.ktor.server.application.plugin
 import io.ktor.server.routing.HttpMethodRouteSelector
 import io.ktor.server.routing.RoutingNode
 import io.ktor.server.routing.RoutingRoot
-import io.ktor.server.testing.testApplication
-import org.example.project.infrastructure.di.httpClientModule
-import org.example.project.infrastructure.di.reposModule
-import org.example.project.infrastructure.di.serializationModule
-import org.example.project.infrastructure.di.servicesModule
-import org.example.project.infrastructure.server.module
-import org.example.project.testutils.TestDatabase
+import io.ktor.server.routing.application
+import org.example.project.testutils.seed.testDbApp
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import org.koin.core.context.startKoin
 import kotlin.test.assertEquals
 
 /**
@@ -21,6 +16,7 @@ import kotlin.test.assertEquals
  * function mounts them. Splitting the DATEV endpoints out of `KassenbuchRoutes` must leave it
  * unchanged.
  */
+@Tag("testdb")
 class KassenbuchRoutesRegistrationSnapshotTest {
     private val expected =
         listOf(
@@ -57,17 +53,9 @@ class KassenbuchRoutesRegistrationSnapshotTest {
     fun test_kassenbuch_routes_registered_unchanged() {
         var actual: List<String> = emptyList()
         var app: Application? = null
-        testApplication {
-            application {
-                TestDatabase.setup()
-                startKoin { modules(serializationModule, httpClientModule, reposModule, servicesModule) }
-                module(enabled = false)
-                app = this
-            }
-            startApplication()
+        testDbApp(extraRoutes = { app = application }) { _, _ ->
             val root = app!!.plugin(RoutingRoot) as RoutingNode
             actual = root.kassenbuchEndpoints()
-            TestDatabase.teardown()
         }
         assertEquals(expected, actual)
     }

@@ -6,19 +6,18 @@ import org.example.project.core.domain.dto.payment.PaymentDto
 import org.example.project.core.domain.dto.statistics.PaymentMethodSummaryDto
 import org.example.project.core.domain.dto.statistics.StatisticsDto
 import org.example.project.core.domain.enums.bill.PaymentStatus
-import org.example.project.features.bill.data.service.MapperBillSummaries
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.payment.database.tables.PaymentTable
-import org.example.project.features.payment.domain.models.PaymentType
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.statistics.data.repository.StatisticsRepositoryImpl
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.insertAndGetId
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.features.employee.domain.models.EmployeeRecord
+import org.example.project.features.payment.domain.models.PaymentTypeRecord
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.BillRef
+import org.example.project.testutils.seed.platform.SessionRef
+import org.example.project.testutils.seed.platform.billRow
+import org.example.project.testutils.seed.platform.row
+import org.example.project.testutils.seed.platform.statisticsRepository
+import org.example.project.testutils.seed.platform.tableWithSessionRef
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -32,63 +31,67 @@ import kotlin.test.assertEquals
  * marks the original with `deletingReason`, and refunds the original's own payment rows
  * (REFUNDED, `refundedBillId` = the Storno).
  */
+@Tag("testdb")
 @DisplayName("Statistics — payment methods and the Zahlungsart filter")
 class StatisticsPaymentMethodTest {
-    private val repo = StatisticsRepositoryImpl(MapperBillSummaries(SalesInvoiceBillInvoiceLink()))
+    private lateinit var db: TestDbScope
+
+    private val repo by lazy { db.statisticsRepository() }
     private val start = LocalDate(2026, 9, 1).atTime(0, 0, 0)
     private val end = LocalDate(2026, 9, 30).atTime(23, 59, 59)
     private val at = LocalDate(2026, 9, 27).atTime(12, 0, 0)
 
-    private lateinit var cashier: Employee
-    private lateinit var session: TableSession
-    private lateinit var bar: PaymentType
-    private lateinit var ec: PaymentType
-    private lateinit var kk: PaymentType
+    private lateinit var cashier: EmployeeRecord
+    private lateinit var session: SessionRef
+    private lateinit var bar: PaymentTypeRecord
+    private lateinit var ec: PaymentTypeRecord
+    private lateinit var kk: PaymentTypeRecord
 
     private fun seedBase() {
-        TestData.createShopInfo()
-        bar = TestData.createPaymentType(name = "BAR", isCash = true)
-        ec = TestData.createPaymentType(name = "EC-KARTE", isCash = false)
-        kk = TestData.createPaymentType(name = "KREDITKARTE", isCash = false)
-        cashier = TestData.createCashier(employeeNumber = "PMA", username = "pma")
-        session = TestData.createTableWithSession("PMS").session
+        db.seed.shop()
+        bar = db.seed.paymentType(name = "BAR", isCash = true)
+        ec = db.seed.paymentType(name = "EC-KARTE", isCash = false)
+        kk = db.seed.paymentType(name = "KREDITKARTE", isCash = false)
+        cashier = db.seed.cashier(employeeNumber = "PMA", username = "pma")
+        session = db.seed.tableWithSessionRef("PMS").session
     }
 
     private fun bill(
         number: String,
         amount: String,
-        configure: Bill.() -> Unit = {},
-    ) = Bill.new {
-        this.employeeId = cashier
-        this.tableSession = session
-        this.billNumber = number
-        this.billAmount = BigDecimal(amount)
-        this.paidAmount = BigDecimal(amount)
-        this.startTime = at
-        this.endTime = at
-        this.isTraining = false
-        configure()
-    }
+        configure: BillRef.() -> Unit = {},
+    ) = db.seed
+        .billRow(
+            "employee_id" to cashier.id,
+            "table_session" to session.id,
+            "bill_number" to number,
+            "bill_amount" to BigDecimal(amount),
+            "paid_amount" to BigDecimal(amount),
+            "start_time" to at,
+            "end_time" to at,
+            "is_training" to false,
+        ).apply(configure)
 
     private fun pay(
-        bill: Bill,
-        type: PaymentType,
+        bill: BillRef,
+        type: PaymentTypeRecord,
         amount: String,
-        refundedBy: Bill? = null,
-    ) = PaymentTable.insertAndGetId {
-        it[billId] = bill.id
-        it[paymentTypeId] = type.id
-        it[this.amount] = BigDecimal(amount)
-        it[paymentStatus] = if (refundedBy == null) PaymentStatus.COMPLETED else PaymentStatus.REFUNDED
-        it[paymentTime] = at
-        it[currency] = "EUR"
-        it[refundedBillId] = refundedBy?.id
-    }
+        refundedBy: BillRef? = null,
+    ) = db.seed.row(
+        "payment",
+        "bill_id" to bill.id,
+        "payment_type_id" to type.id,
+        "amount" to BigDecimal(amount),
+        "payment_status" to if (refundedBy == null) PaymentStatus.COMPLETED else PaymentStatus.REFUNDED,
+        "payment_time" to at,
+        "currency" to "EUR",
+        "refunded_bill_id" to refundedBy?.id,
+    )
 
     /** One bill paid 10.00 BAR + 20.00 EC. */
     private fun seedSplit() {
         seedBase()
-        transaction {
+        run {
             val bill = bill("RE-1", "30.00")
             pay(bill, bar, "10.00")
             pay(bill, ec, "20.00")
@@ -98,7 +101,7 @@ class StatisticsPaymentMethodTest {
     /** RE-0 paid 10.60 EC and stornoed by RE-S, plus an untouched cash sale RE-9. */
     private fun seedCancelled() {
         seedBase()
-        transaction {
+        run {
             pay(bill("RE-9", "26.60"), bar, "26.60")
             val original = bill("RE-0", "10.60")
             original.deletingReason = "RE-S : Falsch gebucht"
@@ -118,7 +121,7 @@ class StatisticsPaymentMethodTest {
     ) = assertEquals(0, BigDecimal(expected).compareTo(actual), "$what: expected $expected, was ${actual.toPlainString()}")
 
     private fun billNumbersPaidWith(vararg types: String): List<String> =
-        transaction {
+        db.seed.read {
             repo
                 .getPaginatedBills(start, end, null, 0, 50, StatisticsDto.StatisticsSortOption.OLDEST, false, types.toList())
                 .bills
@@ -128,13 +131,16 @@ class StatisticsPaymentMethodTest {
 
     @Test
     fun `a split payment counts one payment per method`() =
-        testApp(setupData = { seedSplit() }) { _ ->
-            val overview = transaction { repo.getSalesOverviewSummary(start, end, "EUR", null, false) }
+        testDbApp(setupData = { scope ->
+            db = scope
+            seedSplit()
+        }) { _, _ ->
+            val overview = db.seed.read { repo.getSalesOverviewSummary(start, end, "EUR", null, false) }
             assertEquals(1, overview.revenueByPaymentMethod.countOf("BAR"), "overview BAR payments")
             assertEquals(1, overview.revenueByPaymentMethod.countOf("EC-KARTE"), "overview EC payments")
             assertEquals(1, overview.totalBillCount, "one Rechnung")
 
-            val financial = transaction { repo.getFinancialOverview(start, end, "EUR", null, false) }
+            val financial = db.seed.read { repo.getFinancialOverview(start, end, "EUR", null, false) }
             assertEquals(1, financial.paymentMethodBreakdown.countOf("BAR"), "financial BAR payments")
             assertEquals(1, financial.paymentMethodBreakdown.countOf("EC-KARTE"), "financial EC payments")
             assertMoney("10.00", BigDecimal(financial.paymentMethodBreakdown.getValue("BAR").averageTransactionValue), "Ø BAR")
@@ -148,16 +154,15 @@ class StatisticsPaymentMethodTest {
      */
     @Test
     fun `the financial payment breakdown carries the translated names without changing a figure`() =
-        testApp(
-            setupData = {
+        testDbApp(
+            setupData = { scope ->
+                db = scope
+
                 seedSplit()
-                transaction {
-                    bar.enName = "CASH"
-                    bar.chName = "现金"
-                }
+                db.seed.rows.update("payment_type", mapOf("en_name" to "CASH", "ch_name" to "现金"), mapOf("id" to bar.id))
             },
-        ) { _ ->
-            val financial = transaction { repo.getFinancialOverview(start, end, "EUR", null, false) }
+        ) { _, _ ->
+            val financial = db.seed.read { repo.getFinancialOverview(start, end, "EUR", null, false) }
             assertEquals(setOf("BAR", "EC-KARTE"), financial.paymentMethodBreakdown.keys, "keys stay the German names")
             val barRow = financial.paymentMethodBreakdown.getValue("BAR")
             assertEquals("BAR", barRow.paymentMethod)
@@ -173,14 +178,20 @@ class StatisticsPaymentMethodTest {
 
     @Test
     fun `a cancelled bill and its storno stay together under the tender that was refunded`() =
-        testApp(setupData = { seedCancelled() }) { _ ->
+        testDbApp(setupData = { scope ->
+            db = scope
+            seedCancelled()
+        }) { _, _ ->
             assertEquals(listOf("RE-9"), billNumbersPaidWith("BAR"), "BAR filter")
             assertEquals(listOf("RE-0", "RE-S"), billNumbersPaidWith("EC-KARTE"), "EC filter")
         }
 
     @Test
     fun `a split bill is found by each of its methods`() =
-        testApp(setupData = { seedSplit() }) { _ ->
+        testDbApp(setupData = { scope ->
+            db = scope
+            seedSplit()
+        }) { _, _ ->
             assertEquals(listOf("RE-1"), billNumbersPaidWith("BAR"), "BAR filter")
             assertEquals(listOf("RE-1"), billNumbersPaidWith("EC-KARTE"), "EC filter")
             assertEquals(listOf("RE-1"), billNumbersPaidWith("BAR", "EC-KARTE"), "BAR or EC lists it once")

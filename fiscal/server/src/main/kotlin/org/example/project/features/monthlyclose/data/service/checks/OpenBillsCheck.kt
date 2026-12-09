@@ -18,7 +18,7 @@ import org.example.project.features.bill.domain.repository.BillRepository
 class OpenBillsCheck(
     private val billRepository: BillRepository,
 ) {
-    suspend fun run(
+    fun run(
         startLdt: LocalDateTime,
         endLdt: LocalDateTime,
     ): MonthlyCloseDto.ChecklistItemDto {

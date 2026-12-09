@@ -6,19 +6,13 @@ import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.enums.kassenbuch.CorrectionRole
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchLineKind
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
-import org.example.project.testutils.testKassenbuchDocuments
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.kassenbuchEntry
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.util.zip.ZipInputStream
@@ -31,47 +25,47 @@ import kotlin.test.assertTrue
  * +1000/Bar, Geldtransit −4200/Bar) — not AVSonstige with „Keine"/0,00. Purely
  * informational balance snapshots stay AVSonstige.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K Kassenbuch movements: Beleg + signed Bar tender (H2)")
 class DsfinvkKassenbuchTenderTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
-    private val repository = KassenbuchRepositoryImpl(testKassenbuchDocuments())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
     fun `Geldtransit exports Beleg with signed Bar tender and key-5 vat row`() {
         var bonId = ""
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            TestData.createZBonFullDay(shop, admin, nummer = 1L)
-            val entry =
-                repository.createEntry(
-                    shop = shop,
-                    employee = admin,
-                    headerData =
-                        KassenbuchDto.KassenbuchData(
-                            entryType = KassenbuchEntryType.CASH_TRANSFER_OUT,
-                            belegNr = "2026-07-0001",
-                            vorzBetrag = "-4200.0",
-                            belegDatum = "14.07.2026",
-                            belegtext = "Bankeinzahlung",
-                        ),
-                    lineItemsData =
-                        listOf(
-                            KassenbuchDto.LineItemData(vorzBetrag = "-4200.0", belegtext = "Bankeinzahlung"),
-                        ),
-                )
-            bonId = "KB-${entry.id.value}"
-        }
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
+        val entry =
+            db.seed.kassenbuchEntry(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                headerData =
+                    KassenbuchDto.KassenbuchData(
+                        entryType = KassenbuchEntryType.CASH_TRANSFER_OUT,
+                        belegNr = "2026-07-0001",
+                        vorzBetrag = "-4200.0",
+                        belegDatum = "14.07.2026",
+                        belegtext = "Bankeinzahlung",
+                    ),
+                lineItemsData =
+                    listOf(
+                        KassenbuchDto.LineItemData(vorzBetrag = "-4200.0", belegtext = "Bankeinzahlung"),
+                    ),
+            )
+        bonId = "KB-$entry"
 
         val zip =
             runBlocking {
@@ -94,33 +88,32 @@ class DsfinvkKassenbuchTenderTest {
     fun `a Geldtransit names what happened in BON_NAME while GV_TYP stays Geldtransit`() {
         var toTresor = ""
         var byHand = ""
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            TestData.createZBonFullDay(shop, admin, nummer = 1L)
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
 
-            fun transitOut(belegNr: String) =
-                repository.createEntry(
-                    shop = shop,
-                    employee = admin,
-                    headerData =
-                        KassenbuchDto.KassenbuchData(
-                            entryType = KassenbuchEntryType.CASH_TRANSFER_OUT,
-                            belegNr = belegNr,
-                            vorzBetrag = "-500.00",
-                            belegDatum = "14.07.2026",
-                            belegtext = "Tageseinnahme",
-                        ),
-                    lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = "-500.00", belegtext = "Tageseinnahme")),
-                )
+        fun transitOut(belegNr: String) =
+            db.seed.kassenbuchEntry(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                headerData =
+                    KassenbuchDto.KassenbuchData(
+                        entryType = KassenbuchEntryType.CASH_TRANSFER_OUT,
+                        belegNr = belegNr,
+                        vorzBetrag = "-500.00",
+                        belegDatum = "14.07.2026",
+                        belegtext = "Tageseinnahme",
+                    ),
+                lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = "-500.00", belegtext = "Tageseinnahme")),
+            )
 
-            // A transfer leg: the Ladenkasse's outgoing half of a move into the Tresor.
-            val leg = transitOut("2026-07-0001")
-            leg.counterpartyBook = CashBookRepositoryImpl().create(shop, "Tresor", isFiscal = false, datevAccount = "1010")
-            toTresor = "KB-${leg.id.value}"
-            // A transit booked by hand, with no counterpart book on record.
-            byHand = "KB-${transitOut("2026-07-0002").id.value}"
-        }
+        // A transfer leg: the Ladenkasse's outgoing half of a move into the Tresor.
+        val leg = transitOut("2026-07-0001")
+        val tresor = db.seed.cashBook(shop.shopId, "Tresor", isFiscal = false, datevAccount = "1010")
+        db.fiscal.update("kassenbuch_header", "id", leg, arrayOf("counterparty_book_id" to tresor.id))
+        toTresor = "KB-$leg"
+        // A transit booked by hand, with no counterpart book on record.
+        byHand = "KB-${transitOut("2026-07-0002")}"
 
         val zip =
             runBlocking {
@@ -141,31 +134,29 @@ class DsfinvkKassenbuchTenderTest {
     @Test
     fun `genuine OPENING_BALANCE exports Beleg + Bar tender + one Anfangsbestand businesscase (KABS-3)`() {
         var bonId = ""
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            TestData.createZBonFullDay(shop, admin, nummer = 1L)
-            // Guard-passing genuine opening fill seeded on a virgin book. Anhang C p. 56: the
-            // Anfangsbestand is „als BON_TYP «Beleg» zu erfassen" with a Bar tender.
-            val entry =
-                repository.createEntry(
-                    shop = shop,
-                    employee = admin,
-                    headerData =
-                        KassenbuchDto.KassenbuchData(
-                            entryType = KassenbuchEntryType.OPENING_BALANCE,
-                            belegNr = "2026-07-0002",
-                            vorzBetrag = "200.0",
-                            belegDatum = "16.07.2026",
-                            belegtext = "Anfangsbestand",
-                        ),
-                    lineItemsData =
-                        listOf(
-                            KassenbuchDto.LineItemData(vorzBetrag = "200.0", belegtext = "Anfangsbestand"),
-                        ),
-                )
-            bonId = "KB-${entry.id.value}"
-        }
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
+        // Guard-passing genuine opening fill seeded on a virgin book. Anhang C p. 56: the
+        // Anfangsbestand is „als BON_TYP «Beleg» zu erfassen" with a Bar tender.
+        val entry =
+            db.seed.kassenbuchEntry(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                headerData =
+                    KassenbuchDto.KassenbuchData(
+                        entryType = KassenbuchEntryType.OPENING_BALANCE,
+                        belegNr = "2026-07-0002",
+                        vorzBetrag = "200.0",
+                        belegDatum = "16.07.2026",
+                        belegtext = "Anfangsbestand",
+                    ),
+                lineItemsData =
+                    listOf(
+                        KassenbuchDto.LineItemData(vorzBetrag = "200.0", belegtext = "Anfangsbestand"),
+                    ),
+            )
+        bonId = "KB-$entry"
 
         val zip =
             runBlocking {
@@ -188,32 +179,30 @@ class DsfinvkKassenbuchTenderTest {
     @Test
     fun `legacy CLOSING_BALANCE stays AVSonstige and never aggregates into businesscases (INV-F5)`() {
         var bonId = ""
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            TestData.createZBonFullDay(shop, admin, nummer = 1L)
-            // Direct-entity seed to bypass the new creation guard: only LEGACY rows can be
-            // CLOSING_BALANCE. They must remain AVSonstige and must NOT inflate the closing as a
-            // phantom Anfangsbestand.
-            val entry =
-                repository.createEntry(
-                    shop = shop,
-                    employee = admin,
-                    headerData =
-                        KassenbuchDto.KassenbuchData(
-                            entryType = KassenbuchEntryType.CLOSING_BALANCE,
-                            belegNr = "2026-07-0003",
-                            vorzBetrag = "-150.0",
-                            belegDatum = "16.07.2026",
-                            belegtext = "Endbestand (legacy)",
-                        ),
-                    lineItemsData =
-                        listOf(
-                            KassenbuchDto.LineItemData(vorzBetrag = "-150.0", belegtext = "Endbestand"),
-                        ),
-                )
-            bonId = "KB-${entry.id.value}"
-        }
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
+        // Direct-entity seed to bypass the new creation guard: only LEGACY rows can be
+        // CLOSING_BALANCE. They must remain AVSonstige and must NOT inflate the closing as a
+        // phantom Anfangsbestand.
+        val entry =
+            db.seed.kassenbuchEntry(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                headerData =
+                    KassenbuchDto.KassenbuchData(
+                        entryType = KassenbuchEntryType.CLOSING_BALANCE,
+                        belegNr = "2026-07-0003",
+                        vorzBetrag = "-150.0",
+                        belegDatum = "16.07.2026",
+                        belegtext = "Endbestand (legacy)",
+                    ),
+                lineItemsData =
+                    listOf(
+                        KassenbuchDto.LineItemData(vorzBetrag = "-150.0", belegtext = "Endbestand"),
+                    ),
+            )
+        bonId = "KB-$entry"
 
         val zip =
             runBlocking {
@@ -233,34 +222,32 @@ class DsfinvkKassenbuchTenderTest {
         // Geschäftsvorfall (key 5 / USt 0) — the VAT already sat on the supply's Umsatz lines.
         // A GUTSCHEIN line inside a CASH_SALE must NOT compute a rate-carrying (Rabatt-like) USt.
         var bonId = ""
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            TestData.createZBonFullDay(shop, admin, nummer = 1L)
-            val entry =
-                repository.createEntry(
-                    shop = shop,
-                    employee = admin,
-                    headerData =
-                        KassenbuchDto.KassenbuchData(
-                            entryType = KassenbuchEntryType.CASH_SALE,
-                            belegNr = "2026-07-0004",
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
+        val entry =
+            db.seed.kassenbuchEntry(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                headerData =
+                    KassenbuchDto.KassenbuchData(
+                        entryType = KassenbuchEntryType.CASH_SALE,
+                        belegNr = "2026-07-0004",
+                        vorzBetrag = "-19.11",
+                        belegDatum = "16.07.2026",
+                        belegtext = "Gutscheineinlösung",
+                    ),
+                lineItemsData =
+                    listOf(
+                        KassenbuchDto.LineItemData(
                             vorzBetrag = "-19.11",
-                            belegDatum = "16.07.2026",
+                            ustSatz = "19",
                             belegtext = "Gutscheineinlösung",
+                            kind = KassenbuchLineKind.GUTSCHEIN,
                         ),
-                    lineItemsData =
-                        listOf(
-                            KassenbuchDto.LineItemData(
-                                vorzBetrag = "-19.11",
-                                ustSatz = "19",
-                                belegtext = "Gutscheineinlösung",
-                                kind = KassenbuchLineKind.GUTSCHEIN,
-                            ),
-                        ),
-                )
-            bonId = "KB-${entry.id.value}"
-        }
+                    ),
+            )
+        bonId = "KB-$entry"
 
         val zip =
             runBlocking {
@@ -294,40 +281,38 @@ class DsfinvkKassenbuchTenderTest {
         // KassenbuchDto.validate(), so +60.00 STANDARD @19 % and −50.00 GUTSCHEIN @19 %
         // (header total +10.00, creatable through the real API).
         var bonId = ""
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            TestData.createZBonFullDay(shop, admin, nummer = 1L)
-            val entry =
-                repository.createEntry(
-                    shop = shop,
-                    employee = admin,
-                    headerData =
-                        KassenbuchDto.KassenbuchData(
-                            entryType = KassenbuchEntryType.CASH_SALE,
-                            belegNr = "2026-07-0005",
-                            vorzBetrag = "10.00",
-                            belegDatum = "16.07.2026",
-                            belegtext = "Barverkauf mit Gutscheineinlösung",
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
+        val entry =
+            db.seed.kassenbuchEntry(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                headerData =
+                    KassenbuchDto.KassenbuchData(
+                        entryType = KassenbuchEntryType.CASH_SALE,
+                        belegNr = "2026-07-0005",
+                        vorzBetrag = "10.00",
+                        belegDatum = "16.07.2026",
+                        belegtext = "Barverkauf mit Gutscheineinlösung",
+                    ),
+                lineItemsData =
+                    listOf(
+                        KassenbuchDto.LineItemData(
+                            vorzBetrag = "60.00",
+                            ustSatz = "19",
+                            belegtext = "Barverkauf",
+                            kind = KassenbuchLineKind.STANDARD,
                         ),
-                    lineItemsData =
-                        listOf(
-                            KassenbuchDto.LineItemData(
-                                vorzBetrag = "60.00",
-                                ustSatz = "19",
-                                belegtext = "Barverkauf",
-                                kind = KassenbuchLineKind.STANDARD,
-                            ),
-                            KassenbuchDto.LineItemData(
-                                vorzBetrag = "-50.00",
-                                ustSatz = "19",
-                                belegtext = "Gutscheineinlösung",
-                                kind = KassenbuchLineKind.GUTSCHEIN,
-                            ),
+                        KassenbuchDto.LineItemData(
+                            vorzBetrag = "-50.00",
+                            ustSatz = "19",
+                            belegtext = "Gutscheineinlösung",
+                            kind = KassenbuchLineKind.GUTSCHEIN,
                         ),
-                )
-            bonId = "KB-${entry.id.value}"
-        }
+                    ),
+            )
+        bonId = "KB-$entry"
 
         val zip =
             runBlocking {
@@ -402,70 +387,68 @@ class DsfinvkKassenbuchTenderTest {
         // INSIDE Privateinlage (1000 − 1000 + 100 = 100). Anhang C p. 59 reserves DifferenzSollIst
         // for the counted Soll/Ist difference at Kassensturz (CASH_SURPLUS/SHORTAGE), which have
         // no `corrects` link — so a correction must NOT surface a phantom DifferenzSollIst.
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            TestData.createZBonFullDay(shop, admin, nummer = 1L)
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
 
-            // Original Privateinlage +1000 (PRIVATE_DEPOSIT -> Privateinlage, m6).
-            val original =
-                repository.createEntry(
-                    shop = shop,
-                    employee = admin,
-                    headerData =
-                        KassenbuchDto.KassenbuchData(
-                            entryType = KassenbuchEntryType.PRIVATE_DEPOSIT,
-                            belegNr = "2026-07-1001",
-                            vorzBetrag = "1000.0",
-                            belegDatum = "16.07.2026",
-                            belegtext = "Privateinlage",
-                        ),
-                    lineItemsData =
-                        listOf(
-                            KassenbuchDto.LineItemData(vorzBetrag = "1000.0", belegtext = "Privateinlage"),
-                        ),
-                )
-
-            // REVERSAL: Storno −1000, entryType CORRECTION_OUT, corrects the original.
-            repository.createEntry(
-                shop = shop,
-                employee = admin,
-                headerData =
-                    KassenbuchDto.KassenbuchData(
-                        entryType = KassenbuchEntryType.CORRECTION_OUT,
-                        belegNr = "2026-07-1002",
-                        vorzBetrag = "-1000.0",
-                        belegDatum = "16.07.2026",
-                        belegtext = "Storno zu 2026-07-1001",
-                        correctsHeaderId = original.id.value,
-                        correctionRole = CorrectionRole.REVERSAL,
-                    ),
-                lineItemsData =
-                    listOf(
-                        KassenbuchDto.LineItemData(vorzBetrag = "-1000.0", belegtext = "Storno"),
-                    ),
-            )
-
-            // RE_ENTRY: corrected Privateinlage +100 (a real PRIVATE_DEPOSIT booking, corrects original).
-            repository.createEntry(
-                shop = shop,
-                employee = admin,
+        // Original Privateinlage +1000 (PRIVATE_DEPOSIT -> Privateinlage, m6).
+        val original =
+            db.seed.kassenbuchEntry(
+                shopId = shop.shopId,
+                employeeId = admin.id,
                 headerData =
                     KassenbuchDto.KassenbuchData(
                         entryType = KassenbuchEntryType.PRIVATE_DEPOSIT,
-                        belegNr = "2026-07-1003",
-                        vorzBetrag = "100.0",
+                        belegNr = "2026-07-1001",
+                        vorzBetrag = "1000.0",
                         belegDatum = "16.07.2026",
-                        belegtext = "Privateinlage (korrigiert)",
-                        correctsHeaderId = original.id.value,
-                        correctionRole = CorrectionRole.RE_ENTRY,
+                        belegtext = "Privateinlage",
                     ),
                 lineItemsData =
                     listOf(
-                        KassenbuchDto.LineItemData(vorzBetrag = "100.0", belegtext = "Privateinlage"),
+                        KassenbuchDto.LineItemData(vorzBetrag = "1000.0", belegtext = "Privateinlage"),
                     ),
             )
-        }
+
+        // REVERSAL: Storno −1000, entryType CORRECTION_OUT, corrects the original.
+        db.seed.kassenbuchEntry(
+            shopId = shop.shopId,
+            employeeId = admin.id,
+            headerData =
+                KassenbuchDto.KassenbuchData(
+                    entryType = KassenbuchEntryType.CORRECTION_OUT,
+                    belegNr = "2026-07-1002",
+                    vorzBetrag = "-1000.0",
+                    belegDatum = "16.07.2026",
+                    belegtext = "Storno zu 2026-07-1001",
+                    correctsHeaderId = original,
+                    correctionRole = CorrectionRole.REVERSAL,
+                ),
+            lineItemsData =
+                listOf(
+                    KassenbuchDto.LineItemData(vorzBetrag = "-1000.0", belegtext = "Storno"),
+                ),
+        )
+
+        // RE_ENTRY: corrected Privateinlage +100 (a real PRIVATE_DEPOSIT booking, corrects original).
+        db.seed.kassenbuchEntry(
+            shopId = shop.shopId,
+            employeeId = admin.id,
+            headerData =
+                KassenbuchDto.KassenbuchData(
+                    entryType = KassenbuchEntryType.PRIVATE_DEPOSIT,
+                    belegNr = "2026-07-1003",
+                    vorzBetrag = "100.0",
+                    belegDatum = "16.07.2026",
+                    belegtext = "Privateinlage (korrigiert)",
+                    correctsHeaderId = original,
+                    correctionRole = CorrectionRole.RE_ENTRY,
+                ),
+            lineItemsData =
+                listOf(
+                    KassenbuchDto.LineItemData(vorzBetrag = "100.0", belegtext = "Privateinlage"),
+                ),
+        )
 
         val zip =
             runBlocking {

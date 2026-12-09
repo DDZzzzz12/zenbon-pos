@@ -1,0 +1,20 @@
+-- The per-closing Stamm_Terminals snapshot rows (zbon_stamm_terminals). Shared queries: valid on SQLite, PostgreSQL and
+-- H2 (PostgreSQL mode); no RETURNING, FOR UPDATE, ON CONFLICT or SELECT *. No column is quoted.
+
+-- A closing's rows in id order (the entity read sorts by id).
+selectOfClosing:
+SELECT zbon_stamm_terminals.id, zbon_stamm_terminals.zbon_id, zbon_stamm_terminals.terminal_id,
+       zbon_stamm_terminals.terminal_brand, zbon_stamm_terminals.terminal_modell, zbon_stamm_terminals.terminal_seriennr,
+       zbon_stamm_terminals.terminal_sw_brand, zbon_stamm_terminals.terminal_sw_version
+FROM zbon_stamm_terminals
+WHERE zbon_stamm_terminals.zbon_id = :zBonId
+ORDER BY zbon_stamm_terminals.id;
+
+insert:
+INSERT INTO zbon_stamm_terminals (zbon_id, terminal_id, terminal_brand, terminal_modell, terminal_seriennr,
+                                  terminal_sw_brand, terminal_sw_version)
+VALUES (:zBonId, :terminalId, :terminalBrand, :terminalModell, :terminalSeriennr, :terminalSwBrand, :terminalSwVersion);
+
+deleteOfClosing:
+DELETE FROM zbon_stamm_terminals
+WHERE zbon_stamm_terminals.zbon_id = :zBonId;

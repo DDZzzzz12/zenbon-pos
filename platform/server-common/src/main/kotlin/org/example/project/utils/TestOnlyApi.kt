@@ -7,7 +7,7 @@ package org.example.project.utils
  * modules. The contract: the member exists for tests; outside its declaring file only test code may
  * call it. The declaring file itself may still use it in production (a class calling its own hook —
  * e.g. `SchedulerEngine.start`, `TlsRootCa.current`, `ApiDocsPolicy.serverOverride`,
- * `BillServiceImpl.createBillInternal`), behind an `@OptIn(TestOnlyApi::class)` on the using function
+ * `BillServiceImpl.writeSale`), behind an `@OptIn(TestOnlyApi::class)` on the using function
  * (or property), never file- or module-wide. The opt-in is `ERROR` level: test compilations opt in
  * globally in their build file, main compilations never do; `TestOnlyApiGuardTest` fails a production
  * opt-in in any other file.

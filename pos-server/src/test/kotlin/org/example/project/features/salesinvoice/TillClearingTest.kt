@@ -5,32 +5,26 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.bill.BillDto
 import org.example.project.core.domain.dto.payment.PaymentDto
 import org.example.project.core.domain.dto.salesinvoice.SalesInvoiceDto
-import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.salesinvoice.SalesInvoiceStatus
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.allocation.database.tables.PaymentAllocationTable
 import org.example.project.features.allocation.domain.models.AllocationSourceKind
-import org.example.project.features.allocation.domain.models.PaymentAllocation
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.database.tables.BillTable
-import org.example.project.features.bill.domain.models.Bill
 import org.example.project.features.bill.domain.service.BillService
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.domain.models.PaymentType
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
+import org.example.project.features.employee.domain.models.EmployeeRecord
+import org.example.project.features.salesinvoice.data.service.ClearingBillWriter
 import org.example.project.features.salesinvoice.domain.service.InvoiceBuyer
 import org.example.project.features.salesinvoice.domain.service.SalesInvoiceService
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.invoicing.deviceTerminal
+import org.example.project.testutils.seed.invoicing.invoicingTestApp
+import org.example.project.testutils.seed.invoicing.salesInvoices
+import org.example.project.testutils.seed.sales.receivablePaymentType
+import org.example.project.testutils.seed.sales.setPaymentTypeActive
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
@@ -47,7 +41,11 @@ import kotlin.test.assertTrue
  *
  * Bills are built through `BillService.createBill`, like [BillReceivableGuardTest], so the settlement
  * that opens the receivable runs on the real path rather than being written by hand.
+ *
+ * On TestDb since step 5 S4j: master data through the repositories, the clearing bill, its payments and the
+ * allocations read with plain SQL, the archive in a temp storage directory.
  */
+@Tag("testdb")
 @DisplayName("Clearing a till receivable at the counter")
 class TillClearingTest {
     private val deviceId = "till-clear-device"
@@ -61,70 +59,49 @@ class TillClearingTest {
 
     private fun invoices(): SalesInvoiceService = GlobalContext.get().get()
 
-    private fun seedTerminal() =
-        transaction {
-            val now = currentTimeStamp()
-            Terminal.new {
-                this.deviceId = this@TillClearingTest.deviceId
-                this.clientId = "TILL-CLEAR-CLIENT"
-                this.registeredAt = now
-                this.lastSeenAt = now
-            }
-        }
+    private lateinit var db: TestDbScope
 
-    /** One 80.00 @19% OPEN item on a fresh session; returns (itemId, sessionId). */
+    private fun seedTerminal() = db.seed.deviceTerminal(deviceId, "TILL-CLEAR-CLIENT")
+
+    /** One 80.00 @19% OPEN item on a fresh session owned by [admin]; returns (itemId, sessionId). */
     private fun seedOrderItem(
-        admin: Employee,
+        admin: EmployeeRecord,
         suffix: String,
     ): Pair<Long, Long> {
-        val vat19 = TestData.createDefaultVatRates().first()
-        val tws = TestData.createTableWithSession("TC_$suffix")
-        val category = TestData.createCategory("TC Cat $suffix")
+        val seed = db.seed
+        val vat19 = seed.defaultVatRates().first()
+        val tws = seed.tableWithSession("TC_$suffix", owner = admin.id)
+        val category = seed.category("TC Cat $suffix")
         val product =
-            TestData.createProduct(
-                categoryId = category.id.value,
+            seed.createProduct(
+                categoryId = category.id,
                 productName = "TC Product $suffix",
                 productNumber = "TC_$suffix",
                 price = BigDecimal("80.0000"),
             )
-        val itemId =
-            transaction {
-                val session = TableSession.findById(tws.session.id)!!
-                session.employeeId = admin
-                OrderItem
-                    .new {
-                        this.session = session
-                        this.product = product
-                        this.unitPrice = BigDecimal("80.00")
-                        this.finalPrice = BigDecimal("80.00")
-                        this.itemStatus = ItemStatus.OPEN
-                        this.vat = vat19
-                        this.discount = BigDecimal.ONE
-                        this.customPrice = false
-                        this.takeAway = false
-                        this.transferred = false
-                        this.sideNotes = null
-                    }.id.value
-            }
-        return itemId to tws.session.id.value
+        val itemId = seed.orderItem(tws.sessionId, product.id, "80.00", vat19)
+        return itemId to tws.sessionId
     }
 
-    private fun receivableType(name: String): PaymentType =
-        TestData.createPaymentType(name, isCash = false).also {
-            transaction { PaymentType.findById(it.id)!!.createsReceivable = true }
+    private fun receivableType(name: String): Long = db.seed.receivablePaymentType(name)
+
+    private fun scenario(block: () -> Unit) =
+        invoicingTestApp(setupData = { it.seed.shop() }) { _, scope ->
+            db = scope
+            block()
         }
 
     /** Settles one 80.00 bill fully on account and returns its id. */
     private fun settleOnAccount(
-        admin: Employee,
+        admin: EmployeeRecord,
         suffix: String,
-        transfer: PaymentType,
+        transfer: Long,
     ): Long {
         val (itemId, sessionId) = seedOrderItem(admin, suffix)
         seedTerminal()
         return runBlocking {
             GlobalContext.get().get<BillService>().createBill(
-                employeeId = admin.id.value.toString(),
+                employeeId = admin.id.toString(),
                 deviceId = deviceId,
                 request =
                     BillDto.CreateBillRequestDto(
@@ -132,7 +109,7 @@ class TillClearingTest {
                         orderItems = listOf(itemId),
                         billAmount = "80.00",
                         tips = "0.00",
-                        payments = listOf(PaymentDto.PaymentRequest("80.00", transfer.id.value)),
+                        payments = listOf(PaymentDto.PaymentRequest("80.00", transfer)),
                     ),
             )
         }.billId
@@ -140,113 +117,112 @@ class TillClearingTest {
 
     /** Opens an ISSUED, fully-open POS_RECEIVABLE invoice of 80.00 and returns its id. */
     private fun issuedReceivable(
-        admin: Employee,
+        admin: EmployeeRecord,
         suffix: String,
-        transfer: PaymentType,
+        transfer: Long,
     ): Long {
         val billId = settleOnAccount(admin, suffix, transfer)
-        val draftId = runBlocking { invoices().createFromBill(billId, buyer, createdBy = null) }.id.value
-        runBlocking { invoices().issue(draftId, issuedBy = admin.id.value) }
+        val draftId = runBlocking { invoices().createFromBill(billId, buyer, createdBy = null) }.id
+        runBlocking { invoices().issue(draftId, issuedBy = admin.id) }
         return draftId
     }
 
-    private fun clearingBillFor(invoiceId: Long): Bill? = Bill.find { BillTable.clearsSalesInvoiceId eq invoiceId }.firstOrNull()
+    /** The clearing bill of [invoiceId] (`bill.clears_sales_invoice_id`): its row, or null. */
+    private fun clearingBillFor(invoiceId: Long): Map<String, Any?>? =
+        db.sql.rows("SELECT id, clears_sales_invoice_id, bill_amount FROM bill WHERE clears_sales_invoice_id = ?", invoiceId).firstOrNull()
+
+    private fun Map<String, Any?>.billId(): Long = (this["id"] as Number).toLong()
+
+    /** The Kassenbeleg payload `settleAtTill` hands the signer for [bill], built from its stored rows. */
+    private fun clearingPayload(bill: Map<String, Any?>): String = db.seed.read { GlobalContext.get().get<ClearingBillWriter>().processDataOf(bill.billId()) }
 
     @Test
     fun `a cash clearing closes the receivable and books a payment-only bill`() =
-        testApp(setupData = { TestData.createShopInfo() }) { _ ->
-            val admin = TestData.createAdmin(employeeNumber = "TC_A", username = "tc_a")
+        scenario {
+            val admin = db.seed.admin(employeeNumber = "TC_A", username = "tc_a")
             val transfer = receivableType("Ueberweisung_TC_A")
-            val cash = TestData.createPaymentType("Bar_TC_A", isCash = true)
+            val cash = db.seed.paymentType("Bar_TC_A", isCash = true)
             val invoiceId = issuedReceivable(admin, "A", transfer)
 
             runBlocking {
                 invoices().settleAtTill(
                     invoiceId = invoiceId,
-                    request = SalesInvoiceDto.SettleAtTillRequestDto(cash.id.value, "80.00"),
-                    employeeId = admin.id.value,
+                    request = SalesInvoiceDto.SettleAtTillRequestDto(cash.id, "80.00"),
+                    employeeId = admin.id,
                     deviceId = deviceId,
                 )
             }
 
-            transaction {
+            run {
                 val bill = assertNotNull(clearingBillFor(invoiceId), "a clearing bill was written")
-                assertEquals(invoiceId, bill.clearsSalesInvoiceId)
-                assertEquals(0, BigDecimal("80.00").compareTo(bill.billAmount), "billAmount is the tender")
-                assertEquals(0, bill.vatDetails.count(), "a clearing carries no VAT detail")
-                val payments = bill.payments.toList()
+                assertEquals(invoiceId, (bill["clears_sales_invoice_id"] as Number).toLong())
+                assertEquals(0, BigDecimal("80.00").compareTo(bill["bill_amount"] as BigDecimal), "billAmount is the tender")
+                assertEquals(0L, db.sql.long("SELECT count(*) FROM bill_vat_detail WHERE bill_id = ?", bill.billId()), "a clearing carries no VAT detail")
+                val payments = db.sql.rows("SELECT amount, creates_receivable FROM payment WHERE bill_id = ? ORDER BY id", bill.billId())
                 assertEquals(1, payments.size, "one payment leg, no order items")
-                assertEquals(0, BigDecimal("80.00").compareTo(payments.first().amount))
-                assertTrue(!payments.first().createsReceivable, "the clearing tender opens no receivable")
+                assertEquals(0, BigDecimal("80.00").compareTo(payments.first()["amount"] as BigDecimal))
+                assertTrue(!(payments.first()["creates_receivable"] as Boolean), "the clearing tender opens no receivable")
+                assertEquals(CASH_PAYLOAD, clearingPayload(bill), "the signed Kassenbeleg: no VAT, the tender as Bar")
 
-                val invoice = SalesInvoice.findById(invoiceId)!!
+                val invoice = db.salesInvoices.findById(invoiceId)!!
                 assertEquals(0, BigDecimal.ZERO.compareTo(invoice.openAmount), "the receivable is closed")
 
-                val allocations =
-                    PaymentAllocation.find { PaymentAllocationTable.salesInvoiceId eq invoiceId }.toList()
+                val allocations = db.sql.rows("SELECT source_kind, bill_id FROM payment_allocation WHERE sales_invoice_id = ? ORDER BY id", invoiceId)
                 assertEquals(1, allocations.size, "one TILL_RECEIPT allocation")
-                assertEquals(AllocationSourceKind.TILL_RECEIPT.name, allocations.first().sourceKind)
-                assertEquals(
-                    bill.id.value,
-                    allocations
-                        .first()
-                        .bill
-                        ?.id
-                        ?.value,
-                )
+                assertEquals(AllocationSourceKind.TILL_RECEIPT.name, allocations.first()["source_kind"])
+                assertEquals(bill.billId(), (allocations.first()["bill_id"] as Number?)?.toLong())
             }
         }
 
     @Test
     fun `a card clearing closes the receivable with the chosen tender`() =
-        testApp(setupData = { TestData.createShopInfo() }) { _ ->
-            val admin = TestData.createAdmin(employeeNumber = "TC_B", username = "tc_b")
+        scenario {
+            val admin = db.seed.admin(employeeNumber = "TC_B", username = "tc_b")
             val transfer = receivableType("Ueberweisung_TC_B")
-            val card = TestData.createPaymentType("Karte_TC_B", isCash = false)
+            val card = db.seed.paymentType("Karte_TC_B", isCash = false)
             val invoiceId = issuedReceivable(admin, "B", transfer)
 
             runBlocking {
                 invoices().settleAtTill(
                     invoiceId = invoiceId,
-                    request = SalesInvoiceDto.SettleAtTillRequestDto(card.id.value, "80.00"),
-                    employeeId = admin.id.value,
+                    request = SalesInvoiceDto.SettleAtTillRequestDto(card.id, "80.00"),
+                    employeeId = admin.id,
                     deviceId = deviceId,
                 )
             }
 
-            transaction {
+            run {
                 val bill = assertNotNull(clearingBillFor(invoiceId))
                 assertEquals(
-                    card.id.value,
-                    bill.payments
-                        .first()
-                        .paymentType.id.value,
+                    card.id,
+                    db.sql.longs("SELECT payment_type_id FROM payment WHERE bill_id = ? ORDER BY id", bill.billId()).first(),
                     "the card tender was booked",
                 )
-                val invoice = SalesInvoice.findById(invoiceId)!!
+                assertEquals(CARD_PAYLOAD, clearingPayload(bill), "the signed Kassenbeleg: no VAT, the tender as Unbar")
+                val invoice = db.salesInvoices.findById(invoiceId)!!
                 assertEquals(0, BigDecimal.ZERO.compareTo(invoice.openAmount), "the receivable is closed")
             }
         }
 
     @Test
     fun `a partial clearing leaves the rest open and the invoice ISSUED`() =
-        testApp(setupData = { TestData.createShopInfo() }) { _ ->
-            val admin = TestData.createAdmin(employeeNumber = "TC_C", username = "tc_c")
+        scenario {
+            val admin = db.seed.admin(employeeNumber = "TC_C", username = "tc_c")
             val transfer = receivableType("Ueberweisung_TC_C")
-            val cash = TestData.createPaymentType("Bar_TC_C", isCash = true)
+            val cash = db.seed.paymentType("Bar_TC_C", isCash = true)
             val invoiceId = issuedReceivable(admin, "C", transfer)
 
             runBlocking {
                 invoices().settleAtTill(
                     invoiceId = invoiceId,
-                    request = SalesInvoiceDto.SettleAtTillRequestDto(cash.id.value, "50.00"),
-                    employeeId = admin.id.value,
+                    request = SalesInvoiceDto.SettleAtTillRequestDto(cash.id, "50.00"),
+                    employeeId = admin.id,
                     deviceId = deviceId,
                 )
             }
 
-            transaction {
-                val invoice = SalesInvoice.findById(invoiceId)!!
+            run {
+                val invoice = db.salesInvoices.findById(invoiceId)!!
                 assertEquals(0, BigDecimal("30.00").compareTo(invoice.openAmount), "30.00 of 80.00 remains open")
                 assertEquals(SalesInvoiceStatus.ISSUED, invoice.status, "a partial payment does not close it")
             }
@@ -254,8 +230,8 @@ class TillClearingTest {
 
     @Test
     fun `a receivable-creating tender is refused and writes no bill`() =
-        testApp(setupData = { TestData.createShopInfo() }) { _ ->
-            val admin = TestData.createAdmin(employeeNumber = "TC_D", username = "tc_d")
+        scenario {
+            val admin = db.seed.admin(employeeNumber = "TC_D", username = "tc_d")
             val transfer = receivableType("Ueberweisung_TC_D")
             val onAccount = receivableType("Ziel_TC_D")
             val invoiceId = issuedReceivable(admin, "D", transfer)
@@ -265,19 +241,19 @@ class TillClearingTest {
                     runBlocking {
                         invoices().settleAtTill(
                             invoiceId = invoiceId,
-                            request = SalesInvoiceDto.SettleAtTillRequestDto(onAccount.id.value, "80.00"),
-                            employeeId = admin.id.value,
+                            request = SalesInvoiceDto.SettleAtTillRequestDto(onAccount, "80.00"),
+                            employeeId = admin.id,
                             deviceId = deviceId,
                         )
                     }
                 }
 
             assertEquals(PosErrorCode.SALES_INVOICE_TENDER_NOT_SETTLING, error.code)
-            transaction {
+            run {
                 assertNull(clearingBillFor(invoiceId), "a refused settlement writes no bill")
                 assertEquals(
                     0,
-                    BigDecimal("80.00").compareTo(SalesInvoice.findById(invoiceId)!!.openAmount),
+                    BigDecimal("80.00").compareTo(db.salesInvoices.findById(invoiceId)!!.openAmount),
                     "the receivable is untouched",
                 )
             }
@@ -286,10 +262,10 @@ class TillClearingTest {
     /** MD-06: a deactivated tender takes no new money, a till clearing included. */
     @Test
     fun `a deactivated tender is refused with 409 and writes no bill`() =
-        testApp(setupData = { TestData.createShopInfo() }) { _ ->
-            val admin = TestData.createAdmin(employeeNumber = "TC_I", username = "tc_i")
+        scenario {
+            val admin = db.seed.admin(employeeNumber = "TC_I", username = "tc_i")
             val transfer = receivableType("Ueberweisung_TC_I")
-            val retired = TestData.createPaymentType("EC_TC_I", isCash = false, isActive = false)
+            val retired = db.seed.paymentType("EC_TC_I", isCash = false).also { db.seed.setPaymentTypeActive(it.id, false) }
             val invoiceId = issuedReceivable(admin, "I", transfer)
 
             val error =
@@ -297,8 +273,8 @@ class TillClearingTest {
                     runBlocking {
                         invoices().settleAtTill(
                             invoiceId = invoiceId,
-                            request = SalesInvoiceDto.SettleAtTillRequestDto(retired.id.value, "80.00"),
-                            employeeId = admin.id.value,
+                            request = SalesInvoiceDto.SettleAtTillRequestDto(retired.id, "80.00"),
+                            employeeId = admin.id,
                             deviceId = deviceId,
                         )
                     }
@@ -306,18 +282,18 @@ class TillClearingTest {
 
             assertEquals(PosErrorCode.PAYMENT_TYPE_INACTIVE, error.code)
             assertEquals(HttpStatusCode.Conflict, error.httpStatus)
-            transaction {
+            run {
                 assertNull(clearingBillFor(invoiceId), "a refused settlement writes no bill")
-                assertEquals(0, BigDecimal("80.00").compareTo(SalesInvoice.findById(invoiceId)!!.openAmount))
+                assertEquals(0, BigDecimal("80.00").compareTo(db.salesInvoices.findById(invoiceId)!!.openAmount))
             }
         }
 
     @Test
     fun `an overpayment is refused and leaves the receivable open`() =
-        testApp(setupData = { TestData.createShopInfo() }) { _ ->
-            val admin = TestData.createAdmin(employeeNumber = "TC_E", username = "tc_e")
+        scenario {
+            val admin = db.seed.admin(employeeNumber = "TC_E", username = "tc_e")
             val transfer = receivableType("Ueberweisung_TC_E")
-            val cash = TestData.createPaymentType("Bar_TC_E", isCash = true)
+            val cash = db.seed.paymentType("Bar_TC_E", isCash = true)
             val invoiceId = issuedReceivable(admin, "E", transfer)
 
             val error =
@@ -325,19 +301,19 @@ class TillClearingTest {
                     runBlocking {
                         invoices().settleAtTill(
                             invoiceId = invoiceId,
-                            request = SalesInvoiceDto.SettleAtTillRequestDto(cash.id.value, "100.00"),
-                            employeeId = admin.id.value,
+                            request = SalesInvoiceDto.SettleAtTillRequestDto(cash.id, "100.00"),
+                            employeeId = admin.id,
                             deviceId = deviceId,
                         )
                     }
                 }
 
             assertEquals(PosErrorCode.SALES_INVOICE_OVERPAYMENT, error.code)
-            transaction {
+            run {
                 assertNull(clearingBillFor(invoiceId))
                 assertEquals(
                     0,
-                    BigDecimal("80.00").compareTo(SalesInvoice.findById(invoiceId)!!.openAmount),
+                    BigDecimal("80.00").compareTo(db.salesInvoices.findById(invoiceId)!!.openAmount),
                     "80.00 stays open",
                 )
             }
@@ -345,9 +321,9 @@ class TillClearingTest {
 
     @Test
     fun `a standalone invoice cannot be cleared at the till`() =
-        testApp(setupData = { TestData.createShopInfo() }) { _ ->
-            val admin = TestData.createAdmin(employeeNumber = "TC_F", username = "tc_f")
-            val cash = TestData.createPaymentType("Bar_TC_F", isCash = true)
+        scenario {
+            val admin = db.seed.admin(employeeNumber = "TC_F", username = "tc_f")
+            val cash = db.seed.paymentType("Bar_TC_F", isCash = true)
 
             val standaloneId =
                 runBlocking {
@@ -370,15 +346,15 @@ class TillClearingTest {
                             createdBy = null,
                         ).id
                 }
-            runBlocking { invoices().issue(standaloneId, issuedBy = admin.id.value) }
+            runBlocking { invoices().issue(standaloneId, issuedBy = admin.id) }
 
             val error =
                 assertFailsWith<PosException> {
                     runBlocking {
                         invoices().settleAtTill(
                             invoiceId = standaloneId,
-                            request = SalesInvoiceDto.SettleAtTillRequestDto(cash.id.value, "119.00"),
-                            employeeId = admin.id.value,
+                            request = SalesInvoiceDto.SettleAtTillRequestDto(cash.id, "119.00"),
+                            employeeId = admin.id,
                             deviceId = deviceId,
                         )
                     }
@@ -393,29 +369,35 @@ class TillClearingTest {
 
     @Test
     fun `a draft receivable cannot be cleared at the till`() =
-        testApp(setupData = { TestData.createShopInfo() }) { _ ->
-            val admin = TestData.createAdmin(employeeNumber = "TC_G", username = "tc_g")
+        scenario {
+            val admin = db.seed.admin(employeeNumber = "TC_G", username = "tc_g")
             val transfer = receivableType("Ueberweisung_TC_G")
-            val cash = TestData.createPaymentType("Bar_TC_G", isCash = true)
+            val cash = db.seed.paymentType("Bar_TC_G", isCash = true)
             val billId = settleOnAccount(admin, "G", transfer)
             // A draft — createFromBill without issue.
-            val draftId = runBlocking { invoices().createFromBill(billId, buyer, createdBy = null) }.id.value
+            val draftId = runBlocking { invoices().createFromBill(billId, buyer, createdBy = null) }.id
 
             val error =
                 assertFailsWith<PosException> {
                     runBlocking {
                         invoices().settleAtTill(
                             invoiceId = draftId,
-                            request = SalesInvoiceDto.SettleAtTillRequestDto(cash.id.value, "80.00"),
-                            employeeId = admin.id.value,
+                            request = SalesInvoiceDto.SettleAtTillRequestDto(cash.id, "80.00"),
+                            employeeId = admin.id,
                             deviceId = deviceId,
                         )
                     }
                 }
 
             assertEquals(PosErrorCode.SALES_INVOICE_NOT_ISSUABLE, error.code)
-            transaction {
+            run {
                 assertNull(clearingBillFor(draftId), "a draft opens no clearing bill")
             }
         }
+
+    private companion object {
+        /** A clearing bill carries no VAT detail, so every VAT bucket is zero and the whole tender is the payment. */
+        const val CASH_PAYLOAD = "Beleg^0.00_0.00_0.00_0.00_0.00^80.00:Bar"
+        const val CARD_PAYLOAD = "Beleg^0.00_0.00_0.00_0.00_0.00^80.00:Unbar"
+    }
 }

@@ -46,6 +46,8 @@ import org.example.project.features.main.presentation.viewmodels.MainViewModel
 import org.example.project.features.notifications.presentation.components.NotificationPanel
 import org.example.project.features.notifications.presentation.viewmodel.NotificationUiEvent
 import org.example.project.features.notifications.presentation.viewmodel.NotificationViewModel
+import org.example.project.ui.components.LocalUserActivityReporter
+import org.example.project.ui.components.reportUserActivity
 import org.example.project.ui.navigation.NavGroup
 import org.example.project.ui.navigation.PosNavDestination
 import org.example.project.ui.navigation.PosNavShell
@@ -231,6 +233,7 @@ fun MainScreen(
         LocalDrawerController provides drawerController,
         LocalNotificationViewModel provides notificationViewModel,
         LocalTemporarySessionManager provides sessionManager,
+        LocalUserActivityReporter provides sessionManager::onUserActivity,
     ) {
         // Determine current destination from nav back stack route
         val currentDestination =
@@ -269,7 +272,7 @@ fun MainScreen(
             }
         }
 
-        Column(modifier = Modifier.fillMaxSize()) {
+        Column(modifier = Modifier.fillMaxSize().reportUserActivity()) {
             // Busy = any screen other than the dashboard root is on top of the nested nav (an open
             // order, billing, reports ...); the banner reloads the page by itself only when idle.
             val buildWatcher = koinInject<ServerBuildWatcher>()

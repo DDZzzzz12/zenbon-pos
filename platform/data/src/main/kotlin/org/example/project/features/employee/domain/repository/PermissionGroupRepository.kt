@@ -39,7 +39,7 @@ interface PermissionGroupRepository {
      * Replaces a group's capability rows wholesale.
      *
      * Removes before inserting, so a capability moved between groups is never briefly held by both —
-     * the same ordering `SchemaManager`'s reconciling seed uses.
+     * the same ordering `BootSeeds`'s reconciling seed uses.
      */
     fun replaceCapabilities(
         code: String,
@@ -71,6 +71,37 @@ interface PermissionGroupRepository {
      * or `SYSTEM_CONFIG` leaves nobody able to undo it.
      */
     fun activeHolderCount(capability: Capability): Int
+
+    /**
+     * The group [employeeId] belongs to and the capabilities it confers, or null when the employee has no
+     * group row. The capability resolver's input: one read instead of employee -> group -> capabilities.
+     */
+    fun assignmentOf(employeeId: UUID): GroupAssignment?
+
+    /** The capabilities the group [code] confers, or null for an unknown code. */
+    fun capabilitiesOfCode(code: String): Set<Capability>?
+
+    /**
+     * Makes the system group [code] match its definition, as the boot seed does on every start.
+     *
+     * A missing group is inserted with `is_system = TRUE` and `is_deletable = FALSE`. On an existing group
+     * the name and description are rewritten (with `updated_at`) only when they drifted, and the capability
+     * rows are made exactly equal to [capabilities]: the stale ones (including values this build does not
+     * know) are deleted first, then the missing ones inserted, so a capability moved between groups is
+     * never briefly held by both. A group that already matches is not written at all.
+     */
+    fun reconcileSystemGroup(
+        code: String,
+        name: String,
+        description: String?,
+        capabilities: Set<Capability>,
+    )
+
+    /** An employee's group and the capabilities it confers. */
+    data class GroupAssignment(
+        val groupCode: String,
+        val capabilities: Set<Capability>,
+    )
 
     /** One group as the API reports it. */
     data class GroupRecord(

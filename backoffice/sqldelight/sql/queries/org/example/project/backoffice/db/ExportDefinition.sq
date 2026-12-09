@@ -1,0 +1,59 @@
+-- export_definition + export_definition_field (ExportDefinitionTable / ExportDefinitionFieldTable). Shared SQL: valid
+-- on SQLite, PostgreSQL and H2 (PostgreSQL mode). On H2, Exposed quotes "name" and "position" (H2 keywords, stored
+-- lower-case), so both are written quoted and table-qualified; every other column is unquoted. Definitions of a shop
+-- are ordered by name, id; their fields by definition, position, id. Fields are CASCADE-deleted with the definition,
+-- but an update replaces them by hand (deleteFieldsOf + insertField).
+
+selectForShop:
+SELECT export_definition.id, export_definition.shop_id, export_definition."name", export_definition.subject_key,
+       export_definition.created_by_employee_id, export_definition.date_from, export_definition.date_to,
+       export_definition.enabled_toggles, export_definition.created_at, export_definition.updated_at
+FROM export_definition
+WHERE export_definition.shop_id = :shopId
+ORDER BY export_definition."name" ASC, export_definition.id ASC;
+
+selectFieldsForShop:
+SELECT export_definition_field.definition_id, export_definition_field.field_key,
+       export_definition_field."position", export_definition_field.heading
+FROM export_definition_field
+JOIN export_definition ON export_definition.id = export_definition_field.definition_id
+WHERE export_definition.shop_id = :shopId
+ORDER BY export_definition_field.definition_id ASC, export_definition_field."position" ASC, export_definition_field.id ASC;
+
+selectById:
+SELECT export_definition.id, export_definition.shop_id, export_definition."name", export_definition.subject_key,
+       export_definition.created_by_employee_id, export_definition.date_from, export_definition.date_to,
+       export_definition.enabled_toggles, export_definition.created_at, export_definition.updated_at
+FROM export_definition
+WHERE export_definition.id = :id;
+
+selectFieldsOf:
+SELECT export_definition_field.definition_id, export_definition_field.field_key,
+       export_definition_field."position", export_definition_field.heading
+FROM export_definition_field
+WHERE export_definition_field.definition_id = :definitionId
+ORDER BY export_definition_field."position" ASC, export_definition_field.id ASC;
+
+insertDefinition:
+INSERT INTO export_definition (shop_id, "name", subject_key, created_by_employee_id, date_from, date_to, enabled_toggles, created_at)
+VALUES (:shopId, :name, :subjectKey, :createdByEmployeeId, :dateFrom, :dateTo, :enabledToggles, :createdAt);
+
+insertField:
+INSERT INTO export_definition_field (definition_id, field_key, "position", heading)
+VALUES (:definitionId, :fieldKey, :position, :heading);
+
+updateDefinition:
+UPDATE export_definition
+SET "name" = :name,
+    subject_key = :subjectKey,
+    date_from = :dateFrom,
+    date_to = :dateTo,
+    enabled_toggles = :enabledToggles,
+    updated_at = :updatedAt
+WHERE export_definition.id = :id;
+
+deleteFieldsOf:
+DELETE FROM export_definition_field WHERE export_definition_field.definition_id = :definitionId;
+
+deleteById:
+DELETE FROM export_definition WHERE export_definition.id = :id;

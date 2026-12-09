@@ -1,20 +1,25 @@
 package org.example.project.features.auth.data.repository
 
 import kotlinx.datetime.LocalDateTime
-import org.example.project.features.auth.database.tables.RefreshTokenTable
+import org.example.project.db.DatabaseEngine
 import org.example.project.features.auth.domain.repository.RefreshTokenRepository
 import org.example.project.features.auth.domain.repository.RefreshTokenRow
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.jdbc.*
+import org.example.project.platform.db.PlatformDatabases
 import java.util.UUID
+import kotlin.uuid.ExperimentalUuidApi
+import kotlin.uuid.toJavaUuid
+import kotlin.uuid.toKotlinUuid
 
 /**
- * Concrete implementation of RefreshTokenRepository using Exposed ORM (raw Table DSL).
- *
- * Returns plain data rows; never throws PosException and never opens its own
- * transaction (dbQuery is owned by the service layer).
+ * [RefreshTokenRepository] on any [DatabaseEngine] (SQLite or PostgreSQL). Returns plain data rows; never
+ * throws PosException and never opens its own transaction (the service owns it through `Transactor.run`).
  */
-class RefreshTokenRepositoryImpl : RefreshTokenRepository {
+@OptIn(ExperimentalUuidApi::class)
+class RefreshTokenRepositoryImpl(
+    engine: DatabaseEngine,
+) : RefreshTokenRepository {
+    private val queries = PlatformDatabases.create(engine.driver).refreshTokenQueries
+
     override fun insert(
         jti: String,
         tokenHash: String,
@@ -23,52 +28,52 @@ class RefreshTokenRepositoryImpl : RefreshTokenRepository {
         issuedAt: LocalDateTime,
         expiresAt: LocalDateTime,
     ) {
-        RefreshTokenTable.insert {
-            it[RefreshTokenTable.id] = UUID.randomUUID()
-            it[RefreshTokenTable.jti] = jti
-            it[RefreshTokenTable.tokenHash] = tokenHash
-            it[RefreshTokenTable.employeeId] = UUID.fromString(employeeId)
-            it[RefreshTokenTable.deviceId] = deviceId
-            it[RefreshTokenTable.issuedAt] = issuedAt
-            it[RefreshTokenTable.expiresAt] = expiresAt
-        }
+        queries.insert(
+            id = UUID.randomUUID().toKotlinUuid(),
+            jti = jti,
+            tokenHash = tokenHash,
+            employeeId = UUID.fromString(employeeId).toKotlinUuid(),
+            deviceId = deviceId,
+            issuedAt = issuedAt,
+            expiresAt = expiresAt,
+        )
     }
 
-    override fun findByJti(jti: String): RefreshTokenRow? =
-        RefreshTokenTable.selectAll().where { RefreshTokenTable.jti eq jti }.singleOrNull()?.let { r ->
-            RefreshTokenRow(
-                jti = r[RefreshTokenTable.jti],
-                tokenHash = r[RefreshTokenTable.tokenHash],
-                employeeId = r[RefreshTokenTable.employeeId].value.toString(),
-                deviceId = r[RefreshTokenTable.deviceId],
-                issuedAt = r[RefreshTokenTable.issuedAt],
-                expiresAt = r[RefreshTokenTable.expiresAt],
-                revokedAt = r[RefreshTokenTable.revokedAt],
-                replacedByJti = r[RefreshTokenTable.replacedByJti],
-            )
-        }
+    override fun findByJti(jti: String): RefreshTokenRow? = queries.selectByJti(jti, ::toRow).executeAsOneOrNull()
 
     override fun markRevoked(
         jti: String,
         replacedByJti: String?,
         now: LocalDateTime,
     ) {
-        RefreshTokenTable.update({ RefreshTokenTable.jti eq jti }) {
-            it[RefreshTokenTable.revokedAt] = now
-            it[RefreshTokenTable.lastUsedAt] = now
-            if (replacedByJti != null) it[RefreshTokenTable.replacedByJti] = replacedByJti
-        }
+        queries.markRevoked(now = now, replacedByJti = replacedByJti, jti = jti)
     }
 
     override fun revokeAllForEmployee(
         employeeId: String,
         now: LocalDateTime,
-    ): Int =
-        RefreshTokenTable.update({
-            (RefreshTokenTable.employeeId eq UUID.fromString(employeeId)) and RefreshTokenTable.revokedAt.isNull()
-        }) {
-            it[RefreshTokenTable.revokedAt] = now
-        }
+    ): Int = queries.revokeAllForEmployee(now = now, employeeId = UUID.fromString(employeeId).toKotlinUuid()).value.toInt()
 
-    override fun deleteExpired(now: LocalDateTime): Int = RefreshTokenTable.deleteWhere { RefreshTokenTable.expiresAt less now }
+    override fun deleteExpired(now: LocalDateTime): Int = queries.deleteExpired(now).value.toInt()
+
+    @Suppress("LongParameterList")
+    private fun toRow(
+        jti: String,
+        tokenHash: String,
+        employeeId: kotlin.uuid.Uuid,
+        deviceId: String,
+        issuedAt: LocalDateTime,
+        expiresAt: LocalDateTime,
+        revokedAt: LocalDateTime?,
+        replacedByJti: String?,
+    ) = RefreshTokenRow(
+        jti = jti,
+        tokenHash = tokenHash,
+        employeeId = employeeId.toJavaUuid().toString(),
+        deviceId = deviceId,
+        issuedAt = issuedAt,
+        expiresAt = expiresAt,
+        revokedAt = revokedAt,
+        replacedByJti = replacedByJti,
+    )
 }

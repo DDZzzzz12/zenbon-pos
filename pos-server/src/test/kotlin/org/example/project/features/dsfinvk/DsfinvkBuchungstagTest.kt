@@ -3,21 +3,15 @@ package org.example.project.features.dsfinvk
 import kotlinx.coroutines.runBlocking
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.adminOrNew
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShopOrNull
+import org.example.project.testutils.seed.tableSession
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -29,18 +23,21 @@ import kotlin.test.assertEquals
  * marker — filled only when the closing's window START day differs from its creation day (an
  * after-midnight closing books to the previous trading day); empty for a same-day closing.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K Z_BUCHUNGSTAG trading-day deviation (round-3 CONT-3/KABS-7)")
 class DsfinvkBuchungstagTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     private fun seedZBon(
@@ -49,46 +46,44 @@ class DsfinvkBuchungstagTest {
         nummer: Long,
         billStart: LocalDateTime = start,
     ): Unit =
-        transaction {
+        run {
             val admin =
-                org.example.project.features.employee.domain.models.Employee
-                    .find { org.example.project.features.employee.database.tables.EmployeeTable.username eq "admin" }
-                    .firstOrNull() ?: TestData.createAdmin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
+                db.seed.adminOrNew()
+            val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
             val zBon =
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = start
-                    this.endTime = created
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = created
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = nummer
-                }
-            val tws = TestData.createTableWithSession("BT-$nummer")
-            val session = TableSession.findById(tws.session.id)!!
-            Bill.new {
-                this.employeeId = admin
-                this.tableSession = session
-                this.billNumber = "BT-$nummer"
-                this.billAmount = BigDecimal("10.00")
-                this.paidAmount = BigDecimal("10.00")
-                this.tips = BigDecimal.ZERO
-                this.startTime = billStart
-                this.endTime = created
-                this.zBon = zBon
-            }
+                db.fiscal.zBon(
+                    shopId = shop.shopId,
+                    employeeId = admin.id,
+                    startTime = start,
+                    endTime = created,
+                    cancelledAmount = BigDecimal.ZERO,
+                    totalDiscounts = BigDecimal.ZERO,
+                    totalPosRevenue = BigDecimal.ZERO,
+                    adminTip = BigDecimal.ZERO,
+                    openingBalance = BigDecimal.ZERO,
+                    expenses = BigDecimal.ZERO,
+                    cashRevenue = BigDecimal.ZERO,
+                    closingBalance = BigDecimal.ZERO,
+                    createdAt = created,
+                    trainingRevenue = BigDecimal.ZERO,
+                    trainingBillCount = 0,
+                    refundAmount = BigDecimal.ZERO,
+                    stornoBillCount = 0,
+                    zbonNummer = nummer,
+                )
+            val tws = db.seed.tableSession("BT-$nummer")
+            val session = tws.sessionId
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "BT-$nummer",
+                billAmount = BigDecimal("10.00"),
+                paidAmount = BigDecimal("10.00"),
+                tips = BigDecimal.ZERO,
+                startTime = billStart,
+                endTime = created,
+                zBonId = zBon,
+            )
         }
 
     @Test

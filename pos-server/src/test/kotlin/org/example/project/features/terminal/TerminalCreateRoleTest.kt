@@ -12,9 +12,9 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import org.example.project.core.error.ProblemDetail
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -25,6 +25,7 @@ import kotlin.test.assertTrue
  * fiscal CASHIER till (`TerminalRole.fromCode` defaults), while the update route refused the same value.
  * An absent role keeps its CASHIER default — older clients send none.
  */
+@Tag("testdb")
 class TerminalCreateRoleTest {
     private suspend fun HttpClient.create(
         token: String,
@@ -37,7 +38,7 @@ class TerminalCreateRoleTest {
 
     @Test
     fun `an unknown role is refused with a role field error and creates nothing`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
 
             val response = client.create(token, """{"name":"Typo","role":"KITCHEN_DISPLAY"}""")
@@ -52,7 +53,7 @@ class TerminalCreateRoleTest {
 
     @Test
     fun `a blank role is refused too`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
 
             val response = client.create(token, """{"name":"Blank","role":" "}""")
@@ -62,7 +63,7 @@ class TerminalCreateRoleTest {
 
     @Test
     fun `an absent role still provisions a fiscal CASHIER, as older clients expect`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
 
             val response = client.create(token, """{"name":"Old client"}""")
@@ -75,7 +76,7 @@ class TerminalCreateRoleTest {
 
     @Test
     fun `a known role is taken case-insensitively, as before`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
 
             val response = client.create(token, """{"name":"Küche","role":"kitchen"}""")

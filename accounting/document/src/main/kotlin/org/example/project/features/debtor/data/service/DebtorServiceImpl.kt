@@ -4,17 +4,29 @@ import io.ktor.http.HttpStatusCode
 import org.example.project.core.domain.dto.debtor.DebtorDto
 import org.example.project.core.error.FieldError
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
 import org.example.project.features.debtor.domain.mapper.toDto
-import org.example.project.features.debtor.domain.models.Debtor
+import org.example.project.features.debtor.domain.models.DebtorRecord
+import org.example.project.features.debtor.domain.models.DebtorRoleChange
+import org.example.project.features.debtor.domain.models.NewDebtor
 import org.example.project.features.debtor.domain.repository.DebtorRepository
 import org.example.project.features.debtor.domain.service.DebtorService
-import org.example.project.features.setup.domain.models.ShopInfo
+import org.example.project.features.partner.domain.models.NewBusinessPartner
+import org.example.project.features.partner.domain.models.PartnerIdentityChange
+import org.example.project.features.setup.domain.repository.ShopInfoRepository
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 
-/** See [DebtorService]. Every method maps inside its own [dbQuery]. */
+/**
+ * See [DebtorService]. Every method runs in one [Transactor.run] and maps records there; the repositories open
+ * no transaction and the mapper runs no query.
+ *
+ * The debtor-number and VAT-id refusals are check-then-insert and take no lock: two concurrent creates with the
+ * same number can both pass (the column is deliberately not unique), exactly as before.
+ */
 class DebtorServiceImpl(
     private val repository: DebtorRepository,
+    private val shops: ShopInfoRepository,
+    private val tx: Transactor,
 ) : DebtorService {
     override suspend fun list(
         activeOnly: Boolean,
@@ -22,47 +34,52 @@ class DebtorServiceImpl(
         limit: Int,
         offset: Long,
     ): DebtorDto.ListResponseDto =
-        dbQuery {
+        tx.run {
             DebtorDto.ListResponseDto(
                 items =
                     repository.list(activeOnly, search, limit, offset).map {
-                        it.toDto(salesInvoiceCount = repository.salesInvoiceCount(it.id.value))
+                        it.toDto(salesInvoiceCount = repository.salesInvoiceCount(it.id))
                     },
                 total = repository.count(activeOnly, search),
             )
         }
 
     override suspend fun get(id: Long): DebtorDto.ResponseDto =
-        dbQuery {
+        tx.run {
             val debtor = requireDebtor(id)
             debtor.toDto(salesInvoiceCount = repository.salesInvoiceCount(id))
         }
 
     override suspend fun create(request: DebtorDto.CreateRequestDto): DebtorDto.ResponseDto {
         rejectInvalid(request.validate())
-        return dbQuery {
+        return tx.run(write = true) {
             requireNumberFree(request.debtorNo, selfId = null)
             requireVatIdFree(request.vatId, selfId = null)
             repository
                 .create(
-                    shop = requireShop(),
-                    name = request.name,
-                    legalName = request.legalName,
-                    vatId = request.vatId,
-                    taxNumber = request.taxNumber,
-                    street = request.street,
-                    zip = request.zip,
-                    city = request.city,
-                    country = request.country,
-                    email = request.email,
-                    phone = request.phone,
-                    debtorNo = request.debtorNo,
-                    paymentTermsDays = request.paymentTermsDays,
-                    defaultRevenueAccountNo = request.defaultRevenueAccountNo,
-                    defaultBuCode = request.defaultBuCode,
-                    einvoiceFormat = request.einvoiceFormat,
-                ).apply { notes = request.notes?.takeIf { it.isNotBlank() } }
-                .toDto()
+                    NewDebtor(
+                        party =
+                            NewBusinessPartner(
+                                shopId = requireShopId(),
+                                name = request.name,
+                                legalName = request.legalName,
+                                vatId = request.vatId,
+                                taxNumber = request.taxNumber,
+                                street = request.street,
+                                zip = request.zip,
+                                city = request.city,
+                                country = request.country,
+                                email = request.email,
+                                phone = request.phone,
+                            ),
+                        debtorNo = request.debtorNo,
+                        paymentTermsDays = request.paymentTermsDays,
+                        defaultRevenueAccountNo = request.defaultRevenueAccountNo,
+                        defaultBuCode = request.defaultBuCode,
+                        einvoiceFormat = request.einvoiceFormat,
+                        notes = request.notes,
+                    ),
+                ).toDto()
         }
     }
 
@@ -71,37 +88,43 @@ class DebtorServiceImpl(
         request: DebtorDto.UpdateRequestDto,
     ): DebtorDto.ResponseDto {
         rejectInvalid(request.validate())
-        return dbQuery {
-            val debtor = requireDebtor(id)
+        return tx.run(write = true) {
+            requireDebtor(id)
             requireNumberFree(request.debtorNo, selfId = id)
             requireVatIdFree(request.vatId, selfId = id)
-            repository
-                .update(
-                    debtor = debtor,
-                    name = request.name,
-                    legalName = request.legalName,
-                    vatId = request.vatId,
-                    taxNumber = request.taxNumber,
-                    street = request.street,
-                    zip = request.zip,
-                    city = request.city,
-                    country = request.country,
-                    email = request.email,
-                    phone = request.phone,
-                    debtorNo = request.debtorNo,
-                    paymentTermsDays = request.paymentTermsDays,
-                    defaultRevenueAccountNo = request.defaultRevenueAccountNo,
-                    defaultBuCode = request.defaultBuCode,
-                    notes = request.notes,
-                    isActive = request.isActive,
-                    einvoiceFormat = request.einvoiceFormat,
-                ).toDto(salesInvoiceCount = repository.salesInvoiceCount(id))
+            repository.update(
+                id = id,
+                identity =
+                    PartnerIdentityChange(
+                        name = request.name,
+                        legalName = request.legalName,
+                        vatId = request.vatId,
+                        taxNumber = request.taxNumber,
+                        street = request.street,
+                        zip = request.zip,
+                        city = request.city,
+                        country = request.country,
+                        email = request.email,
+                        phone = request.phone,
+                    ),
+                role =
+                    DebtorRoleChange(
+                        debtorNo = request.debtorNo,
+                        paymentTermsDays = request.paymentTermsDays,
+                        defaultRevenueAccountNo = request.defaultRevenueAccountNo,
+                        defaultBuCode = request.defaultBuCode,
+                        notes = request.notes,
+                        isActive = request.isActive,
+                        einvoiceFormat = request.einvoiceFormat,
+                    ),
+            )
+            requireDebtor(id).toDto(salesInvoiceCount = repository.salesInvoiceCount(id))
         }
     }
 
     override suspend fun delete(id: Long) {
-        dbQuery {
-            val debtor = requireDebtor(id)
+        tx.run(write = true) {
+            requireDebtor(id)
             val invoices = repository.salesInvoiceCount(id)
             if (invoices > 0) {
                 throw PosException(
@@ -110,11 +133,11 @@ class DebtorServiceImpl(
                     "Debtor $id is referenced by $invoices invoice(s) and can only be deactivated",
                 )
             }
-            repository.delete(debtor)
+            repository.delete(id)
         }
     }
 
-    private fun requireDebtor(id: Long): Debtor =
+    private fun requireDebtor(id: Long): DebtorRecord =
         repository.findById(id)
             ?: throw PosException(
                 PosErrorCode.RESOURCE_NOT_FOUND,
@@ -122,8 +145,9 @@ class DebtorServiceImpl(
                 "Debtor $id not found",
             )
 
-    private fun requireShop(): ShopInfo =
-        ShopInfo.all().firstOrNull()
+    /** The shop a new debtor belongs to: the lowest shop id. */
+    private fun requireShopId(): Long =
+        shops.first()?.shopId
             ?: throw PosException(
                 PosErrorCode.RESOURCE_NOT_FOUND,
                 HttpStatusCode.NotFound,
@@ -140,11 +164,11 @@ class DebtorServiceImpl(
     ) {
         val candidate = debtorNo?.trim()?.takeIf { it.isNotBlank() } ?: return
         val owner = repository.findByDebtorNo(candidate) ?: return
-        if (owner.id.value == selfId) return
+        if (owner.id == selfId) return
         throw PosException(
             PosErrorCode.DEBTOR_NUMBER_TAKEN,
             HttpStatusCode.Conflict,
-            "Debtor ${owner.id.value} already carries debtor number $candidate",
+            "Debtor ${owner.id} already carries debtor number $candidate",
         )
     }
 
@@ -155,11 +179,11 @@ class DebtorServiceImpl(
     ) {
         val candidate = vatId?.takeIf { it.isNotBlank() } ?: return
         val owner = repository.findByVatId(candidate) ?: return
-        if (owner.id.value == selfId) return
+        if (owner.id == selfId) return
         throw PosException(
             PosErrorCode.DEBTOR_VAT_ID_TAKEN,
             HttpStatusCode.Conflict,
-            "Debtor ${owner.id.value} already carries VAT ID $candidate",
+            "Debtor ${owner.id} already carries VAT ID $candidate",
         )
     }
 

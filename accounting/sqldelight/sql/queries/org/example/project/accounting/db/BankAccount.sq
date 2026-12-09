@@ -1,0 +1,30 @@
+-- bank_account: our own bank accounts. IBANs are stored canonical (no whitespace, upper case) by the
+-- repository, so equality here is a plain comparison. Timestamps are written by LocalDateTimeTextAdapter.
+
+insertAccount:
+INSERT INTO bank_account (shop_id, iban, bic, bank_name, account_holder, ledger_account, currency, created_at)
+VALUES (:shopId, :iban, :bic, :bankName, :accountHolder, :ledgerAccount, :currency, :createdAt);
+
+selectById:
+SELECT bank_account.id, bank_account.shop_id, bank_account.iban, bank_account.bic, bank_account.bank_name,
+       bank_account.account_holder, bank_account.ledger_account, bank_account.currency, bank_account.is_active,
+       bank_account.created_at, bank_account.updated_at
+FROM bank_account WHERE bank_account.id = :id;
+
+selectByIban:
+SELECT bank_account.id, bank_account.shop_id, bank_account.iban, bank_account.bic, bank_account.bank_name,
+       bank_account.account_holder, bank_account.ledger_account, bank_account.currency, bank_account.is_active,
+       bank_account.created_at, bank_account.updated_at
+FROM bank_account WHERE bank_account.iban = :iban;
+
+-- A missing bank name sorts last on every engine (Postgres' own default for ASC, spelled out for SQLite).
+selectActive:
+SELECT bank_account.id, bank_account.shop_id, bank_account.iban, bank_account.bic, bank_account.bank_name,
+       bank_account.account_holder, bank_account.ledger_account, bank_account.currency, bank_account.is_active,
+       bank_account.created_at, bank_account.updated_at
+FROM bank_account
+WHERE bank_account.is_active = TRUE
+ORDER BY (bank_account.bank_name IS NULL), bank_account.bank_name, bank_account.id;
+
+countAll:
+SELECT COUNT(*) FROM bank_account;

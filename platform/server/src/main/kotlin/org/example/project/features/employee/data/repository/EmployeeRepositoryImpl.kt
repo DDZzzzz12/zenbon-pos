@@ -4,313 +4,353 @@ import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.employee.EmployeeDto
 import org.example.project.core.domain.enums.employee.EmployeeRole
 import org.example.project.core.domain.enums.employee.EmploymentStatus
-import org.example.project.features.employee.database.tables.EmployeePermissionGroupTable
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.database.tables.PermissionGroupTable
-import org.example.project.features.employee.domain.models.Employee
+import org.example.project.db.DatabaseEngine
+import org.example.project.features.employee.domain.models.EmployeeRecord
 import org.example.project.features.employee.domain.repository.EmployeeRepository
 import org.example.project.features.terminal.domain.TerminalEmployee
+import org.example.project.platform.db.PlatformDatabases
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.dao.load
-import org.jetbrains.exposed.v1.jdbc.deleteWhere
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.selectAll
 import java.util.UUID
+import kotlin.uuid.ExperimentalUuidApi
+import kotlin.uuid.Uuid
+import kotlin.uuid.toJavaUuid
+import kotlin.uuid.toKotlinUuid
 
 /**
- * Implementation of EmployeeRepository using Exposed ORM.
+ * [EmployeeRepository] on any [DatabaseEngine] (SQLite or PostgreSQL). Never opens a transaction: the
+ * service owns the boundary.
  *
- * Provides concrete implementation of employee data access operations
- * using Exposed database framework. Returns plain entities or nullable types;
- * exceptions propagate naturally to the service layer.
+ * The stored role is read leniently ([EmployeeRole.getRole]) and written as the enum name; every SQL
+ * comparison on it binds the exact string, so a legacy spelling is never silently matched or excluded.
  */
-class EmployeeRepositoryImpl : EmployeeRepository {
+@OptIn(ExperimentalUuidApi::class)
+class EmployeeRepositoryImpl(
+    engine: DatabaseEngine,
+) : EmployeeRepository {
+    private val queries = PlatformDatabases.create(engine.driver).employeeQueries
+
     override fun createEmployee(
         employeeRequest: EmployeeDto.CreateEmployeeRequestDto,
         employeeNumber: String,
-    ): Employee {
-        // Create the main employee record
+    ): EmployeeRecord {
+        // Resolved before the insert, so an unknown status fails with nothing written.
+        val role = EmployeeRole.getRole(employeeRequest.role)
+        val status = EmploymentStatus.valueOf(employeeRequest.employmentStatus)
         val timestamp = currentTimeStamp()
-        val employee =
-            Employee.new {
-                username = employeeRequest.username
-                passwordHash = employeeRequest.password // Note: Should be hashed in service layer
-                this.employeeNumber = employeeNumber
-                role = EmployeeRole.getRole(employeeRequest.role)
-                employmentStatus = EmploymentStatus.valueOf(employeeRequest.employmentStatus)
-                pin = employeeRequest.pin
-                notes = employeeRequest.notes
-                languagePreference = employeeRequest.languagePreference.uppercase()
-                trainingMode = employeeRequest.trainingMode
-                personnelNumber = employeeRequest.personnelNumber?.trim()?.ifBlank { null }
-                createdAt = timestamp
-                updatedAt = timestamp
-            }
-
-        assignPermissionGroup(employee.id, employee.role)
-
-        // Eagerly load relationships to prevent lazy loading issues
-        employee.load(Employee::employeeInfo)
-
-        return employee
+        val id = UUID.randomUUID()
+        queries.insert(
+            id = id.toKotlinUuid(),
+            username = employeeRequest.username,
+            // Already hashed by the service.
+            passwordHash = employeeRequest.password,
+            employeeNumber = employeeNumber,
+            employmentStatus = status.name,
+            role = role.name,
+            pin = employeeRequest.pin,
+            createdAt = timestamp,
+            updatedAt = timestamp,
+            notes = employeeRequest.notes,
+            languagePreference = employeeRequest.languagePreference.uppercase(),
+            trainingMode = employeeRequest.trainingMode,
+            personnelNumber = employeeRequest.personnelNumber?.trim()?.ifBlank { null },
+        )
+        assignPermissionGroup(id, role)
+        return requireNotNull(getEmployeeById(id)) { "Employee $id vanished right after its insert" }
     }
 
-    override fun getEmployeeById(employeeId: UUID): Employee? {
-        val emp = Employee.findById(employeeId)
-        // Eagerly load relationships to prevent lazy loading issues
-        emp?.load(Employee::employeeInfo)
-        return emp
-    }
+    override fun getEmployeeById(employeeId: UUID): EmployeeRecord? = queries.selectById(employeeId.toKotlinUuid(), ::toRecord).executeAsOneOrNull()
 
-    override fun getEmployeeByUsername(username: String): Employee? = Employee.find { EmployeeTable.username eq username }.firstOrNull()
+    override fun getEmployeeByUsername(username: String): EmployeeRecord? = queries.selectByUsername(username, ::toRecord).executeAsOneOrNull()
 
-    override fun getEmployeeByEmployeeNumber(employeeNumber: String): Employee? =
-        Employee
-            .find {
-                EmployeeTable.employeeNumber eq employeeNumber
-            }.singleOrNull()
+    override fun getEmployeeByEmployeeNumber(employeeNumber: String): EmployeeRecord? =
+        queries.selectByEmployeeNumber(employeeNumber, ::toRecord).executeAsOneOrNull()
 
+    /**
+     * Only numbers shaped `<prefix><digits>` (or the legacy `<prefix>-<digits>`) count, and the
+     * maximum is numeric, not textual: `TERMINAL-DEVICE` also starts with `T` and sorts above `T001`,
+     * and `K9` sorts above `K100`. Taking the text maximum offered `T001` forever.
+     */
     override fun getNextEmployeeNumber(prefix: String): String {
-        val lastEmployee =
-            Employee
-                .find { EmployeeTable.employeeNumber like "$prefix%" }
-                .orderBy(EmployeeTable.employeeNumber to SortOrder.DESC)
-                .limit(1)
-                .firstOrNull()
+        val highest =
+            queries
+                .selectNumbersWithPrefix(prefix)
+                .executeAsList()
+                .mapNotNull { sequenceNumberOf(it, prefix) }
+                .maxOrNull() ?: 0
+        return "$prefix${(highest + 1).toString().padStart(3, '0')}"
+    }
 
-        val nextNumber =
-            if (lastEmployee != null) {
-                val numPart =
-                    lastEmployee.employeeNumber
-                        .removePrefix(prefix)
-                        .removePrefix("-")
-                        .toIntOrNull() ?: 0
-                numPart + 1
-            } else {
-                1
-            }
-
-        return "$prefix${nextNumber.toString().padStart(3, '0')}"
+    private fun sequenceNumberOf(
+        employeeNumber: String,
+        prefix: String,
+    ): Int? {
+        val digits = employeeNumber.removePrefix(prefix).removePrefix("-")
+        if (digits.isEmpty() || !digits.all { it in '0'..'9' }) return null
+        return digits.toIntOrNull()
     }
 
     /**
-     * The roster read: everyone who works here, paged.
+     * The roster read: everyone who works here, paged, in employee-number order.
      *
-     * The shared login-less `terminal-device` account is excluded. It is a device principal, not a
-     * person — empty password hash, one row for however many stations — and it exists only to give an
-     * unattended station a real employee id to attribute orders to. Listed on the staff screen it
-     * reads as a colleague nobody can place, and it adds one to every headcount taken from this list.
-     *
-     * Excluded **in the query**, not in a filter over the result: this read is paged, so removing the
-     * row afterwards would return 19 rows for a page of 20 and make the caller believe the roster had
-     * ended one short.
-     *
-     * Every install is affected, not only a fresh one — `V79` seeds the same row on an upgrade.
+     * The shared login-less `terminal-device` account is excluded **in the query**: it is a device
+     * principal, not a person, and removing it from a page afterwards would return a short page and make
+     * the caller believe the roster had ended. `active = false` means INACTIVE only, never TERMINATED or
+     * ON_LEAVE.
      */
     override fun getAllEmployees(
         limit: Int,
         offset: Int,
         active: Boolean?,
-    ): List<Employee> {
-        val notADevice = TerminalEmployee.isNotDeviceAccount()
-        val query =
-            if (active != null) {
-                val status = if (active) EmploymentStatus.ACTIVE else EmploymentStatus.INACTIVE
-                Employee.find { (EmployeeTable.employmentStatus eq status) and notADevice }
-            } else {
-                Employee.find { notADevice }
-            }
-
-        // Ordered by employee number: without it Postgres returns heap order, which shifts after any
-        // UPDATE and makes both the paging and the rotation-pool list jump around.
-        return query
-            .orderBy(EmployeeTable.employeeNumber to SortOrder.ASC)
-            .limit(limit)
-            .offset(offset.toLong())
-            .toList()
+    ): List<EmployeeRecord> {
+        val status = active?.let { if (it) EmploymentStatus.ACTIVE else EmploymentStatus.INACTIVE }
+        return queries
+            .selectPage(
+                deviceUsername = TerminalEmployee.USERNAME,
+                employmentStatus = status?.name,
+                limit = limit.toLong(),
+                offset = offset.toLong(),
+                mapper = ::toRecord,
+            ).executeAsList()
     }
 
+    /**
+     * Writes only the columns [updateData] changes relative to the row as read here, as the DAO did: an
+     * unchanged column is passed as "keep" (NULL for a COALESCE column, a false set flag for a clearable
+     * one), so the UPDATE leaves whatever is stored at write time. A concurrent writer's change to a
+     * column this request does not change therefore survives, even when an editor echoes the whole record.
+     */
     override fun updateEmployee(
         employeeId: UUID,
         updateData: EmployeeDto.UpdateEmployeeRequestDto,
-    ): Employee? {
-        val employee = Employee.Companion.findById(employeeId) ?: return null
+    ): EmployeeRecord? {
+        val current = getEmployeeById(employeeId) ?: return null
+        val newRole = updateData.role?.let { EmployeeRole.getRole(it) } ?: current.role
+        val roleChanged = newRole != current.role
+        val notes = updateData.notes?.let { it.ifBlank { null } }.changedFrom(updateData.notes != null, current.notes)
+        val personnelNumber =
+            updateData.personnelNumber
+                ?.trim()
+                ?.ifBlank { null }
+                .changedFrom(updateData.personnelNumber != null, current.personnelNumber)
+        val costCenter =
+            resolveCostCenter(updateData.defaultCostCenterId, current.defaultCostCenterId)
+                .changedFrom(updateData.defaultCostCenterId != null, current.defaultCostCenterId)
+        queries.updateEditable(
+            // Null keeps the stored string: an unchanged role is not rewritten (a legacy spelling stays).
+            role = newRole.name.takeIf { roleChanged },
+            pin = updateData.pin?.takeIf { it != current.pin },
+            // Not uppercased, unlike create.
+            languagePreference = updateData.languagePreference?.takeIf { it != current.languagePreference },
+            employmentStatus =
+                updateData.employmentStatus
+                    ?.let { EmploymentStatus.valueOf(it) }
+                    ?.takeIf { it != current.employmentStatus }
+                    ?.name,
+            trainingMode = updateData.trainingMode?.takeIf { it != current.trainingMode },
+            setNotes = notes != null,
+            notes = notes?.value,
+            setPersonnelNumber = personnelNumber != null,
+            personnelNumber = personnelNumber?.value,
+            setDefaultCostCenterId = costCenter != null,
+            defaultCostCenterId = costCenter?.value?.toKotlinUuid(),
+            updatedAt = currentTimeStamp(),
+            id = employeeId.toKotlinUuid(),
+        )
 
-        val roleBefore = employee.role
-
-        // Update basic employee information
-        employee.apply {
-            updateData.role?.let { role = EmployeeRole.getRole(it) }
-            updateData.pin?.let { pin = it }
-            updateData.notes?.let { notes = it.ifBlank { null } }
-            updateData.languagePreference?.let { languagePreference = it }
-            updateData.employmentStatus?.let { employmentStatus = EmploymentStatus.valueOf(it) }
-            updateData.trainingMode?.let { trainingMode = it }
-            updateData.personnelNumber?.let { personnelNumber = it.trim().ifBlank { null } }
-            updateData.defaultCostCenterId?.let {
-                defaultCostCenterId =
-                    if (it.isBlank()) {
-                        null
-                    } else {
-                        org.jetbrains.exposed.v1.core.dao.id.EntityID(
-                            UUID.fromString(it),
-                            org.example.project.features.timetracking.database.tables.CostCenterTable,
-                        )
-                    }
-            }
-            updatedAt = currentTimeStamp()
+        // Follow a role CHANGE only. Re-deriving on every edit silently overwrote an explicit group
+        // assignment (an accountant, an auditor) with the role's group; the "has none" clause still heals
+        // an employee who somehow has no group (they would otherwise resolve to no capabilities).
+        if (roleChanged || hasNoPermissionGroup(employeeId)) {
+            assignPermissionGroup(employeeId, newRole)
         }
-
-        // Follow a role CHANGE only.
-        //
-        // This used to run unconditionally, which meant an explicit group assignment (an accountant,
-        // an auditor) was silently overwritten by the next unrelated edit — a changed phone number
-        // would revoke their access with nothing in the log to explain it. Re-deriving only when the
-        // role actually moved lets an explicit assignment survive ordinary edits, while a genuine
-        // role change still wins, and the `hasNoGroup` clause still heals an employee who somehow
-        // has none (they would otherwise resolve to no capabilities and reach nothing).
-        val roleChanged = employee.role != roleBefore
-        if (roleChanged || hasNoPermissionGroup(employee.id)) {
-            assignPermissionGroup(employee.id, employee.role)
-        }
-
-        return employee
+        return getEmployeeById(employeeId)
     }
 
     override fun deleteEmployee(
         employeeId: UUID,
         userId: String,
     ) {
-        val employee =
-            Employee.Companion.findById(employeeId)
-                ?: throw NoSuchElementException("Employee not found: $employeeId")
-
+        val employee = getEmployeeById(employeeId) ?: throw NoSuchElementException("Employee not found: $employeeId")
         if (employee.role == EmployeeRole.ADMIN) {
             throw IllegalArgumentException("Cannot delete admin employee")
         }
-
-        employee.employmentStatus = EmploymentStatus.INACTIVE
-        employee.updatedAt = currentTimeStamp()
+        queries.setEmploymentStatus(
+            employmentStatus = EmploymentStatus.INACTIVE.name,
+            updatedAt = currentTimeStamp(),
+            id = employeeId.toKotlinUuid(),
+        )
     }
 
     override fun updateLastLogin(
         employeeId: UUID,
         loginTime: LocalDateTime,
     ) {
-        val employee =
-            Employee.findById(employeeId)
-                ?: throw NoSuchElementException("Employee not found: $employeeId")
-
-        employee.lastLogin = loginTime
-        employee.updatedAt = currentTimeStamp()
+        val updated = queries.setLastLogin(lastLogin = loginTime, updatedAt = currentTimeStamp(), id = employeeId.toKotlinUuid()).value
+        if (updated == 0L) throw NoSuchElementException("Employee not found: $employeeId")
     }
 
     override fun setRotationPool(
         id: UUID,
         enabled: Boolean,
-    ): Employee? {
-        val employee = Employee.findById(id) ?: return null
-        employee.inRotationPool = enabled
-        return employee
+    ): EmployeeRecord? {
+        if (queries.setRotationPool(enabled = enabled, id = id.toKotlinUuid()).value == 0L) return null
+        return getEmployeeById(id)
     }
 
     /**
-     * Active employees flagged for round-robin, in employee-number order.
-     *
-     * A terminal account (an order station's shared `terminal-device`) never owns a table session, so
-     * it is never dealt one — whatever its `inRotationPool` flag says (spec 2026-09-14 §4.3).
+     * Active employees flagged for round-robin, in employee-number order. A stored `TERMINAL_DEVICE` row
+     * (the order station's shared account) is never dealt a table, whatever its flag says.
      */
-    override fun getActiveRotationPool(): List<Employee> =
-        Employee
-            .find {
-                (EmployeeTable.inRotationPool eq true) and
-                    (EmployeeTable.employmentStatus eq EmploymentStatus.ACTIVE) and
-                    (EmployeeTable.role neq EmployeeRole.TERMINAL_DEVICE)
-            }.orderBy(EmployeeTable.employeeNumber to SortOrder.ASC)
-            .toList()
+    override fun getActiveRotationPool(): List<EmployeeRecord> = queries.selectActiveRotationPool(::toRecord).executeAsList()
 
     /**
-     * Put the employee in the permission group matching their role.
-     *
-     * The GROUP is the authority for capabilities as of Stage 2a; `role` survives for the JWT claim
-     * and client display. Both are written here, and `SeededGroupsMatchBundlesTest` plus
-     * `BackfillCoverageTest` are what stop them drifting apart.
-     *
-     * Idempotent: the primary key is the employee alone, so an existing assignment is replaced.
-     * An employee with no assignment resolves to NO capabilities and can reach nothing, which is why
-     * this runs on create as well as on any role change.
+     * Point an employee at the permission group with this code. Idempotent: the primary key is the
+     * employee alone, so an existing assignment is replaced. False, with nothing changed, if no group
+     * carries the code.
      */
     override fun setPermissionGroupByCode(
         id: UUID,
         groupCode: String,
     ): Boolean {
-        val groupId =
-            PermissionGroupTable
-                .selectAll()
-                .firstOrNull { it[PermissionGroupTable.code] == groupCode }
-                ?.get(PermissionGroupTable.id)
-                ?: return false
-
-        val employeeId =
-            org.jetbrains.exposed.v1.core.dao.id
-                .EntityID(id, EmployeeTable)
-
-        EmployeePermissionGroupTable.deleteWhere { EmployeePermissionGroupTable.employee eq employeeId }
-        EmployeePermissionGroupTable.insert {
-            it[EmployeePermissionGroupTable.employee] = employeeId
-            it[EmployeePermissionGroupTable.group] = groupId
-        }
+        val groupId = queries.selectGroupIdByCode(groupCode).executeAsOneOrNull() ?: return false
+        replaceGroupAssignment(id, groupId)
         return true
     }
 
     override fun findPermissionGroup(code: String): Pair<String, String>? =
-        PermissionGroupTable
-            .selectAll()
-            .where { PermissionGroupTable.code eq code }
-            .firstOrNull()
-            ?.let { it[PermissionGroupTable.code] to it[PermissionGroupTable.name] }
+        queries.selectGroupByCode(code) { groupCode, name -> groupCode to name }.executeAsOneOrNull()
 
-    override fun getPermissionGroupCode(id: UUID): String? {
-        val groupId =
-            EmployeePermissionGroupTable
-                .selectAll()
-                .firstOrNull { it[EmployeePermissionGroupTable.employee].value == id }
-                ?.get(EmployeePermissionGroupTable.group)
-                ?: return null
+    override fun getPermissionGroupCode(id: UUID): String? = queries.selectGroupCodeOf(id.toKotlinUuid()).executeAsOneOrNull()
 
-        return PermissionGroupTable
-            .selectAll()
-            .firstOrNull { it[PermissionGroupTable.id] == groupId }
-            ?.get(PermissionGroupTable.code)
+    override fun updatePasswordHash(
+        id: UUID,
+        passwordHash: String,
+    ): Boolean = queries.setPasswordHash(passwordHash = passwordHash, id = id.toKotlinUuid()).value > 0L
+
+    override fun countActiveAdmins(): Long = queries.countActiveAdmins().executeAsOne()
+
+    override fun countByRole(role: EmployeeRole): Long = queries.countByStoredRole(role.name).executeAsOne()
+
+    override fun employeeNumbersByIds(ids: Collection<UUID>): Map<UUID, String> {
+        if (ids.isEmpty()) return emptyMap()
+        // Chunked so a large list stays below every engine's bind-parameter limit.
+        return ids
+            .distinct()
+            .chunked(IN_LIST_CHUNK)
+            .flatMap { chunk ->
+                queries
+                    .selectNumbersByIds(chunk.map { it.toKotlinUuid() }) { id, number -> id.toJavaUuid() to number }
+                    .executeAsList()
+            }.toMap()
     }
 
-    private fun hasNoPermissionGroup(employeeId: org.jetbrains.exposed.v1.core.dao.id.EntityID<UUID>): Boolean =
-        EmployeePermissionGroupTable
-            .selectAll()
-            .where { EmployeePermissionGroupTable.employee eq employeeId }
-            .empty()
+    override fun findOldestByStoredRole(storedRole: String): EmployeeRecord? = queries.selectOldestByStoredRole(storedRole, ::toRecord).executeAsOneOrNull()
 
+    override fun renameAccount(
+        id: UUID,
+        username: String,
+        employeeNumber: String,
+    ) {
+        queries.renameAccount(username = username, employeeNumber = employeeNumber, updatedAt = currentTimeStamp(), id = id.toKotlinUuid())
+    }
+
+    override fun insertDeviceAccount(
+        username: String,
+        employeeNumber: String,
+    ): UUID {
+        val id = UUID.randomUUID()
+        val now = currentTimeStamp()
+        queries.insertDeviceAccount(id = id.toKotlinUuid(), username = username, employeeNumber = employeeNumber, createdAt = now, updatedAt = now)
+        return id
+    }
+
+    override fun deleteAll(): Int = queries.deleteAll().value.toInt()
+
+    /** Blank clears the cost centre, a value replaces it (a malformed one throws), null keeps [current]. */
+    private fun resolveCostCenter(
+        requested: String?,
+        current: UUID?,
+    ): UUID? =
+        when {
+            requested == null -> current
+            requested.isBlank() -> null
+            else -> UUID.fromString(requested)
+        }
+
+    private fun hasNoPermissionGroup(employeeId: UUID): Boolean = queries.countGroupAssignments(employeeId.toKotlinUuid()).executeAsOne() == 0L
+
+    /**
+     * Put the employee in the permission group matching their role. The GROUP is the capability
+     * authority; `role` survives for the JWT claim and client display. An employee with no assignment
+     * resolves to NO capabilities, which is why a missing group fails loudly here.
+     */
     private fun assignPermissionGroup(
-        employeeId: org.jetbrains.exposed.v1.core.dao.id.EntityID<UUID>,
+        employeeId: UUID,
         role: EmployeeRole,
     ) {
         val groupId =
-            PermissionGroupTable
-                .selectAll()
-                .firstOrNull { it[PermissionGroupTable.code] == role.name }
-                ?.get(PermissionGroupTable.id)
+            queries.selectGroupIdByCode(role.name).executeAsOneOrNull()
                 ?: throw IllegalStateException(
                     "No permission_group with code '${role.name}'. Seeding did not run — every " +
                         "employee in this group would silently hold no capabilities.",
                 )
+        replaceGroupAssignment(employeeId, groupId)
+    }
 
-        EmployeePermissionGroupTable.deleteWhere { EmployeePermissionGroupTable.employee eq employeeId }
-        EmployeePermissionGroupTable.insert {
-            it[EmployeePermissionGroupTable.employee] = employeeId
-            it[EmployeePermissionGroupTable.group] = groupId
-        }
+    private fun replaceGroupAssignment(
+        employeeId: UUID,
+        groupId: Long,
+    ) {
+        val employee = employeeId.toKotlinUuid()
+        queries.deleteGroupAssignment(employee)
+        queries.insertGroupAssignment(employeeId = employee, groupId = groupId)
+    }
+
+    @Suppress("LongParameterList")
+    private fun toRecord(
+        id: Uuid,
+        username: String,
+        passwordHash: String,
+        employeeNumber: String,
+        employmentStatus: String,
+        infoId: Long?,
+        role: String,
+        pin: String?,
+        createdAt: LocalDateTime,
+        updatedAt: LocalDateTime,
+        lastLogin: LocalDateTime?,
+        notes: String?,
+        languagePreference: String,
+        trainingMode: Boolean,
+        defaultCostCenterId: Uuid?,
+        personnelNumber: String?,
+        inRotationPool: Boolean,
+        infoFirstName: String?,
+        infoLastName: String?,
+    ) = EmployeeRecord(
+        id = id.toJavaUuid(),
+        username = username,
+        passwordHash = passwordHash,
+        employeeNumber = employeeNumber,
+        // Strict, as the former Exposed column was: an unknown status is a broken row, not a default.
+        employmentStatus = EmploymentStatus.valueOf(employmentStatus),
+        infoId = infoId?.toInt(),
+        role = EmployeeRole.getRole(role),
+        pin = pin,
+        createdAt = createdAt,
+        updatedAt = updatedAt,
+        lastLogin = lastLogin,
+        notes = notes,
+        languagePreference = languagePreference,
+        trainingMode = trainingMode,
+        defaultCostCenterId = defaultCostCenterId?.toJavaUuid(),
+        personnelNumber = personnelNumber,
+        inRotationPool = inRotationPool,
+        infoFirstName = infoFirstName,
+        infoLastName = infoLastName,
+    )
+
+    private companion object {
+        const val IN_LIST_CHUNK = 500
     }
 }

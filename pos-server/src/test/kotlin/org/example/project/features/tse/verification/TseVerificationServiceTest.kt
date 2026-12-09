@@ -10,12 +10,14 @@ import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.domain.enums.tse.TseExportArchiveOrigin
 import org.example.project.features.tse.data.repository.TseExportArchiveRepositoryImpl
 import org.example.project.features.tse.domain.models.TseExportArchiveRecord
-import org.example.project.features.tse.domain.models.TseTransaction
+import org.example.project.features.tse.findings.TseTanrRepository
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscal.tseTransactionRow
 import org.example.project.tse.utils.TarLogMessageReader
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.io.TempDir
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -25,7 +27,10 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
+@Tag("testdb")
 class TseVerificationServiceTest {
+    private lateinit var db: TestDbScope
+
     /**
      * A [TseExportDirectory] resolving to `<path>/tse`, backed by a fake IShopConfigurationManager
      * that answers only getDatevXmlExportPath (dynamic proxy — the interface has ~40 members, and
@@ -48,6 +53,26 @@ class TseVerificationServiceTest {
                 }
             } as IShopConfigurationManager
         return TseExportDirectory(config)
+    }
+
+    /** A test that seeds nothing never opens [db]; its service still needs an engine, from a database of its own. */
+    private var ownScope: TestDbScope? = null
+
+    private fun engine() = if (::db.isInitialized) db.engine else (ownScope ?: TestDbScope.open().also { ownScope = it }).engine
+
+    @AfterEach
+    fun closeOwnScope() {
+        ownScope?.close()
+    }
+
+    private fun service(exportDir: TseExportDirectory): TseVerificationService {
+        val engine = engine()
+        return TseVerificationService(
+            exportDir = exportDir,
+            tx = engine.transactor,
+            tanrs = TseTanrRepository(engine),
+            archives = TseExportArchiveRepositoryImpl(engine),
+        )
     }
 
     /**
@@ -81,7 +106,7 @@ class TseVerificationServiceTest {
         runTest {
             val exportDir = fakeExportDir(dir.path)
             File(exportDir.resolve(), "export.tar").writeBytes(tarWithInfoCsv())
-            val service = TseVerificationService(exportDir)
+            val service = service(exportDir)
             val report = service.verifyExport("export.tar")
             // An info.csv-only archive holds no log message: it proves nothing and must not pass.
             assertEquals(Verdict.FAIL, report.verdict)
@@ -98,7 +123,7 @@ class TseVerificationServiceTest {
             val exportDir = fakeExportDir(dir.path)
             File(exportDir.resolve(), "empty.tar").writeBytes(ByteArray(0))
 
-            val report = TseVerificationService(exportDir).verifyExport("empty.tar")
+            val report = service(exportDir).verifyExport("empty.tar")
 
             assertEquals(Verdict.FAIL, report.verdict)
             assertEquals(FindingCode.EMPTY_ARCHIVE, report.findings.single { it.severity == Severity.CRITICAL }.code)
@@ -113,7 +138,7 @@ class TseVerificationServiceTest {
             val exportDir = fakeExportDir(dir.path)
             File(exportDir.resolve(), "junk.tar").writeBytes("not a tar archive at all".toByteArray())
 
-            val report = TseVerificationService(exportDir).verifyExport("junk.tar")
+            val report = service(exportDir).verifyExport("junk.tar")
 
             assertEquals(Verdict.FAIL, report.verdict)
             assertTrue(report.findings.any { it.code == FindingCode.EMPTY_ARCHIVE })
@@ -125,7 +150,7 @@ class TseVerificationServiceTest {
         @TempDir dir: File,
     ) {
         runTest {
-            val service = TseVerificationService(fakeExportDir(dir.path))
+            val service = service(fakeExportDir(dir.path))
             assertFailsWith<PosException> { service.verifyExport("../secret.tar") }
         }
     }
@@ -135,7 +160,7 @@ class TseVerificationServiceTest {
         @TempDir dir: File,
     ) {
         runTest {
-            val service = TseVerificationService(fakeExportDir(dir.path))
+            val service = service(fakeExportDir(dir.path))
             assertFailsWith<PosException> { service.verifyExport("nope.tar") }
         }
     }
@@ -153,15 +178,15 @@ class TseVerificationServiceTest {
         tanr: Long,
         client: String = "TER-001",
     ) {
-        transaction {
-            TseTransaction.new {
-                tseSerialNumber = fixtureSerialHex
-                tseSerialHex = fixtureSerialHex
-                transactionNumber = tanr
-                tseMode = TseMode.NORMAL
-                startTime = currentTimeStamp()
-                clientId = client
-            }
+        db.seed.write {
+            db.seed.tseTransactionRow(
+                serial = fixtureSerialHex,
+                serialHex = fixtureSerialHex,
+                transactionNumber = tanr,
+                tseMode = TseMode.NORMAL,
+                startTime = currentTimeStamp(),
+                clientId = client,
+            )
         }
     }
 
@@ -169,7 +194,7 @@ class TseVerificationServiceTest {
     fun `a transaction number the POS never recorded is appended as a finding and lowers the verdict`(
         @TempDir dir: File,
     ) {
-        TestDatabase.setup()
+        db = TestDbScope.open()
         try {
             runTest {
                 // The device is known to the POS (TANR 1), but 42 — the one in the export — is not.
@@ -177,7 +202,7 @@ class TseVerificationServiceTest {
                 val exportDir = fakeExportDir(dir.path)
                 File(exportDir.resolve(), "export.tar").writeBytes(tarWith(buildTransactionLogMessage()))
 
-                val report = TseVerificationService(exportDir).verifyExport("export.tar")
+                val report = service(exportDir).verifyExport("export.tar")
 
                 // The log alone is clean: one transaction, no counter gaps, no regression.
                 assertEquals(
@@ -191,7 +216,7 @@ class TseVerificationServiceTest {
                 assertEquals(Verdict.PASS_WITH_WARNINGS, report.verdict, "the verdict is re-derived from the combined findings")
             }
         } finally {
-            TestDatabase.teardown()
+            db.close()
         }
     }
 
@@ -199,20 +224,20 @@ class TseVerificationServiceTest {
     fun `a transaction number the POS did record produces no reconciliation finding`(
         @TempDir dir: File,
     ) {
-        TestDatabase.setup()
+        db = TestDbScope.open()
         try {
             runTest {
                 recordTanr(42)
                 val exportDir = fakeExportDir(dir.path)
                 File(exportDir.resolve(), "export.tar").writeBytes(tarWith(buildTransactionLogMessage()))
 
-                val report = TseVerificationService(exportDir).verifyExport("export.tar")
+                val report = service(exportDir).verifyExport("export.tar")
 
                 assertEquals(emptyList(), report.findings.filter { it.code == FindingCode.TANR_WITHOUT_POS_RECORD })
                 assertEquals(Verdict.PASS, report.verdict)
             }
         } finally {
-            TestDatabase.teardown()
+            db.close()
         }
     }
 
@@ -220,7 +245,7 @@ class TseVerificationServiceTest {
     fun `POS-signed transactions inside the export's TANR span but missing from it fail the export`(
         @TempDir dir: File,
     ) {
-        TestDatabase.setup()
+        db = TestDbScope.open()
         try {
             runTest {
                 // The POS signed 41..44 on this device; the export carries only 41 and 44 — the
@@ -236,7 +261,7 @@ class TseVerificationServiceTest {
                     ),
                 )
 
-                val report = TseVerificationService(exportDir).verifyExport("export.tar")
+                val report = service(exportDir).verifyExport("export.tar")
 
                 val missing = report.findings.single { it.code == FindingCode.POS_TRANSACTION_MISSING_FROM_EXPORT }
                 assertEquals(Severity.CRITICAL, missing.severity)
@@ -244,7 +269,7 @@ class TseVerificationServiceTest {
                 assertEquals(Verdict.FAIL, report.verdict)
             }
         } finally {
-            TestDatabase.teardown()
+            db.close()
         }
     }
 
@@ -284,13 +309,13 @@ class TseVerificationServiceTest {
     fun `a correct single-client export verifies PASS and says which filter it was judged under`(
         @TempDir dir: File,
     ) {
-        TestDatabase.setup()
+        db = TestDbScope.open()
         try {
             runTest {
                 val exportDir = fakeExportDir(dir.path)
                 val name = singleClientExport(exportDir, withSidecar = ter001Tanr41To44)
 
-                val report = TseVerificationService(exportDir).verifyExport(name)
+                val report = service(exportDir).verifyExport(name)
 
                 assertEquals(Verdict.PASS, report.verdict, report.findings.toString())
                 val applied = report.findings.single { it.code == FindingCode.EXPORT_FILTER_APPLIED }
@@ -299,7 +324,7 @@ class TseVerificationServiceTest {
                 assertTrue(applied.message.contains("TANR 41–44"), applied.message)
             }
         } finally {
-            TestDatabase.teardown()
+            db.close()
         }
     }
 
@@ -307,13 +332,13 @@ class TseVerificationServiceTest {
     fun `the same file without its filter record is judged as an all-client export, as before`(
         @TempDir dir: File,
     ) {
-        TestDatabase.setup()
+        db = TestDbScope.open()
         try {
             runTest {
                 val exportDir = fakeExportDir(dir.path)
                 val name = singleClientExport(exportDir, withSidecar = null)
 
-                val report = TseVerificationService(exportDir).verifyExport(name)
+                val report = service(exportDir).verifyExport(name)
 
                 assertEquals(Verdict.FAIL, report.verdict)
                 assertTrue(report.findings.any { it.code == FindingCode.TRANSACTION_NUMBER_GAP })
@@ -321,7 +346,7 @@ class TseVerificationServiceTest {
                 assertTrue(report.findings.none { it.code == FindingCode.EXPORT_FILTER_APPLIED })
             }
         } finally {
-            TestDatabase.teardown()
+            db.close()
         }
     }
 
@@ -329,14 +354,14 @@ class TseVerificationServiceTest {
     fun `an all-client filter keeps today's strictness`(
         @TempDir dir: File,
     ) {
-        TestDatabase.setup()
+        db = TestDbScope.open()
         try {
             runTest {
                 val exportDir = fakeExportDir(dir.path)
                 val allClients = TseExportSidecars.Filter(clientId = null, startTransaction = 41, endTransaction = 44)
                 val name = singleClientExport(exportDir, withSidecar = allClients)
 
-                val report = TseVerificationService(exportDir).verifyExport(name)
+                val report = service(exportDir).verifyExport(name)
 
                 assertEquals(Verdict.FAIL, report.verdict)
                 assertTrue(report.findings.any { it.code == FindingCode.TRANSACTION_NUMBER_GAP })
@@ -344,7 +369,7 @@ class TseVerificationServiceTest {
                 assertTrue(missing.detail!!.contains("missing=42"), missing.detail!!)
             }
         } finally {
-            TestDatabase.teardown()
+            db.close()
         }
     }
 
@@ -352,7 +377,7 @@ class TseVerificationServiceTest {
     fun `a single-client export missing one of its own transactions is CRITICAL`(
         @TempDir dir: File,
     ) {
-        TestDatabase.setup()
+        db = TestDbScope.open()
         try {
             runTest {
                 recordTanr(45, "TER-001")
@@ -362,7 +387,7 @@ class TseVerificationServiceTest {
                 val filter = TseExportSidecars.Filter(clientId = "TER-001", startTransaction = 41, endTransaction = 45)
                 val name = singleClientExport(exportDir, withSidecar = filter)
 
-                val report = TseVerificationService(exportDir).verifyExport(name)
+                val report = service(exportDir).verifyExport(name)
 
                 assertEquals(Verdict.FAIL, report.verdict)
                 val missing = report.findings.single { it.code == FindingCode.POS_TRANSACTION_MISSING_FROM_EXPORT }
@@ -371,7 +396,7 @@ class TseVerificationServiceTest {
                 assertTrue(report.findings.none { it.code == FindingCode.TRANSACTION_NUMBER_GAP }, "other clients' TANRs are not holes")
             }
         } finally {
-            TestDatabase.teardown()
+            db.close()
         }
     }
 
@@ -379,7 +404,7 @@ class TseVerificationServiceTest {
     fun `a filter record that does not match its file is ignored, with a warning`(
         @TempDir dir: File,
     ) {
-        TestDatabase.setup()
+        db = TestDbScope.open()
         try {
             runTest {
                 val exportDir = fakeExportDir(dir.path)
@@ -387,14 +412,14 @@ class TseVerificationServiceTest {
                 // The file changes after the filter was recorded.
                 File(exportDir.resolve(), name).appendBytes(ByteArray(512))
 
-                val report = TseVerificationService(exportDir).verifyExport(name)
+                val report = service(exportDir).verifyExport(name)
 
                 assertEquals(Verdict.FAIL, report.verdict)
                 assertTrue(report.findings.any { it.code == FindingCode.FILTER_SIDECAR_MISMATCH && it.severity == Severity.WARNING })
                 assertTrue(report.findings.any { it.code == FindingCode.TRANSACTION_NUMBER_GAP })
             }
         } finally {
-            TestDatabase.teardown()
+            db.close()
         }
     }
 
@@ -408,8 +433,8 @@ class TseVerificationServiceTest {
         tanrs: LongRange,
         name: String = "tse_export_before_delete_20260506_172401_874.tar",
     ) {
-        transaction {
-            TseExportArchiveRepositoryImpl().insert(
+        db.seed.write {
+            TseExportArchiveRepositoryImpl(db.engine).insert(
                 TseExportArchiveRecord(
                     fileName = name,
                     filePath = "/nowhere/$name",
@@ -450,14 +475,14 @@ class TseVerificationServiceTest {
     fun `a single-client export whose range reaches into archived erased entries passes and names the archive`(
         @TempDir dir: File,
     ) {
-        TestDatabase.setup()
+        db = TestDbScope.open()
         try {
             runTest {
                 registerArchive(0L..44L)
                 val exportDir = fakeExportDir(dir.path)
                 val name = ter001ExportAfterErase(exportDir, signed = listOf(41, 43, 47, 49), inFile = listOf(47, 49))
 
-                val report = TseVerificationService(exportDir).verifyExport(name)
+                val report = service(exportDir).verifyExport(name)
 
                 assertEquals(Verdict.PASS, report.verdict, report.findings.toString())
                 val info = report.findings.single { it.code == FindingCode.ERASED_ENTRIES_IN_ARCHIVE }
@@ -466,7 +491,7 @@ class TseVerificationServiceTest {
                 assertTrue(info.message.contains("TANR 41–43"), info.message)
             }
         } finally {
-            TestDatabase.teardown()
+            db.close()
         }
     }
 
@@ -474,7 +499,7 @@ class TseVerificationServiceTest {
     fun `a single-client export missing an own transaction no archive holds is still CRITICAL`(
         @TempDir dir: File,
     ) {
-        TestDatabase.setup()
+        db = TestDbScope.open()
         try {
             runTest {
                 // 41 and 43 were erased and archived; 45 was not erased and should still be on the device.
@@ -482,7 +507,7 @@ class TseVerificationServiceTest {
                 val exportDir = fakeExportDir(dir.path)
                 val name = ter001ExportAfterErase(exportDir, signed = listOf(41, 43, 45, 47, 49), inFile = listOf(47, 49))
 
-                val report = TseVerificationService(exportDir).verifyExport(name)
+                val report = service(exportDir).verifyExport(name)
 
                 assertEquals(Verdict.FAIL, report.verdict)
                 val missing = report.findings.single { it.code == FindingCode.POS_TRANSACTION_MISSING_FROM_EXPORT }
@@ -490,7 +515,7 @@ class TseVerificationServiceTest {
                 assertTrue(report.findings.any { it.code == FindingCode.ERASED_ENTRIES_IN_ARCHIVE })
             }
         } finally {
-            TestDatabase.teardown()
+            db.close()
         }
     }
 
@@ -498,20 +523,20 @@ class TseVerificationServiceTest {
     fun `without a registered archive the erased transactions are CRITICAL`(
         @TempDir dir: File,
     ) {
-        TestDatabase.setup()
+        db = TestDbScope.open()
         try {
             runTest {
                 val exportDir = fakeExportDir(dir.path)
                 val name = ter001ExportAfterErase(exportDir, signed = listOf(41, 43, 47, 49), inFile = listOf(47, 49))
 
-                val report = TseVerificationService(exportDir).verifyExport(name)
+                val report = service(exportDir).verifyExport(name)
 
                 assertEquals(Verdict.FAIL, report.verdict)
                 val missing = report.findings.single { it.code == FindingCode.POS_TRANSACTION_MISSING_FROM_EXPORT }
                 assertTrue(missing.detail!!.endsWith("missing=41,43"), missing.detail!!)
             }
         } finally {
-            TestDatabase.teardown()
+            db.close()
         }
     }
 
@@ -519,7 +544,7 @@ class TseVerificationServiceTest {
     fun `an all-client export is judged as before, archives or not`(
         @TempDir dir: File,
     ) {
-        TestDatabase.setup()
+        db = TestDbScope.open()
         try {
             runTest {
                 registerArchive(0L..44L)
@@ -528,7 +553,7 @@ class TseVerificationServiceTest {
                 val tar = File(exportDir.resolve(), "all-after-erase.tar")
                 tar.writeBytes(tarWithAll(listOf(47, 49).map { buildTransactionLogMessage(tanr = it, signatureCounter = 100L + it) }))
 
-                val report = TseVerificationService(exportDir).verifyExport(tar.name)
+                val report = service(exportDir).verifyExport(tar.name)
 
                 // 48 lies inside the file's own span: required, missing, CRITICAL — no archive consulted.
                 assertEquals(Verdict.FAIL, report.verdict)
@@ -541,7 +566,7 @@ class TseVerificationServiceTest {
                 )
             }
         } finally {
-            TestDatabase.teardown()
+            db.close()
         }
     }
 

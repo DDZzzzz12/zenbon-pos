@@ -11,26 +11,33 @@ import org.example.project.core.domain.constants.WellKnownLocationTypes
 import org.example.project.core.domain.dto.order.OrderDto
 import org.example.project.core.domain.dto.order.OrderItemDto
 import org.example.project.core.domain.dto.websocket.NotificationDto
+import org.example.project.core.domain.enums.employee.EmployeeRole
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.websocket.NotificationHub
 import org.example.project.core.websocket.OutgoingFrame
-import org.example.project.features.employee.domain.models.Employee
+import org.example.project.features.employee.domain.models.EmployeeRecord
+import org.example.project.features.employee.domain.repository.EmployeeRepository
 import org.example.project.features.order.domain.service.OrderService
 import org.example.project.features.order.domain.service.RotationAssignmentService
-import org.example.project.features.table.domain.models.RTable
+import org.example.project.features.table.domain.repository.RTableRepository
 import org.example.project.features.table.domain.service.OwnerDecision
+import org.example.project.features.table.domain.service.OwnerRequest
 import org.example.project.features.table.domain.service.RTableService
 import org.example.project.features.table.domain.service.TableSessionOwnerPolicy
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.utils.dbQuery
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscalTerminal
+import org.example.project.testutils.seed.platform.terminalDeviceEmployee
+import org.example.project.testutils.seed.services.currentOwnerNumber
+import org.example.project.testutils.seed.services.poolEmployee
+import org.example.project.testutils.seed.setRoundRobinAssignment
+import org.example.project.testutils.seed.setTseMode
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
-import java.math.BigDecimal
 import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -42,14 +49,16 @@ import kotlin.test.assertTrue
 /**
  * A table opening reports whether the rotation moved on between what the till showed
  * ([OrderDto.CreateOrderRequestDto.expectedNextEmployeeId]) and the pick that actually ran, and it publishes
- * the new "next" only after the opening transaction has committed.
+ * the new "next" only after the opening transaction has committed. On TestDb.
  */
+@Tag("testdb")
 class RotationShiftedTest {
     private val deviceId = "rs-device"
     private var productId = 0L
     private lateinit var actorId: String
-    private lateinit var anna: Employee
-    private lateinit var ben: Employee
+    private lateinit var anna: EmployeeRecord
+    private lateinit var ben: EmployeeRecord
+    private lateinit var db: TestDbScope
 
     @AfterEach
     fun tearDown() = NotificationHub.resetForTest()
@@ -60,37 +69,25 @@ class RotationShiftedTest {
 
     private fun rotation() = GlobalContext.get().get<RotationAssignmentService>()
 
-    private fun poolCashier(number: String): Employee {
-        val emp = TestData.createCashier(employeeNumber = number, username = "u_$number")
-        transaction { Employee.findById(emp.id)!!.inRotationPool = true }
-        return emp
-    }
-
     /** Pool of two (Anna, Ben) in pool order, a manager actor outside the pool, round-robin on, cursor reset. */
-    private suspend fun setupBase() {
-        TestData.setTseMode(TseMode.SIMULATION)
+    private suspend fun setupBase(scope: TestDbScope) {
+        db = scope
+        db.seed.setTseMode(TseMode.SIMULATION)
         actorId =
-            TestData
-                .createManager(employeeNumber = "RS_MGR", username = "rs_mgr")
-                .id.value
+            db.seed
+                .manager(employeeNumber = "RS_MGR", username = "rs_mgr")
+                .id
                 .toString()
-        val first = poolCashier("RS_A")
-        val second = poolCashier("RS_B")
-        val category = TestData.createCategory(name = "RS_Cat")
-        productId =
-            TestData
-                .createProduct(
-                    categoryId = category.id.value,
-                    productName = "RS_Prod",
-                    productNumber = "RS_P",
-                    price = BigDecimal("5.0000"),
-                ).id.value
-        TestData.createDefaultVatRates()
-        TestData.createFiscalRegisteredTerminal(deviceId = deviceId, clientId = "TERM-RS")
-        TestData.setRoundRobinAssignment(true)
+        val first = db.poolEmployee("RS_A")
+        val second = db.poolEmployee("RS_B")
+        val category = db.seed.category(name = "RS_Cat")
+        productId = db.seed.product(category.id, name = "RS_Prod", productNumber = "RS_P", price = "5.0000").id
+        db.seed.defaultVatRates()
+        db.seed.fiscalTerminal(deviceId = deviceId, clientId = "TERM-RS")
+        db.seed.setRoundRobinAssignment(true)
         // Name them by the rotation's own order, not by an assumption about how the pool sorts.
         val nextId = rotation().peekNext()!!.employeeId
-        if (nextId == first.id.value.toString()) {
+        if (nextId == first.id.toString()) {
             anna = first
             ben = second
         } else {
@@ -120,23 +117,24 @@ class RotationShiftedTest {
         actor: String = actorId,
     ): OrderDto.OrderResponseDto = orderService().createOrder(order(tableId, expected), actor, deviceId, actorCapabilities = emptySet())
 
-    private fun ownerOf(tableId: Long): String =
-        transaction {
-            RTable
-                .findById(tableId)!!
-                .currentSession!!
-                .employeeId.employeeNumber
-        }
+    private fun ownerOf(tableId: Long): String = db.currentOwnerNumber(tableId)
 
     private suspend fun decide(
         tableId: Long,
         actingId: UUID,
         forEmployeeNumber: String?,
         expected: String?,
-    ): OwnerDecision =
-        dbQuery {
-            policy().ownerDecisionForNewSession(RTable.findById(tableId)!!, Employee.findById(actingId)!!, forEmployeeNumber, expected)
+    ): OwnerDecision {
+        val roundRobin = ShopConfigurationManager.isRoundRobinAssignment()
+        // A write transaction: a rotated decision advances the cursor, as inside the table open.
+        return db.engine.transactor.run(write = true) {
+            policy().ownerDecisionForNewSession(
+                db.seed.repository<RTableRepository>().findById(tableId)!!,
+                OwnerRequest(db.seed.repository<EmployeeRepository>().getEmployeeById(actingId)!!, forEmployeeNumber, expected),
+                roundRobin,
+            )
         }
+    }
 
     private suspend fun observe(): Channel<OutgoingFrame> {
         val out = Channel<OutgoingFrame>(Channel.UNLIMITED)
@@ -154,12 +152,12 @@ class RotationShiftedTest {
         return updates
     }
 
-    private val Employee.idString: String get() = id.value.toString()
+    private val EmployeeRecord.idString: String get() = id.toString()
 
     @Test
     fun matchingExpectationIsNotShifted() =
-        testApp(setupData = { runBlocking { setupBase() } }) { _ ->
-            val table = TestData.createTable("RS_T1").id.value
+        testDbApp(setupData = { runBlocking { setupBase(it) } }) { _, _ ->
+            val table = db.seed.table("RS_T1").id
 
             val response = open(table, expected = anna.idString)
 
@@ -170,10 +168,10 @@ class RotationShiftedTest {
 
     @Test
     fun staleExpectationAssignsRealNextAndFlagsShift() =
-        testApp(setupData = { runBlocking { setupBase() } }) { _ ->
-            val table = TestData.createTable("RS_T2").id.value
+        testDbApp(setupData = { runBlocking { setupBase(it) } }) { _, _ ->
+            val table = db.seed.table("RS_T2").id
             // The till still shows Anna, but another opening already gave her a table.
-            ShopConfigurationManager.setOrderRotationCursor(anna.id.value)
+            ShopConfigurationManager.setOrderRotationCursor(anna.id)
 
             val response = open(table, expected = anna.idString)
 
@@ -185,9 +183,9 @@ class RotationShiftedTest {
 
     @Test
     fun noExpectationNeverFlags() =
-        testApp(setupData = { runBlocking { setupBase() } }) { _ ->
-            val table = TestData.createTable("RS_T3").id.value
-            ShopConfigurationManager.setOrderRotationCursor(anna.id.value)
+        testDbApp(setupData = { runBlocking { setupBase(it) } }) { _, _ ->
+            val table = db.seed.table("RS_T3").id
+            ShopConfigurationManager.setOrderRotationCursor(anna.id)
 
             val response = open(table, expected = null)
 
@@ -198,12 +196,12 @@ class RotationShiftedTest {
 
     @Test
     fun namedOwnerTakeawayVirtualAndOccupiedNeverRotateOrFlag() =
-        testApp(setupData = { runBlocking { setupBase() } }) { _ ->
+        testDbApp(setupData = { runBlocking { setupBase(it) } }) { _, _ ->
             val actor = UUID.fromString(actorId)
             val wrong = ben.idString // anna is next, so any rotation would count as shifted
-            val normal = TestData.createTable("RS_N").id.value
-            val takeaway = TestData.createTable("RS_TA", locationTypeId = WellKnownLocationTypes.TAKEAWAY).id.value
-            val virtual = TestData.createTable("RS_V", locationTypeId = WellKnownLocationTypes.QUICK_SALE).id.value
+            val normal = db.seed.table("RS_N").id
+            val takeaway = db.seed.table("RS_TA", locationTypeId = WellKnownLocationTypes.TAKEAWAY).id
+            val virtual = db.seed.table("RS_V", locationTypeId = WellKnownLocationTypes.QUICK_SALE).id
 
             val named = decide(normal, actor, forEmployeeNumber = ben.employeeNumber, expected = wrong)
             assertEquals(OwnerDecision(named.employee, rotated = false, rotationShifted = false), named)
@@ -219,9 +217,9 @@ class RotationShiftedTest {
             assertFalse(virt.rotationShifted)
 
             // Occupied: the session is reused, the policy is never consulted, nothing rotates or flags.
-            val occupied = TestData.createTableWithSession(tableNumber = "RS_OCC")
+            val occupied = db.seed.tableWithSession(tableNumber = "RS_OCC")
             val out = observe()
-            val response = open(occupied.table.id.value, expected = wrong)
+            val response = open(occupied.tableId, expected = wrong)
             assertFalse(response.rotationShifted)
             assertNull(response.rotationOwner)
             assertNull(ShopConfigurationManager.peekOrderRotationCursor())
@@ -230,10 +228,10 @@ class RotationShiftedTest {
 
     @Test
     fun stationOpenRotatesAndReportsRotatedButNoShift() =
-        testApp(setupData = { runBlocking { setupBase() } }) { _ ->
-            val station = TestData.createTerminalDeviceEmployee().id.value
-            val t1 = TestData.createTable("RS_S1").id.value
-            val t2 = TestData.createTable("RS_S2").id.value
+        testDbApp(setupData = { runBlocking { setupBase(it) } }) { _, _ ->
+            val station = db.seed.terminalDeviceEmployee().id
+            val t1 = db.seed.table("RS_S1").id
+            val t2 = db.seed.table("RS_S2").id
 
             val withoutExpectation = decide(t1, station, forEmployeeNumber = null, expected = null)
             assertTrue(withoutExpectation.rotated)
@@ -248,9 +246,9 @@ class RotationShiftedTest {
 
     @Test
     fun stationOpenIgnoresAStaleExpectation() =
-        testApp(setupData = { runBlocking { setupBase() } }) { _ ->
-            val station = TestData.createTerminalDeviceEmployee().id.value
-            val table = TestData.createTable("RS_S3").id.value
+        testDbApp(setupData = { runBlocking { setupBase(it) } }) { _, _ ->
+            val station = db.seed.terminalDeviceEmployee().id
+            val table = db.seed.table("RS_S3").id
 
             // Anna is next, the till showed Ben: a person's open would report a shift, a station's never does.
             val decision = decide(table, station, forEmployeeNumber = null, expected = ben.idString)
@@ -262,9 +260,9 @@ class RotationShiftedTest {
 
     @Test
     fun twoSimultaneousOpensBothExpectingTheSameEmployeeGetDistinctOwnersAndExactlyOneShift() =
-        testApp(setupData = { runBlocking { setupBase() } }) { _ ->
-            val t1 = TestData.createTable("RS_C1").id.value
-            val t2 = TestData.createTable("RS_C2").id.value
+        testDbApp(setupData = { runBlocking { setupBase(it) } }) { _, _ ->
+            val t1 = db.seed.table("RS_C1").id
+            val t2 = db.seed.table("RS_C2").id
             val expected = anna.idString
 
             val responses =
@@ -280,10 +278,9 @@ class RotationShiftedTest {
 
     @Test
     fun failedOpenRollsBackCursorAndPublishesNothing() =
-        testApp(setupData = { runBlocking { setupBase() } }) { _ ->
-            val trainee = TestData.createCashier(employeeNumber = "RS_TRN", username = "rs_trn")
-            transaction { Employee.findById(trainee.id)!!.trainingMode = true }
-            val table = TestData.createTable("RS_F").id.value
+        testDbApp(setupData = { runBlocking { setupBase(it) } }) { _, _ ->
+            val trainee = db.seed.employee(EmployeeRole.CASHIER, employeeNumber = "RS_TRN", username = "rs_trn", trainingMode = true)
+            val table = db.seed.table("RS_F").id
             val cursorBefore = ShopConfigurationManager.peekOrderRotationCursor()
             val out = observe()
 
@@ -297,8 +294,8 @@ class RotationShiftedTest {
 
     @Test
     fun successfulRotatedOpenPublishesOnce() =
-        testApp(setupData = { runBlocking { setupBase() } }) { _ ->
-            val table = TestData.createTable("RS_P1").id.value
+        testDbApp(setupData = { runBlocking { setupBase(it) } }) { _, _ ->
+            val table = db.seed.table("RS_P1").id
             val out = observe()
 
             open(table, expected = anna.idString)
@@ -310,10 +307,10 @@ class RotationShiftedTest {
 
     @Test
     fun legacySessionOpenPublishesOnlyWhenRotated() =
-        testApp(setupData = { runBlocking { setupBase() } }) { _ ->
+        testDbApp(setupData = { runBlocking { setupBase(it) } }) { _, _ ->
             val tables = GlobalContext.get().get<RTableService>()
-            val rotated = TestData.createTable("RS_L1").id.value
-            val named = TestData.createTable("RS_L2").id.value
+            val rotated = db.seed.table("RS_L1").id
+            val named = db.seed.table("RS_L2").id
             val out = observe()
 
             tables.getOrCreateSessionByTableId(named, actorId, forEmployeeNumber = ben.employeeNumber)

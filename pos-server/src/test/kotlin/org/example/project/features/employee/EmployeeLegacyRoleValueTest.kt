@@ -3,21 +3,15 @@ package org.example.project.features.employee
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.auth.CapabilityBundles
 import org.example.project.core.domain.enums.employee.EmployeeRole
-import org.example.project.features.employee.data.repository.EmployeeRepositoryImpl
-import org.example.project.features.employee.data.service.GroupCapabilityResolver
-import org.example.project.features.employee.database.tables.EmployeePermissionGroupTable
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
+import org.example.project.features.employee.domain.models.EmployeeRecord
+import org.example.project.features.employee.domain.repository.EmployeeRepository
 import org.example.project.features.employee.mapper.toEmployeeResponse
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.utils.dbQuery
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.deleteWhere
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.groupCapabilityResolver
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.util.UUID
 import kotlin.test.assertEquals
@@ -43,20 +37,23 @@ import kotlin.test.assertTrue
  * The last three tests are that half — capabilities unchanged, none when ungrouped, and no
  * promotion to the shared login-less device principal.
  *
- * H2 leg (`:pos-server:test`) on purpose: the value is a plain `VARCHAR(50)` on both engines, so
- * there is nothing dialect-specific to hide behind `@Tag("postgres")` — which would not run here.
+ * The value is a plain `VARCHAR(50)` on every engine, so nothing here is dialect-specific. Was an H2 leg; on TestDb since
+ * step 5, through the server's own employee repository (the read the Exposed entity used to do).
  */
+@Tag("testdb")
 @DisplayName("Legacy employees.role values stay readable and stay powerless")
 class EmployeeLegacyRoleValueTest {
-    private val repository = EmployeeRepositoryImpl()
+    private lateinit var db: TestDbScope
+    private lateinit var repository: EmployeeRepository
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
+        repository = db.seed.repository()
     }
 
     @AfterEach
-    fun tearDown() = TestDatabase.teardown()
+    fun tearDown() = db.close()
 
     /**
      * Rewrites one row's role to a string no enum constant matches.
@@ -67,51 +64,41 @@ class EmployeeLegacyRoleValueTest {
      * exist; only the spelling of the role is stale, which is what a restored archive leaves behind.
      */
     private fun stampLegacyRole(
-        employee: Employee,
+        employee: EmployeeRecord,
         legacy: String,
-    ) = transaction {
-        // See EntryLogUnknownEnumValueTest: `role` is a column Exposed quotes, and H2 folds an
-        // unquoted identifier to upper case, so a literal `role` here misses it.
-        exec(
-            "UPDATE ${EmployeeTable.tableName} SET ${identity(EmployeeTable.role)} = '$legacy' " +
-                "WHERE ${identity(EmployeeTable.id)} = '${employee.id.value}'",
-        )
-    }
+    ) = check(db.seed.rows.update("employees", mapOf("role" to legacy), mapOf("employee_id" to employee.id)) == 1L)
 
-    private fun removeGroup(employeeId: UUID) =
-        transaction {
-            EmployeePermissionGroupTable.deleteWhere { EmployeePermissionGroupTable.employee eq employeeId }
-        }
+    private fun removeGroup(employeeId: UUID) = db.seed.rows.delete("employee_permission_group", mapOf("employee_id" to employeeId))
 
-    private suspend fun roleOf(id: UUID): EmployeeRole = dbQuery { Employee.findById(id)!!.role }
+    private fun roleOf(id: UUID): EmployeeRole = db.seed.read { repository.getEmployeeById(id)!!.role }
 
     @Test
     fun `a pre-V79 TERMINAL row reads back instead of throwing`() =
         runBlocking {
-            val employee = TestData.createCashier(employeeNumber = "LEG001", username = "legacy-terminal")
+            val employee = db.seed.cashier(employeeNumber = "LEG001", username = "legacy-terminal")
             stampLegacyRole(employee, "TERMINAL")
 
-            assertEquals(EmployeeRole.TERMINAL_DEVICE, roleOf(employee.id.value))
+            assertEquals(EmployeeRole.TERMINAL_DEVICE, roleOf(employee.id))
         }
 
     @Test
     fun `a pre-V42 BASIC_EMPLOYEE row reads back instead of throwing`() =
         runBlocking {
             // The case `RestoreRepairs.normalizeLegacyTerminalRole` deliberately does NOT rewrite.
-            val employee = TestData.createCashier(employeeNumber = "LEG002", username = "legacy-basic")
+            val employee = db.seed.cashier(employeeNumber = "LEG002", username = "legacy-basic")
             stampLegacyRole(employee, "BASIC_EMPLOYEE")
 
-            assertEquals(EmployeeRole.TERMINAL_DEVICE, roleOf(employee.id.value))
+            assertEquals(EmployeeRole.TERMINAL_DEVICE, roleOf(employee.id))
         }
 
     @Test
     fun `a spelling from a future rename degrades instead of throwing`() =
         runBlocking {
             // The durable half: the two above are the spellings we know about; this is the next one.
-            val employee = TestData.createCashier(employeeNumber = "LEG003", username = "legacy-future")
+            val employee = db.seed.cashier(employeeNumber = "LEG003", username = "legacy-future")
             stampLegacyRole(employee, "SOME_FUTURE_RENAME")
 
-            assertEquals(EmployeeRole.TERMINAL_DEVICE, roleOf(employee.id.value))
+            assertEquals(EmployeeRole.TERMINAL_DEVICE, roleOf(employee.id))
         }
 
     @Test
@@ -119,11 +106,11 @@ class EmployeeLegacyRoleValueTest {
         runBlocking {
             // The actual outage shape: `getAllEmployees` has no role filter, so a single unreadable
             // row took down every colleague listed beside it.
-            TestData.createCashier(employeeNumber = "LEG010", username = "legacy-neighbour")
-            stampLegacyRole(TestData.createCashier(employeeNumber = "LEG011", username = "legacy-basic"), "BASIC_EMPLOYEE")
-            stampLegacyRole(TestData.createManager(employeeNumber = "LEG012", username = "legacy-terminal"), "TERMINAL")
+            db.seed.cashier(employeeNumber = "LEG010", username = "legacy-neighbour")
+            stampLegacyRole(db.seed.cashier(employeeNumber = "LEG011", username = "legacy-basic"), "BASIC_EMPLOYEE")
+            stampLegacyRole(db.seed.manager(employeeNumber = "LEG012", username = "legacy-terminal"), "TERMINAL")
 
-            val numbers = dbQuery { repository.getAllEmployees(100, 0, null).map { it.employeeNumber } }
+            val numbers = db.seed.read { repository.getAllEmployees(100, 0, null).map { it.employeeNumber } }
 
             assertTrue(numbers.containsAll(listOf("LEG010", "LEG011", "LEG012")), "got $numbers")
         }
@@ -133,10 +120,10 @@ class EmployeeLegacyRoleValueTest {
         runBlocking {
             // `EmployeeMapper` reads `role.name`; before the fix this threw, so the employee could
             // not authenticate at all — and neither could anyone whose staff list included them.
-            val employee = TestData.createCashier(employeeNumber = "LEG020", username = "legacy-basic")
+            val employee = db.seed.cashier(employeeNumber = "LEG020", username = "legacy-basic")
             stampLegacyRole(employee, "BASIC_EMPLOYEE")
 
-            val dto = dbQuery { Employee.findById(employee.id.value)!!.toEmployeeResponse(permissionGroupCode = null) }
+            val dto = db.seed.read { repository.getEmployeeById(employee.id)!!.toEmployeeResponse(permissionGroupCode = null) }
 
             assertEquals(EmployeeRole.TERMINAL_DEVICE.name, dto.role)
         }
@@ -148,12 +135,12 @@ class EmployeeLegacyRoleValueTest {
             // `employee_permission_group` by the employee's UUID. So a cashier whose role string went
             // stale still holds exactly a cashier's set: the read fallback lends them nothing, and
             // takes nothing away either.
-            val employee = TestData.createCashier(employeeNumber = "LEG030", username = "legacy-basic")
+            val employee = db.seed.cashier(employeeNumber = "LEG030", username = "legacy-basic")
             stampLegacyRole(employee, "BASIC_EMPLOYEE")
 
             assertEquals(
                 CapabilityBundles.forRole(EmployeeRole.CASHIER),
-                GroupCapabilityResolver().forEmployee(employee.id.value),
+                db.groupCapabilityResolver().forEmployee(employee.id),
             )
         }
 
@@ -164,32 +151,30 @@ class EmployeeLegacyRoleValueTest {
             // joins `permission_group ON code = employees.role`, and a legacy spelling matches no
             // code, so the row gets no group at all. It must reach nothing — never the
             // TERMINAL_DEVICE bundle the read maps the string to.
-            val employee = TestData.createCashier(employeeNumber = "LEG040", username = "legacy-basic")
+            val employee = db.seed.cashier(employeeNumber = "LEG040", username = "legacy-basic")
             stampLegacyRole(employee, "BASIC_EMPLOYEE")
-            removeGroup(employee.id.value)
-            val resolver = GroupCapabilityResolver()
+            removeGroup(employee.id)
+            val resolver = db.groupCapabilityResolver()
 
-            assertEquals(emptySet(), resolver.forEmployee(employee.id.value))
-            assertNull(resolver.groupCodeFor(employee.id.value))
+            assertEquals(emptySet(), resolver.forEmployee(employee.id))
+            assertNull(resolver.groupCodeFor(employee.id))
         }
 
     @Test
     fun `a stale role is not matched by a query for TERMINAL_DEVICE`() =
         runBlocking {
-            // `fromDb` is the READ direction only. `SchemaManager.adoptOrCreateTerminalDeviceEmployee`
+            // `fromDb` is the READ direction only. `BootSeeds.adoptOrCreateTerminalDeviceEmployee`
             // picks the shared login-less station account with `role eq TERMINAL_DEVICE` and then
             // OVERWRITES that row's username and employee number. A pre-V42 `BASIC_EMPLOYEE` row is a
             // person, not a device, so it must stay outside that query — and it does, because the
             // comparison binds the stored string through `toDb` and never runs `fromDb`.
-            stampLegacyRole(TestData.createCashier(employeeNumber = "LEG050", username = "legacy-basic"), "BASIC_EMPLOYEE")
-            stampLegacyRole(TestData.createCashier(employeeNumber = "LEG051", username = "legacy-terminal"), "TERMINAL")
+            stampLegacyRole(db.seed.cashier(employeeNumber = "LEG050", username = "legacy-basic"), "BASIC_EMPLOYEE")
+            stampLegacyRole(db.seed.cashier(employeeNumber = "LEG051", username = "legacy-terminal"), "TERMINAL")
 
-            val matched =
-                dbQuery {
-                    Employee
-                        .find { EmployeeTable.role eq EmployeeRole.TERMINAL_DEVICE }
-                        .map { it.employeeNumber }
-                }
+            // The stored-string comparison the device-account adoption makes (`findOldestByStoredRole`), over every row.
+            val matched = db.sql.strings("SELECT employee_number FROM employees WHERE role = ?", EmployeeRole.TERMINAL_DEVICE.name)
+            val adopted = db.seed.read { repository.findOldestByStoredRole(EmployeeRole.TERMINAL_DEVICE.name) }?.employeeNumber
+            assertFalse(adopted == "LEG050" || adopted == "LEG051", "the adoption query picked a stale person: $adopted")
 
             assertFalse("LEG050" in matched, "a pre-V42 person must not become the device principal")
             assertFalse("LEG051" in matched, "a pre-V79 row must not become the device principal")

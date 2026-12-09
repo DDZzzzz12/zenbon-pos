@@ -3,20 +3,14 @@ package org.example.project.features.dsfinvk
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.bill.PaymentStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -30,18 +24,21 @@ import kotlin.test.assertTrue
  * UMS_BRUTTO nets the redemption, transactions_vat carries the negative key-5 row, and
  * datapayment shows only real tenders (or a single „Keine"/0 row when fully voucher-paid).
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K Mehrzweckgutschein redemption model (C1)")
 class DsfinvkVoucherRedemptionModelTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     private fun seedBill(
@@ -50,48 +47,46 @@ class DsfinvkVoucherRedemptionModelTest {
         cash: String?,
     ): Long {
         var billId = 0L
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            val zBon = TestData.createZBonFullDay(shop, admin, nummer = 1L)
-            val cashType = TestData.createPaymentType("Cash", isCash = true)
-            val voucherType = TestData.createPaymentType("Voucher", isCash = false, isVoucher = true)
-            val tws = TestData.createTableWithSession("VRM1")
-            val session = TableSession.findById(tws.session.id)!!
-            val now = currentTimeStamp()
-            val bill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "4711"
-                    this.billAmount = BigDecimal(gross)
-                    this.paidAmount = BigDecimal(gross)
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
-            billId = bill.id.value
-            if (voucher != null) {
-                Payment.new {
-                    this.bill = bill
-                    this.paymentType = voucherType
-                    this.amount = BigDecimal(voucher)
-                    this.currency = "EUR"
-                    this.paymentStatus = PaymentStatus.COMPLETED
-                    this.paymentTime = now
-                }
-            }
-            if (cash != null) {
-                Payment.new {
-                    this.bill = bill
-                    this.paymentType = cashType
-                    this.amount = BigDecimal(cash)
-                    this.currency = "EUR"
-                    this.paymentStatus = PaymentStatus.COMPLETED
-                    this.paymentTime = now
-                }
-            }
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val zBon = db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
+        val cashType = db.seed.paymentType("Cash", isCash = true)
+        val voucherType = db.seed.paymentType("Voucher", isCash = false, isVoucher = true)
+        val tws = db.seed.tableSession("VRM1")
+        val session = tws.sessionId
+        val now = currentTimeStamp()
+        val bill =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "4711",
+                billAmount = BigDecimal(gross),
+                paidAmount = BigDecimal(gross),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
+        billId = bill
+        if (voucher != null) {
+            db.fiscal.payment(
+                billId = bill,
+                paymentTypeId = voucherType.id,
+                amount = BigDecimal(voucher),
+                currency = "EUR",
+                paymentStatus = PaymentStatus.COMPLETED,
+                paymentTime = now,
+            )
+        }
+        if (cash != null) {
+            db.fiscal.payment(
+                billId = bill,
+                paymentTypeId = cashType.id,
+                amount = BigDecimal(cash),
+                currency = "EUR",
+                paymentStatus = PaymentStatus.COMPLETED,
+                paymentTime = now,
+            )
         }
         return billId
     }

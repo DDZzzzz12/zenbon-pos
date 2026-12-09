@@ -24,8 +24,8 @@ package org.example.project.core.domain.enums.websocket
  *    query. Losing a row is worse than mislabelling it — this is a change log, and its job is
  *    completeness.
  *
- * Without (2) a single unreadable row took down the entire Änderungen screen: Exposed's
- * `EnumerationNameColumnType.valueFromDB` throws on an unmatched string, and the screen's query has
+ * Without (2) a single unreadable row took down the entire Änderungen screen: the former Exposed
+ * `EnumerationNameColumnType.valueFromDB` threw on an unmatched string, and the screen's query has
  * no type filter, so it reads every row.
  *
  * ### Why the retained spellings exist

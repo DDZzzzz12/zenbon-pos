@@ -8,10 +8,10 @@
  * application/problem+json. Migrated from Result<T, Error> in Stage B Batch 6.
  *
  * CRITICAL ARCHITECTURE PATTERN:
- * - Service controls transaction boundaries using dbQuery
- * - Repository does NOT use dbQuery wrapper
+ * - Service controls transaction boundaries ([Transactor.run], [OperationAuditor.audited])
+ * - Repositories never open a transaction
  * - Returns DTOs (not entities)
- * - Coordinates between repository and file system
+ * - Coordinates between repository and file system; file IO never runs inside a transaction
  *
  * @since 2.0.0
  * @author Generated with Claude Code
@@ -19,6 +19,7 @@
 package org.example.project.features.document.data.service
 
 import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.datetime.LocalDate
@@ -37,31 +38,41 @@ import org.example.project.core.domain.enums.document.DocumentType
 import org.example.project.core.domain.enums.document.ProcessingStatus
 import org.example.project.core.domain.enums.document.StatementImportNotice
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
 import org.example.project.einvoice.EInvoiceParseResult
 import org.example.project.einvoice.EInvoiceParser
 import org.example.project.einvoice.model.EInvoice
-import org.example.project.features.bank.data.repository.BankAccountRepositoryImpl
 import org.example.project.features.bank.data.service.StatementAccountResolver
 import org.example.project.features.document.data.pdf.PdfUnlockResult
 import org.example.project.features.document.data.pdf.PdfUnlocker
-import org.example.project.features.document.data.repository.InvoiceStorno
-import org.example.project.features.document.database.tables.BankStatementTable
+import org.example.project.features.document.domain.mapper.DocumentViewParts
+import org.example.project.features.document.domain.mapper.InvoiceAggregate
 import org.example.project.features.document.domain.mapper.toDto
 import org.example.project.features.document.domain.mapper.toListItemDto
 import org.example.project.features.document.domain.mapper.toMetadataDto
-import org.example.project.features.document.domain.models.Invoice
-import org.example.project.features.document.domain.repository.DocumentRepository
+import org.example.project.features.document.domain.models.BankStatementMetadataValues
+import org.example.project.features.document.domain.models.DocumentLinkRecord
+import org.example.project.features.document.domain.models.DocumentRecord
+import org.example.project.features.document.domain.models.InvoiceBookingChange
+import org.example.project.features.document.domain.models.InvoiceHeader
+import org.example.project.features.document.domain.models.InvoiceRecord
+import org.example.project.features.document.domain.models.NewDocument
+import org.example.project.features.document.domain.models.NewDocumentLink
+import org.example.project.features.document.domain.models.UnlinkedCandidate
+import org.example.project.features.document.domain.repository.BankStatementRecordRepository
+import org.example.project.features.document.domain.repository.DocumentRecordRepository
+import org.example.project.features.document.domain.repository.DocumentSearchFilter
+import org.example.project.features.document.domain.repository.InvoiceRecordRepository
+import org.example.project.features.document.domain.repository.UnlinkedDocumentFilter
+import org.example.project.features.document.domain.repository.VatBreakdownRow
 import org.example.project.features.document.domain.service.DocumentKassenbuchLinkResolver
 import org.example.project.features.document.domain.service.DocumentManagementService
-import org.example.project.features.supplier.data.repository.SupplierRepositoryImpl
-import org.example.project.features.supplier.data.service.SupplierResolver
+import org.example.project.features.supplier.data.service.InvoiceSupplierAssignment
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.pdf.util.FileStorageHelper
-import org.example.project.utils.dbQuery
-import org.example.project.utils.errorHandling.ExceptionConverter
+import org.example.project.utils.errorHandling.AuditSpec
+import org.example.project.utils.errorHandling.OperationAuditor
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.jdbc.*
 import org.slf4j.LoggerFactory
 import java.io.File
 import java.io.IOException
@@ -72,35 +83,55 @@ import kotlinx.serialization.json.Json as KotlinxJson
 
 /**
  * Implementation of document management service.
+ *
+ * Document reads, writes and links go through [documents] (records); every document page is mapped
+ * through [views], which batches what the mapper needs. Invoice reads and writes go through [invoices]
+ * (records), mapped from [aggregates]. Statements go through [statements] (records): the import through
+ * [statementWriter] and the account assignment through [statementAccounts].
+ *
+ * **Transactions are this service's own.** The document half runs in [tx] (`tx.run` for reads,
+ * `tx.run(write = true)` for writes, each mapping its response inside the same block after its writes);
+ * `uploadDocument` and `deleteDocument` are audited through [auditor] (`audited`, no entry-log row), with
+ * the operation and entity strings they always had.
+ *
+ * [kassenbuchLinks] (also used by [views]) is a fiscal record read of `kassenbuch_header.linked_document_id` on
+ * [tx]'s transaction. The unlinked-documents exclusion filters its result in Kotlin; it becomes a `NOT EXISTS` once
+ * `kassenbuch_header` is in one installation schema with the documents (step 4).
+ *
+ * **Ordering rule.** Each operation runs validate → database work → commit → file IO and other side
+ * effects; no file is read, written or moved and no parser runs inside a `tx.run` block. Documents are read
+ * and written as records, so a write of a `documents` row cannot leave a stale cached entity behind.
+ *
+ * **Every block is a `Transactor` block.** The upload's statement work (`writeParsedStatement`,
+ * `resolveStatementAccount`, `overlapNotice`) and every invoice read and write are
+ * `tx.run` blocks on records.
+ *
+ * **Creditor resolution runs in its own transaction**, after the invoice's has committed, on both the
+ * parse path and hand capture ([supplierAssignment]); a failure is logged and swallowed, so it can cost
+ * the creditor link but never the invoice (on PostgreSQL a failed statement aborts its transaction).
  */
 @OptIn(ExperimentalTime::class)
 class DocumentManagementServiceImpl(
-    private val repository: DocumentRepository,
+    private val documents: DocumentRecordRepository,
+    private val invoices: InvoiceRecordRepository,
+    private val aggregates: InvoiceAggregateLoader,
+    private val storno: InvoiceStornoResolver,
+    private val supplierAssignment: InvoiceSupplierAssignment,
+    private val views: DocumentViewLoader,
     private val configManager: IShopConfigurationManager,
     private val kassenbuchLinks: DocumentKassenbuchLinkResolver,
     private val eInvoiceParser: EInvoiceParser,
     private val bankStatementParser: BankStatementParser,
+    private val auditor: OperationAuditor,
+    private val tx: Transactor,
+    private val statements: BankStatementRecordRepository,
+    private val statementWriter: ParsedStatementWriter,
+    private val statementAccounts: StatementAccountResolver,
 ) : DocumentManagementService {
     private val logger = LoggerFactory.getLogger(DocumentManagementServiceImpl::class.java)
 
     /** Persists what [eInvoiceParser] returns. Stateless, so a field rather than a constructor arg. */
-    private val parsedInvoiceWriter = ParsedInvoiceWriter(repository)
-
-    /** The [bankStatementParser]'s counterpart, stateless for the same reason. */
-    private val parsedStatementWriter = ParsedStatementWriter(repository)
-
-    /**
-     * Assigns a freshly imported statement to the registered own account its IBAN names (T9-17) —
-     * the same matching the startup sweep and "Zuordnung erneut prüfen" use. Constructed like
-     * [supplierResolver] below.
-     */
-    private val statementAccountResolver = StatementAccountResolver(BankAccountRepositoryImpl())
-
-    /**
-     * Creditor resolution for hand-keyed invoices, so they reach the same supplier link the parse
-     * path gives structured ones. Same construction as [ParsedInvoiceWriter]'s own default.
-     */
-    private val supplierResolver = SupplierResolver(SupplierRepositoryImpl())
+    private val parsedInvoiceWriter = ParsedInvoiceWriter(invoices, supplierAssignment)
 
     companion object {
         const val MAXUPLOADMB = 20
@@ -196,11 +227,13 @@ class DocumentManagementServiceImpl(
         uploadedBy: UUID,
         unlockPassword: String?,
     ): DocumentDto.DocumentResponseDto =
-        ExceptionConverter.catchingThrows(
-            context = "uploadDocument(uploadedBy=$uploadedBy)",
-            employeeId = uploadedBy.toString(),
-            operation = "UPLOAD_DOCUMENT",
-            entityType = "Document",
+        auditor.audited(
+            AuditSpec(
+                context = "uploadDocument(uploadedBy=$uploadedBy)",
+                employeeId = uploadedBy.toString(),
+                operation = "UPLOAD_DOCUMENT",
+                entityType = "Document",
+            ),
         ) {
             withUnlockedCopy(file, unlockPassword) { stored -> storeUpload(stored, request, uploadedBy) }
         }
@@ -210,6 +243,10 @@ class DocumentManagementServiceImpl(
      * parse. It sees only the file it is handed, so an unlocked copy and an untouched upload are
      * indistinguishable below this line — the hash, media type, stored size and e-invoice parser all
      * describe the bytes that are actually archived.
+     *
+     * Three transactions, in this order: the duplicate check; the insert with its legacy bank row and
+     * the response, after the file copy; then each parser's writes in a transaction of its own, after
+     * that commit, so a parse can never cost the upload its document.
      */
     private suspend fun storeUpload(
         file: File,
@@ -238,9 +275,8 @@ class DocumentManagementServiceImpl(
             }
         val mediaType = detectMediaType(fileBytes)
 
-        // Check for duplicates
-        val existingDoc = dbQuery { repository.findByContentHash(contentHash) }
-        if (existingDoc != null) {
+        // Check for duplicates. Existence only: an inactive (deleted) document does not count.
+        if (tx.run { documents.existsActiveWithContentHash(contentHash) }) {
             throw duplicateContent()
         }
 
@@ -377,20 +413,23 @@ class DocumentManagementServiceImpl(
         }
 
         // Create database record and type-specific metadata
+        val fileSize = file.length()
         val dto =
-            dbQuery {
+            tx.run(write = true) {
                 val document =
-                    repository.create(
-                        filename = filename,
-                        fileType = effectiveTypeName,
-                        filePath = relativePath,
-                        fileSize = file.length(),
-                        uploadedAt = now,
-                        uploadedBy = uploadedBy,
-                        contentHash = contentHash,
-                        metadataJson = effectiveMetadata,
-                        ocrText = request.ocrText,
-                        mediaType = mediaType,
+                    documents.create(
+                        NewDocument(
+                            filename = filename,
+                            fileType = effectiveTypeName,
+                            filePath = relativePath,
+                            fileSize = fileSize,
+                            uploadedAt = now,
+                            uploadedBy = uploadedBy,
+                            contentHash = contentHash,
+                            metadataJson = effectiveMetadata,
+                            ocrText = request.ocrText,
+                            mediaType = mediaType,
+                        ),
                     )
 
                 // Only bank statements still get type-specific metadata written at upload time.
@@ -414,31 +453,31 @@ class DocumentManagementServiceImpl(
                                 request.iban != null ||
                                 request.closingBalance != null
                         if (hasBankData) {
-                            repository.createBankStatementMetadata(
-                                documentId = document.id.value,
-                                bankName = request.bankName,
-                                bic = request.bic,
-                                iban = request.iban,
-                                accountNumber = request.accountNumber,
-                                statementNumber = request.statementNumber,
-                                statementDate = request.statementDate?.let { parseDate(it) },
-                                periodStart = request.periodStart?.let { parseDate(it) },
-                                periodEnd = request.periodEnd?.let { parseDate(it) },
-                                openingBalance = request.openingBalance?.toBigDecimalOrNull(),
-                                closingBalance = request.closingBalance?.toBigDecimalOrNull(),
-                                currency = request.currency,
+                            documents.createBankStatementMetadata(
+                                documentId = document.id,
+                                values =
+                                    BankStatementMetadataValues(
+                                        bankName = request.bankName,
+                                        bic = request.bic,
+                                        iban = request.iban,
+                                        accountNumber = request.accountNumber,
+                                        statementNumber = request.statementNumber,
+                                        statementDate = request.statementDate?.let { parseDate(it) },
+                                        periodStart = request.periodStart?.let { parseDate(it) },
+                                        periodEnd = request.periodEnd?.let { parseDate(it) },
+                                        openingBalance = request.openingBalance?.toBigDecimalOrNull(),
+                                        closingBalance = request.closingBalance?.toBigDecimalOrNull(),
+                                        currency = request.currency,
+                                    ),
                             )
                         }
                     }
                     else -> { /* INVOICE/CONTRACTS/CUSTOM write no type-specific metadata here */ }
                 }
 
-                toDto(
-                    document,
-                    kassenbuchLinks,
-                    repository.getInvoiceBySourceDocument(document.id.value),
-                    repository.getBankStatementBySourceDocument(document.id.value),
-                )
+                // The legacy bank row does not touch the document's columns, so the inserted record
+                // is still current.
+                writeResponse(document)
             }
 
         parseEInvoice(fileBytes, mediaType, documentId = dto.id)
@@ -505,9 +544,11 @@ class DocumentManagementServiceImpl(
         // needs no guard of its own.
         when (val parsed = eInvoiceParser.parse(fileBytes, mediaType)) {
             is EInvoiceParseResult.Success -> {
-                val stored = writeParsedInvoice(parsed.invoice, documentId)
+                val invoiceId = writeParsedInvoice(parsed.invoice, documentId)
                 // Only claim COMPLETED once the invoice is actually behind it.
-                if (stored) {
+                if (invoiceId != null) {
+                    // In its own transaction, after the invoice committed: it can cost the link, never the invoice.
+                    linkParsedInvoiceSupplier(invoiceId)
                     recordProcessingStatus(documentId, ProcessingStatus.COMPLETED)
                 } else {
                     recordProcessingStatus(documentId, ProcessingStatus.FAILED)
@@ -604,7 +645,8 @@ class DocumentManagementServiceImpl(
     }
 
     /**
-     * Assigns the just-stored statement to our own account when its IBAN is registered (T9-17).
+     * Assigns the just-stored statement to our own account when its IBAN is registered (T9-17), with the
+     * same matching the startup sweep and "Zuordnung erneut prüfen" use ([statementAccounts]).
      *
      * In a transaction of its own, after the statement committed, and a failure is only logged: the
      * statement is stored either way, and the startup sweep or "Zuordnung erneut prüfen" still
@@ -612,29 +654,34 @@ class DocumentManagementServiceImpl(
      * under "Auszüge ohne Konto".
      */
     private suspend fun resolveStatementAccount(statementId: Long) {
-        runCatching { dbQuery { statementAccountResolver.resolve(statementId) } }
-            .onFailure { logger.warn("uploadDocument: account of statement {} could not be resolved", statementId, it) }
+        try {
+            tx.run(write = true) { statementAccounts.resolve(statementId) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.warn("uploadDocument: account of statement {} could not be resolved", statementId, e)
+        }
     }
 
     /**
      * [StatementImportNotice.OVERLAPS_EARLIER_STATEMENT] when `StatementDuplicateMarker` recorded an
      * overlap for the statement just written, else null.
      *
-     * Read in a fresh transaction, after the write committed: the marker sets the column with a DSL
-     * update, which the entity cache of the writing transaction would not reflect. A failed read
-     * costs the hint and nothing else — the statement is stored and its duplicates are marked.
+     * Its own read, after the write committed, so a failed read costs only the hint — the statement is
+     * stored and its duplicates are marked.
      */
-    private suspend fun overlapNotice(statementId: Long): StatementImportNotice? =
-        runCatching {
-            dbQuery {
-                repository
-                    .getBankStatement(statementId)
-                    ?.readValues
-                    ?.get(BankStatementTable.overlappingStatementId)
+    private suspend fun overlapNotice(statementId: Long): StatementImportNotice? {
+        val overlappingId =
+            try {
+                tx.run { statements.findById(statementId)?.overlappingStatementId }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.warn("uploadDocument: overlap of statement {} could not be read", statementId, e)
+                null
             }
-        }.onFailure { logger.warn("uploadDocument: overlap of statement {} could not be read", statementId, it) }
-            .getOrNull()
-            ?.let { StatementImportNotice.OVERLAPS_EARLIER_STATEMENT }
+        return overlappingId?.let { StatementImportNotice.OVERLAPS_EARLIER_STATEMENT }
+    }
 
     /**
      * Writes the parsed statement in a transaction of its own, and swallows a failure.
@@ -654,7 +701,9 @@ class DocumentManagementServiceImpl(
         documentId: Long,
     ): Long? =
         try {
-            dbQuery { parsedStatementWriter.write(statement, sourceDocumentId = documentId) }
+            tx.run(write = true) { statementWriter.write(statement, sourceDocumentId = documentId) }
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             logger.error(
                 "uploadDocument: document {} parsed as a bank statement but it could not be stored: {}",
@@ -675,16 +724,15 @@ class DocumentManagementServiceImpl(
      * invoice rows, which is the only correct blast radius: the invoice is derived data, and the
      * operator's document must survive its loss.
      *
-     * Returns whether the invoice was stored, so the caller does not record a `COMPLETED` status
-     * with no invoice behind it.
+     * Returns the stored invoice's id, or null when nothing was stored, so the caller does not record a
+     * `COMPLETED` status with no invoice behind it.
      */
     private suspend fun writeParsedInvoice(
         invoice: EInvoice,
         documentId: Long,
-    ): Boolean =
+    ): Long? =
         try {
-            dbQuery { parsedInvoiceWriter.write(invoice, sourceDocumentId = documentId) }
-            true
+            tx.run(write = true) { parsedInvoiceWriter.write(invoice, sourceDocumentId = documentId) }
         } catch (e: Exception) {
             logger.error(
                 "uploadDocument: document {} parsed as an e-invoice but the invoice could not be stored: {}",
@@ -692,8 +740,43 @@ class DocumentManagementServiceImpl(
                 e.message,
                 e,
             )
-            false
+            null
         }
+
+    /**
+     * Resolves and links the parsed invoice's creditor (and reports an unknown IBAN), in a transaction of
+     * its own after the invoice committed, and swallows a failure: the invoice stays stored and unlinked,
+     * for the next supplier backfill or an operator to link.
+     */
+    private suspend fun linkParsedInvoiceSupplier(invoiceId: Long) {
+        try {
+            tx.run(write = true) { parsedInvoiceWriter.linkSupplier(invoiceId) }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.warn("uploadDocument: creditor of invoice {} could not be resolved", invoiceId, e)
+        }
+    }
+
+    /**
+     * Resolves and links a hand-captured invoice's creditor, so it reaches the same supplier link the parse
+     * path gives structured ones. Same discipline as [linkParsedInvoiceSupplier]: its own transaction after
+     * the invoice committed, a failure logged and swallowed.
+     *
+     * Hand-keyed invoices used to get no supplier at all — only the parse path resolved one. That left every
+     * scanned invoice out of the creditor's open balance and YTD spend, and out of the three match signals
+     * keyed on supplier_id (IBAN -> single open invoice, fuzzy name, subset-sum), i.e. exactly the
+     * population least able to match on a structured reference.
+     */
+    private suspend fun assignSupplierQuietly(invoiceId: Long) {
+        try {
+            tx.run(write = true) { invoices.findById(invoiceId)?.let { supplierAssignment.assign(it) } }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.warn("Supplier resolution failed for invoice {}", invoiceId, e)
+        }
+    }
 
     /**
      * Records the parse outcome against the document, in its own transaction, swallowing failure.
@@ -707,7 +790,7 @@ class DocumentManagementServiceImpl(
         status: ProcessingStatus,
     ) {
         try {
-            dbQuery { repository.updateProcessingStatus(documentId, status) }
+            tx.run(write = true) { documents.updateProcessingStatus(documentId, status) }
         } catch (e: Exception) {
             logger.error(
                 "uploadDocument: document {} could not record processing status {}: {}",
@@ -731,33 +814,24 @@ class DocumentManagementServiceImpl(
         }
 
     override suspend fun getDocumentById(id: Long): DocumentDto.DocumentResponseDto =
-        dbQuery {
-            val document = repository.findById(id) ?: throw documentNotFound(id)
-            toDto(
-                document,
-                kassenbuchLinks,
-                repository.getInvoiceBySourceDocument(document.id.value),
-                repository.getBankStatementBySourceDocument(document.id.value),
-                allocationCount = repository.getAllocationCountsByDocuments(listOf(document.id.value))[document.id.value] ?: 0,
-            )
+        tx.run {
+            val document = documents.findById(id) ?: throw documentNotFound(id)
+            toDto(document, views.load(listOf(document), DocumentViewParts.DETAIL).getValue(document.id))
         }
 
     override suspend fun getDocumentMetadata(id: Long): DocumentDto.DocumentMetadataDto =
-        dbQuery {
-            val document = repository.findById(id) ?: throw documentNotFound(id)
-            document.toMetadataDto(
-                kassenbuchLinks,
-                repository.getInvoiceBySourceDocument(id),
-                repository.getBankStatementBySourceDocument(id),
-            )
+        tx.run {
+            val document = documents.findById(id) ?: throw documentNotFound(id)
+            document.toMetadataDto(views.load(listOf(document), DocumentViewParts.WRITE_RESPONSE).getValue(document.id))
         }
+
+    /** The detail DTO of a document a write just touched: everything, allocations 0. */
+    private fun writeResponse(document: DocumentRecord): DocumentDto.DocumentResponseDto =
+        toDto(document, views.load(listOf(document), DocumentViewParts.WRITE_RESPONSE).getValue(document.id))
 
     override suspend fun getDocumentFile(id: Long): File {
         val documentStoragePath = configManager.getDocumentStoragePath()
-        val document =
-            dbQuery {
-                repository.findById(id) ?: throw documentNotFound(id)
-            }
+        val document = tx.run { documents.findById(id) ?: throw documentNotFound(id) }
 
         val resolvedPath = FileStorageHelper.resolveStoredPath(document.filePath, documentStoragePath)
         val file = File(resolvedPath)
@@ -774,7 +848,7 @@ class DocumentManagementServiceImpl(
     }
 
     override suspend fun searchDocuments(filter: DocumentDto.DocumentSearchFilterDto): DocumentDto.DocumentListResponseDto =
-        dbQuery {
+        tx.run {
             try {
                 filter.validate()
             } catch (e: IllegalArgumentException) {
@@ -800,28 +874,8 @@ class DocumentManagementServiceImpl(
                 }
             val uploadedByUuid = filter.uploadedBy?.let { UUID.fromString(it) }
 
-            val documents =
-                repository.search(
-                    fileType = fileType,
-                    fromDate = fromDate,
-                    toDate = toDate,
-                    month = filter.month,
-                    uploadedBy = uploadedByUuid,
-                    activeOnly = filter.activeOnly,
-                    searchTerm = filter.searchTerm,
-                    vendorName = filter.vendorName,
-                    invoiceNumber = filter.invoiceNumber,
-                    minAmount = filter.minAmount?.toBigDecimalOrNull(),
-                    maxAmount = filter.maxAmount?.toBigDecimalOrNull(),
-                    bankName = filter.bankName,
-                    statementNumber = filter.statementNumber,
-                    processingStatuses = filter.processingStatuses,
-                    offset = filter.offset,
-                    limit = filter.limit,
-                )
-
-            val total =
-                repository.count(
+            val searchFilter =
+                DocumentSearchFilter(
                     fileType = fileType,
                     fromDate = fromDate,
                     toDate = toDate,
@@ -837,23 +891,13 @@ class DocumentManagementServiceImpl(
                     statementNumber = filter.statementNumber,
                     processingStatuses = filter.processingStatuses,
                 )
+            val page = documents.search(searchFilter, offset = filter.offset, limit = filter.limit)
+            val total = documents.count(searchFilter)
 
-            // One query for the page's invoices and one for its bank statements, not one per row:
-            // this endpoint returns up to 100 rows and the mapper already costs several lazy loads
-            // each.
-            val documentIds = documents.map { it.id.value }
-            val invoicesByDocument = repository.getInvoicesBySourceDocuments(documentIds)
-            val statementsByDocument = repository.getBankStatementsBySourceDocuments(documentIds)
-            val allocationsByDocument = repository.getAllocationCountsByDocuments(documentIds)
-            val dtos =
-                documents.map {
-                    it.toListItemDto(
-                        kassenbuchLinks,
-                        invoicesByDocument[it.id.value],
-                        statementsByDocument[it.id.value],
-                        allocationsByDocument[it.id.value] ?: 0,
-                    )
-                }
+            // One batch per part for the whole page (invoices, statements, allocations, links, legacy
+            // rows, uploaders, Kassenbuch), not one per row: this endpoint returns up to 100 rows.
+            val pageViews = views.load(page, DocumentViewParts.LIST)
+            val dtos = page.map { it.toListItemDto(pageViews.getValue(it.id)) }
             DocumentDto.DocumentListResponseDto(
                 items = dtos,
                 total = total,
@@ -864,17 +908,19 @@ class DocumentManagementServiceImpl(
         }
 
     override suspend fun deleteDocument(id: Long) =
-        ExceptionConverter.catchingThrows<Unit>(
-            context = "deleteDocument(id=$id)",
-            operation = "DELETE_DOCUMENT",
-            entityType = "Document",
+        auditor.audited<Unit>(
+            AuditSpec(
+                context = "deleteDocument(id=$id)",
+                operation = "DELETE_DOCUMENT",
+                entityType = "Document",
+            ),
         ) {
-            // Get document info & references first inside transaction
+            // Get document info & references first inside transaction. The refusals are reads; the soft
+            // delete is the block's only write and its last statement.
             val document =
-                dbQuery {
+                tx.run(write = true) {
                     // Check for DocumentLink references
-                    val linkedDocs = repository.getLinkedDocuments(id)
-                    if (linkedDocs.isNotEmpty()) {
+                    if (documents.linksOf(id).isNotEmpty()) {
                         throw referencedByOther("DocumentLink")
                     }
 
@@ -889,14 +935,14 @@ class DocumentManagementServiceImpl(
                     // its correction on this very document. The operator's way out is
                     // `POST /api/invoices/{id}/cancel` (InvoiceCancellationService), so the deletion
                     // is refused while any invoice references the document.
-                    if (repository.getInvoiceBySourceDocument(id) != null) {
+                    if (invoices.firstBySourceDocument(id) != null) {
                         throw referencedByOther("Invoice")
                     }
 
-                    val doc = repository.findById(id) ?: throw documentNotFound(id)
+                    val doc = documents.findById(id) ?: throw documentNotFound(id)
 
                     // Soft delete in DB
-                    repository.softDelete(id)
+                    if (!documents.setActive(id, active = false)) throw documentNotFound(id)
                     doc
                 }
 
@@ -912,25 +958,19 @@ class DocumentManagementServiceImpl(
 
     override suspend fun permanentlyDeleteDocument(id: Long) {
         val documentStoragePath = configManager.getDocumentStoragePath()
-        val document =
-            dbQuery {
-                repository.findById(id) ?: throw documentNotFound(id)
-            }
+        val document = tx.run { documents.findById(id) ?: throw documentNotFound(id) }
         val resolvedPath = FileStorageHelper.resolveStoredPath(document.filePath, documentStoragePath)
         try {
             FileStorageHelper.deleteFile(resolvedPath, documentStoragePath)
         } catch (e: IOException) {
             throw fileWriteFailed(e.message ?: "I/O failure deleting file", cause = e)
         }
-        dbQuery { repository.softDelete(id) }
+        tx.run(write = true) { if (!documents.setActive(id, active = false)) throw documentNotFound(id) }
     }
 
     override suspend fun reactivateDocument(id: Long) {
         val documentStoragePath = configManager.getDocumentStoragePath()
-        val document =
-            dbQuery {
-                repository.findById(id) ?: throw documentNotFound(id)
-            }
+        val document = tx.run { documents.findById(id) ?: throw documentNotFound(id) }
 
         val resolvedPath = FileStorageHelper.resolveStoredPath(document.filePath, documentStoragePath)
         val rootFile = File(documentStoragePath).canonicalFile
@@ -944,34 +984,29 @@ class DocumentManagementServiceImpl(
             throw fileWriteFailed(e.message ?: "I/O failure restoring file", cause = e)
         }
 
-        dbQuery { repository.reactivate(id) }
+        tx.run(write = true) { if (!documents.setActive(id, active = true)) throw documentNotFound(id) }
     }
 
     override suspend fun updateMetadata(
         id: Long,
         metadata: String,
     ): DocumentDto.DocumentResponseDto =
-        dbQuery {
-            val document = repository.updateMetadata(id, metadata) ?: throw documentNotFound(id)
-            toDto(
-                document,
-                kassenbuchLinks,
-                repository.getInvoiceBySourceDocument(document.id.value),
-                repository.getBankStatementBySourceDocument(document.id.value),
-            )
+        tx.run(write = true) {
+            if (!documents.updateMetadataJson(id, metadata)) throw documentNotFound(id)
+            writeResponse(checkNotNull(documents.findById(id)))
         }
 
     override suspend fun getStorageStatistics(): DocumentDto.DocumentStorageStatisticsDto =
-        dbQuery {
-            val stats = repository.getStorageStatistics()
+        tx.run {
+            val stats = documents.storageStatistics()
             DocumentDto.DocumentStorageStatisticsDto(
-                totalDocuments = stats["totalDocuments"] ?: 0L,
-                invoiceCount = stats["invoiceCount"] ?: 0L,
-                bankStatementCount = stats["bankStatementCount"] ?: 0L,
-                contractsCount = stats["contractsCount"] ?: 0L,
-                customCount = stats["customCount"] ?: 0L,
-                totalStorageBytes = stats["totalStorageBytes"] ?: 0L,
-                formattedTotalStorage = FileStorageHelper.formatFileSize(stats["totalStorageBytes"] ?: 0L),
+                totalDocuments = stats.totalDocuments,
+                invoiceCount = stats.invoiceCount,
+                bankStatementCount = stats.bankStatementCount,
+                contractsCount = stats.contractsCount,
+                customCount = stats.customCount,
+                totalStorageBytes = stats.totalStorageBytes,
+                formattedTotalStorage = FileStorageHelper.formatFileSize(stats.totalStorageBytes),
             )
         }
 
@@ -996,7 +1031,7 @@ class DocumentManagementServiceImpl(
         request: DocumentDto.CreateDocumentLinkRequestDto,
         linkedBy: UUID,
     ): List<DocumentDto.DocumentLinkResponseDto> =
-        dbQuery {
+        tx.run(write = true) {
             try {
                 request.validate()
             } catch (e: IllegalArgumentException) {
@@ -1004,65 +1039,51 @@ class DocumentManagementServiceImpl(
             }
 
             val currentTime = Clock.System.now().toLocalDateTime(TimeZone.currentSystemDefault())
-            val links = mutableListOf<DocumentDto.DocumentLinkResponseDto>()
 
             val bankStatementId =
                 request.bankStatementDocumentId
                     ?: throw validationFailed("bankStatementDocumentId is required")
 
-            for (docId in request.documentIds) {
-                val link =
-                    repository.createLink(
-                        documentId = docId,
-                        bankStatementDocumentId = bankStatementId,
-                        linkedBy = linkedBy,
-                        linkedAt = currentTime,
-                        notes = request.notes,
+            val links =
+                request.documentIds.map { docId ->
+                    documents.createLink(
+                        NewDocumentLink(
+                            documentId = docId,
+                            bankStatementDocumentId = bankStatementId,
+                            linkedBy = linkedBy,
+                            linkedAt = currentTime,
+                            notes = request.notes,
+                        ),
                     )
-
-                links.add(
-                    DocumentDto.DocumentLinkResponseDto(
-                        id = link.id.value,
-                        documentId = link.document.id.value,
-                        documentFilename = link.document.filename,
-                        documentType = link.document.fileType,
-                        bankStatementDocumentId = link.bankStatementDocument.id.value,
-                        bankStatementFilename = link.bankStatementDocument.filename,
-                        linkedBy = link.linkedBy,
-                        linkedAt = link.linkedAt.toString(),
-                        notes = link.notes,
-                    ),
-                )
-            }
-
-            links
+                }
+            links.toLinkResponses()
         }
 
     override suspend fun getLinkedDocuments(documentId: Long): List<DocumentDto.DocumentLinkResponseDto> =
-        dbQuery {
-            val links = repository.getLinkedDocuments(documentId)
-            links.map { link ->
-                DocumentDto.DocumentLinkResponseDto(
-                    id = link.id.value,
-                    documentId = link.document.id.value,
-                    documentFilename = link.document.filename,
-                    documentType = link.document.fileType,
-                    bankStatementDocumentId = link.bankStatementDocument.id.value,
-                    bankStatementFilename = link.bankStatementDocument.filename,
-                    linkedBy = link.linkedBy,
-                    linkedAt = link.linkedAt.toString(),
-                    notes = link.notes,
-                )
-            }
-        }
+        tx.run { documents.linksOf(documentId).toLinkResponses() }
 
     override suspend fun deleteDocumentLink(linkId: Long) {
-        dbQuery {
-            try {
-                repository.deleteLink(linkId)
-            } catch (e: NoSuchElementException) {
-                throw documentLinkNotFound(linkId)
-            }
+        tx.run(write = true) {
+            if (!documents.deleteLink(linkId)) throw documentLinkNotFound(linkId)
+        }
+    }
+
+    /** The link DTOs, with both ends' filenames and the document end's type from one batched read. */
+    private fun List<DocumentLinkRecord>.toLinkResponses(): List<DocumentDto.DocumentLinkResponseDto> {
+        val ends = documents.findByIds(flatMap { listOf(it.documentId, it.bankStatementDocumentId) }.toSet())
+        return map { link ->
+            val document = ends.getValue(link.documentId)
+            DocumentDto.DocumentLinkResponseDto(
+                id = link.id,
+                documentId = link.documentId,
+                documentFilename = document.filename,
+                documentType = document.fileType,
+                bankStatementDocumentId = link.bankStatementDocumentId,
+                bankStatementFilename = ends.getValue(link.bankStatementDocumentId).filename,
+                linkedBy = link.linkedBy,
+                linkedAt = link.linkedAt.toString(),
+                notes = link.notes,
+            )
         }
     }
 
@@ -1075,31 +1096,50 @@ class DocumentManagementServiceImpl(
         startDate: String?,
         endDate: String?,
     ): List<DocumentDto.DocumentResponseDto> =
-        dbQuery {
-            val documents =
-                repository.getUnlinkedDocuments(
-                    fileType = fileType,
-                    activeOnly = true,
-                    offset = offset,
-                    limit = limit,
-                    search = search,
-                    excludeTypes = excludeTypes,
-                    startDate = startDate,
-                    endDate = endDate,
+        tx.run {
+            // Bank statements can be linked to multiple documents, so they skip the link filter, and
+            // the Kassenbuch exclusion with it.
+            val skipLinkFilter = fileType == "BANK_STATEMENT"
+            val candidates =
+                documents.unlinkedCandidates(
+                    UnlinkedDocumentFilter(
+                        fileType = fileType,
+                        excludeTypes = excludeTypes,
+                        search = search,
+                        from = startDate?.let(::parseUnlinkedLowerBound),
+                        to = endDate?.let(::parseUnlinkedUpperBound),
+                        skipLinkFilter = skipLinkFilter,
+                    ),
                 )
-            // One query for the page's invoices and one for its statements, not one per row — same
-            // reason searchDocuments does it.
-            val documentIds = documents.map { it.id.value }
-            val invoicesByDocument = repository.getInvoicesBySourceDocuments(documentIds)
-            val statementsByDocument = repository.getBankStatementsBySourceDocuments(documentIds)
-            documents.map {
-                toDto(
-                    it,
-                    kassenbuchLinks,
-                    invoicesByDocument[it.id.value],
-                    statementsByDocument[it.id.value],
-                )
-            }
+            // The Kassenbuch link is fiscal's column, read through its resolver in one batch.
+            val kassenbuchLinked = if (skipLinkFilter) emptySet() else kassenbuchLinks.linkedAmong(candidates.map { it.id })
+            val pageIds =
+                candidates
+                    .filter { it.id !in kassenbuchLinked }
+                    .sortedWith(compareByDescending<UnlinkedCandidate> { it.uploadedAt }.thenByDescending { it.id })
+                    .drop(offset)
+                    .take(limit)
+                    .map { it.id }
+            val records = documents.findByIds(pageIds)
+            val page = pageIds.map { records.getValue(it) }
+            val pageViews = views.load(page, DocumentViewParts.WRITE_RESPONSE)
+            page.map { toDto(it, pageViews.getValue(it.id)) }
+        }
+
+    /** An unlinked-list start bound: an ISO date-time, or a date meaning its first second. */
+    private fun parseUnlinkedLowerBound(dateStr: String): LocalDateTime =
+        try {
+            LocalDateTime.parse(dateStr)
+        } catch (_: Exception) {
+            LocalDateTime.parse("${dateStr}T00:00:00")
+        }
+
+    /** An unlinked-list end bound: an ISO date-time, or a date meaning its last second. */
+    private fun parseUnlinkedUpperBound(dateStr: String): LocalDateTime =
+        try {
+            LocalDateTime.parse(dateStr)
+        } catch (_: Exception) {
+            LocalDateTime.parse("${dateStr}T23:59:59")
         }
 
     // ===== TYPE-SPECIFIC METADATA OPERATIONS =====
@@ -1108,183 +1148,123 @@ class DocumentManagementServiceImpl(
         id: Long,
         request: DocumentDto.UpdateBankStatementMetadataRequestDto,
     ): DocumentDto.DocumentResponseDto =
-        dbQuery {
+        tx.run(write = true) {
             try {
                 request.validate()
             } catch (e: IllegalArgumentException) {
                 throw validationFailed(e.message ?: "Invalid bank statement metadata")
             }
 
-            repository.updateBankStatementMetadata(
+            // A missing document is refused by the upsert itself (NoSuchElementException), as before.
+            // No transactionsJson is passed, so the stored one is cleared, as before.
+            documents.saveBankStatementMetadata(
                 documentId = id,
-                bankName = request.bankName,
-                bic = request.bic,
-                iban = request.iban,
-                accountNumber = request.accountNumber,
-                statementNumber = request.statementNumber,
-                statementDate = request.statementDate?.let { parseDate(it) },
-                periodStart = request.periodStart?.let { parseDate(it) },
-                periodEnd = request.periodEnd?.let { parseDate(it) },
-                openingBalance = request.openingBalance?.toBigDecimalOrNull(),
-                closingBalance = request.closingBalance?.toBigDecimalOrNull(),
-                currency = request.currency,
+                values =
+                    BankStatementMetadataValues(
+                        bankName = request.bankName,
+                        bic = request.bic,
+                        iban = request.iban,
+                        accountNumber = request.accountNumber,
+                        statementNumber = request.statementNumber,
+                        statementDate = request.statementDate?.let { parseDate(it) },
+                        periodStart = request.periodStart?.let { parseDate(it) },
+                        periodEnd = request.periodEnd?.let { parseDate(it) },
+                        openingBalance = request.openingBalance?.toBigDecimalOrNull(),
+                        closingBalance = request.closingBalance?.toBigDecimalOrNull(),
+                        currency = request.currency,
+                    ),
             )
 
-            val document = repository.findById(id) ?: throw documentNotFound(id)
-            toDto(
-                document,
-                kassenbuchLinks,
-                repository.getInvoiceBySourceDocument(document.id.value),
-                repository.getBankStatementBySourceDocument(document.id.value),
-            )
+            writeResponse(documents.findById(id) ?: throw documentNotFound(id))
         }
 
     // ===== NORMALIZED INVOICE / BANK STATEMENT AGGREGATES =====
 
     override suspend fun getInvoice(id: Long): DocumentDto.InvoiceDto =
-        dbQuery {
-            val invoice = repository.getInvoice(id) ?: throw invoiceNotFound(id)
-            invoice.toDto()
+        tx.run {
+            val invoice = invoices.findById(id) ?: throw invoiceNotFound(id)
+            aggregateOf(invoice).toDto()
         }
 
     /**
      * By-document read. Returns the **earliest** invoice when a document carries several — see the
-     * interface KDoc and `DocumentRepository.getInvoiceBySourceDocument`.
+     * interface KDoc and `InvoiceRecordRepository.firstBySourceDocument`.
      */
     override suspend fun getInvoiceForDocument(documentId: Long): DocumentDto.InvoiceDto =
-        dbQuery {
-            repository.findById(documentId) ?: throw documentNotFound(documentId)
+        tx.run {
+            if (!documents.exists(documentId)) throw documentNotFound(documentId)
             val invoice =
-                repository.getInvoiceBySourceDocument(documentId)
+                invoices.firstBySourceDocument(documentId)
                     ?: throw invoiceNotFoundForDocument(documentId)
-            invoice.toDto()
+            aggregateOf(invoice).toDto()
         }
+
+    /** The one invoice's aggregate; runs inside the caller's transaction. */
+    private fun aggregateOf(invoice: InvoiceRecord): InvoiceAggregate = aggregates.load(listOf(invoice)).getValue(invoice.id)
 
     override suspend fun createInvoiceForDocument(
         documentId: Long,
         request: DocumentDto.InvoiceContentRequestDto,
-    ): DocumentDto.InvoiceDto =
-        dbQuery {
-            validated { request.validate() }
-            repository.findById(documentId) ?: throw documentNotFound(documentId)
+    ): DocumentDto.InvoiceDto {
+        val (invoiceId, dto) =
+            tx.run(write = true) {
+                validated { request.validate() }
+                if (!documents.exists(documentId)) throw documentNotFound(documentId)
 
-            val invoice =
-                repository.createInvoice(
-                    sourceDocumentId = documentId,
-                    // Provenance is ours to stamp, never the request's.
-                    extractionSource = MANUAL_EXTRACTION_SOURCE,
-                    invoiceNumber = request.invoiceNumber,
-                    issueDate = request.issueDate?.let { parseDate(it) },
-                    dueDate = request.dueDate?.let { parseDate(it) },
-                    deliveryDate = request.deliveryDate?.let { parseDate(it) },
-                    currency = request.currency,
-                    invoiceTypeCode = request.invoiceTypeCode,
-                    precedingInvoiceReference = request.precedingInvoiceReference,
-                    buyerReference = request.buyerReference,
-                    sellerName = request.sellerName,
-                    sellerVatId = request.sellerVatId,
-                    sellerTaxNumber = request.sellerTaxNumber,
-                    sellerStreet = request.sellerStreet,
-                    sellerZip = request.sellerZip,
-                    sellerCity = request.sellerCity,
-                    sellerCountry = request.sellerCountry,
-                    sellerPhone = request.sellerPhone,
-                    sellerEmail = request.sellerEmail,
-                    paymentIban = request.paymentIban,
-                    paymentReference = request.paymentReference,
-                    paymentTermsText = request.paymentTermsText,
-                    lineNetTotal = request.lineNetTotal?.toBigDecimalOrNull(),
-                    taxExclusiveTotal = request.taxExclusiveTotal?.toBigDecimalOrNull(),
-                    taxTotal = request.taxTotal?.toBigDecimalOrNull(),
-                    taxInclusiveTotal = request.taxInclusiveTotal?.toBigDecimalOrNull(),
-                    amountDue = request.amountDue?.toBigDecimalOrNull(),
-                )
-            request.vatBreakdown?.let { repository.replaceVatBreakdown(invoice.id.value, it.toVatRows()) }
-
-            // Hand-keyed invoices used to get no supplier at all — only ParsedInvoiceWriter resolved
-            // one. That left every scanned invoice out of the creditor's open balance and YTD spend,
-            // and out of the three match signals keyed on supplier_id (IBAN -> single open invoice,
-            // fuzzy name, subset-sum), i.e. exactly the population least able to match on a
-            // structured reference.
-            //
-            // Best-effort for the same reason the parse path is: an unresolvable creditor should not
-            // cost us the invoice, which stands on its own and can be linked by hand later. The same
-            // caveat applies — this runs inside the caller's transaction, so a resolver failure that
-            // is a *database* error still poisons it, and only a savepoint would change that.
-            runCatching { supplierResolver.resolveAndLink(invoice) }
-                .onFailure { logger.warn("Supplier resolution failed for invoice {}", invoice.id.value, it) }
-
-            invoice.toDto()
-        }
+                // Provenance is ours to stamp, never the request's; a typed invoice has no e-invoice format.
+                val header = request.toHeader(eInvoiceFormat = null, extractionSource = MANUAL_EXTRACTION_SOURCE)
+                val invoice = invoices.create(documentId, header)
+                request.vatBreakdown?.let { invoices.replaceVatBreakdown(invoice.id, it.toVatRows()) }
+                invoice.id to aggregateOf(reread(invoice.id)).toDto()
+            }
+        // After the invoice committed; the response does not depend on it (InvoiceDto carries no supplier).
+        assignSupplierQuietly(invoiceId)
+        return dto
+    }
 
     override suspend fun updateInvoiceSupplierContent(
         invoiceId: Long,
         request: DocumentDto.InvoiceContentRequestDto,
     ): DocumentDto.InvoiceDto =
-        dbQuery {
+        tx.run(write = true) {
             validated { request.validate() }
-            val invoice = repository.getInvoice(invoiceId) ?: throw invoiceNotFound(invoiceId)
+            val invoice = invoices.findById(invoiceId) ?: throw invoiceNotFound(invoiceId)
             requireNotCancelled(invoice)
 
             // Supplier-asserted content came from the supplier's own XML; a typed replacement holds
             // nothing better. The operator asked for this explicitly, so silence would mean they
             // retype a supplier's data and are told nothing — this is the live provenance guard.
-            if (invoice.extractionSource == ParsedInvoiceWriter.EXTRACTION_SOURCE) {
+            if (invoice.header.extractionSource == ParsedInvoiceWriter.EXTRACTION_SOURCE) {
                 throw supplierContentReadOnly(invoiceId)
             }
 
-            val updated =
-                repository.updateInvoice(
-                    invoiceId = invoiceId,
-                    // Provenance travels with the row, not with the request.
-                    eInvoiceFormat = invoice.eInvoiceFormat,
-                    extractionSource = invoice.extractionSource,
-                    invoiceNumber = request.invoiceNumber,
-                    issueDate = request.issueDate?.let { parseDate(it) },
-                    dueDate = request.dueDate?.let { parseDate(it) },
-                    deliveryDate = request.deliveryDate?.let { parseDate(it) },
-                    currency = request.currency,
-                    invoiceTypeCode = request.invoiceTypeCode,
-                    precedingInvoiceReference = request.precedingInvoiceReference,
-                    buyerReference = request.buyerReference,
-                    sellerName = request.sellerName,
-                    sellerVatId = request.sellerVatId,
-                    sellerTaxNumber = request.sellerTaxNumber,
-                    sellerStreet = request.sellerStreet,
-                    sellerZip = request.sellerZip,
-                    sellerCity = request.sellerCity,
-                    sellerCountry = request.sellerCountry,
-                    sellerPhone = request.sellerPhone,
-                    sellerEmail = request.sellerEmail,
-                    paymentIban = request.paymentIban,
-                    paymentReference = request.paymentReference,
-                    paymentTermsText = request.paymentTermsText,
-                    lineNetTotal = request.lineNetTotal?.toBigDecimalOrNull(),
-                    taxExclusiveTotal = request.taxExclusiveTotal?.toBigDecimalOrNull(),
-                    taxTotal = request.taxTotal?.toBigDecimalOrNull(),
-                    taxInclusiveTotal = request.taxInclusiveTotal?.toBigDecimalOrNull(),
-                    amountDue = request.amountDue?.toBigDecimalOrNull(),
+            // Provenance travels with the row, not with the request.
+            val header =
+                request.toHeader(
+                    eInvoiceFormat = invoice.header.eInvoiceFormat,
+                    extractionSource = invoice.header.extractionSource,
                 )
-            request.vatBreakdown?.let { repository.replaceVatBreakdown(invoiceId, it.toVatRows()) }
-            updated.toDto()
+            if (!invoices.updateHeader(invoiceId, header)) throw invoiceNotFound(invoiceId)
+            request.vatBreakdown?.let { invoices.replaceVatBreakdown(invoiceId, it.toVatRows()) }
+            aggregateOf(reread(invoiceId)).toDto()
         }
 
     /**
      * Booking-only update: the request carries no supplier-asserted field, and a null field means
-     * "leave unchanged" all the way down to [DocumentRepository.upsertInvoiceBooking]. Clearing is
+     * "leave unchanged" all the way down to [InvoiceRecordRepository.upsertBooking]. Clearing is
      * explicit, through `clearFields`.
      */
     override suspend fun updateInvoiceBooking(
         invoiceId: Long,
         request: DocumentDto.UpdateInvoiceBookingRequestDto,
     ): DocumentDto.InvoiceDto =
-        dbQuery {
+        tx.run(write = true) {
             validated { request.validate() }
-            val invoice = repository.getInvoice(invoiceId) ?: throw invoiceNotFound(invoiceId)
+            val invoice = invoices.findById(invoiceId) ?: throw invoiceNotFound(invoiceId)
             requireNotCancelled(invoice)
-            val booking =
-                repository.upsertInvoiceBooking(
-                    invoiceId = invoiceId,
+            invoices.upsertBooking(
+                invoiceId,
+                InvoiceBookingChange(
                     accountNo = request.accountNo,
                     bpAccountNo = request.bpAccountNo,
                     buCode = request.buCode,
@@ -1296,41 +1276,66 @@ class DocumentManagementServiceImpl(
                     paymentDunningBlock = request.paymentDunningBlock,
                     paidAt = request.paidAt?.let { parseDate(it) },
                     clearFields = request.clearFields?.toSet() ?: emptySet(),
-                )
-            // Defensive: take the booking straight from the writer rather than through the
-            // invoice's back-reference, so the response cannot depend on how Exposed caches a
-            // referrer that was created in this same transaction. No staleness has been observed
-            // — `InvoiceBookingServiceTest` asserts the booking is visible on the returned DTO
-            // either way. (`invoice.refresh()` would not be the alternative: it reloads column
-            // values, not referrer caches.)
-            invoice.toDto().copy(booking = booking.toDto())
+                ),
+            )
+            // The booking write never touches `invoice`, so the record read above is still current.
+            aggregateOf(invoice).toDto()
         }
+
+    /** The stored invoice after a write in the same transaction. */
+    private fun reread(invoiceId: Long): InvoiceRecord = checkNotNull(invoices.findById(invoiceId)) { "Invoice $invoiceId vanished" }
+
+    /**
+     * The supplier-asserted header a hand capture or edit writes: every field from [this] request except
+     * the provenance pair, which is the caller's to supply (stamped on create, carried from the row on update).
+     */
+    private fun DocumentDto.InvoiceContentRequestDto.toHeader(
+        eInvoiceFormat: String?,
+        extractionSource: String,
+    ): InvoiceHeader =
+        InvoiceHeader(
+            eInvoiceFormat = eInvoiceFormat,
+            extractionSource = extractionSource,
+            invoiceNumber = invoiceNumber,
+            issueDate = issueDate?.let { parseDate(it) },
+            dueDate = dueDate?.let { parseDate(it) },
+            deliveryDate = deliveryDate?.let { parseDate(it) },
+            currency = currency,
+            invoiceTypeCode = invoiceTypeCode,
+            precedingInvoiceReference = precedingInvoiceReference,
+            buyerReference = buyerReference,
+            sellerName = sellerName,
+            sellerVatId = sellerVatId,
+            sellerTaxNumber = sellerTaxNumber,
+            sellerStreet = sellerStreet,
+            sellerZip = sellerZip,
+            sellerCity = sellerCity,
+            sellerCountry = sellerCountry,
+            sellerPhone = sellerPhone,
+            sellerEmail = sellerEmail,
+            paymentIban = paymentIban,
+            paymentReference = paymentReference,
+            paymentTermsText = paymentTermsText,
+            lineNetTotal = lineNetTotal?.toBigDecimalOrNull(),
+            taxExclusiveTotal = taxExclusiveTotal?.toBigDecimalOrNull(),
+            taxTotal = taxTotal?.toBigDecimalOrNull(),
+            taxInclusiveTotal = taxInclusiveTotal?.toBigDecimalOrNull(),
+            amountDue = amountDue?.toBigDecimalOrNull(),
+        )
 
     override suspend fun updateDocumentStatus(
         documentId: Long,
         status: ProcessingStatus,
     ): DocumentDto.DocumentResponseDto =
-        dbQuery {
+        tx.run(write = true) {
             if (status !in OPERATOR_SETTABLE_STATUSES) {
                 throw validationFailed(
                     "processingStatus $status is not settable by an operator; " +
                         "expected one of $OPERATOR_SETTABLE_STATUSES",
                 )
             }
-            val document =
-                repository.updateProcessingStatus(documentId, status) ?: throw documentNotFound(documentId)
-            toDto(
-                document,
-                kassenbuchLinks,
-                repository.getInvoiceBySourceDocument(document.id.value),
-                repository.getBankStatementBySourceDocument(document.id.value),
-            )
-        }
-
-    override suspend fun getBankStatement(id: Long): DocumentDto.BankStatementDto =
-        dbQuery {
-            val statement = repository.getBankStatement(id) ?: throw bankStatementNotFound(id)
-            statement.toDto()
+            if (!documents.updateProcessingStatus(documentId, status)) throw documentNotFound(documentId)
+            writeResponse(checkNotNull(documents.findById(documentId)))
         }
 
     override suspend fun copyDocument(
@@ -1340,10 +1345,7 @@ class DocumentManagementServiceImpl(
         val documentStoragePath = configManager.getDocumentStoragePath()
 
         // Read source metadata (inside a read transaction).
-        val source =
-            dbQuery {
-                repository.findById(sourceDocumentId) ?: throw documentNotFound(sourceDocumentId)
-            }
+        val source = tx.run { documents.findById(sourceDocumentId) ?: throw documentNotFound(sourceDocumentId) }
         val sourceFileType = source.fileType
         val sourceMediaType = source.mediaType
         val sourceContentHash = source.contentHash
@@ -1374,18 +1376,20 @@ class DocumentManagementServiceImpl(
         }
 
         val newId =
-            dbQuery {
-                repository
+            tx.run(write = true) {
+                documents
                     .create(
-                        filename = "copy-of-$sourceFilename",
-                        fileType = sourceFileType,
-                        filePath = relativePath,
-                        fileSize = bytes.size.toLong(),
-                        uploadedAt = now,
-                        uploadedBy = copiedBy,
-                        contentHash = sourceContentHash,
-                        mediaType = sourceMediaType,
-                    ).id.value
+                        NewDocument(
+                            filename = "copy-of-$sourceFilename",
+                            fileType = sourceFileType,
+                            filePath = relativePath,
+                            fileSize = bytes.size.toLong(),
+                            uploadedAt = now,
+                            uploadedBy = copiedBy,
+                            contentHash = sourceContentHash,
+                            mediaType = sourceMediaType,
+                        ),
+                    ).id
             }
         logger.info("copyDocument: copied document {} -> {}", sourceDocumentId, newId)
         return newId
@@ -1425,12 +1429,12 @@ class DocumentManagementServiceImpl(
      * detach it from the correction that neutralises it, and the correction is ours, not an
      * operator's to retype. The client disables the form; this is the server half of that guard.
      */
-    private fun requireNotCancelled(invoice: Invoice) {
-        if (!InvoiceStorno.isFrozen(invoice)) return
+    private fun requireNotCancelled(invoice: InvoiceRecord) {
+        if (!storno.isFrozen(invoice)) return
         throw PosException(
             PosErrorCode.INVOICE_CANCELLED_READ_ONLY,
             HttpStatusCode.Conflict,
-            "Invoice with id=${invoice.id.value} is cancelled or is a cancellation; it is read-only",
+            "Invoice with id=${invoice.id} is cancelled or is a cancellation; it is read-only",
         )
     }
 
@@ -1459,9 +1463,9 @@ class DocumentManagementServiceImpl(
      * `toBigDecimalOrNull(value)` — those are top-level functions taking a parameter and they pin
      * scale 2, which would round a four-decimal `DECIMAL(19,4)` value on the way in.
      */
-    private fun List<DocumentDto.VatBreakdownDto>.toVatRows(): List<DocumentRepository.VatBreakdownRow> =
+    private fun List<DocumentDto.VatBreakdownDto>.toVatRows(): List<VatBreakdownRow> =
         map { row ->
-            DocumentRepository.VatBreakdownRow(
+            VatBreakdownRow(
                 vatCategoryCode = row.vatCategoryCode,
                 vatRate =
                     row.vatRate.toBigDecimalOrNull()
@@ -1477,13 +1481,6 @@ class DocumentManagementServiceImpl(
                 description = row.description,
             )
         }
-
-    private fun bankStatementNotFound(id: Long) =
-        PosException(
-            PosErrorCode.RESOURCE_NOT_FOUND,
-            HttpStatusCode.NotFound,
-            "Bank statement with id=$id not found",
-        )
 
     private fun documentLinkNotFound(linkId: Long) =
         PosException(
@@ -1563,7 +1560,7 @@ class DocumentManagementServiceImpl(
 
     private fun duplicateContent() =
         PosException(
-            PosErrorCode.VALIDATION_FAILED,
+            PosErrorCode.DOCUMENT_DUPLICATE_CONTENT,
             HttpStatusCode.Conflict,
             "Document with identical content already exists",
         )

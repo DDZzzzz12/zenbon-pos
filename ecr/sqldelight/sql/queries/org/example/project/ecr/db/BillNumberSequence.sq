@@ -1,0 +1,23 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- The Kassenbeleg counter (one row per month, period = 'yyMM'). next_value is what the NEXT issuance hands
+-- out. An issuance increments first: the UPDATE takes the row lock a SELECT ... FOR UPDATE used to take, and
+-- the value is read back after it (BillNumberAllocator).
+
+find:
+SELECT bill_number_sequence.next_value
+FROM bill_number_sequence
+WHERE bill_number_sequence.period = ?;
+
+insert:
+INSERT INTO bill_number_sequence(period, next_value) VALUES (?, ?);
+
+increment:
+UPDATE bill_number_sequence SET next_value = next_value + 1 WHERE period = ?;
+
+-- The bill numbers matching :prefix (`RE-<yyMM>%`); the repository parses the suffix after the last '-'.
+issuedInPeriod:
+SELECT bill.bill_number
+FROM bill
+WHERE bill.bill_number LIKE :prefix;

@@ -11,12 +11,12 @@ import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.ApiResponseDto
 import org.example.project.core.domain.dto.setup.EntryLogDto
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.audit.domain.models.EntryLog
+import org.example.project.db.Transactor
+import org.example.project.features.audit.domain.models.EntryLogRecord
 import org.example.project.features.audit.domain.repository.EntryLogRepository
 import org.example.project.features.audit.domain.service.EntryLogService
 import org.example.project.features.audit.mapper.toResponseDto
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 import org.slf4j.LoggerFactory
 import java.util.Base64
 import kotlin.math.ceil
@@ -29,13 +29,15 @@ import kotlin.math.ceil
  */
 class EntryLogServiceImpl(
     private val repository: EntryLogRepository,
+    private val tx: Transactor,
 ) : EntryLogService {
     private val logger = LoggerFactory.getLogger(EntryLogServiceImpl::class.java)
 
     override suspend fun getLogsByEntityId(entityId: String): List<EntryLogDto.EntryLogResponseDto> {
         logger.debug("getLogsByEntityId: entityId={}", entityId)
-        return dbQuery {
-            repository.getLogsByEntityId(entityId).map { it.toResponseDto() }
+        return tx.run(write = false) {
+            val rows = repository.getLogsByEntityId(entityId)
+            toDtos(rows)
         }
     }
 
@@ -46,15 +48,15 @@ class EntryLogServiceImpl(
             query.pageSize,
             query.cursor != null,
         )
-        // Decode outside dbQuery — a malformed cursor is a request error, not a DB error.
+        // Decode outside the transaction — a malformed cursor is a request error, not a DB error.
         val cursor = query.cursor?.let { decodeCursor(it) }
-        return dbQuery {
+        return tx.run(write = false) {
             val (totalItems, rows) = repository.findPaginated(query, cursor?.first, cursor?.second)
             // The repository fetches one look-ahead row beyond the page to detect
             // whether more rows exist; trim it before mapping.
             val hasMore = rows.size > query.pageSize
             val pageRows = if (hasMore) rows.subList(0, query.pageSize) else rows
-            val dtos = pageRows.map { it.toResponseDto() }
+            val dtos = toDtos(pageRows)
             // nextCursor is emitted in BOTH modes so offset clients can switch to
             // keyset paging after any page.
             val nextCursor = if (hasMore) encodeCursor(pageRows.last()) else null
@@ -77,6 +79,12 @@ class EntryLogServiceImpl(
         }
     }
 
+    /** Maps rows to DTOs, resolving every row's employee number with one lookup. */
+    private fun toDtos(rows: List<EntryLogRecord>): List<EntryLogDto.EntryLogResponseDto> {
+        val numbers = repository.employeeNumbers(rows.mapNotNull { it.employeeId }.toSet())
+        return rows.map { it.toResponseDto(it.employeeId?.let(numbers::get)) }
+    }
+
     /**
      * Encode a keyset cursor for the given last-row-of-page entity.
      *
@@ -84,8 +92,8 @@ class EntryLogServiceImpl(
      * clients; both components are needed to continue the `(created_at DESC, id DESC)`
      * keyset on the server.
      */
-    private fun encodeCursor(last: EntryLog): String {
-        val raw = "${last.createdAt}|${last.id.value}"
+    private fun encodeCursor(last: EntryLogRecord): String {
+        val raw = "${last.createdAt}|${last.id}"
         return Base64.getUrlEncoder().withoutPadding().encodeToString(raw.encodeToByteArray())
     }
 

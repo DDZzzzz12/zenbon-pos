@@ -14,6 +14,7 @@ import org.example.project.core.error.PosErrorCode
 import org.example.project.features.tse.data.provider.local.LocalTseSelfTest
 import org.example.project.features.tse.data.provider.local.TsePowerLossRecovery
 import org.example.project.features.tse.data.service.TseSigningRetryService
+import org.example.project.features.tse.domain.models.TseEnqueueRequest
 import org.example.project.features.tse.domain.service.TseSigningQueueService
 import org.example.project.infrastructure.errors.PosException
 import org.junit.jupiter.api.DisplayName
@@ -304,6 +305,8 @@ class TsePowerLossRecoveryTest {
             reasonText: String,
             openTseTransactionNumber: Long?,
         ): TseSigningQueueDto.QueueEntryResponseDto = throw NotImplementedError()
+
+        override fun enqueueInTransaction(request: TseEnqueueRequest): TseSigningQueueDto.QueueEntryResponseDto = throw NotImplementedError()
 
         override suspend fun processEntry(queueEntryId: Long): TseSigningQueueDto.QueueEntryResponseDto = throw NotImplementedError()
 

@@ -1,0 +1,35 @@
+-- document_links (DocumentRecordRepositoryImpl). No identifier of the table is quoted. The pair
+-- (document_id, bank_statement_document_id) is unique (document_links_document_id_bank_statement_document_id_unique);
+-- countLink is the friendly check in front of it. linked_by is text (an employee UUID string).
+
+insertLink:
+INSERT INTO document_links (document_id, bank_statement_document_id, linked_by, linked_at, notes)
+VALUES (:documentId, :bankStatementDocumentId, :linkedBy, :linkedAt, :notes);
+
+selectLinkById:
+SELECT document_links.id, document_links.document_id, document_links.bank_statement_document_id,
+       document_links.linked_by, document_links.linked_at, document_links.notes
+FROM document_links
+WHERE document_links.id = :id;
+
+countLink:
+SELECT COUNT(document_links.id)
+FROM document_links
+WHERE document_links.document_id = :documentId AND document_links.bank_statement_document_id = :bankStatementDocumentId;
+
+selectLinksByDocumentIds:
+SELECT document_links.id, document_links.document_id, document_links.bank_statement_document_id,
+       document_links.linked_by, document_links.linked_at, document_links.notes
+FROM document_links
+WHERE document_links.document_id IN ?
+ORDER BY document_links.id;
+
+selectLinksByStatementIds:
+SELECT document_links.id, document_links.document_id, document_links.bank_statement_document_id,
+       document_links.linked_by, document_links.linked_at, document_links.notes
+FROM document_links
+WHERE document_links.bank_statement_document_id IN ?
+ORDER BY document_links.id;
+
+deleteLink:
+DELETE FROM document_links WHERE document_links.id = :id;

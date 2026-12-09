@@ -8,29 +8,28 @@ import kotlinx.datetime.LocalDateTime
 import kotlinx.serialization.json.Json
 import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.dto.monthlyclose.MonthlyCloseDto
-import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
-import org.example.project.features.bill.database.tables.BillVatDetailTable
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
-import org.example.project.features.payment.database.tables.PaymentTable
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.zBon.domain.models.ZBon
+import org.example.project.core.domain.enums.tse.TseSigningStatus
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.testutils.testKassenbuchDocuments
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.fiscal.billRow
+import org.example.project.testutils.seed.fiscal.kassenbuchEntry
+import org.example.project.testutils.seed.fiscal.paymentRow
+import org.example.project.testutils.seed.fiscal.sessionOwner
+import org.example.project.testutils.seed.fiscal.zBonRow
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import java.math.BigDecimal
+import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.time.ExperimentalTime
 
+/** On TestDb: closings, bills and their payment/VAT rows are fiscal fixture rows (row builder). */
 @OptIn(ExperimentalTime::class)
+@Tag("testdb")
 @DisplayName("GET /api/v1/monthly-close integration tests")
 class MonthlyCloseRouteIntegrationTest {
     private val responseJson = Json { ignoreUnknownKeys = true }
@@ -46,29 +45,13 @@ class MonthlyCloseRouteIntegrationTest {
      * default to zero; only startTime/endTime/zbonNummer are configurable here.
      */
     private fun seedZBon(
-        shop: ShopInfo,
-        employee: org.example.project.features.employee.domain.models.Employee,
+        seed: TestSeed,
+        shopId: Long,
+        employee: UUID,
         startTime: LocalDateTime,
         endTime: LocalDateTime,
         zbonNummer: Long,
-    ): ZBon =
-        transaction {
-            ZBon.new {
-                this.shopInfo = shop
-                this.employee = employee
-                this.startTime = startTime
-                this.endTime = endTime
-                this.cancelledAmount = BigDecimal.ZERO
-                this.totalPosRevenue = BigDecimal.ZERO
-                this.adminTip = BigDecimal.ZERO
-                this.openingBalance = BigDecimal.ZERO
-                this.expenses = BigDecimal.ZERO
-                this.cashRevenue = BigDecimal.ZERO
-                this.closingBalance = BigDecimal.ZERO
-                this.createdAt = currentTimeStamp()
-                this.zbonNummer = zbonNummer
-            }
-        }
+    ): Long = seed.zBonRow(shopId, employee, startTime, endTime, zbonNummer, createdAt = currentTimeStamp())
 
     /**
      * Seeds a minimal closed Bill row directly.
@@ -77,24 +60,21 @@ class MonthlyCloseRouteIntegrationTest {
      * it is visible to [existsClosedBillsBetween].
      */
     private fun seedBill(
-        employee: org.example.project.features.employee.domain.models.Employee,
-        tableSession: org.example.project.features.table.domain.models.TableSession,
+        seed: TestSeed,
+        employee: UUID,
+        sessionId: Long,
         startTime: LocalDateTime,
         endTime: LocalDateTime,
         billNumber: String,
-    ) = transaction {
-        org.example.project.features.bill.domain.models.Bill.new {
-            this.employeeId = employee
-            this.tableSession = tableSession
-            this.billNumber = billNumber
-            this.billAmount = BigDecimal("10.0000")
-            this.paidAmount = BigDecimal("10.0000")
-            this.startTime = startTime
-            this.endTime = endTime
-            this.tseSigningStatus = org.example.project.core.domain.enums.tse.TseSigningStatus.SIGNED
-            this.isTraining = false
-        }
-    }
+    ) = seed.billRow(
+        employeeId = employee,
+        sessionId = sessionId,
+        billNumber = billNumber,
+        billAmount = "10.0000",
+        startTime = startTime,
+        endTime = endTime,
+        status = TseSigningStatus.SIGNED,
+    )
 
     // -------------------------------------------------------------------------
     // E2E-2026-09-18 #9 — the Monatsabschluss is shop-wide
@@ -103,44 +83,33 @@ class MonthlyCloseRouteIntegrationTest {
     @Test
     fun `KPIs count every employee's bills, not only the requester's`() {
         val at = LocalDateTime(2026, 6, 10, 12, 0, 0)
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                TestData.createManager()
-                val vat = TestData.createDefaultVatRates().first { it.vatRate == BigDecimal("0.1900") }
-                val cash = TestData.createPaymentType(name = "BAR", isCash = true)
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                db.seed.manager()
+                val vat = db.seed.defaultVatRates().first() // A, 19 %
+                val cash = db.seed.paymentType(name = "BAR", isCash = true)
                 // The session's owner is a cashier, not the manager who asks for the close.
-                val tws = TestData.createTableWithSession("MCW")
-                transaction {
-                    val bill =
-                        org.example.project.features.bill.domain.models.Bill.new {
-                            this.employeeId = tws.session.employeeId
-                            this.tableSession = tws.session
-                            this.billNumber = "MCW-1"
-                            this.billAmount = BigDecimal("11.9000")
-                            this.paidAmount = BigDecimal("11.9000")
-                            this.startTime = at
-                            this.endTime = at
-                            this.isTraining = false
-                        }
-                    PaymentTable.insert {
-                        it[billId] = bill.id
-                        it[paymentTypeId] = cash.id
-                        it[amount] = BigDecimal("11.9000")
-                        it[paymentStatus] = PaymentStatus.COMPLETED
-                        it[paymentTime] = at
-                        it[currency] = "EUR"
-                    }
-                    BillVatDetailTable.insert {
-                        it[billId] = bill.id
-                        it[vatId] = vat.id
-                        it[netAmount] = BigDecimal("10.0000")
-                        it[vatAmount] = BigDecimal("1.9000")
-                        it[totalAmount] = BigDecimal("11.9000")
-                    }
-                }
+                val tws = db.seed.tableWithSession("MCW")
+                val bill =
+                    db.seed.billRow(
+                        employeeId = db.seed.sessionOwner(tws.sessionId),
+                        sessionId = tws.sessionId,
+                        billNumber = "MCW-1",
+                        billAmount = "11.9000",
+                        startTime = at,
+                    )
+                db.seed.paymentRow(bill, cash.id, "11.9000", at)
+                db.seed.rows.insert(
+                    "bill_vat_detail",
+                    "bill_id" to bill,
+                    "vat_id" to vat,
+                    "net_amount" to "10.0000",
+                    "vat_amount" to "1.9000",
+                    "total_amount" to "11.9000",
+                )
             },
-        ) { client ->
+        ) { client, _ ->
             val token = TestAuthHelper.loginAs(client, "manager")
             val response =
                 client.get(
@@ -164,37 +133,35 @@ class MonthlyCloseRouteIntegrationTest {
         val now = currentTimeStamp()
         val from = LocalDateTime(now.year, now.month, now.day, 0, 0, 0)
         val to = LocalDateTime(now.year, now.month, now.day, 23, 59, 59)
-        testApp(
-            setupData = {
-                transaction {
-                    val shop = TestData.createShopInfo()
-                    val manager = TestData.createManager()
-                    val tresor = CashBookRepositoryImpl().create(shop, "Tresor", isFiscal = false, datevAccount = "1010")
+        testDbApp(
+            setupData = { db ->
+                val shop = db.seed.shop()
+                val manager = db.seed.manager()
+                val tresor = db.seed.cashBook(shop.shopId, "Tresor", isFiscal = false, datevAccount = "1010")
 
-                    fun entry(
-                        amount: String,
-                        text: String,
-                        belegNr: String,
-                        bookId: Long?,
-                    ) = KassenbuchRepositoryImpl(testKassenbuchDocuments()).createEntry(
-                        shop = shop,
-                        employee = manager,
-                        headerData =
-                            KassenbuchDto.KassenbuchData(
-                                entryType = KassenbuchEntryType.CASH_SALE,
-                                belegNr = belegNr,
-                                vorzBetrag = amount,
-                                belegDatum = "01.01.2026",
-                                belegtext = text,
-                                cashBookId = bookId,
-                            ),
-                        lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = amount, ustSatz = "19")),
-                    )
-                    entry("100.00", "Ladenkasse-Eintrag", "MC-1", null) // null = the fiscal Ladenkasse
-                    entry("7.00", "Tresor-Eintrag", "MC-2", tresor.id.value) // later, another book
-                }
+                fun entry(
+                    amount: String,
+                    text: String,
+                    belegNr: String,
+                    bookId: Long?,
+                ) = db.seed.kassenbuchEntry(
+                    shopId = shop.shopId,
+                    employeeId = manager.id,
+                    headerData =
+                        KassenbuchDto.KassenbuchData(
+                            entryType = KassenbuchEntryType.CASH_SALE,
+                            belegNr = belegNr,
+                            vorzBetrag = amount,
+                            belegDatum = "01.01.2026",
+                            belegtext = text,
+                            cashBookId = bookId,
+                        ),
+                    lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = amount, ustSatz = "19")),
+                )
+                entry("100.00", "Ladenkasse-Eintrag", "MC-1", null) // null = the fiscal Ladenkasse
+                entry("7.00", "Tresor-Eintrag", "MC-2", tresor.id) // later, another book
             },
-        ) { client ->
+        ) { client, _ ->
             val token = TestAuthHelper.loginAs(client, "manager")
             val response =
                 client.get(
@@ -234,14 +201,14 @@ class MonthlyCloseRouteIntegrationTest {
         val z2Start = z1End // exact chain: no gap
         val z2End = LocalDateTime(2026, 6, 30, 23, 59, 59)
 
-        testApp(
-            setupData = {
-                val shop = TestData.createShopInfo()
-                val manager = TestData.createManager()
-                seedZBon(shop, manager, z1Start, z1End, zbonNummer = 1L)
-                seedZBon(shop, manager, z2Start, z2End, zbonNummer = 2L)
+        testDbApp(
+            setupData = { db ->
+                val shop = db.seed.shop().shopId
+                val manager = db.seed.manager().id
+                seedZBon(db.seed, shop, manager, z1Start, z1End, zbonNummer = 1L)
+                seedZBon(db.seed, shop, manager, z2Start, z2End, zbonNummer = 2L)
             },
-        ) { client ->
+        ) { client, _ ->
             val token = TestAuthHelper.loginAs(client, "manager")
             val response =
                 client.get(
@@ -303,24 +270,25 @@ class MonthlyCloseRouteIntegrationTest {
         val billStart = LocalDateTime(2026, 6, 14, 10, 0, 0)
         val billEnd = LocalDateTime(2026, 6, 14, 10, 30, 0)
 
-        testApp(
-            setupData = {
-                val shop = TestData.createShopInfo()
-                val manager = TestData.createManager()
-                seedZBon(shop, manager, z1Start, z1End, zbonNummer = 1L)
-                seedZBon(shop, manager, z2Start, z2End, zbonNummer = 2L)
+        testDbApp(
+            setupData = { db ->
+                val shop = db.seed.shop().shopId
+                val manager = db.seed.manager().id
+                seedZBon(db.seed, shop, manager, z1Start, z1End, zbonNummer = 1L)
+                seedZBon(db.seed, shop, manager, z2Start, z2End, zbonNummer = 2L)
 
                 // TableSession is required by Bill; create a minimal one
-                val tableWithSession = TestData.createTableWithSession(tableNumber = "GAP1")
+                val tableWithSession = db.seed.tableWithSession(tableNumber = "GAP1")
                 seedBill(
+                    db.seed,
                     employee = manager,
-                    tableSession = tableWithSession.session,
+                    sessionId = tableWithSession.sessionId,
                     startTime = billStart,
                     endTime = billEnd,
                     billNumber = "GAP-BILL-001",
                 )
             },
-        ) { client ->
+        ) { client, _ ->
             val token = TestAuthHelper.loginAs(client, "manager")
             val response =
                 client.get(
@@ -356,6 +324,53 @@ class MonthlyCloseRouteIntegrationTest {
                 "Expected no_bills_outside_zbon to be FAILED",
             )
             assertTrue(check.affectedCount >= 1, "Expected affectedCount >= 1, got ${check.affectedCount}")
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // R6-Q2 (b): the prior closing on an end_time tie is the higher id
+    // -------------------------------------------------------------------------
+
+    /**
+     * Two closings end at the same instant before the period (two shops closing together). The boundary gap is
+     * reported after the one with the higher id (`ZBonRecordRepository.lastClosedBefore`); base's entity read had no
+     * tie-break and returned the lower id on H2.
+     */
+    @Test
+    fun `on an end_time tie before the period the boundary gap follows the higher id`() {
+        var ids = 0L to 0L
+        testDbApp(
+            setupData = { db ->
+                val shop = db.seed.shop().shopId
+                val manager = db.seed.manager().id
+                val tieEnd = LocalDateTime(2026, 5, 31, 22, 0, 0)
+                val lower = seedZBon(db.seed, shop, manager, LocalDateTime(2026, 5, 31, 0, 0, 0), tieEnd, zbonNummer = 1L)
+                val higher = seedZBon(db.seed, shop, manager, LocalDateTime(2026, 5, 30, 0, 0, 0), tieEnd, zbonNummer = 2L)
+                ids = lower to higher
+            },
+        ) { client, _ ->
+            val (lower, higher) = ids
+            assertTrue(higher > lower, "precondition: the second closing has the higher id")
+            val token = TestAuthHelper.loginAs(client, "manager")
+            val response =
+                client.get(
+                    "/api/v1/monthly-close?periodStart=2026-06-01T00:00:00&periodEnd=2026-07-01T00:00:00" +
+                        "&comparePreviousPeriod=false&cadence=MANUAL",
+                ) { bearerAuth(token) }
+            assertEquals(HttpStatusCode.OK, response.status)
+            val body = responseJson.decodeFromString<MonthlyCloseDto.MonthlyCloseResponseDto>(response.bodyAsText())
+
+            assertEquals(
+                listOf(
+                    MonthlyCloseDto.ZBonChainGapDto(
+                        afterZBonId = higher,
+                        gapStart = "2026-05-31T22:00",
+                        gapEnd = "2026-07-01T00:00",
+                        hasBillsInGap = false,
+                    ),
+                ),
+                body.zBonRollup.chainGaps,
+            )
         }
     }
 }

@@ -51,7 +51,7 @@ class RestorePermissionGroupRepairTest {
      *
      * The DDL mirrors V85 and `EmployeeTable` rather than being convenient, in one respect that
      * matters: `employees.employee_id`, `created_at` and `updated_at`, and `permission_group`'s two
-     * timestamps, are NOT NULL with **no** column default — Exposed supplies a `clientDefault`, not a
+     * timestamps, are NOT NULL with **no** column default — the former Exposed table supplied a `clientDefault`, not a
      * DB one. A fixture that added `DEFAULT NOW()` here would let an INSERT that omits them pass
      * under test and fail on exactly the installs the repair exists for.
      *
@@ -209,7 +209,7 @@ class RestorePermissionGroupRepairTest {
             assertEquals(
                 EmployeeRole.TERMINAL_DEVICE.name,
                 groupCodeOf(conn, TerminalEmployee.USERNAME),
-                "a pre-V79 archive carries no device principal; SchemaManager resolves it by role, " +
+                "a pre-V79 archive carries no device principal; BootSeeds resolves it by role, " +
                     "so the repair must provision one",
             )
             // Deliberately the empty string: no verifier accepts it, so the account cannot be

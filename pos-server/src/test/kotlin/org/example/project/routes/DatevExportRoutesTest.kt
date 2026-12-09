@@ -3,14 +3,15 @@ package org.example.project.routes
 import io.ktor.client.request.*
 import io.ktor.http.*
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.Disabled
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 
+@Tag("testdb")
 @DisplayName("Datev Export Routes")
 class DatevExportRoutesTest {
     @Nested
@@ -25,16 +26,16 @@ class DatevExportRoutesTest {
     inner class GetPreview {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/timetracking/datev/preview?year=2026&month=3")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 when year missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/timetracking/datev/preview?month=3") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -42,9 +43,9 @@ class DatevExportRoutesTest {
 
         @Test
         fun `returns 400 when month missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/timetracking/datev/preview?year=2026") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -52,9 +53,9 @@ class DatevExportRoutesTest {
 
         @Test
         fun `returns 200 with valid params`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/timetracking/datev/preview?year=2026&month=3") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -73,16 +74,16 @@ class DatevExportRoutesTest {
     inner class GetExport {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/timetracking/datev/export?year=2026&month=3")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 when year missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/timetracking/datev/export?month=3") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -90,9 +91,9 @@ class DatevExportRoutesTest {
 
         @Test
         fun `returns 400 when month missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/timetracking/datev/export?year=2026") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -111,16 +112,16 @@ class DatevExportRoutesTest {
     inner class GetPdf {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/timetracking/datev/pdf?employeeId=emp1&year=2026&month=3")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 when employeeId missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/timetracking/datev/pdf?year=2026&month=3") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -128,9 +129,9 @@ class DatevExportRoutesTest {
 
         @Test
         fun `returns 400 when year missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/timetracking/datev/pdf?employeeId=emp1&month=3") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -138,9 +139,9 @@ class DatevExportRoutesTest {
 
         @Test
         fun `returns 400 when month missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/timetracking/datev/pdf?employeeId=emp1&year=2026") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -152,7 +153,7 @@ class DatevExportRoutesTest {
     inner class AdHocApExclude {
         @Test
         fun `returns 401 without auth even with excludeKassenbuchLinked param`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.get(
                         "/api/v1/datev/export/ad-hoc?type=AP_LEDGER&startDate=2026-01-01&endDate=2026-12-31&excludeKassenbuchLinked=false",
@@ -166,7 +167,7 @@ class DatevExportRoutesTest {
     inner class AdHocBuchungsstapelBelege {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.get(
                         "/api/v1/datev/export/ad-hoc?type=BUCHUNGSSTAPEL_MIT_BELEGEN&startDate=2026-01-01&endDate=2026-12-31",

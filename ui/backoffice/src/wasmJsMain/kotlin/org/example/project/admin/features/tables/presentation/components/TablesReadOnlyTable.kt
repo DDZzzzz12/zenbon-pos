@@ -17,6 +17,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import org.example.project.admin.core.presentation.strings.AdminStringKeys
 import org.example.project.core.data.models.RTable
+import org.example.project.core.presentation.strings.keys.BackOfficeErrorKeys
 import org.example.project.core.presentation.strings.keys.CommonKeys
 import org.example.project.core.presentation.strings.keys.SettingsKeys
 import org.example.project.core.presentation.strings.str
@@ -87,7 +88,16 @@ fun TablesReadOnlyTable(
                     val size = touchTargetSize(32.dp)
                     PosIconButton(Icons.Default.Edit, str(CommonKeys.edit), { onEdit(table) }, size = size, iconSize = 18.dp)
                     PosIconButton(Icons.Default.Link, str(SettingsKeys.canCombineWith), { onOpenCombine(table) }, size = size, iconSize = 18.dp)
-                    PosIconButton(Icons.Default.Delete, str(CommonKeys.delete), { onDelete(table) }, size = size, iconSize = 18.dp)
+                    // The server refuses to delete an occupied table (409 TABLE_HAS_ACTIVE_SESSION).
+                    val deletable = !table.isOccupied()
+                    PosIconButton(
+                        icon = Icons.Default.Delete,
+                        contentDescription = str(if (deletable) CommonKeys.delete else BackOfficeErrorKeys.tableOccupiedHint),
+                        onClick = { onDelete(table) },
+                        enabled = deletable,
+                        size = size,
+                        iconSize = 18.dp,
+                    )
                 }
             }
         },

@@ -10,8 +10,12 @@ dependencies {
     // Server-common utilities (dbQuery, formatters, error handling)
     implementation(projects.platformServerCommon)
 
-    // Platform data tier (audit/employee tables, entity models, service/repo interfaces — provides Exposed
-    // transitively) — not the residual :core-data blob.
+    // Database framework and the platform SQLDelight queries (EntryLogRepositoryImpl)
+    implementation(projects.platformDb)
+    implementation(projects.platformSqldelight)
+
+    // Platform data tier (audit/employee record models, service/repo interfaces) — not the residual
+    // :core-data blob.
     implementation(projects.platformData)
 
     // Ktor (for route definitions)

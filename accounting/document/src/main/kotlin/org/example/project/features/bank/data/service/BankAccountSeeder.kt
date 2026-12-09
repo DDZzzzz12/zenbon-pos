@@ -1,7 +1,8 @@
 package org.example.project.features.bank.data.service
 
+import org.example.project.features.bank.domain.models.NewBankAccount
 import org.example.project.features.bank.domain.repository.BankAccountRepository
-import org.example.project.features.setup.domain.models.ShopInfo
+import org.example.project.features.setup.domain.repository.ShopInfoRepository
 import org.slf4j.LoggerFactory
 
 /**
@@ -17,21 +18,26 @@ import org.slf4j.LoggerFactory
  */
 class BankAccountSeeder(
     private val accounts: BankAccountRepository,
+    private val shops: ShopInfoRepository,
 ) {
     private val logger = LoggerFactory.getLogger(BankAccountSeeder::class.java)
 
     fun run(): Int {
         var created = 0
-        ShopInfo.all().toList().forEach { shop ->
+        shops.findAll().sortedBy { it.shopId }.forEach { shop ->
             val iban = shop.shopBankIBAN?.takeIf { it.isNotBlank() } ?: return@forEach
             if (accounts.findByIban(iban) != null) return@forEach
 
             accounts.create(
-                shop = shop,
-                iban = iban,
-                bic = shop.shopBankBic,
-                bankName = shop.shopBankName,
-                accountHolder = shop.companyName ?: shop.shopName,
+                NewBankAccount(
+                    shopId = shop.shopId,
+                    iban = iban,
+                    bic = shop.shopBankBic,
+                    bankName = shop.shopBankName,
+                    accountHolder = shop.companyName ?: shop.shopName,
+                    ledgerAccount = null,
+                    currency = "EUR",
+                ),
             )
             created++
         }

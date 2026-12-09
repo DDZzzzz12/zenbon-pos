@@ -1,96 +1,87 @@
 package org.example.project.features.kassenbuch
 
-import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testKassenbuchDocuments
-import org.jetbrains.exposed.v1.jdbc.transactions.experimental.newSuspendedTransaction
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.currentBalance
+import org.example.project.testutils.seed.kassenbuchEntry
+import org.example.project.testutils.seed.nextBelegNr
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
+import java.util.UUID
 import kotlin.test.assertEquals
 
+@Tag("testdb")
 class CashBookScopedBalanceTest {
-    private lateinit var repo: KassenbuchRepositoryImpl
-    private lateinit var books: CashBookRepositoryImpl
-    private lateinit var shop: ShopInfo
-    private lateinit var employee: Employee
+    private lateinit var db: TestDbScope
+    private var shopId = 0L
+    private lateinit var employeeId: UUID
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
-        repo = KassenbuchRepositoryImpl(testKassenbuchDocuments())
-        books = CashBookRepositoryImpl()
-        shop = TestData.createShopInfo()
-        employee = TestData.createAdmin()
+        db = TestDbScope.open()
+        shopId = db.seed.shop().shopId
+        employeeId = db.seed.admin().id
     }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
     private fun deposit(
         bookId: Long,
         amount: String,
-    ) = transaction {
-        repo.createEntry(
-            shop = shop,
-            employee = employee,
-            headerData =
-                KassenbuchDto.KassenbuchData(
-                    entryType = KassenbuchEntryType.CASH_DEPOSIT,
-                    belegNr = repo.nextBelegNrBlocking(bookId),
-                    vorzBetrag = amount,
-                    belegDatum = "01.08.2026",
-                    belegtext = "Test",
-                    cashBookId = bookId,
-                ),
-            // VERIFIED against the real declaration:
-            //   LineItemData(vorzBetrag, ustSatz, belegtext, kostmenge, skonto, kind, paymentTypeId)
-            // Note `ustSatz` — lowercase u — and that `kind` defaults to STANDARD. There is
-            // no KassenbuchLineKind.CASH; the four values are STANDARD, PFAND, GUTSCHEIN,
-            // NON_CASH_PAYMENT. CASH_DEPOSIT has carriesVatRate = false, so ustSatz stays null.
-            lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = amount, ustSatz = null)),
-            tseTransaction = null,
-        )
-    }
+    ) = db.seed.kassenbuchEntry(
+        shopId = shopId,
+        employeeId = employeeId,
+        headerData =
+            KassenbuchDto.KassenbuchData(
+                entryType = KassenbuchEntryType.CASH_DEPOSIT,
+                belegNr = db.seed.nextBelegNr(shopId, bookId),
+                vorzBetrag = amount,
+                belegDatum = "01.08.2026",
+                belegtext = "Test",
+                cashBookId = bookId,
+            ),
+        // VERIFIED against the real declaration:
+        //   LineItemData(vorzBetrag, ustSatz, belegtext, kostmenge, skonto, kind, paymentTypeId)
+        // Note `ustSatz` — lowercase u — and that `kind` defaults to STANDARD. There is
+        // no KassenbuchLineKind.CASH; the four values are STANDARD, PFAND, GUTSCHEIN,
+        // NON_CASH_PAYMENT. CASH_DEPOSIT has carriesVatRate = false, so ustSatz stays null.
+        lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = amount, ustSatz = null)),
+    )
 
     @Test
     fun `each book keeps its own running balance`() {
-        val kasse = transaction { books.fiscalBookFor(shop).id.value }
-        val tresor = transaction { books.create(shop, "Tresor", false, "1010").id.value }
+        val kasse = db.seed.fiscalBook(shopId).id
+        val tresor = db.seed.cashBook(shopId, "Tresor", false, "1010").id
 
         deposit(kasse, "100.00")
         deposit(tresor, "500.00")
         deposit(kasse, "50.00")
 
-        assertEquals(0, BigDecimal("150.00").compareTo(transaction { repo.getCurrentBalance(shop, kasse) }))
-        assertEquals(0, BigDecimal("500.00").compareTo(transaction { repo.getCurrentBalance(shop, tresor) }))
+        assertEquals(0, BigDecimal("150.00").compareTo(db.seed.currentBalance(shopId, kasse)))
+        assertEquals(0, BigDecimal("500.00").compareTo(db.seed.currentBalance(shopId, tresor)))
     }
 
     @Test
     fun `each book keeps its own belegNr series`() {
-        val kasse = transaction { books.fiscalBookFor(shop).id.value }
-        val tresor = transaction { books.create(shop, "Tresor", false, "1010").id.value }
+        val kasse = db.seed.fiscalBook(shopId).id
+        val tresor = db.seed.cashBook(shopId, "Tresor", false, "1010").id
 
         deposit(kasse, "100.00")
         deposit(kasse, "100.00")
-        val tresorNr = transaction { repo.nextBelegNrBlocking(tresor) }
+        val tresorNr = db.seed.nextBelegNr(shopId, tresor)
 
         assertEquals(1, tresorNr.substringAfterLast('-').toInt())
     }
 
     @Test
     fun `a null cashBookId draws from the fiscal book's series, not a global max`() {
-        transaction { books.fiscalBookFor(shop) }
-        val tresor = transaction { books.create(shop, "Tresor", false, "1010").id.value }
+        db.seed.fiscalBook(shopId)
+        val tresor = db.seed.cashBook(shopId, "Tresor", false, "1010").id
 
         // Three entries in the TRESOR only. Under the old global-max behaviour these would
         // advance the number every book sees, so the Ladenkasse's next Beleg would come back
@@ -99,7 +90,7 @@ class CashBookScopedBalanceTest {
         deposit(tresor, "10.00")
         deposit(tresor, "10.00")
 
-        val kasseNext = runBlocking { newSuspendedTransaction { repo.getNextBelegNr(shop) } }
+        val kasseNext = db.seed.nextBelegNr(shopId)
 
         assertEquals(
             1,

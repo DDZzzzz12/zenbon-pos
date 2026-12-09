@@ -11,9 +11,9 @@ import io.ktor.http.Headers
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -22,15 +22,16 @@ import kotlin.test.assertTrue
  * `fileType` has no default: `CUSTOM` is not a built-in document type, so the old fallback to it
  * always ended in a confusing "Invalid fileType: CUSTOM". An upload without it is refused up front.
  */
+@Tag("testdb")
 @DisplayName("Document upload: fileType is required")
 class UploadFileTypeRequiredTest {
     @Test
     fun `an upload without fileType is refused with a clear 400`() =
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-            TestData.createManager()
-        }) { client ->
+        testDbApp(setupData = { db ->
+            db.seed.shop()
+            db.seed.admin()
+            db.seed.manager()
+        }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             val response =
                 client.post("/api/documents/upload") {

@@ -2,22 +2,14 @@ package org.example.project.service
 
 import kotlinx.coroutines.runBlocking
 import kotlinx.datetime.LocalDateTime
-import org.example.project.core.config.ShopConfigurationManager
-import org.example.project.features.terminal.data.repository.TerminalPairingCodeRepositoryImpl
-import org.example.project.features.terminal.data.repository.TerminalRepositoryImpl
-import org.example.project.features.terminal.data.service.BrowserStationPolicy
-import org.example.project.features.terminal.data.service.TerminalCapabilityResolver
-import org.example.project.features.terminal.data.service.TerminalServiceImpl
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.tse.data.service.TseTerminalFiscalGateway
-import org.example.project.features.tse.domain.provider.TseAdminProvider
-import org.example.project.testutils.TestDatabase
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.services.asLocalDateTime
+import org.example.project.testutils.seed.services.terminalService
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import java.lang.reflect.Proxy
 import kotlin.test.assertEquals
 
 /**
@@ -26,19 +18,24 @@ import kotlin.test.assertEquals
  * `terminal_sw_version` feeds DSFinV-K TERMINAL_SW_VERSION. It used to be written only at pairing
  * and at a till's login, so a login-less ORDER_STATION kept reporting the version it was paired
  * with forever. The closing-snapshot side of this lives in `DsfinvkKassenStammdatenSnapshotTest`.
+ *
+ * On TestDb; the service is the production one with its TSE admin port unused (`recordReportedSwVersion` never
+ * reaches it).
  */
+@Tag("testdb")
 @DisplayName("TerminalService.recordReportedSwVersion")
 class TerminalSwVersionReportTest {
-    private val service = swVersionTestTerminalService()
+    private lateinit var db: TestDbScope
+    private val service by lazy { db.terminalService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     private val lastSeen = LocalDateTime(2020, 1, 1, 0, 0)
@@ -47,19 +44,20 @@ class TerminalSwVersionReportTest {
         deviceId: String = "dev-till",
         swVersion: String? = "1.0.0",
     ): Long =
-        transaction {
-            Terminal
-                .new {
-                    this.deviceId = deviceId
-                    this.clientId = "TER-001"
-                    this.terminalSwBrand = "POS-KMP"
-                    this.terminalSwVersion = swVersion
-                    this.registeredAt = lastSeen
-                    this.lastSeenAt = lastSeen
-                }.id.value
-        }
+        db.seed.rows.insert(
+            "terminals",
+            "device_id" to deviceId,
+            "terminal_id" to "TER-001",
+            "terminal_sw_brand" to "POS-KMP",
+            "terminal_sw_version" to swVersion,
+            "registered_at" to lastSeen,
+            "last_seen_at" to lastSeen,
+        )
 
-    private fun terminal(id: Long) = transaction { Terminal.findById(id)!!.let { it.terminalSwVersion to it.lastSeenAt } }
+    private fun terminal(id: Long) =
+        db.sql.rows("SELECT terminal_sw_version, last_seen_at FROM terminals WHERE id = ?", id).single().let {
+            it["terminal_sw_version"] as String? to it["last_seen_at"].asLocalDateTime()
+        }
 
     private fun report(
         deviceId: String,
@@ -123,29 +121,4 @@ class TerminalSwVersionReportTest {
 
         assertEquals("1.0.0" to lastSeen, terminal(id))
     }
-}
-
-/**
- * A [TerminalServiceImpl] on the real H2-backed repositories, with no Koin. The TSE provider is never
- * reached by `recordReportedSwVersion`, so every call on it fails loudly.
- */
-internal fun swVersionTestTerminalService(): TerminalServiceImpl {
-    val unusedTse =
-        Proxy.newProxyInstance(TseAdminProvider::class.java.classLoader, arrayOf(TseAdminProvider::class.java)) { _, method, _ ->
-            when (method.name) {
-                "toString" -> "UnusedTseAdminProvider"
-                "hashCode" -> 0
-                "equals" -> false
-                else -> throw UnsupportedOperationException("TseAdminProvider.${method.name} is not used here")
-            }
-        } as TseAdminProvider
-    val repository = TerminalRepositoryImpl()
-    return TerminalServiceImpl(
-        repository = repository,
-        pairingCodeRepository = TerminalPairingCodeRepositoryImpl(),
-        fiscalGateway = TseTerminalFiscalGateway(unusedTse),
-        configManager = ShopConfigurationManager,
-        capabilityResolver = TerminalCapabilityResolver(repository),
-        browserStationPolicy = BrowserStationPolicy(ShopConfigurationManager),
-    )
 }

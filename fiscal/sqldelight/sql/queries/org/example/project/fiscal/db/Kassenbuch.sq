@@ -1,0 +1,477 @@
+-- Kassenbuch entries (kassenbuch_header) and their lines (kassenbuch_line_item). Shared queries: valid on SQLite,
+-- PostgreSQL and H2 (PostgreSQL mode); no RETURNING, FOR UPDATE, ON CONFLICT or SELECT *.
+--
+-- entry_type, tse_signing_status, correction_role and kind are bare TEXT holding the enum name; employee_id is the
+-- lower-case canonical uuid text (a UUID on PostgreSQL); cash_book."name" is the one quoted column (FiscalSchema.sq).
+-- created_at is compared as the adapter's fixed-width text on SQLite. beleg_nr is text: never ORDER BY or MAX it.
+-- Every IN list holds at most 500 ids: the repository chunks, and merges chunked ordered reads in the same order.
+-- A book selection is two variants (all of the shop's books / IN :cashBookIds), never a nullable list.
+-- :allDocuments = TRUE keeps linked entries too; FALSE keeps only entries without a linked document.
+
+-- Every header column, in KassenbuchHeaderRecord's order.
+selectHeaderById:
+SELECT kassenbuch_header.id, kassenbuch_header.shop_id, kassenbuch_header.cash_book_id,
+       kassenbuch_header.counterparty_book_id, kassenbuch_header.transfer_id, kassenbuch_header.employee_id,
+       kassenbuch_header.entry_type, kassenbuch_header.beleg_nr, kassenbuch_header.beleg_datum,
+       kassenbuch_header.belegtext, kassenbuch_header.waehrung, kassenbuch_header.bu, kassenbuch_header.gegenkonto,
+       kassenbuch_header.kost1, kassenbuch_header.kost2, kassenbuch_header.nachricht,
+       kassenbuch_header.late_booking_reason, kassenbuch_header.total_amount, kassenbuch_header.current_balance,
+       kassenbuch_header.tse_transaction_id, kassenbuch_header.zbon_id, kassenbuch_header.tse_signing_status,
+       kassenbuch_header.linked_document_id, kassenbuch_header.corrects_header_id, kassenbuch_header.correction_role,
+       kassenbuch_header.is_locked, kassenbuch_header.is_zbon_aggregate, kassenbuch_header.created_at
+FROM kassenbuch_header
+WHERE kassenbuch_header.id = :id;
+
+selectHeadersByIds:
+SELECT kassenbuch_header.id, kassenbuch_header.shop_id, kassenbuch_header.cash_book_id,
+       kassenbuch_header.counterparty_book_id, kassenbuch_header.transfer_id, kassenbuch_header.employee_id,
+       kassenbuch_header.entry_type, kassenbuch_header.beleg_nr, kassenbuch_header.beleg_datum,
+       kassenbuch_header.belegtext, kassenbuch_header.waehrung, kassenbuch_header.bu, kassenbuch_header.gegenkonto,
+       kassenbuch_header.kost1, kassenbuch_header.kost2, kassenbuch_header.nachricht,
+       kassenbuch_header.late_booking_reason, kassenbuch_header.total_amount, kassenbuch_header.current_balance,
+       kassenbuch_header.tse_transaction_id, kassenbuch_header.zbon_id, kassenbuch_header.tse_signing_status,
+       kassenbuch_header.linked_document_id, kassenbuch_header.corrects_header_id, kassenbuch_header.correction_role,
+       kassenbuch_header.is_locked, kassenbuch_header.is_zbon_aggregate, kassenbuch_header.created_at
+FROM kassenbuch_header
+WHERE kassenbuch_header.id IN :ids
+ORDER BY kassenbuch_header.id;
+
+-- Lines are written in line_number order and never updated, so line-id order is the order they were written.
+selectLinesOfHeaders:
+SELECT kassenbuch_line_item.id, kassenbuch_line_item.header_id, kassenbuch_line_item.line_number,
+       kassenbuch_line_item.vorz_betrag, kassenbuch_line_item.ust_satz, kassenbuch_line_item.belegtext,
+       kassenbuch_line_item.kostmenge, kassenbuch_line_item.skonto, kassenbuch_line_item.sub_balance,
+       kassenbuch_line_item.kind, kassenbuch_line_item.payment_type_id
+FROM kassenbuch_line_item
+WHERE kassenbuch_line_item.header_id IN :headerIds
+ORDER BY kassenbuch_line_item.id;
+
+-- [fromInclusive, toExclusive) on created_at (the TSE-attested time, not beleg_datum), newest first.
+selectCreatedBetweenAllBooks:
+SELECT kassenbuch_header.id, kassenbuch_header.shop_id, kassenbuch_header.cash_book_id,
+       kassenbuch_header.counterparty_book_id, kassenbuch_header.transfer_id, kassenbuch_header.employee_id,
+       kassenbuch_header.entry_type, kassenbuch_header.beleg_nr, kassenbuch_header.beleg_datum,
+       kassenbuch_header.belegtext, kassenbuch_header.waehrung, kassenbuch_header.bu, kassenbuch_header.gegenkonto,
+       kassenbuch_header.kost1, kassenbuch_header.kost2, kassenbuch_header.nachricht,
+       kassenbuch_header.late_booking_reason, kassenbuch_header.total_amount, kassenbuch_header.current_balance,
+       kassenbuch_header.tse_transaction_id, kassenbuch_header.zbon_id, kassenbuch_header.tse_signing_status,
+       kassenbuch_header.linked_document_id, kassenbuch_header.corrects_header_id, kassenbuch_header.correction_role,
+       kassenbuch_header.is_locked, kassenbuch_header.is_zbon_aggregate, kassenbuch_header.created_at
+FROM kassenbuch_header
+WHERE kassenbuch_header.shop_id = :shopId
+  AND kassenbuch_header.created_at >= :fromInclusive
+  AND kassenbuch_header.created_at < :toExclusive
+  AND (:allDocuments OR kassenbuch_header.linked_document_id IS NULL)
+ORDER BY kassenbuch_header.created_at DESC, kassenbuch_header.id DESC;
+
+selectCreatedBetweenInBooks:
+SELECT kassenbuch_header.id, kassenbuch_header.shop_id, kassenbuch_header.cash_book_id,
+       kassenbuch_header.counterparty_book_id, kassenbuch_header.transfer_id, kassenbuch_header.employee_id,
+       kassenbuch_header.entry_type, kassenbuch_header.beleg_nr, kassenbuch_header.beleg_datum,
+       kassenbuch_header.belegtext, kassenbuch_header.waehrung, kassenbuch_header.bu, kassenbuch_header.gegenkonto,
+       kassenbuch_header.kost1, kassenbuch_header.kost2, kassenbuch_header.nachricht,
+       kassenbuch_header.late_booking_reason, kassenbuch_header.total_amount, kassenbuch_header.current_balance,
+       kassenbuch_header.tse_transaction_id, kassenbuch_header.zbon_id, kassenbuch_header.tse_signing_status,
+       kassenbuch_header.linked_document_id, kassenbuch_header.corrects_header_id, kassenbuch_header.correction_role,
+       kassenbuch_header.is_locked, kassenbuch_header.is_zbon_aggregate, kassenbuch_header.created_at
+FROM kassenbuch_header
+WHERE kassenbuch_header.shop_id = :shopId
+  AND kassenbuch_header.cash_book_id IN :cashBookIds
+  AND kassenbuch_header.created_at >= :fromInclusive
+  AND kassenbuch_header.created_at < :toExclusive
+  AND (:allDocuments OR kassenbuch_header.linked_document_id IS NULL)
+ORDER BY kassenbuch_header.created_at DESC, kassenbuch_header.id DESC;
+
+-- :term is the search text, lower-cased by the repository and wrapped in %; the column is lowered here (on SQLite by
+-- UnicodeLowerFunction, not the ASCII-only built-in).
+searchAllBooks:
+SELECT kassenbuch_header.id, kassenbuch_header.shop_id, kassenbuch_header.cash_book_id,
+       kassenbuch_header.counterparty_book_id, kassenbuch_header.transfer_id, kassenbuch_header.employee_id,
+       kassenbuch_header.entry_type, kassenbuch_header.beleg_nr, kassenbuch_header.beleg_datum,
+       kassenbuch_header.belegtext, kassenbuch_header.waehrung, kassenbuch_header.bu, kassenbuch_header.gegenkonto,
+       kassenbuch_header.kost1, kassenbuch_header.kost2, kassenbuch_header.nachricht,
+       kassenbuch_header.late_booking_reason, kassenbuch_header.total_amount, kassenbuch_header.current_balance,
+       kassenbuch_header.tse_transaction_id, kassenbuch_header.zbon_id, kassenbuch_header.tse_signing_status,
+       kassenbuch_header.linked_document_id, kassenbuch_header.corrects_header_id, kassenbuch_header.correction_role,
+       kassenbuch_header.is_locked, kassenbuch_header.is_zbon_aggregate, kassenbuch_header.created_at
+FROM kassenbuch_header
+WHERE kassenbuch_header.shop_id = :shopId
+  AND (LOWER(kassenbuch_header.beleg_nr) LIKE :term OR LOWER(kassenbuch_header.belegtext) LIKE :term)
+ORDER BY kassenbuch_header.created_at DESC, kassenbuch_header.id DESC
+LIMIT :limit;
+
+searchInBooks:
+SELECT kassenbuch_header.id, kassenbuch_header.shop_id, kassenbuch_header.cash_book_id,
+       kassenbuch_header.counterparty_book_id, kassenbuch_header.transfer_id, kassenbuch_header.employee_id,
+       kassenbuch_header.entry_type, kassenbuch_header.beleg_nr, kassenbuch_header.beleg_datum,
+       kassenbuch_header.belegtext, kassenbuch_header.waehrung, kassenbuch_header.bu, kassenbuch_header.gegenkonto,
+       kassenbuch_header.kost1, kassenbuch_header.kost2, kassenbuch_header.nachricht,
+       kassenbuch_header.late_booking_reason, kassenbuch_header.total_amount, kassenbuch_header.current_balance,
+       kassenbuch_header.tse_transaction_id, kassenbuch_header.zbon_id, kassenbuch_header.tse_signing_status,
+       kassenbuch_header.linked_document_id, kassenbuch_header.corrects_header_id, kassenbuch_header.correction_role,
+       kassenbuch_header.is_locked, kassenbuch_header.is_zbon_aggregate, kassenbuch_header.created_at
+FROM kassenbuch_header
+WHERE kassenbuch_header.shop_id = :shopId
+  AND kassenbuch_header.cash_book_id IN :cashBookIds
+  AND (LOWER(kassenbuch_header.beleg_nr) LIKE :term OR LOWER(kassenbuch_header.belegtext) LIKE :term)
+ORDER BY kassenbuch_header.created_at DESC, kassenbuch_header.id DESC
+LIMIT :limit;
+
+selectRecentAllBooks:
+SELECT kassenbuch_header.id, kassenbuch_header.shop_id, kassenbuch_header.cash_book_id,
+       kassenbuch_header.counterparty_book_id, kassenbuch_header.transfer_id, kassenbuch_header.employee_id,
+       kassenbuch_header.entry_type, kassenbuch_header.beleg_nr, kassenbuch_header.beleg_datum,
+       kassenbuch_header.belegtext, kassenbuch_header.waehrung, kassenbuch_header.bu, kassenbuch_header.gegenkonto,
+       kassenbuch_header.kost1, kassenbuch_header.kost2, kassenbuch_header.nachricht,
+       kassenbuch_header.late_booking_reason, kassenbuch_header.total_amount, kassenbuch_header.current_balance,
+       kassenbuch_header.tse_transaction_id, kassenbuch_header.zbon_id, kassenbuch_header.tse_signing_status,
+       kassenbuch_header.linked_document_id, kassenbuch_header.corrects_header_id, kassenbuch_header.correction_role,
+       kassenbuch_header.is_locked, kassenbuch_header.is_zbon_aggregate, kassenbuch_header.created_at
+FROM kassenbuch_header
+WHERE kassenbuch_header.shop_id = :shopId
+ORDER BY kassenbuch_header.id DESC
+LIMIT :limit;
+
+selectRecentInBook:
+SELECT kassenbuch_header.id, kassenbuch_header.shop_id, kassenbuch_header.cash_book_id,
+       kassenbuch_header.counterparty_book_id, kassenbuch_header.transfer_id, kassenbuch_header.employee_id,
+       kassenbuch_header.entry_type, kassenbuch_header.beleg_nr, kassenbuch_header.beleg_datum,
+       kassenbuch_header.belegtext, kassenbuch_header.waehrung, kassenbuch_header.bu, kassenbuch_header.gegenkonto,
+       kassenbuch_header.kost1, kassenbuch_header.kost2, kassenbuch_header.nachricht,
+       kassenbuch_header.late_booking_reason, kassenbuch_header.total_amount, kassenbuch_header.current_balance,
+       kassenbuch_header.tse_transaction_id, kassenbuch_header.zbon_id, kassenbuch_header.tse_signing_status,
+       kassenbuch_header.linked_document_id, kassenbuch_header.corrects_header_id, kassenbuch_header.correction_role,
+       kassenbuch_header.is_locked, kassenbuch_header.is_zbon_aggregate, kassenbuch_header.created_at
+FROM kassenbuch_header
+WHERE kassenbuch_header.shop_id = :shopId AND kassenbuch_header.cash_book_id = :cashBookId
+ORDER BY kassenbuch_header.id DESC
+LIMIT :limit;
+
+-- The balance after the newest entry: the highest id, not the latest created_at (entries share a created_at).
+selectCurrentBalance:
+SELECT kassenbuch_header.current_balance
+FROM kassenbuch_header
+WHERE kassenbuch_header.shop_id = :shopId AND kassenbuch_header.cash_book_id = :cashBookId
+ORDER BY kassenbuch_header.id DESC
+LIMIT 1;
+
+selectBalanceBefore:
+SELECT kassenbuch_header.current_balance
+FROM kassenbuch_header
+WHERE kassenbuch_header.cash_book_id = :cashBookId AND kassenbuch_header.created_at < :at
+ORDER BY kassenbuch_header.id DESC
+LIMIT 1;
+
+-- [start, end) on created_at, in created_at then id order.
+selectInWindow:
+SELECT kassenbuch_header.id, kassenbuch_header.shop_id, kassenbuch_header.cash_book_id,
+       kassenbuch_header.counterparty_book_id, kassenbuch_header.transfer_id, kassenbuch_header.employee_id,
+       kassenbuch_header.entry_type, kassenbuch_header.beleg_nr, kassenbuch_header.beleg_datum,
+       kassenbuch_header.belegtext, kassenbuch_header.waehrung, kassenbuch_header.bu, kassenbuch_header.gegenkonto,
+       kassenbuch_header.kost1, kassenbuch_header.kost2, kassenbuch_header.nachricht,
+       kassenbuch_header.late_booking_reason, kassenbuch_header.total_amount, kassenbuch_header.current_balance,
+       kassenbuch_header.tse_transaction_id, kassenbuch_header.zbon_id, kassenbuch_header.tse_signing_status,
+       kassenbuch_header.linked_document_id, kassenbuch_header.corrects_header_id, kassenbuch_header.correction_role,
+       kassenbuch_header.is_locked, kassenbuch_header.is_zbon_aggregate, kassenbuch_header.created_at
+FROM kassenbuch_header
+WHERE kassenbuch_header.cash_book_id = :cashBookId
+  AND kassenbuch_header.created_at >= :start
+  AND kassenbuch_header.created_at < :end
+ORDER BY kassenbuch_header.created_at, kassenbuch_header.id;
+
+-- Every book and shop.
+countUndocumentedInWindow:
+SELECT COUNT(*)
+FROM kassenbuch_header
+WHERE kassenbuch_header.created_at >= :start
+  AND kassenbuch_header.created_at < :end
+  AND kassenbuch_header.linked_document_id IS NULL;
+
+selectReversalOf:
+SELECT kassenbuch_header.id
+FROM kassenbuch_header
+WHERE kassenbuch_header.corrects_header_id = :headerId AND kassenbuch_header.correction_role = 'REVERSAL'
+ORDER BY kassenbuch_header.id
+LIMIT 1;
+
+selectCorrectionsOf:
+SELECT kassenbuch_header.id, kassenbuch_header.shop_id, kassenbuch_header.cash_book_id,
+       kassenbuch_header.counterparty_book_id, kassenbuch_header.transfer_id, kassenbuch_header.employee_id,
+       kassenbuch_header.entry_type, kassenbuch_header.beleg_nr, kassenbuch_header.beleg_datum,
+       kassenbuch_header.belegtext, kassenbuch_header.waehrung, kassenbuch_header.bu, kassenbuch_header.gegenkonto,
+       kassenbuch_header.kost1, kassenbuch_header.kost2, kassenbuch_header.nachricht,
+       kassenbuch_header.late_booking_reason, kassenbuch_header.total_amount, kassenbuch_header.current_balance,
+       kassenbuch_header.tse_transaction_id, kassenbuch_header.zbon_id, kassenbuch_header.tse_signing_status,
+       kassenbuch_header.linked_document_id, kassenbuch_header.corrects_header_id, kassenbuch_header.correction_role,
+       kassenbuch_header.is_locked, kassenbuch_header.is_zbon_aggregate, kassenbuch_header.created_at
+FROM kassenbuch_header
+WHERE kassenbuch_header.corrects_header_id = :headerId
+ORDER BY kassenbuch_header.id;
+
+selectTransferLegs:
+SELECT kassenbuch_header.transfer_id, kassenbuch_header.id
+FROM kassenbuch_header
+WHERE kassenbuch_header.transfer_id IN :transferIds
+ORDER BY kassenbuch_header.id;
+
+selectAnyInBook:
+SELECT kassenbuch_header.id
+FROM kassenbuch_header
+WHERE kassenbuch_header.cash_book_id = :cashBookId
+LIMIT 1;
+
+selectAnyUnlockedInBook:
+SELECT kassenbuch_header.id
+FROM kassenbuch_header
+WHERE kassenbuch_header.cash_book_id = :cashBookId AND kassenbuch_header.is_locked = FALSE
+LIMIT 1;
+
+-- Open business (OpenBusinessCheck): any entry no close has locked yet, on any book of any shop.
+selectAnyUnlocked:
+SELECT kassenbuch_header.id
+FROM kassenbuch_header
+WHERE kassenbuch_header.is_locked = FALSE
+LIMIT 1;
+
+-- Open business on the fiscal books only: an unlocked entry whose book is fiscal, any shop.
+selectAnyUnlockedInFiscalBook:
+SELECT kassenbuch_header.id
+FROM kassenbuch_header
+WHERE kassenbuch_header.is_locked = FALSE
+  AND kassenbuch_header.cash_book_id IN (SELECT cash_book.id FROM cash_book WHERE cash_book.is_fiscal = TRUE)
+LIMIT 1;
+
+-- The book of the lowest-id unlocked entry, any shop: the book blocking a Stammdaten edit.
+selectFirstUnlockedBookId:
+SELECT kassenbuch_header.cash_book_id
+FROM kassenbuch_header
+WHERE kassenbuch_header.is_locked = FALSE
+ORDER BY kassenbuch_header.id
+LIMIT 1;
+
+selectEarliestCreatedAtInBook:
+SELECT kassenbuch_header.created_at
+FROM kassenbuch_header
+WHERE kassenbuch_header.cash_book_id = :cashBookId
+ORDER BY kassenbuch_header.created_at, kassenbuch_header.id
+LIMIT 1;
+
+-- The created_at of the earliest unlocked entry, any book of any shop: a first closing's period start when no table
+-- session exists.
+selectEarliestUnlockedCreatedAt:
+SELECT kassenbuch_header.created_at
+FROM kassenbuch_header
+WHERE kassenbuch_header.is_locked = FALSE
+ORDER BY kassenbuch_header.created_at, kassenbuch_header.id
+LIMIT 1;
+
+-- The highest-id locked entry among the books :bookIds: the Z-Bon balance gate's last entry of the previous period.
+selectLastLockedInBooks:
+SELECT kassenbuch_header.id, kassenbuch_header.shop_id, kassenbuch_header.cash_book_id,
+       kassenbuch_header.counterparty_book_id, kassenbuch_header.transfer_id, kassenbuch_header.employee_id,
+       kassenbuch_header.entry_type, kassenbuch_header.beleg_nr, kassenbuch_header.beleg_datum,
+       kassenbuch_header.belegtext, kassenbuch_header.waehrung, kassenbuch_header.bu, kassenbuch_header.gegenkonto,
+       kassenbuch_header.kost1, kassenbuch_header.kost2, kassenbuch_header.nachricht,
+       kassenbuch_header.late_booking_reason, kassenbuch_header.total_amount, kassenbuch_header.current_balance,
+       kassenbuch_header.tse_transaction_id, kassenbuch_header.zbon_id, kassenbuch_header.tse_signing_status,
+       kassenbuch_header.linked_document_id, kassenbuch_header.corrects_header_id, kassenbuch_header.correction_role,
+       kassenbuch_header.is_locked, kassenbuch_header.is_zbon_aggregate, kassenbuch_header.created_at
+FROM kassenbuch_header
+WHERE kassenbuch_header.is_locked = TRUE
+  AND kassenbuch_header.cash_book_id IN :bookIds
+ORDER BY kassenbuch_header.id DESC
+LIMIT 1;
+
+-- linked_document_id is unique, so each document has at most one row.
+selectLinkSummaries:
+SELECT kassenbuch_header.id, kassenbuch_header.linked_document_id, kassenbuch_header.beleg_nr,
+       kassenbuch_header.belegtext, kassenbuch_header.beleg_datum, kassenbuch_header.total_amount
+FROM kassenbuch_header
+WHERE kassenbuch_header.linked_document_id IN :documentIds
+ORDER BY kassenbuch_header.id;
+
+selectLinkedAmong:
+SELECT kassenbuch_header.linked_document_id
+FROM kassenbuch_header
+WHERE kassenbuch_header.linked_document_id IN :documentIds;
+
+-- The TSE signing outcome of an entry, and the cash book it belongs to.
+selectBookOfHeader:
+SELECT cash_book.is_fiscal, cash_book."name"
+FROM kassenbuch_header
+JOIN cash_book ON cash_book.id = kassenbuch_header.cash_book_id
+WHERE kassenbuch_header.id = :headerId;
+
+-- recordSigningLinked links the signed TSE transaction, recordSigningStatus leaves the link as it is (an attempt
+-- without a transaction never clears one).
+recordSigningLinked:
+UPDATE kassenbuch_header
+SET tse_transaction_id = :tseTransactionId,
+    tse_signing_status = :status
+WHERE kassenbuch_header.id = :headerId;
+
+recordSigningStatus:
+UPDATE kassenbuch_header
+SET tse_signing_status = :status
+WHERE kassenbuch_header.id = :headerId;
+
+-- A plain write with no guard: the Z-Bon report link replaces whatever the entry linked.
+setLinkedDocument:
+UPDATE kassenbuch_header
+SET linked_document_id = :documentId
+WHERE kassenbuch_header.id = :headerId;
+
+-- The write side: the row writer (KassenbuchEntryWriter), the document link, the close's lock, the transfer reversal.
+
+-- The month's series of a book, unordered: :pattern is 'yyyy-MM-%'. The next number is the numeric maximum of the
+-- tails, taken in Kotlin (KassenbuchBelegNumbers); never MAX or ORDER BY beleg_nr, whose text order puts 9999 above 10000.
+selectBelegNrsInSeries:
+SELECT kassenbuch_header.beleg_nr
+FROM kassenbuch_header
+WHERE kassenbuch_header.cash_book_id = :cashBookId AND kassenbuch_header.beleg_nr LIKE :pattern;
+
+-- The balance a new entry chains off: the book's newest id, whatever shop booked it (unlike selectCurrentBalance).
+selectLastBalanceInBook:
+SELECT kassenbuch_header.current_balance
+FROM kassenbuch_header
+WHERE kassenbuch_header.cash_book_id = :cashBookId
+ORDER BY kassenbuch_header.id DESC
+LIMIT 1;
+
+-- A new entry; gegenkonto, tse_transaction_id, zbon_id and linked_document_id start NULL, is_locked FALSE. The id is
+-- read back with lastInsertId().
+insertHeader:
+INSERT INTO kassenbuch_header (shop_id, cash_book_id, counterparty_book_id, transfer_id, employee_id, entry_type,
+                               beleg_nr, beleg_datum, belegtext, waehrung, bu, kost1, kost2, nachricht,
+                               late_booking_reason, total_amount, current_balance, tse_signing_status,
+                               corrects_header_id, correction_role, is_locked, is_zbon_aggregate, created_at)
+VALUES (:shopId, :cashBookId, :counterpartyBookId, :transferId, :employeeId, :entryType, :belegNr, :belegDatum,
+        :belegtext, :waehrung, :bu, :kost1, :kost2, :nachricht, :lateBookingReason, :totalAmount, :currentBalance,
+        :tseSigningStatus, :correctsHeaderId, :correctionRole, FALSE, :isZbonAggregate, :createdAt);
+
+insertLine:
+INSERT INTO kassenbuch_line_item (header_id, line_number, vorz_betrag, ust_satz, belegtext, kostmenge, skonto,
+                                  sub_balance, kind, payment_type_id)
+VALUES (:headerId, :lineNumber, :vorzBetrag, :ustSatz, :belegtext, :kostmenge, :skonto, :subBalance, :kind,
+        :paymentTypeId);
+
+-- linked_document_id is unique, so at most one entry links a document.
+selectHeaderLinkedTo:
+SELECT kassenbuch_header.id
+FROM kassenbuch_header
+WHERE kassenbuch_header.linked_document_id = :documentId;
+
+clearLinkedDocument:
+UPDATE kassenbuch_header
+SET linked_document_id = NULL
+WHERE kassenbuch_header.id = :headerId;
+
+-- A Kassensturz locks the book's unlocked entries created before the day after the period, and its own difference
+-- entry (the second variant), whatever its created_at. Scoped by cash_book_id: never another book's rows.
+lockUnlockedInBookBefore:
+UPDATE kassenbuch_header
+SET is_locked = TRUE
+WHERE kassenbuch_header.cash_book_id = :cashBookId
+  AND kassenbuch_header.is_locked = FALSE
+  AND kassenbuch_header.created_at < :createdBefore;
+
+lockUnlockedInBookBeforeOrHeader:
+UPDATE kassenbuch_header
+SET is_locked = TRUE
+WHERE kassenbuch_header.cash_book_id = :cashBookId
+  AND kassenbuch_header.is_locked = FALSE
+  AND (kassenbuch_header.created_at < :createdBefore OR kassenbuch_header.id = :alsoHeaderId);
+
+selectByTransferId:
+SELECT kassenbuch_header.id, kassenbuch_header.shop_id, kassenbuch_header.cash_book_id,
+       kassenbuch_header.counterparty_book_id, kassenbuch_header.transfer_id, kassenbuch_header.employee_id,
+       kassenbuch_header.entry_type, kassenbuch_header.beleg_nr, kassenbuch_header.beleg_datum,
+       kassenbuch_header.belegtext, kassenbuch_header.waehrung, kassenbuch_header.bu, kassenbuch_header.gegenkonto,
+       kassenbuch_header.kost1, kassenbuch_header.kost2, kassenbuch_header.nachricht,
+       kassenbuch_header.late_booking_reason, kassenbuch_header.total_amount, kassenbuch_header.current_balance,
+       kassenbuch_header.tse_transaction_id, kassenbuch_header.zbon_id, kassenbuch_header.tse_signing_status,
+       kassenbuch_header.linked_document_id, kassenbuch_header.corrects_header_id, kassenbuch_header.correction_role,
+       kassenbuch_header.is_locked, kassenbuch_header.is_zbon_aggregate, kassenbuch_header.created_at
+FROM kassenbuch_header
+WHERE kassenbuch_header.transfer_id = :transferId
+ORDER BY kassenbuch_header.id;
+
+selectHeaderExists:
+SELECT kassenbuch_header.id
+FROM kassenbuch_header
+WHERE kassenbuch_header.id = :id;
+
+-- The entries closing :zBonId swept or booked (kassenbuch_header.zbon_id), in id order.
+selectIdsOfZBon:
+SELECT kassenbuch_header.id
+FROM kassenbuch_header
+WHERE kassenbuch_header.zbon_id = :zBonId
+ORDER BY kassenbuch_header.id;
+
+-- The entries any of the closings :zBonIds swept or booked, in id order (one chunk of ids).
+selectIdsOfZBons:
+SELECT kassenbuch_header.id
+FROM kassenbuch_header
+WHERE kassenbuch_header.zbon_id IN :zBonIds
+ORDER BY kassenbuch_header.id;
+
+-- The Z-Bon sweep: the unlocked entries of the closing's books (the fiscal books), in id order.
+selectUnsweptInBooks:
+SELECT kassenbuch_header.id, kassenbuch_header.shop_id, kassenbuch_header.cash_book_id,
+       kassenbuch_header.counterparty_book_id, kassenbuch_header.transfer_id, kassenbuch_header.employee_id,
+       kassenbuch_header.entry_type, kassenbuch_header.beleg_nr, kassenbuch_header.beleg_datum,
+       kassenbuch_header.belegtext, kassenbuch_header.waehrung, kassenbuch_header.bu, kassenbuch_header.gegenkonto,
+       kassenbuch_header.kost1, kassenbuch_header.kost2, kassenbuch_header.nachricht,
+       kassenbuch_header.late_booking_reason, kassenbuch_header.total_amount, kassenbuch_header.current_balance,
+       kassenbuch_header.tse_transaction_id, kassenbuch_header.zbon_id, kassenbuch_header.tse_signing_status,
+       kassenbuch_header.linked_document_id, kassenbuch_header.corrects_header_id, kassenbuch_header.correction_role,
+       kassenbuch_header.is_locked, kassenbuch_header.is_zbon_aggregate, kassenbuch_header.created_at
+FROM kassenbuch_header
+WHERE kassenbuch_header.is_locked = FALSE
+  AND kassenbuch_header.cash_book_id IN :bookIds
+ORDER BY kassenbuch_header.id;
+
+-- The sweep's write: locks the named entries and attributes each to the closing unless it already names one.
+sweepIntoZBon:
+UPDATE kassenbuch_header
+SET is_locked = TRUE,
+    zbon_id = COALESCE(kassenbuch_header.zbon_id, :zBonId)
+WHERE kassenbuch_header.id IN :ids;
+
+-- The sweep's post-condition: how many entries of the closing's books are still unlocked.
+countUnlockedInBooks:
+SELECT COUNT(*)
+FROM kassenbuch_header
+WHERE kassenbuch_header.is_locked = FALSE
+  AND kassenbuch_header.cash_book_id IN :bookIds;
+
+-- The DSFinV-K export's candidates, first half: the entries attributed to one of the closings :zBonIds, any shop.
+selectOfZBons:
+SELECT kassenbuch_header.id, kassenbuch_header.shop_id, kassenbuch_header.cash_book_id,
+       kassenbuch_header.counterparty_book_id, kassenbuch_header.transfer_id, kassenbuch_header.employee_id,
+       kassenbuch_header.entry_type, kassenbuch_header.beleg_nr, kassenbuch_header.beleg_datum,
+       kassenbuch_header.belegtext, kassenbuch_header.waehrung, kassenbuch_header.bu, kassenbuch_header.gegenkonto,
+       kassenbuch_header.kost1, kassenbuch_header.kost2, kassenbuch_header.nachricht,
+       kassenbuch_header.late_booking_reason, kassenbuch_header.total_amount, kassenbuch_header.current_balance,
+       kassenbuch_header.tse_transaction_id, kassenbuch_header.zbon_id, kassenbuch_header.tse_signing_status,
+       kassenbuch_header.linked_document_id, kassenbuch_header.corrects_header_id, kassenbuch_header.correction_role,
+       kassenbuch_header.is_locked, kassenbuch_header.is_zbon_aggregate, kassenbuch_header.created_at
+FROM kassenbuch_header
+WHERE kassenbuch_header.zbon_id IN :zBonIds
+ORDER BY kassenbuch_header.id;
+
+-- The DSFinV-K export's candidates, second half: [windowStart, windowEnd] on created_at (both inclusive), any shop.
+selectCreatedWithin:
+SELECT kassenbuch_header.id, kassenbuch_header.shop_id, kassenbuch_header.cash_book_id,
+       kassenbuch_header.counterparty_book_id, kassenbuch_header.transfer_id, kassenbuch_header.employee_id,
+       kassenbuch_header.entry_type, kassenbuch_header.beleg_nr, kassenbuch_header.beleg_datum,
+       kassenbuch_header.belegtext, kassenbuch_header.waehrung, kassenbuch_header.bu, kassenbuch_header.gegenkonto,
+       kassenbuch_header.kost1, kassenbuch_header.kost2, kassenbuch_header.nachricht,
+       kassenbuch_header.late_booking_reason, kassenbuch_header.total_amount, kassenbuch_header.current_balance,
+       kassenbuch_header.tse_transaction_id, kassenbuch_header.zbon_id, kassenbuch_header.tse_signing_status,
+       kassenbuch_header.linked_document_id, kassenbuch_header.corrects_header_id, kassenbuch_header.correction_role,
+       kassenbuch_header.is_locked, kassenbuch_header.is_zbon_aggregate, kassenbuch_header.created_at
+FROM kassenbuch_header
+WHERE kassenbuch_header.created_at >= :windowStart
+  AND kassenbuch_header.created_at <= :windowEnd
+ORDER BY kassenbuch_header.id;

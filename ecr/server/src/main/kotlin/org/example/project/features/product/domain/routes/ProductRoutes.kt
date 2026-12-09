@@ -24,16 +24,12 @@ import io.ktor.utils.io.readRemaining
 import kotlinx.io.readByteArray
 import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.domain.dto.product.ProductDto
-import org.example.project.core.domain.enums.setup.LogOperation
-import org.example.project.core.domain.enums.websocket.ChangeEntityType
 import org.example.project.core.error.PosErrorCode
 import org.example.project.features.product.domain.service.FavouriteProductService
 import org.example.project.features.product.domain.service.ProductService
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.infrastructure.plugins.getEmployeeIdFromJwt
 import org.example.project.utils.ImageUtils
-import org.example.project.utils.dbQuery
-import org.example.project.utils.log.EntryLogHelper
 import org.koin.ktor.ext.inject
 import java.io.File
 import java.util.UUID
@@ -259,17 +255,7 @@ fun Route.productRoutes() {
 
                 logger.info("Processing CSV import for products: $fileName (${bytes.size} bytes) by user $userId")
 
-                val result = productService.importProductsCsv(bytes, overwrite)
-                dbQuery {
-                    EntryLogHelper.logOperation(
-                        type = ChangeEntityType.PRODUCT,
-                        operation = LogOperation.CREATE,
-                        entityId = "bulk-import",
-                        entityName = "CSV Import: ${result.successCount} products imported",
-                        message = "Bulk imported ${result.successCount} products from CSV (${result.errorCount} failed)",
-                        userId = userId,
-                    )
-                }
+                val result = productService.importProductsCsv(userId, bytes, overwrite)
                 call.respond(HttpStatusCode.OK, result)
             }
 

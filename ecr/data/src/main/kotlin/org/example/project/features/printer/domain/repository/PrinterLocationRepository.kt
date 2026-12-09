@@ -1,131 +1,45 @@
 /**
- * Repository interface for printer location data access operations.
+ * Repository interface for printer location data access.
  *
- * Defines contracts for all printer location-related database operations following
- * the Repository pattern. Returns plain entities or nullable types; exceptions
- * propagate to the service layer.
+ * Returns records; never opens a transaction (the calling service owns it). A missing row is a null or false result.
  */
 package org.example.project.features.printer.domain.repository
 
-import org.example.project.core.domain.dto.printer.PrinterDto
-import org.example.project.core.domain.enums.setup.BeepMode
-import org.example.project.core.domain.enums.setup.Language
-import org.example.project.features.printer.domain.models.PrinterLocation
+import org.example.project.features.printer.domain.models.PrinterLocationChange
+import org.example.project.features.printer.domain.models.PrinterLocationRecord
 
-/**
- * Repository for printer location data access.
- */
 interface PrinterLocationRepository {
-    /**
-     * Creates a new printer location.
-     *
-     * @param printerLocation Location name (Kitchen, Bar, etc.)
-     * @param printBill Whether this location can print customer bills
-     * @param language Language for print formatting
-     * @param printerSetup Printer setup to assign
-     * @param categoryIds List of product category IDs to assign
-     * @return Created PrinterLocation entity
-     */
-    fun createPrinterLocation(
-        printerLocation: String,
-        printBill: Boolean,
-        language: Language,
-        beepMode: BeepMode = BeepMode.DISABLED,
-        printerSetup: PrinterDto.CreatePrinterSetupRequestDto,
-        categoryIds: List<Long>,
-    ): PrinterLocation
+    /** Inserts the setup, then the location (active), then the links to the existing categories of [change]. */
+    fun create(change: PrinterLocationChange): PrinterLocationRecord
 
-    /**
-     * Gets a printer location by ID.
-     *
-     * @param id Printer location ID
-     * @return PrinterLocation entity or null if not found
-     */
-    fun getPrinterLocationById(id: Long): PrinterLocation?
+    fun findById(id: Long): PrinterLocationRecord?
 
-    /**
-     * Gets all printer locations.
-     *
-     * @param includeInactive Whether to include deactivated locations
-     * @return List of PrinterLocation entities
-     */
-    fun getAllPrinterLocations(includeInactive: Boolean = false): List<PrinterLocation>
+    /** The location that uses the printer setup [setupId] (the two are 1:1). */
+    fun findBySetupId(setupId: Long): PrinterLocationRecord?
 
-    /**
-     * Gets all active printer locations.
-     *
-     * @return List of active PrinterLocation entities
-     */
-    fun getActivePrinterLocations(): List<PrinterLocation>
+    /** All locations ordered by id; inactive ones only with [includeInactive]. */
+    fun list(includeInactive: Boolean): List<PrinterLocationRecord>
 
-    /**
-     * Updates an existing printer location.
-     *
-     * @param id Printer location ID
-     * @param printerLocation New location name
-     * @param printBill New print bill capability flag
-     * @param language Language for print formatting
-     * @param printerSetup Updated printer setup configuration
-     * @param categoryIds New list of category IDs
-     * @return Updated PrinterLocation entity or null if not found
-     */
-    fun updatePrinterLocation(
+    /** Writes the setup and the location whole and replaces the category links; null when [id] is unknown. */
+    fun update(
         id: Long,
-        printerLocation: String,
-        printBill: Boolean,
-        language: Language,
-        beepMode: BeepMode = BeepMode.DISABLED,
-        printerSetup: PrinterDto.UpdatePrinterSetupRequestDto,
-        categoryIds: List<Long>,
-    ): PrinterLocation?
+        change: PrinterLocationChange,
+    ): PrinterLocationRecord?
 
-    /**
-     * Deactivates a printer location (soft delete).
-     *
-     * @param id Printer location ID
-     * @throws IllegalArgumentException if not found
-     */
-    fun deactivatePrinterLocation(id: Long)
-
-    /**
-     * Activates a previously deactivated printer location.
-     *
-     * @param id Printer location ID
-     * @throws IllegalArgumentException if not found
-     */
-    fun activatePrinterLocation(id: Long)
-
-    /**
-     * Assigns product categories to a printer location.
-     *
-     * Replaces all existing category assignments with the new list.
-     *
-     * @param id Printer location ID
-     * @param categoryIds List of product category IDs to assign
-     * @throws IllegalArgumentException if not found
-     */
-    fun assignCategoriesToLocation(
+    /** False when [id] is unknown. */
+    fun setActive(
         id: Long,
-        categoryIds: List<Long>,
-    )
+        active: Boolean,
+    ): Boolean
 
-    /**
-     * Gets printer location by name.
-     *
-     * @param locationName Location name to search for
-     * @return PrinterLocation entity or null if not found
-     */
-    fun getPrinterLocationByName(locationName: String): PrinterLocation?
-
-    /**
-     * Checks if a printer location name exists (excluding a specific ID).
-     *
-     * @param locationName Location name to check
-     * @param excludeId ID to exclude from check (for update operations)
-     * @return Boolean indicating if name exists
-     */
-    fun printerLocationNameExists(
-        locationName: String,
+    fun nameExists(
+        name: String,
         excludeId: Long? = null,
     ): Boolean
+
+    /**
+     * For each of [categoryIds] that has locations, the locations routed to it (active or not), ordered by id.
+     * Categories without a location are absent from the map.
+     */
+    fun locationsByCategoryIds(categoryIds: Collection<Int>): Map<Int, List<PrinterLocationRecord>>
 }

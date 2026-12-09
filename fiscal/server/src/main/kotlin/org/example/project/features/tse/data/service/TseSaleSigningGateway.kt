@@ -5,6 +5,7 @@ import org.example.project.core.domain.dto.tse.TseSigningNoteDto
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.domain.enums.tse.TseEntityType
 import org.example.project.core.domain.enums.tse.TseFailureBehavior
+import org.example.project.features.audit.domain.service.TransactionAuditService
 import org.example.project.features.bill.domain.service.SaleSigningAttempt
 import org.example.project.features.bill.domain.service.SaleSigningGateway
 import org.example.project.features.bill.domain.service.SaleSigningKind
@@ -12,7 +13,7 @@ import org.example.project.features.bill.domain.service.SaleSigningRequest
 import org.example.project.features.tse.domain.TseSignOutcome
 import org.example.project.features.tse.domain.TseSigningOutcomeResolver
 import org.example.project.features.tse.domain.factory.TseServiceFactory
-import org.example.project.features.tse.domain.models.TseTransaction
+import org.example.project.features.tse.domain.models.TseTransactionRecord
 import org.example.project.features.tse.domain.repository.TseLateSigningRepository
 import org.example.project.features.tse.domain.service.TseSigningQueueService
 import org.example.project.features.tse.domain.service.TseTransactionService
@@ -22,14 +23,19 @@ import org.example.project.infrastructure.errors.PosException
 /**
  * The fiscal side of [SaleSigningGateway]: signs through [TseServiceFactory], resolves the outcome with
  * [TseSigningOutcomeResolver] and queues through [TseSigningQueueService] — the sequence the order,
- * cancellation and bill services used to run inline.
+ * cancellation and bill services used to run inline. A TSE answer lost after the request reached the device is
+ * recorded as `TSE_POSSIBLE_DOUBLE_SIGN` ([LiveSignLostReplyAudit]).
  */
 class TseSaleSigningGateway(
     private val tseServiceFactory: TseServiceFactory,
     private val tseSigningQueueService: TseSigningQueueService,
     private val configManager: IShopConfigurationManager,
     private val lateSigningRepository: TseLateSigningRepository,
+    transactionAudit: TransactionAuditService,
 ) : SaleSigningGateway {
+    /** The `TSE_POSSIBLE_DOUBLE_SIGN` row of a live signing whose answer was lost (follow-up 6(c)). */
+    private val lostReplyAudit = LiveSignLostReplyAudit(transactionAudit)
+
     override suspend fun attempt(request: SaleSigningRequest): SaleSigningAttempt {
         val mode = configManager.getTseMode()
         val failureBehavior = configManager.getTseConfig().failureBehavior
@@ -41,7 +47,7 @@ class TseSaleSigningGateway(
         mode: TseMode,
         failureBehavior: TseFailureBehavior,
     ): SaleSigningAttempt {
-        var signedTx: TseTransaction? = null
+        var signedTx: TseTransactionRecord? = null
         val outcome =
             try {
                 val tseTx =
@@ -57,6 +63,11 @@ class TseSaleSigningGateway(
             } catch (e: PosException) {
                 TseSignOutcome.Failed(e)
             }
+        lostReplyAudit.recordIfLost(
+            LostReplyVorgang(request.entityType, request.referenceId, request.clientId, request.kind.processType()),
+            outcome,
+            failureBehavior,
+        )
 
         val decision = TseSigningOutcomeResolver.resolve(mode, failureBehavior, outcome)
         val cause = if (decision.enqueue) outcome.toLateSigningCause() else null

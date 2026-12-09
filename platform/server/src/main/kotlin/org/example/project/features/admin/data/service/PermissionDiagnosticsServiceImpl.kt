@@ -7,6 +7,7 @@ import org.example.project.core.auth.TerminalMasks
 import org.example.project.core.domain.dto.employee.PermissionDiagnosticsDto
 import org.example.project.core.domain.enums.auth.Capability
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
 import org.example.project.features.employee.data.service.GroupCapabilityResolver
 import org.example.project.features.employee.domain.repository.PermissionGroupRepository
 import org.example.project.infrastructure.errors.PosException
@@ -14,7 +15,6 @@ import org.example.project.infrastructure.security.AccessDecision
 import org.example.project.infrastructure.security.AccessLevel
 import org.example.project.infrastructure.security.RouteRuleCatalog
 import org.example.project.infrastructure.security.description
-import org.example.project.utils.dbQuery
 import java.util.UUID
 
 /**
@@ -34,6 +34,7 @@ class PermissionDiagnosticsServiceImpl(
     private val resolver: GroupCapabilityResolver,
     private val groups: PermissionGroupRepository,
     private val routeRules: RouteRuleCatalog,
+    private val tx: Transactor,
 ) {
     /**
      * What [groupCode] reaches, as seen from [stationName].
@@ -47,7 +48,7 @@ class PermissionDiagnosticsServiceImpl(
         stationName: String?,
     ): PermissionDiagnosticsDto.EffectiveAccessDto {
         val code = groupCode.trim().uppercase()
-        dbQuery { groups.findGroup(code) }
+        tx.run { groups.findGroup(code) }
             ?: throw PosException(
                 PosErrorCode.VALIDATION_FAILED,
                 HttpStatusCode.NotFound,

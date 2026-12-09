@@ -155,7 +155,7 @@ fun Route.tseSigningQueueRoutes() {
             /**
              * Retry a queued signature now.
              *
-             * Description: Requires ADMIN role. Signs the entry immediately instead of waiting for the retry service's next cycle — what an operator does once a TSE fault has been fixed.
+             * Description: Requires ADMIN role. Signs the entry immediately instead of waiting for the retry service's next cycle — what an operator does once a TSE fault has been fixed. When no TSE answers, the call is refused and the entry is left as it was. When the TSE answers but refuses this signature, the response is 200 with the entry re-queued (or FAILED once its attempts are used up) and the device error in `lastErrorCode`.
              *
              * Tag: tse-queue
              * Path: id Queue entry identifier.
@@ -163,8 +163,8 @@ fun Route.tseSigningQueueRoutes() {
              * Response: 401 Missing or invalid bearer token.
              * Response: 403 Caller is not an ADMIN.
              * Response: 404 No queue entry with that id.
-             * Response: 424 The Swissbit SDK is not installed on this server, so no local TSE can be driven.
-             * Response: 500 The TSE rejected the signature or the device could not be reached.
+             * Response: 409 The entry is SIGNED, CANCELLED or held by a worker (PROCESSING), so it cannot be retried.
+             * Response: 503 (TSE_UNREACHABLE) No TSE is reachable; nothing was changed.
              */
             post("/entries/{id}/retry") {
                 val entryId =
@@ -318,7 +318,7 @@ fun Route.tseSigningQueueRoutes() {
             /**
              * Delete old completed queue entries.
              *
-             * Description: Requires ADMIN role. Housekeeping for entries already signed. `olderThanDays` must be 1–365 and defaults to 30; an unparseable body falls back to that default rather than failing. Only completed entries are removed — nothing still awaiting a signature is touched.
+             * Description: Requires ADMIN role. Housekeeping for entries already signed. `olderThanDays` must be 1–365 and defaults to 30; an unparseable body falls back to that default rather than failing. Only settled entries (SIGNED or CANCELLED) are removed; nothing still awaiting a signature is touched, and a FAILED entry (never signed) is kept until an operator retries or abandons it.
              *
              * Tag: tse-queue
              * Response: 400 olderThanDays is outside 1–365.

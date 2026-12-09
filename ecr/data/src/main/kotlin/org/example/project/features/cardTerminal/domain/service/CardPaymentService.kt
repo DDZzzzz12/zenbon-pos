@@ -28,4 +28,10 @@ interface CardPaymentService {
     fun getIntermediateStatusFlow(terminalId: Long): Flow<Pair<Int, String>>
 
     suspend fun abortPayment(terminalId: Long)
+
+    /**
+     * Refuses (403) a card payment attributed to [employeeId] when no bill may be registered under that employee: the
+     * shared station account, or an id naming no employee (unknown or unparsable). Checked before the card is charged.
+     */
+    suspend fun requireMayBillAs(employeeId: String)
 }

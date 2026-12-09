@@ -2,27 +2,27 @@ package org.example.project.features.dsfinvk
 
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
 import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.features.setup.database.tables.ConfigKey
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.zBon.data.repository.ZBonRepositoryImpl
+import org.example.project.features.setup.domain.repository.ShopInfoRepository
+import org.example.project.features.terminal.domain.repository.TerminalRepository
+import org.example.project.features.zBon.data.service.BoundInstant
 import org.example.project.features.zBon.domain.KassenStammdatenSnapshot
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.service.swVersionTestTerminalService
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.features.zBon.domain.repository.ZBonRecordRepository
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.adminOrNew
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShop
+import org.example.project.testutils.seed.firstShopOrNull
+import org.example.project.testutils.seed.kassenSources
+import org.example.project.testutils.seed.swVersionTerminalService
+import org.example.project.testutils.seed.tableSession
+import org.example.project.testutils.seed.zBonOpening
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -51,20 +51,23 @@ import kotlin.test.assertTrue
  * `TERMINAL_ID` are join keys for the same reason; `KASSE_BASISWAEH_CODE` is a literal and
  * `KEINE_UST_ZUORDNUNG` is already derived from the closing's own rows.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K per-closing Kassen/Terminal Stammdaten snapshot (round-7 C3)")
 class DsfinvkKassenStammdatenSnapshotTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
 
-    private val terminalService = swVersionTestTerminalService()
+    private val service by lazy { db.seed.dsfinvkExportService() }
+
+    private val terminalService by lazy { db.seed.swVersionTerminalService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     // ---------------------------------------------------------------- producers
@@ -79,21 +82,14 @@ class DsfinvkKassenStammdatenSnapshotTest {
         """"kasseSwBrand":"$swBrand","kasseSwVersion":"$swVersion",""" +
         """"artDesAufzeichnungssystems":"Computergestützte/PC-Kassensysteme","inbetriebnahme":"2020-01-01"}"""
 
-    /** [ConfigurationRepository.setSetting] is suspend but needs an AMBIENT Exposed transaction. */
+    /** [ConfigurationRepository.setSetting] on the first shop, in its own write transaction. */
     private fun writeKassenConfig(json: String) =
-        transaction {
-            val shopId =
-                ShopInfo
-                    .all()
-                    .first()
-                    .id.value
-            runBlocking {
-                ConfigurationRepository().setSetting(
-                    shopId = shopId,
-                    configKey = ConfigKey.KASSEN_MELDUNG_CONFIG,
-                    value = json,
-                )
-            }
+        db.seed.write {
+            db.seed.repository<ConfigurationRepository>().setSetting(
+                shopId = db.seed.firstShop().shopId,
+                configKey = ConfigKey.KASSEN_MELDUNG_CONFIG,
+                value = json,
+            )
         }
 
     private fun seedTerminal(
@@ -105,69 +101,71 @@ class DsfinvkKassenStammdatenSnapshotTest {
         swBrand: String = "Alt Client GmbH",
         swVersion: String = "1.0.0",
     ): Long =
-        transaction {
+        run {
             val now = currentTimeStamp()
-            Terminal
-                .new {
-                    this.deviceId = deviceId
-                    this.clientId = clientId
-                    this.terminalBrand = brand
-                    this.terminalModel = model
-                    this.terminalSerialNr = serial
-                    this.terminalSwBrand = swBrand
-                    this.terminalSwVersion = swVersion
-                    this.registeredAt = now
-                    this.lastSeenAt = now
-                }.id.value
+            db.fiscal.terminal(
+                deviceId = deviceId,
+                clientId = clientId,
+                terminalBrand = brand,
+                terminalModel = model,
+                terminalSerialNr = serial,
+                terminalSwBrand = swBrand,
+                terminalSwVersion = swVersion,
+                registeredAt = now,
+                lastSeenAt = now,
+            )
         }
 
     /** Seeds a closing through the REAL producer, so any snapshot is written by production code. */
     private fun seedClosingViaProducer(): Long =
-        transaction {
+        run {
             val admin =
-                Employee.find { EmployeeTable.username eq "admin" }.firstOrNull()
-                    ?: TestData.createAdmin()
+                db.seed.adminOrNew()
             val shop =
-                ShopInfo.all().firstOrNull()
-                    ?: TestData.createShopInfo(shopTaxNumber = "143/815/09876")
-            TestData.createTableWithSession("C3")
-            ZBonRepositoryImpl().createReport(employee = admin, shopInfo = shop).id.value
+                db.seed.firstShopOrNull()
+                    ?: db.seed.shop(shopTaxNumber = "143/815/09876")
+            db.seed.tableSession("C3")
+            val shopRecord = checkNotNull(db.seed.read { db.seed.repository<ShopInfoRepository>().findById(shop.shopId) })
+            db.seed.write {
+                db.seed
+                    .zBonOpening()
+                    .open(admin.id, shopRecord, BoundInstant.unbound(currentTimeStamp()))
+                    .stored.id
+            }
         }
 
     /** A closing built the way 30+ existing test files build one: no snapshot columns at all. */
     private fun seedClosingWithoutSnapshot(nummer: Long = 1L): Long =
-        transaction {
+        run {
             val admin =
-                Employee.find { EmployeeTable.username eq "admin" }.firstOrNull()
-                    ?: TestData.createAdmin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo(shopTaxNumber = "143/815/09876")
+                db.seed.adminOrNew()
+            val shop = db.seed.firstShopOrNull() ?: db.seed.shop(shopTaxNumber = "143/815/09876")
             val now = currentTimeStamp()
-            ZBon
-                .new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = nummer
-                }.id.value
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = now,
+                endTime = now,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = now,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = nummer,
+            )
         }
 
     private fun seedShop() =
-        transaction {
-            TestData.createShopInfo(shopName = "Alt GmbH", shopTaxNumber = "143/815/09876")
+        run {
+            db.seed.shop(shopName = "Alt GmbH", shopTaxNumber = "143/815/09876")
         }
 
     // ---------------------------------------------------------------- Stamm_Kassen
@@ -241,7 +239,7 @@ class DsfinvkKassenStammdatenSnapshotTest {
         seedClosingWithoutSnapshot()
 
         assertNull(
-            transaction { ZBon.all().first().stammKasseSnapshotAt },
+            db.sql.string("SELECT stamm_kasse_snapshot_at FROM zbon ORDER BY zbon_id LIMIT 1"),
             "fixture must genuinely have no kassen snapshot, else this test proves nothing",
         )
         val row = cashregisterRow()
@@ -264,12 +262,7 @@ class DsfinvkKassenStammdatenSnapshotTest {
 
         // The tablet is re-branded, its client is upgraded, and a SECOND terminal is registered
         // long after this closing was taken.
-        transaction {
-            Terminal.findById(terminalId)!!.apply {
-                terminalBrand = "Neu Terminal AG"
-                terminalSwVersion = "9.9.9"
-            }
-        }
+        db.fiscal.update("terminals", "id", terminalId, arrayOf("terminal_brand" to "Neu Terminal AG", "terminal_sw_version" to "9.9.9"))
         seedTerminal(deviceId = "dev-2", clientId = "T002")
 
         assertEquals(
@@ -323,7 +316,7 @@ class DsfinvkKassenStammdatenSnapshotTest {
         val before = cashregisterRow()
         val beforeSlaves = slavesRows()
 
-        transaction { KassenStammdatenSnapshot.freezeUnsnapshottedClosings(newSwVersion = "2.0.0") }
+        db.seed.write { KassenStammdatenSnapshot.freezeUnsnapshottedClosings(sources = db.seed.kassenSources(), newSwVersion = "2.0.0") }
         writeKassenConfig(kassenConfigJson(swVersion = "2.0.0", brand = "Alt Kassen AG"))
 
         assertEquals("1.0.0", cashregisterRow()["KASSE_SW_VERSION"])
@@ -337,10 +330,10 @@ class DsfinvkKassenStammdatenSnapshotTest {
         writeKassenConfig(kassenConfigJson(swVersion = "1.0.0"))
         seedClosingWithoutSnapshot()
 
-        transaction { KassenStammdatenSnapshot.freezeUnsnapshottedClosings(newSwVersion = "1.0.0") }
+        db.seed.write { KassenStammdatenSnapshot.freezeUnsnapshottedClosings(sources = db.seed.kassenSources(), newSwVersion = "1.0.0") }
 
         assertNull(
-            transaction { ZBon.all().first().stammKasseSnapshotAt },
+            db.sql.string("SELECT stamm_kasse_snapshot_at FROM zbon ORDER BY zbon_id LIMIT 1"),
             "no version change means nothing is about to be lost — leave the honest NULL alone",
         )
     }
@@ -351,11 +344,11 @@ class DsfinvkKassenStammdatenSnapshotTest {
         writeKassenConfig(kassenConfigJson(swVersion = "1.0.0"))
         seedClosingViaProducer()
 
-        transaction { KassenStammdatenSnapshot.freezeUnsnapshottedClosings(newSwVersion = "3.0.0") }
+        db.seed.write { KassenStammdatenSnapshot.freezeUnsnapshottedClosings(sources = db.seed.kassenSources(), newSwVersion = "3.0.0") }
 
         assertEquals(
             "1.0.0",
-            transaction { ZBon.all().first().stammKasseSwVersion },
+            db.sql.string("SELECT stamm_kasse_sw_version FROM zbon ORDER BY zbon_id LIMIT 1"),
             "a snapshot taken at closing time is fiscal data — the freeze must not rewrite it",
         )
     }
@@ -369,13 +362,13 @@ class DsfinvkKassenStammdatenSnapshotTest {
         writeKassenConfig(kassenConfigJson())
         seedClosingWithoutSnapshot()
 
-        transaction { KassenStammdatenSnapshot.freezeUnsnapshottedClosings(newSwVersion = "2.0.0") }
+        db.seed.write { KassenStammdatenSnapshot.freezeUnsnapshottedClosings(sources = db.seed.kassenSources(), newSwVersion = "2.0.0") }
 
-        transaction {
-            val zBon = ZBon.all().first()
-            assertNotEquals(null, zBon.stammKasseSnapshotAt)
-            assertNull(zBon.stammName, "the kassen freeze must not stamp the shop identity")
-        }
+        assertNotEquals(null, db.sql.string("SELECT stamm_kasse_snapshot_at FROM zbon ORDER BY zbon_id LIMIT 1"))
+        assertNull(
+            db.sql.string("SELECT stamm_name FROM zbon ORDER BY zbon_id LIMIT 1"),
+            "the kassen freeze must not stamp the shop identity",
+        )
     }
 
     // ---------------------------------------------------------------- terminal sw-version refresh
@@ -392,19 +385,19 @@ class DsfinvkKassenStammdatenSnapshotTest {
 
         val before = slavesRows()
         assertEquals("1.0.0", before.single()["TERMINAL_SW_VERSION"])
-        val snapshotAt = transaction { ZBon.all().first().stammKasseSnapshotAt }
+        val snapshotAt = db.sql.string("SELECT stamm_kasse_snapshot_at FROM zbon ORDER BY zbon_id LIMIT 1")
 
         runBlocking { terminalService.recordReportedSwVersion("dev-1", "1.1.0") }
 
         assertEquals(
             "1.1.0",
-            transaction { Terminal.findById(terminalId)!!.terminalSwVersion },
+            db.seed.read { db.seed.repository<TerminalRepository>().findById(terminalId) }!!.terminalSwVersion,
             "fixture: the live column must really have moved, else this test proves nothing",
         )
         assertEquals(before, slavesRows(), "a delivered closing must keep the TERMINAL_SW_VERSION it was taken under")
         assertEquals(
             snapshotAt,
-            transaction { ZBon.all().first().stammKasseSnapshotAt },
+            db.sql.string("SELECT stamm_kasse_snapshot_at FROM zbon ORDER BY zbon_id LIMIT 1"),
             "the refresh must not re-apply an existing snapshot",
         )
     }
@@ -424,7 +417,7 @@ class DsfinvkKassenStammdatenSnapshotTest {
         runBlocking { terminalService.recordReportedSwVersion("dev-1", "1.1.0") }
 
         assertEquals(before, slavesRows(), "the pre-refresh bytes must survive the refresh")
-        assertNotEquals(null, transaction { ZBon.all().first().stammKasseSnapshotAt })
+        assertNotEquals(null, db.sql.string("SELECT stamm_kasse_snapshot_at FROM zbon ORDER BY zbon_id LIMIT 1"))
     }
 
     @Test
@@ -439,15 +432,16 @@ class DsfinvkKassenStammdatenSnapshotTest {
 
         runBlocking { terminalService.recordReportedSwVersion("dev-1", "1.1.0") }
 
-        transaction {
-            val zBon = ZBon.findById(zBonId)!!
-            assertNotEquals(null, zBon.stammKasseSnapshotAt)
-            val frozen = zBon.stammTerminals.single()
-            assertEquals("T001", frozen.terminalId)
-            assertEquals("1.0.0", frozen.terminalSwVersion, "the snapshot carries the version from before the rewrite")
-            assertEquals("Alt Terminal AG", frozen.terminalBrand)
-            assertEquals("1.1.0", Terminal.findById(terminalId)!!.terminalSwVersion, "the live row carries the reported version")
-        }
+        assertNotEquals(null, db.sql.string("SELECT stamm_kasse_snapshot_at FROM zbon WHERE zbon_id = ?", zBonId))
+        val frozen = db.seed.read { db.seed.repository<ZBonRecordRepository>().stammTerminalsOf(zBonId) }.single()
+        assertEquals("T001", frozen.terminalId)
+        assertEquals("1.0.0", frozen.terminalSwVersion, "the snapshot carries the version from before the rewrite")
+        assertEquals("Alt Terminal AG", frozen.terminalBrand)
+        assertEquals(
+            "1.1.0",
+            db.seed.read { db.seed.repository<TerminalRepository>().findById(terminalId) }!!.terminalSwVersion,
+            "the live row carries the reported version",
+        )
     }
 
     @Test
@@ -460,7 +454,7 @@ class DsfinvkKassenStammdatenSnapshotTest {
         runBlocking { terminalService.recordReportedSwVersion("dev-1", "1.0.0") }
 
         assertNull(
-            transaction { ZBon.all().first().stammKasseSnapshotAt },
+            db.sql.string("SELECT stamm_kasse_snapshot_at FROM zbon ORDER BY zbon_id LIMIT 1"),
             "no version change means nothing is about to be lost — leave the honest NULL alone",
         )
     }

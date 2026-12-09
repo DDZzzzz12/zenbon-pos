@@ -7,33 +7,33 @@ import io.ktor.http.content.*
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.dto.tse.TseConfigDto
-import org.example.project.core.domain.enums.order.OrderStatus
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.domain.enums.terminal.TerminalRole
 import org.example.project.core.domain.enums.tse.TseSigningStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.order.domain.models.Orders
-import org.example.project.features.table.domain.models.TableSession
 import org.example.project.features.terminal.data.service.PairAttemptLimiter
 import org.example.project.features.terminal.data.service.TlsRootCa
-import org.example.project.features.terminal.domain.models.Terminal
 import org.example.project.features.tse.domain.session.TseAdminSession
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.SeededSession
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscal.billRow
+import org.example.project.testutils.seed.fiscal.orderRow
+import org.example.project.testutils.seed.platform.setBrowserStationRoles
+import org.example.project.testutils.seed.sales.sessionOwner
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import java.math.BigDecimal
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 @DisplayName("Terminal Routes")
+@Tag("testdb")
 class TerminalRoutesTest {
     // Both are process-wide, in-memory singletons that outlive any single nested class:
     // PairAttemptLimiter tracks pair attempts per source IP, and the Ktor test engine reports the
@@ -58,7 +58,7 @@ class TerminalRoutesTest {
 
         @Test
         fun `is public and answers 404 when the server has no local CA`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 TlsRootCa.fileProvider = { null }
                 TlsRootCa.resetForTests()
                 assertEquals(HttpStatusCode.NotFound, client.get("/api/v1/terminals/root-ca").status)
@@ -66,7 +66,7 @@ class TerminalRoutesTest {
 
         @Test
         fun `a new pairing code carries the Pruefcode of the root when one is configured`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val fixture = checkNotNull(javaClass.getResource("/pairing-pin/root.pem")).readText()
                 val file =
                     java.io.File.createTempFile("root", ".crt").also {
@@ -90,7 +90,7 @@ class TerminalRoutesTest {
 
         @Test
         fun `a pairing code has no fingerprint when the server has no local CA`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 TlsRootCa.fileProvider = { null }
                 TlsRootCa.resetForTests()
                 val token = TestAuthHelper.loginAsAdmin(client)
@@ -107,7 +107,7 @@ class TerminalRoutesTest {
 
         @Test
         fun `serves the root as PEM without authentication`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val fixture = checkNotNull(javaClass.getResource("/pairing-pin/root.pem")).readText()
                 val file =
                     java.io.File.createTempFile("root", ".crt").also {
@@ -128,7 +128,7 @@ class TerminalRoutesTest {
     inner class RegisterTerminal {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response =
                     client.post("/api/v1/terminals/register") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -138,9 +138,9 @@ class TerminalRoutesTest {
 
         @Test
         fun `returns 400 when X-Device-ID header missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/v1/terminals/register") {
@@ -155,7 +155,7 @@ class TerminalRoutesTest {
         // they stay correct whichever way that flag is set.
         @Test
         fun `a paired device is recognized on register`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val id =
                     client
@@ -185,9 +185,9 @@ class TerminalRoutesTest {
 
         @Test
         fun `returns 403 for wasm admin device id`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/v1/terminals/register") {
@@ -200,7 +200,7 @@ class TerminalRoutesTest {
 
         @Test
         fun `pair refuses a wasm admin device id`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val id =
                     client
@@ -240,8 +240,8 @@ class TerminalRoutesTest {
 
         @Test
         fun `the browser preview device pairs and registers`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
-                TestData.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
+                db.seed.setBrowserStationRoles(setOf(TerminalRole.CASHIER))
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val id =
                     client
@@ -285,16 +285,16 @@ class TerminalRoutesTest {
     inner class GetMyTerminal {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/v1/terminals/me")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 when X-Device-ID header missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/v1/terminals/me") {
@@ -309,14 +309,14 @@ class TerminalRoutesTest {
     inner class GetMyTerminalByDevice {
         @Test
         fun `returns 401 without device token`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/v1/terminals/me-by-device")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns terminal for a paired device`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val id =
                     client
@@ -352,17 +352,17 @@ class TerminalRoutesTest {
     inner class SyncTse {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.post("/api/v1/terminals/sync-tse")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `disabled TSE surfaces 409 TSE_DISABLED, not a 400 validation error`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                     runBlocking {
                         ShopConfigurationManager.setTseConfig(
                             TseConfigDto.TseConfig(
@@ -372,7 +372,7 @@ class TerminalRoutesTest {
                         )
                     }
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val res =
                     client.post("/api/v1/terminals/sync-tse") {
@@ -389,7 +389,7 @@ class TerminalRoutesTest {
     inner class GetAllTerminals {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/v1/terminals")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -400,16 +400,16 @@ class TerminalRoutesTest {
     inner class DeactivateTerminal {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.delete("/api/v1/terminals/1")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 for invalid id format`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.delete("/api/v1/terminals/not-a-number") {
@@ -424,16 +424,16 @@ class TerminalRoutesTest {
     inner class TseRegisterTerminal {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.post("/api/v1/terminals/1/tse-register")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 for invalid id format`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/v1/terminals/not-a-number/tse-register") {
@@ -454,10 +454,10 @@ class TerminalRoutesTest {
 
         @Test
         fun `locked admin session surfaces 423 Locked, not 500`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                     // TSE mode must be non-DISABLED so registerTerminalTse reaches registerClient
                     // instead of short-circuiting with 409 TSE_DISABLED.
                     runBlocking {
@@ -469,7 +469,7 @@ class TerminalRoutesTest {
                         )
                     }
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val id =
                     client
@@ -491,10 +491,10 @@ class TerminalRoutesTest {
 
         @Test
         fun `disabled TSE surfaces 409 TSE_DISABLED, not a 400 validation error`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                     // Set DISABLED explicitly: ShopConfigurationManager's cache is process-wide, so an
                     // earlier test in this JVM may have left SIMULATION behind.
                     runBlocking {
@@ -506,7 +506,7 @@ class TerminalRoutesTest {
                         )
                     }
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val id =
                     client
@@ -550,14 +550,14 @@ class TerminalRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.post("/api/v1/terminals/1/tse-deregister")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 for invalid id format`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.post("/api/v1/terminals/not-a-number/tse-deregister") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -565,11 +565,11 @@ class TerminalRoutesTest {
 
         @Test
         fun `an active terminal is refused with 409 before the TSE is asked`() =
-            testApp(setupData = {
-                TestData.createAdmin()
-                TestData.createShopInfo()
+            testDbApp(setupData = { db ->
+                db.seed.admin()
+                db.seed.shop()
                 simulationTse()
-            }) { client ->
+            }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val id = createTerminal(client, token)
 
@@ -582,11 +582,11 @@ class TerminalRoutesTest {
 
         @Test
         fun `a retired terminal with a locked Admin sitting surfaces 423, not 500`() =
-            testApp(setupData = {
-                TestData.createAdmin()
-                TestData.createShopInfo()
+            testDbApp(setupData = { db ->
+                db.seed.admin()
+                db.seed.shop()
                 simulationTse()
-            }) { client ->
+            }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val id = createTerminal(client, token)
                 assertEquals(HttpStatusCode.OK, client.delete("/api/v1/terminals/$id") { bearerAuth(token) }.status)
@@ -602,16 +602,16 @@ class TerminalRoutesTest {
     inner class ReactivateTerminal {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.post("/api/v1/terminals/1/reactivate")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 for invalid id format`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/v1/terminals/not-a-number/reactivate") {
@@ -626,7 +626,7 @@ class TerminalRoutesTest {
     inner class CreateAndRegister {
         @Test
         fun `creates an unbound terminal with a TER id`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val res =
                     client.post("/api/v1/terminals") {
@@ -639,7 +639,7 @@ class TerminalRoutesTest {
 
         @Test
         fun `unknown device gets 409 needs-pairing, no terminal created`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val res =
                     client.post("/api/v1/terminals/register") {
@@ -699,7 +699,7 @@ class TerminalRoutesTest {
 
         @Test
         fun `pairing-code with no body and no Content-Length issues a code like an empty object`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val id = newTerminalId(client, token)
 
@@ -715,7 +715,7 @@ class TerminalRoutesTest {
 
         @Test
         fun `pairing-code with an empty JSON-typed body of undeclared length issues a code`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val id = newTerminalId(client, token)
 
@@ -729,7 +729,7 @@ class TerminalRoutesTest {
 
         @Test
         fun `pairing-code with an empty object still issues a code`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val id = newTerminalId(client, token)
 
@@ -743,7 +743,7 @@ class TerminalRoutesTest {
 
         @Test
         fun `pairing-code refuses a malformed body with 400`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val id = newTerminalId(client, token)
 
@@ -758,7 +758,7 @@ class TerminalRoutesTest {
         /** The body is a single flag; a request far past that is refused before it is read in full. */
         @Test
         fun `pairing-code refuses an oversized body with 400`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val id = newTerminalId(client, token)
                 val padded = """{"registerTseClient":false,"pad":"${"x".repeat(64 * 1024)}"}"""
@@ -775,7 +775,7 @@ class TerminalRoutesTest {
 
         @Test
         fun `pairing-code accepts a body and refuses TSE registration with the TSE disabled`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val id = newTerminalId(client, token)
 
@@ -798,7 +798,7 @@ class TerminalRoutesTest {
 
         @Test
         fun `tse-pairing-status reports a disabled TSE as unavailable`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val res = client.get("/api/v1/terminals/tse-pairing-status") { bearerAuth(token) }
                 val body = res.bodyAsText()
@@ -809,7 +809,7 @@ class TerminalRoutesTest {
 
         @Test
         fun `pairs without a JWT and returns a device token`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val id = newTerminalId(client, token)
                 val code = codeFor(client, token, id)
@@ -823,7 +823,7 @@ class TerminalRoutesTest {
 
         @Test
         fun `rebinding reuses the same TER id`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val id = newTerminalId(client, token)
                 val b1 =
@@ -852,7 +852,7 @@ class TerminalRoutesTest {
 
         @Test
         fun `rejects invalid code with 400`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val res =
                     client.post("/api/v1/terminals/pair") {
                         setBody(TextContent("""{"code":"000000","deviceId":"dev-X"}""", ContentType.Application.Json))
@@ -862,7 +862,7 @@ class TerminalRoutesTest {
 
         @Test
         fun `rejects a reused code with 400`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val id = newTerminalId(client, token)
                 val code = codeFor(client, token, id)
@@ -878,7 +878,7 @@ class TerminalRoutesTest {
 
         @Test
         fun `6th bad-code attempt from the same source is rate-limited with 429`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 repeat(5) {
                     val res =
                         client.post("/api/v1/terminals/pair") {
@@ -897,7 +897,7 @@ class TerminalRoutesTest {
         // too), so the limiter has to tell clients apart by the X-Forwarded-For value Caddy sets.
         @Test
         fun `behind the proxy the limit is per forwarded client, not per proxy`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 suspend fun badAttemptFrom(ip: String) =
                     client.post("/api/v1/terminals/pair") {
                         header("X-Forwarded-For", ip)
@@ -916,7 +916,7 @@ class TerminalRoutesTest {
         // (400), one layer before the isActive check below ever runs.
         @Test
         fun `a deactivated terminal's outstanding pairing code no longer pairs`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val id = newTerminalId(client, token)
                 val code = codeFor(client, token, id)
@@ -936,12 +936,12 @@ class TerminalRoutesTest {
         // deactivateTerminal). Flips isActive directly at the DB layer to isolate that check.
         @Test
         fun `pairing rejects a still-live code once the terminal is inactive`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val id = newTerminalId(client, token)
                 val code = codeFor(client, token, id)
 
-                transaction { Terminal.findById(id.toLong())!!.isActive = false }
+                db.seed.rows.update("terminals", mapOf("is_active" to false), mapOf("id" to id.toLong()))
 
                 val res =
                     client.post("/api/v1/terminals/pair") {
@@ -954,7 +954,7 @@ class TerminalRoutesTest {
         // device_id unique constraint as a raw 500.
         @Test
         fun `pairing a device already bound to terminal A moves it cleanly to terminal B`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
 
                 val idA = newTerminalId(client, token)
@@ -999,120 +999,131 @@ class TerminalRoutesTest {
     @Nested
     @DisplayName("POST /api/v1/terminals/{id}/revoke")
     inner class Revoke {
+        /** An already-bound fiscal terminal created directly, bypassing the pairing flow. */
+        private inner class BoundTerminal(
+            val id: Long,
+            val clientId: String,
+        )
+
         /** Creates an already-bound fiscal terminal directly, bypassing the pairing flow. */
         private fun seedBoundTerminal(
+            db: TestDbScope,
             deviceId: String,
             clientId: String,
-        ): Terminal =
-            transaction {
-                val now = currentTimeStamp()
-                Terminal.new {
-                    this.deviceId = deviceId
-                    this.clientId = clientId
-                    this.registeredAt = now
-                    this.lastSeenAt = now
-                    this.deviceTokenHash = "hash-$clientId"
-                    this.boundAt = now
-                }
-            }
+        ): BoundTerminal {
+            val now = currentTimeStamp()
+            val id =
+                db.seed.rows.insert(
+                    "terminals",
+                    "device_id" to deviceId,
+                    "terminal_id" to clientId,
+                    "registered_at" to now,
+                    "last_seen_at" to now,
+                    "device_token_hash" to "hash-$clientId",
+                    "bound_at" to now,
+                )
+            return BoundTerminal(id, clientId)
+        }
 
         private fun seedPendingBill(
-            terminal: Terminal,
-            session: TableSession,
-        ) = transaction {
+            db: TestDbScope,
+            terminal: BoundTerminal,
+            session: SeededSession,
+        ): Long {
             val now = currentTimeStamp()
-            Bill.new {
-                this.employeeId = session.employeeId
-                this.tableSession = session
-                this.billNumber = "REV-BILL-${terminal.clientId}"
-                this.billAmount = BigDecimal("10.00")
-                this.paidAmount = BigDecimal("10.00")
-                this.startTime = now
-                this.endTime = now
-                this.terminal = terminal
-                this.tseSigningStatus = TseSigningStatus.PENDING
-            }
+            return db.seed.billRow(
+                employeeId = db.seed.sessionOwner(session.sessionId),
+                sessionId = session.sessionId,
+                billNumber = "REV-BILL-${terminal.clientId}",
+                billAmount = "10.00",
+                startTime = now,
+                status = TseSigningStatus.PENDING,
+                terminalId = terminal.id,
+            )
         }
 
         private fun seedPendingOrder(
-            terminal: Terminal,
-            session: TableSession,
-        ) = transaction {
-            val now = currentTimeStamp()
-            Orders.new {
-                this.orderNumber = "REV-ORDER-${terminal.clientId}"
-                this.employee = session.employeeId
-                this.tableSession = session
-                this.orderTime = now
-                this.orderTotal = BigDecimal("10.00")
-                this.orderStatus = OrderStatus.CONFIRMED
-                this.terminal = terminal
-                this.tseSigningStatus = TseSigningStatus.PENDING
-            }
-        }
+            db: TestDbScope,
+            terminal: BoundTerminal,
+            session: SeededSession,
+        ): Long =
+            db.seed.orderRow(
+                orderNumber = "REV-ORDER-${terminal.clientId}",
+                employeeId = db.seed.sessionOwner(session.sessionId),
+                sessionId = session.sessionId,
+                orderTime = currentTimeStamp(),
+                orderTotal = "10.00",
+                status = TseSigningStatus.PENDING,
+                extra = listOf("terminal_id" to terminal.id),
+            )
+
+        private fun deviceIdOf(
+            db: TestDbScope,
+            terminalId: Long,
+        ): String? = db.sql.strings("SELECT device_id FROM terminals WHERE id = ?", terminalId).single()
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.post("/api/v1/terminals/1/revoke")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `revokes a clean bound terminal and clears its binding`() =
-            testApp(
-                setupData = { TestData.createManager() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.manager() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
-                val terminal = seedBoundTerminal("rev-clean-device", "REV-CLEAN")
+                val terminal = seedBoundTerminal(db, "rev-clean-device", "REV-CLEAN")
 
                 val res =
-                    client.post("/api/v1/terminals/${terminal.id.value}/revoke") {
+                    client.post("/api/v1/terminals/${terminal.id}/revoke") {
                         bearerAuth(token)
                     }
 
                 assertEquals(HttpStatusCode.OK, res.status)
-                val deviceIdAfter = transaction { Terminal.findById(terminal.id)!!.deviceId }
+                val deviceIdAfter = deviceIdOf(db, terminal.id)
                 assertNull(deviceIdAfter, "revoke must clear the device binding when there is no open TSE work")
             }
 
         @Test
         fun `rejects revoke with 409 while the terminal owns a PENDING bill`() =
-            testApp(
-                setupData = { TestData.createManager() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.manager() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
-                val terminal = seedBoundTerminal("rev-bill-device", "REV-BILL")
-                val tws = TestData.createTableWithSession(tableNumber = "REV_BILL")
-                seedPendingBill(terminal, tws.session)
+                val terminal = seedBoundTerminal(db, "rev-bill-device", "REV-BILL")
+                val tws = db.seed.tableWithSession(tableNumber = "REV_BILL")
+                seedPendingBill(db, terminal, tws)
 
                 val res =
-                    client.post("/api/v1/terminals/${terminal.id.value}/revoke") {
+                    client.post("/api/v1/terminals/${terminal.id}/revoke") {
                         bearerAuth(token)
                     }
 
                 assertEquals(HttpStatusCode.Conflict, res.status)
-                val deviceIdAfter = transaction { Terminal.findById(terminal.id)!!.deviceId }
+                val deviceIdAfter = deviceIdOf(db, terminal.id)
                 assertEquals("rev-bill-device", deviceIdAfter, "binding must remain intact when revoke is rejected")
             }
 
         @Test
         fun `rejects revoke with 409 while the terminal owns a PENDING order`() =
-            testApp(
-                setupData = { TestData.createManager() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.manager() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
-                val terminal = seedBoundTerminal("rev-order-device", "REV-ORDER")
-                val tws = TestData.createTableWithSession(tableNumber = "REV_ORDER")
-                seedPendingOrder(terminal, tws.session)
+                val terminal = seedBoundTerminal(db, "rev-order-device", "REV-ORDER")
+                val tws = db.seed.tableWithSession(tableNumber = "REV_ORDER")
+                seedPendingOrder(db, terminal, tws)
 
                 val res =
-                    client.post("/api/v1/terminals/${terminal.id.value}/revoke") {
+                    client.post("/api/v1/terminals/${terminal.id}/revoke") {
                         bearerAuth(token)
                     }
 
                 assertEquals(HttpStatusCode.Conflict, res.status)
-                val deviceIdAfter = transaction { Terminal.findById(terminal.id)!!.deviceId }
+                val deviceIdAfter = deviceIdOf(db, terminal.id)
                 assertEquals("rev-order-device", deviceIdAfter, "binding must remain intact when revoke is rejected")
             }
     }

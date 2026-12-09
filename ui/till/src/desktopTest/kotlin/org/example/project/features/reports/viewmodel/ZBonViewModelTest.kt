@@ -489,4 +489,20 @@ class ZBonViewModelTest {
                 assertNull(viewModel.zBonState.value.error, "a prefill failure is not an error the operator must clear")
             }
     }
+
+    @Nested
+    inner class ViewZBonPdf {
+        @Test
+        fun `the PDF is fetched by id and named by the Z-Nr`() =
+            runTest(testDispatcher) {
+                fakeZBonApiClient.downloadZBonPdfResult = byteArrayOf(1, 2, 3)
+                viewModel = createViewModel()
+
+                viewModel.viewZBonPdf(zbonId = 17L, zbonNummer = 4L)
+                advanceUntilIdle()
+
+                assertEquals(17L, fakeZBonApiClient.lastDownloadZBonPdfId, "fetched by the surrogate id")
+                assertEquals("ZBon_4.pdf", viewModel.zBonState.value.pdfFileName, "named by the Z-Nr, never the id")
+            }
+    }
 }

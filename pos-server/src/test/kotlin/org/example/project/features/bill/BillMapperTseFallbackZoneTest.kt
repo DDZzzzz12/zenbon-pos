@@ -3,23 +3,23 @@ package org.example.project.features.bill
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toInstant
-import org.example.project.core.domain.enums.order.OrderStatus
 import org.example.project.core.domain.enums.setup.TseMode
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.bill.mapper.getFirstOrderTseStartTime
-import org.example.project.features.order.domain.models.Orders
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.tse.domain.models.TseTransaction
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
+import org.example.project.features.tse.domain.repository.TseTransactionReader
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.sales.BillRow
+import org.example.project.testutils.seed.sales.TseTransactionRow
+import org.example.project.testutils.seed.sales.firstOrderTseStartTime
+import org.example.project.testutils.seed.sales.historicBill
+import org.example.project.testutils.seed.sales.historicOrder
+import org.example.project.testutils.seed.sales.sessionOwner
+import org.example.project.testutils.seed.sales.tseTransactionRow
 import org.example.project.utils.builder.tse.toQrCodeDataDto
 import org.example.project.utils.formatter.TimeProvider
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import java.math.BigDecimal
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
 import java.util.TimeZone as JavaTimeZone
@@ -36,6 +36,7 @@ import java.util.TimeZone as JavaTimeZone
  * Tokyo — the assertions pin the Berlin instant and reject the Tokyo one. With the old
  * `currentSystemDefault()` this went red (resolved via Tokyo).
  */
+@Tag("testdb")
 @DisplayName("Bill TSE server-clock fallback decodes with the shop zone, not the JVM default (STAM-2)")
 class BillMapperTseFallbackZoneTest {
     private val berlin = TimeZone.of("Europe/Berlin")
@@ -44,13 +45,14 @@ class BillMapperTseFallbackZoneTest {
     private val wallEnd = LocalDateTime(2026, 7, 15, 15, 0, 0) // shop-local end
 
     private var savedJvmDefault: JavaTimeZone? = null
+    private lateinit var db: TestDbScope
 
     @BeforeEach
     fun setup() {
         savedJvmDefault = JavaTimeZone.getDefault()
         // JVM default deliberately DIFFERENT from the shop zone, so currentSystemDefault() != getTimeZone().
         JavaTimeZone.setDefault(JavaTimeZone.getTimeZone("Asia/Tokyo"))
-        TestDatabase.setup()
+        db = TestDbScope.open()
         // Shop zone = Europe/Berlin (the zone currentTimeStamp() would write startTime/endTime in).
         org.example.project.utils.formatter.registerTimeProvider(
             object : TimeProvider {
@@ -66,55 +68,37 @@ class BillMapperTseFallbackZoneTest {
     fun teardown() {
         org.example.project.utils.formatter
             .registerTimeProvider(TimeProvider.SYSTEM_DEFAULT)
-        TestDatabase.teardown()
+        db.close()
         savedJvmDefault?.let { JavaTimeZone.setDefault(it) }
     }
 
-    private fun seedBillWithFirstOrder(): Long =
-        transaction {
-            val tws = TestData.createTableWithSession("FBZ-1")
-            val session = TableSession.findById(tws.session.id)!!
-            val employee = session.employeeId
+    private fun seedBillWithFirstOrder(): Long {
+        val seed = db.seed
+        val tws = seed.tableWithSession("FBZ-1")
+        val employee = seed.sessionOwner(tws.sessionId)
 
-            val orderTse =
-                TseTransaction.new {
-                    this.transactionNumber = 42L
-                    this.signatureCounter = 7L
-                    this.signature = "c2ln"
-                    this.signatureAlgorithm = "ecdsa-plain-SHA256"
-                    this.publicKey = "cHVibGljLWtleQ=="
-                    this.tseSerialNumber = "AB0912CD".repeat(8)
-                    this.clientId = "POS-1"
-                    this.processType = "Bestellung-V1"
-                    this.processDataHash = "hash"
-                    this.startTime = wall
-                    this.endTime = wallEnd
-                    this.tseStartTimestamp = null // force the server-clock fallback
-                    this.tseTimestamp = null // force the server-clock fallback
-                    this.tseMode = TseMode.NORMAL
-                }
-
-            Orders.new {
-                this.orderNumber = "ORD-FBZ-1"
-                this.employee = employee
-                this.tableSession = session
-                this.orderTime = wall
-                this.orderTotal = BigDecimal("10.0000")
-                this.orderStatus = OrderStatus.CONFIRMED
-                this.tseTransaction = orderTse
-            }
-
-            Bill
-                .new {
-                    this.employeeId = employee
-                    this.tableSession = session
-                    this.billNumber = "BILL-FBZ-1"
-                    this.billAmount = BigDecimal("10.0000")
-                    this.paidAmount = BigDecimal("10.0000")
-                    this.startTime = wall
-                    this.endTime = wallEnd
-                }.id.value
-        }
+        val orderTse =
+            seed.tseTransactionRow(
+                TseTransactionRow(
+                    serial = "AB0912CD".repeat(8),
+                    number = 42L,
+                    processType = "Bestellung-V1",
+                    mode = TseMode.NORMAL,
+                    processDataHash = "hash",
+                    signature = "c2ln",
+                    signatureCounter = 7L,
+                    signatureAlgorithm = "ecdsa-plain-SHA256",
+                    publicKey = "cHVibGljLWtleQ==",
+                    clientId = "POS-1",
+                    startTime = wall,
+                    endTime = wallEnd,
+                    tseStartTimestamp = null, // force the server-clock fallback
+                    tseTimestamp = null, // force the server-clock fallback
+                ),
+            )
+        seed.historicOrder(tws.sessionId, employee, "ORD-FBZ-1", wall, "10.0000", tseTransactionId = orderTse)
+        return seed.historicBill(BillRow(employee, tws.sessionId, "BILL-FBZ-1", "10.0000", "10.0000", wall, wallEnd))
+    }
 
     @Test
     fun `getFirstOrderTseStartTime and QR fallback resolve via the shop zone, not the JVM default`() {
@@ -126,42 +110,40 @@ class BillMapperTseFallbackZoneTest {
 
         val billId = seedBillWithFirstOrder()
 
-        transaction {
-            val bill = Bill.findById(billId)!!
+        val firstOrderStart = db.seed.firstOrderTseStartTime(billId)
+        assertEquals(
+            berlinStartEpoch,
+            firstOrderStart,
+            "getFirstOrderTseStartTime must decode the shop-local startTime in the SHOP zone (Berlin)",
+        )
+        assertNotEquals(
+            tokyoStartEpoch,
+            firstOrderStart,
+            "must NOT decode via the JVM default (Tokyo) — that was the latent STAM-2 bug",
+        )
 
-            assertEquals(
-                berlinStartEpoch,
-                bill.getFirstOrderTseStartTime(),
-                "getFirstOrderTseStartTime must decode the shop-local startTime in the SHOP zone (Berlin)",
+        val firstOrderTse =
+            db.sql.long(
+                "SELECT o.tse_transaction_id FROM t_order o JOIN bill b ON b.table_session = o.table_session_id " +
+                    "WHERE b.id = ? AND o.tse_transaction_id IS NOT NULL ORDER BY o.order_time, o.id LIMIT 1",
+                billId,
             )
-            assertNotEquals(
-                tokyoStartEpoch,
-                bill.getFirstOrderTseStartTime(),
-                "must NOT decode via the JVM default (Tokyo) — that was the latent STAM-2 bug",
-            )
+        val qr = db.seed.read { db.seed.repository<TseTransactionReader>().findById(firstOrderTse) }!!.toQrCodeDataDto()!!
 
-            val firstOrderTse =
-                bill.tableSession.orders
-                    .filter { it.tseTransaction != null }
-                    .minByOrNull { it.orderTime }!!
-                    .tseTransaction!!
-            val qr = firstOrderTse.toQrCodeDataDto()!!
-
-            assertEquals(
-                berlinStartEpoch,
-                qr.startTimeSeconds,
-                "QR start-time fallback must decode startTime in the SHOP zone (Berlin)",
-            )
-            assertNotEquals(
-                tokyoStartEpoch,
-                qr.startTimeSeconds,
-                "QR start-time fallback must NOT decode via the JVM default (Tokyo)",
-            )
-            assertEquals(
-                berlinEndEpoch,
-                qr.logTimeSeconds,
-                "QR log-time fallback must decode endTime in the SHOP zone (Berlin)",
-            )
-        }
+        assertEquals(
+            berlinStartEpoch,
+            qr.startTimeSeconds,
+            "QR start-time fallback must decode startTime in the SHOP zone (Berlin)",
+        )
+        assertNotEquals(
+            tokyoStartEpoch,
+            qr.startTimeSeconds,
+            "QR start-time fallback must NOT decode via the JVM default (Tokyo)",
+        )
+        assertEquals(
+            berlinEndEpoch,
+            qr.logTimeSeconds,
+            "QR log-time fallback must decode endTime in the SHOP zone (Berlin)",
+        )
     }
 }

@@ -2,10 +2,10 @@ package org.example.project.features.tse.data.service
 
 import io.ktor.http.HttpStatusCode
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
 import org.example.project.features.terminal.domain.repository.TerminalRepository
 import org.example.project.features.tse.domain.provider.TseAdminProvider
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 import org.slf4j.LoggerFactory
 
 /**
@@ -28,6 +28,7 @@ import org.slf4j.LoggerFactory
 class FilteredExportClientValidator(
     private val terminalRepository: TerminalRepository,
     private val tseAdminProvider: TseAdminProvider,
+    private val tx: Transactor,
 ) {
     private val logger = LoggerFactory.getLogger(FilteredExportClientValidator::class.java)
 
@@ -46,7 +47,7 @@ class FilteredExportClientValidator(
         )
     }
 
-    private suspend fun isTerminalClient(clientId: String): Boolean = dbQuery { terminalRepository.getAll().any { it.clientId == clientId } }
+    private suspend fun isTerminalClient(clientId: String): Boolean = tx.run { terminalRepository.getAll().any { it.clientId == clientId } }
 
     private suspend fun isTseClient(clientId: String): Boolean =
         try {

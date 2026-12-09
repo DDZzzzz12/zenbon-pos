@@ -1,15 +1,15 @@
 package org.example.project.features.kassenbuch.data.service
 
 import org.example.project.export.datevxml.PdfAttachment
-import org.example.project.features.document.domain.models.linkedDocument
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
+import org.example.project.features.kassenbuch.domain.models.KassenbuchHeaderRecord
 import org.example.project.features.zBon.domain.service.ZBonService
 import org.example.project.pdf.util.FileStorageHelper
 import org.slf4j.LoggerFactory
 import java.io.File
+import kotlin.coroutines.cancellation.CancellationException
 
 /**
- * Resolves the digital Beleg for Kassenbuch headers (linked-document PDF, else
+ * Resolves the digital Beleg for Kassenbuch entries (linked-document PDF, else
  * generated Z-Bon PDF) for the Buchungsstapel-mit-Belegen export.
  *
  * Returns both the collected PDF bytes (deduped by filename) AND a per-header
@@ -17,8 +17,12 @@ import java.io.File
  * only when that PDF is actually part of the collected set. This guarantees the
  * CSV Beleglink GUID always has a matching entry in document.xml.
  *
- * Kept separate from the safety-adjacent DatevXmlExportServiceImpl (which is left
- * untouched); the filename convention mirrors that export's collectLinkedPdfs.
+ * Called with **no transaction open**, after the export's snapshot transaction: it reads files and renders
+ * Z-Bon PDFs, and the Z-Bon service opens its own transactions for that. A missing or unreadable file and a
+ * failing Z-Bon render are skipped with a warning; a failure caused by an `SQLException`, and a cancellation,
+ * fail the export instead (see [PdfCollectionFailures]).
+ *
+ * Kept separate from DatevXmlExportServiceImpl; the filename convention mirrors that export's collectLinkedPdfs.
  */
 class KassenbuchBelegResolver(
     private val zBonService: ZBonService,
@@ -35,20 +39,21 @@ class KassenbuchBelegResolver(
     )
 
     suspend fun resolve(
-        headers: List<KassenbuchHeader>,
+        entries: List<KassenbuchExportEntry>,
         documentStoragePath: String,
-        isoDateOf: (KassenbuchHeader) -> String,
+        isoDateOf: (KassenbuchHeaderRecord) -> String,
     ): ResolvedBelege {
         val seen = mutableSetOf<String>()
         val pdfs = mutableListOf<PdfAttachment>()
         val byHeader = mutableMapOf<Long, String>()
 
-        for (header in headers) {
+        for (entry in entries) {
+            val header = entry.view.header
             val isoDate = isoDateOf(header)
-            val headerId = header.id.value
+            val headerId = header.id
 
             // 1) linked document PDF — only if active AND present on disk
-            val linkedDoc = header.linkedDocument
+            val linkedDoc = entry.linkedDocument
             if (linkedDoc != null && linkedDoc.isActive) {
                 val fileName = linkedDoc.filename
                 if (fileName in seen) {
@@ -64,6 +69,8 @@ class KassenbuchBelegResolver(
                         pdfs.add(PdfAttachment(date = isoDate, fileName = fileName, data = bytes))
                         byHeader[headerId] = fileName
                         continue
+                    } catch (e: CancellationException) {
+                        throw e
                     } catch (e: Exception) {
                         logger.warn("KassenbuchBelegResolver: failed to read PDF {}: {}", linkedDoc.filePath, e.message)
                         // fall through to Z-Bon
@@ -75,20 +82,24 @@ class KassenbuchBelegResolver(
             }
 
             // 2) Z-Bon PDF fallback
-            val zBon = header.zBon
-            if (zBon != null) {
-                val fileName = "ZBon_Nr${zBon.zbonNummer}_$isoDate.pdf"
+            val zBonId = header.zBonId
+            val zBonNummer = entry.view.zBonNummer
+            if (zBonId != null && zBonNummer != null) {
+                val fileName = "ZBon_Nr${zBonNummer}_$isoDate.pdf"
                 if (fileName in seen) {
                     byHeader[headerId] = fileName
                     continue
                 }
                 try {
-                    val bytes = zBonService.getZBonPdfBytes(zBon.id.value)
+                    val bytes = zBonService.getZBonPdfBytes(zBonId)
                     seen.add(fileName)
                     pdfs.add(PdfAttachment(date = isoDate, fileName = fileName, data = bytes))
                     byHeader[headerId] = fileName
+                } catch (e: CancellationException) {
+                    throw e
                 } catch (e: Exception) {
-                    logger.warn("KassenbuchBelegResolver: error generating Z-Bon PDF for zbonId={}: {}", zBon.id.value, e.message)
+                    if (PdfCollectionFailures.isCausedBySqlException(e)) throw e
+                    logger.warn("KassenbuchBelegResolver: error generating Z-Bon PDF for zbonId={}: {}", zBonId, e.message)
                 }
             }
         }

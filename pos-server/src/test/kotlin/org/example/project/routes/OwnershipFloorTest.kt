@@ -5,18 +5,15 @@ import io.ktor.client.request.bearerAuth
 import io.ktor.client.request.get
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
 import org.example.project.infrastructure.security.AccessLevel
 import org.example.project.infrastructure.security.RoutePermissions
 import org.example.project.infrastructure.security.requiredCapabilities
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.Disabled
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 
@@ -42,20 +39,20 @@ import kotlin.test.assertEquals
  * a handler that calls it and ignores the answer; only a real 403 proves the guard.
  */
 @DisplayName("Ownership floor")
+@Tag("testdb")
 class OwnershipFloorTest {
-    private fun idOf(username: String) =
-        transaction {
-            Employee
-                .find { EmployeeTable.username eq username }
-                .first()
-                .id.value
-                .toString()
-        }
+    private fun idOf(
+        db: TestDbScope,
+        username: String,
+    ) = db.seed
+        .employeeByUsername(username)
+        .id
+        .toString()
 
     /** Two employees, so "someone else's row" is a real row rather than a 404 in disguise. */
-    private fun twoStaff() {
-        TestData.createManager()
-        TestData.createCashier()
+    private fun twoStaff(db: TestDbScope) {
+        db.seed.manager()
+        db.seed.cashier()
     }
 
     private suspend fun HttpClient.getAs(
@@ -127,44 +124,44 @@ class OwnershipFloorTest {
 
     @Test
     fun `a cashier may read their own employee record`() =
-        testApp(setupData = { twoStaff() }) { client ->
+        testDbApp(setupData = { db -> twoStaff(db) }) { client, db ->
             val token = TestAuthHelper.loginAsCashier(client)
-            assertEquals(HttpStatusCode.OK, client.getAs(token, "/api/employees/${idOf("cashier")}").status)
+            assertEquals(HttpStatusCode.OK, client.getAs(token, "/api/employees/${idOf(db, "cashier")}").status)
         }
 
     @Test
     fun `a cashier may not read another employee's record`() =
-        testApp(setupData = { twoStaff() }) { client ->
+        testDbApp(setupData = { db -> twoStaff(db) }) { client, db ->
             val token = TestAuthHelper.loginAsCashier(client)
-            assertEquals(HttpStatusCode.Forbidden, client.getAs(token, "/api/employees/${idOf("manager")}").status)
+            assertEquals(HttpStatusCode.Forbidden, client.getAs(token, "/api/employees/${idOf(db, "manager")}").status)
         }
 
     @Test
     fun `a manager may read another employee's record`() =
-        testApp(setupData = { twoStaff() }) { client ->
+        testDbApp(setupData = { db -> twoStaff(db) }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
-            assertEquals(HttpStatusCode.OK, client.getAs(token, "/api/employees/${idOf("cashier")}").status)
+            assertEquals(HttpStatusCode.OK, client.getAs(token, "/api/employees/${idOf(db, "cashier")}").status)
         }
 
     @Test
     fun `a cashier may read their own schedule but not a colleague's`() =
-        testApp(setupData = { twoStaff() }) { client ->
+        testDbApp(setupData = { db -> twoStaff(db) }) { client, db ->
             val token = TestAuthHelper.loginAsCashier(client)
 
             // Unguarded before Stage 1c: this returned 200 for anyone.
             assertEquals(
                 HttpStatusCode.Forbidden,
-                client.getAs(token, "/api/employees/${idOf("manager")}/schedule").status,
+                client.getAs(token, "/api/employees/${idOf(db, "manager")}/schedule").status,
                 "a cashier must not read a colleague's shifts",
             )
-            assertEquals(HttpStatusCode.OK, client.getAs(token, "/api/employees/${idOf("cashier")}/schedule").status)
+            assertEquals(HttpStatusCode.OK, client.getAs(token, "/api/employees/${idOf(db, "cashier")}/schedule").status)
         }
 
     @Test
     fun `a manager may read a colleague's schedule`() =
-        testApp(setupData = { twoStaff() }) { client ->
+        testDbApp(setupData = { db -> twoStaff(db) }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
-            assertEquals(HttpStatusCode.OK, client.getAs(token, "/api/employees/${idOf("cashier")}/schedule").status)
+            assertEquals(HttpStatusCode.OK, client.getAs(token, "/api/employees/${idOf(db, "cashier")}/schedule").status)
         }
 
     @Test
@@ -174,10 +171,10 @@ class OwnershipFloorTest {
             "pass as-is once the feature is re-mounted — re-enable in that same change.",
     )
     fun `a cashier may read their own timesheet but not a colleague's`() =
-        testApp(setupData = { twoStaff() }) { client ->
+        testDbApp(setupData = { db -> twoStaff(db) }) { client, db ->
             val token = TestAuthHelper.loginAsCashier(client)
-            val mine = idOf("cashier")
-            val theirs = idOf("manager")
+            val mine = idOf(db, "cashier")
+            val theirs = idOf(db, "manager")
 
             // Unguarded before Stage 1c: personnel hours, readable by anyone with a token.
             assertEquals(
@@ -197,12 +194,12 @@ class OwnershipFloorTest {
             "pass as-is once the feature is re-mounted — re-enable in that same change.",
     )
     fun `a cashier may not read a colleague's monthly overview`() =
-        testApp(setupData = { twoStaff() }) { client ->
+        testDbApp(setupData = { db -> twoStaff(db) }) { client, db ->
             val token = TestAuthHelper.loginAsCashier(client)
             // Its own comment said "manager only" and it enforced nothing.
             assertEquals(
                 HttpStatusCode.Forbidden,
-                client.getAs(token, "/api/timetracking/employee/${idOf("manager")}/overview?year=2026&month=8").status,
+                client.getAs(token, "/api/timetracking/employee/${idOf(db, "manager")}/overview?year=2026&month=8").status,
             )
         }
 
@@ -213,9 +210,9 @@ class OwnershipFloorTest {
             "pass as-is once the feature is re-mounted — re-enable in that same change.",
     )
     fun `a manager may read a colleague's timesheet and overview`() =
-        testApp(setupData = { twoStaff() }) { client ->
+        testDbApp(setupData = { db -> twoStaff(db) }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
-            val theirs = idOf("cashier")
+            val theirs = idOf(db, "cashier")
             assertEquals(
                 HttpStatusCode.OK,
                 client.getAs(token, "/api/timetracking/employee/$theirs?year=2026&month=8").status,

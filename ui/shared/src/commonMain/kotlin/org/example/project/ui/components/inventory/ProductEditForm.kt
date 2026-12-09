@@ -34,8 +34,10 @@ import androidx.compose.ui.unit.dp
 import coil3.compose.AsyncImage
 import org.example.project.core.domain.enums.product.ProductType
 import org.example.project.core.domain.enums.setup.Language
+import org.example.project.core.presentation.strings.LocalAppLanguage
 import org.example.project.core.presentation.strings.keys.ProductsTabKeys
 import org.example.project.core.presentation.strings.str
+import org.example.project.core.utils.enumStrings.categoryDisplayName
 import org.example.project.core.utils.enumStrings.getName
 import org.example.project.ui.components.PosDangerIconButton
 import org.example.project.ui.components.PosDropdown
@@ -279,10 +281,11 @@ private fun CategoryPicker(
     modifier: Modifier,
 ) {
     var expanded by remember { mutableStateOf(false) }
+    val language = LocalAppLanguage.current
     Box(modifier) {
         PosPickerField(
             value =
-                categories.find { it.id == state.categoryId }?.name
+                categories.find { it.id == state.categoryId }?.let { categoryDisplayName(it.name, language) }
                     ?: str(ProductsTabKeys.selectCategory),
             onClick = { expanded = true },
             label = requiredLabel(str(ProductsTabKeys.category)),
@@ -296,7 +299,7 @@ private fun CategoryPicker(
         ) {
             categories.forEach { option ->
                 PosDropdownItem(
-                    text = option.name,
+                    text = categoryDisplayName(option.name, language),
                     selected = option.id == state.categoryId,
                     onClick = {
                         onState(state.copy(categoryId = option.id))

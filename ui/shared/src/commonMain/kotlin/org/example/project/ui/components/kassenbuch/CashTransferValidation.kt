@@ -30,18 +30,21 @@ enum class CashTransferError {
 /**
  * Validates a transfer, returning the first blocking reason or `null` when it may be submitted.
  *
- * The balance check compares against [source]'s **own** `currentBalance`, not the till's.
- * Comparing against a fixed book would let an over-transfer out of the Tresor through to a server
- * rejection the operator cannot explain.
+ * The balance check compares against what [source] can pay out ([availableCashOf]), not against a
+ * fixed book: comparing against the till would let an over-transfer out of the Tresor through to a
+ * server rejection the operator cannot explain.
  *
  * @param source The book the cash leaves
  * @param target The book the cash arrives in
  * @param rawAmount The operator's typed amount; a German decimal comma is accepted
+ * @param fiscalAvailableCash The server's `available-cash` figure for the fiscal Ladenkasse, or null while it is
+ *   not known (see [availableCashOf])
  */
 fun validateCashTransfer(
     source: CashBookDto.ResponseDto?,
     target: CashBookDto.ResponseDto?,
     rawAmount: String,
+    fiscalAvailableCash: String?,
 ): CashTransferError? {
     if (source == null) return CashTransferError.NO_SOURCE
     if (target == null) return CashTransferError.NO_TARGET
@@ -55,12 +58,35 @@ fun validateCashTransfer(
             ?: return CashTransferError.AMOUNT_NOT_POSITIVE
     if (amount.signum <= 0) return CashTransferError.AMOUNT_NOT_POSITIVE
 
-    // A book whose balance is itself unparseable must not silently authorise a transfer.
-    val available = Decimal.parseOrNull(source.currentBalance) ?: return CashTransferError.AMOUNT_EXCEEDS_SOURCE_BALANCE
+    // Unknown fiscal figure (loading, or the lookup failed): no pre-check — the server still refuses an
+    // overdraft. A non-fiscal balance that does not parse must not silently authorise a transfer.
+    val available =
+        availableCashOf(source, fiscalAvailableCash)
+            ?: return if (source.isFiscal) null else CashTransferError.AMOUNT_EXCEEDS_SOURCE_BALANCE
     if (amount > available) return CashTransferError.AMOUNT_EXCEEDS_SOURCE_BALANCE
 
     return null
 }
+
+/**
+ * What [source] can pay out, as the server's `KassenminusGuard` counts it.
+ *
+ * - **The fiscal Ladenkasse:** [fiscalAvailableCash], the server's `available-cash` figure — its book balance
+ *   PLUS the cash takings of bills no Z-Bon has closed yet. The money is in the drawer from the moment a
+ *   bill is paid, so the book balance alone understates it (rt66 BIL-08: 78,10 in the book, 78,11 accepted
+ *   by the server, refused by the form). Null while that figure is not known.
+ * - **Any other book** (Tresor, Hauptkasse, Nebenkasse): its own `currentBalance`; nothing but Kassenbuch
+ *   entries reaches it. Null when that balance does not parse.
+ */
+fun availableCashOf(
+    source: CashBookDto.ResponseDto,
+    fiscalAvailableCash: String?,
+): Decimal? =
+    if (source.isFiscal) {
+        fiscalAvailableCash?.let { Decimal.parseOrNull(it) }
+    } else {
+        Decimal.parseOrNull(source.currentBalance)
+    }
 
 /**
  * The books offerable as a transfer source or target.

@@ -1,0 +1,123 @@
+-- payment_allocation (AllocationRepositoryImpl): the allocation rows themselves. Writes only through
+-- AllocationWriter, which recomputes both residuals from the surviving rows after every insert or delete.
+-- No identifier is quoted except contract."name". Money is never summed or ordered in SQL: the amount reads
+-- return detail rows, reduced in Kotlin with residualOf. The two COUNTs count rows, not money.
+
+insertAllocation:
+INSERT INTO payment_allocation (source_kind, bank_transaction_id, kassenbuch_header_id, bill_id, target_kind,
+                                invoice_id, sales_invoice_id, contract_instalment_id, counter_kassenbuch_header_id,
+                                counter_bank_account_id, amount, account_no, booking_text, matched_by, matched_signal,
+                                rule_id, confidence, note, created_at, created_by)
+VALUES (:sourceKind, :bankTransactionId, :kassenbuchHeaderId, :billId, :targetKind,
+        :invoiceId, :salesInvoiceId, :contractInstalmentId, :counterKassenbuchHeaderId,
+        :counterBankAccountId, :amount, :accountNo, :bookingText, :matchedBy, :matchedSignal,
+        :ruleId, :confidence, :note, :createdAt, :createdBy);
+
+selectById:
+SELECT payment_allocation.id, payment_allocation.source_kind, payment_allocation.bank_transaction_id,
+       payment_allocation.kassenbuch_header_id, payment_allocation.bill_id, payment_allocation.target_kind,
+       payment_allocation.invoice_id, payment_allocation.sales_invoice_id, payment_allocation.contract_instalment_id,
+       payment_allocation.counter_kassenbuch_header_id, payment_allocation.counter_bank_account_id,
+       payment_allocation.amount, payment_allocation.account_no, payment_allocation.booking_text,
+       payment_allocation.matched_by, payment_allocation.matched_signal, payment_allocation.rule_id,
+       payment_allocation.confidence, payment_allocation.note, payment_allocation.created_at,
+       payment_allocation.created_by
+FROM payment_allocation
+WHERE payment_allocation.id = :id;
+
+selectByBankTransactions:
+SELECT payment_allocation.id, payment_allocation.source_kind, payment_allocation.bank_transaction_id,
+       payment_allocation.kassenbuch_header_id, payment_allocation.bill_id, payment_allocation.target_kind,
+       payment_allocation.invoice_id, payment_allocation.sales_invoice_id, payment_allocation.contract_instalment_id,
+       payment_allocation.counter_kassenbuch_header_id, payment_allocation.counter_bank_account_id,
+       payment_allocation.amount, payment_allocation.account_no, payment_allocation.booking_text,
+       payment_allocation.matched_by, payment_allocation.matched_signal, payment_allocation.rule_id,
+       payment_allocation.confidence, payment_allocation.note, payment_allocation.created_at,
+       payment_allocation.created_by
+FROM payment_allocation
+WHERE payment_allocation.bank_transaction_id IN ?
+ORDER BY payment_allocation.id;
+
+-- What a queue row and a create response show of each allocation's target: the numbers and the contract.
+selectLabels:
+SELECT payment_allocation.id, invoice.invoice_number, sales_invoice.invoice_number AS sales_invoice_number,
+       contract."name" AS contract_name, contract_instalment.due_date AS instalment_due_date
+FROM payment_allocation
+LEFT JOIN invoice ON invoice.id = payment_allocation.invoice_id
+LEFT JOIN sales_invoice ON sales_invoice.id = payment_allocation.sales_invoice_id
+LEFT JOIN contract_instalment ON contract_instalment.id = payment_allocation.contract_instalment_id
+LEFT JOIN contract ON contract.id = contract_instalment.contract_id
+WHERE payment_allocation.id IN ?
+ORDER BY payment_allocation.id;
+
+deleteById:
+DELETE FROM payment_allocation WHERE payment_allocation.id = :id;
+
+selectAmountsForBankTransaction:
+SELECT payment_allocation.amount
+FROM payment_allocation
+WHERE payment_allocation.bank_transaction_id = :id
+ORDER BY payment_allocation.id;
+
+selectAmountsForInvoice:
+SELECT payment_allocation.amount
+FROM payment_allocation
+WHERE payment_allocation.invoice_id = :id
+ORDER BY payment_allocation.id;
+
+selectAmountsForSalesInvoice:
+SELECT payment_allocation.amount
+FROM payment_allocation
+WHERE payment_allocation.sales_invoice_id = :id
+ORDER BY payment_allocation.id;
+
+selectAmountsForInstalment:
+SELECT payment_allocation.amount
+FROM payment_allocation
+WHERE payment_allocation.contract_instalment_id = :id
+ORDER BY payment_allocation.id;
+
+countByMatchedBy:
+SELECT payment_allocation.matched_by, COUNT(payment_allocation.id)
+FROM payment_allocation
+GROUP BY payment_allocation.matched_by
+ORDER BY payment_allocation.matched_by;
+
+-- Manual assignments carry no signal and are left out.
+countByMatchedSignal:
+SELECT payment_allocation.matched_signal, COUNT(payment_allocation.id)
+FROM payment_allocation
+WHERE payment_allocation.matched_signal IS NOT NULL
+GROUP BY payment_allocation.matched_signal
+ORDER BY payment_allocation.matched_signal;
+
+-- Key-only reads of the ecr and fiscal stubs: an allocation's till receipt and cash-book entry must exist.
+selectBillId:
+SELECT bill.id FROM bill WHERE bill.id = :id;
+
+selectKassenbuchHeaderId:
+SELECT kassenbuch_header.id FROM kassenbuch_header WHERE kassenbuch_header.id = :id;
+
+-- The document list's allocation badge: how many bank transactions are allocated to each document's invoice.
+-- Incoming side: the document's earliest invoice by id (as InvoiceRecordRepository.firstBySourceDocuments
+-- resolves it); outgoing side: its earliest sales invoice by id. Distinct bank_transaction_id, so a split
+-- across one invoice counts once. A reversed allocation has no row left, so no reversal filter.
+countBankTransactionsByInvoiceDocument:
+SELECT invoice.source_document_id, COUNT(DISTINCT payment_allocation.bank_transaction_id) AS transactions
+FROM invoice
+JOIN payment_allocation ON payment_allocation.invoice_id = invoice.id
+WHERE invoice.source_document_id IN :documentIds
+  AND payment_allocation.bank_transaction_id IS NOT NULL
+  AND invoice.id = (SELECT MIN(earliest.id) FROM invoice AS earliest
+                    WHERE earliest.source_document_id = invoice.source_document_id)
+GROUP BY invoice.source_document_id;
+
+countBankTransactionsBySalesInvoiceDocument:
+SELECT sales_invoice.document_id, COUNT(DISTINCT payment_allocation.bank_transaction_id) AS transactions
+FROM sales_invoice
+JOIN payment_allocation ON payment_allocation.sales_invoice_id = sales_invoice.id
+WHERE sales_invoice.document_id IN :documentIds
+  AND payment_allocation.bank_transaction_id IS NOT NULL
+  AND sales_invoice.id = (SELECT MIN(earliest.id) FROM sales_invoice AS earliest
+                          WHERE earliest.document_id = sales_invoice.document_id)
+GROUP BY sales_invoice.document_id;

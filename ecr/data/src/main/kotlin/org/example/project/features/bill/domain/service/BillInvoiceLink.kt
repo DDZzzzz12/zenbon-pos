@@ -1,7 +1,7 @@
 package org.example.project.features.bill.domain.service
 
 import org.example.project.core.domain.dto.bill.BillDto
-import org.example.project.features.bill.domain.models.Bill
+import org.example.project.features.bill.domain.models.BillRecord
 
 /**
  * The bill side's only view of the sales invoices that describe its bills. The accounting area
@@ -21,13 +21,13 @@ interface BillInvoiceLink {
 
     /**
      * The ORIGINAL bill behind a receivable-clearing [bill]: the bill the invoice it settles
-     * ([Bill.clearsSalesInvoiceId]) was issued from — the Vorgang that opened the receivable.
+     * ([BillRecord.clearsSalesInvoiceId]) was issued from — the Vorgang that opened the receivable.
      *
      * Null when [bill] clears nothing, or when that invoice was not issued from a bill.
      *
-     * @throws IllegalStateException when [Bill.clearsSalesInvoiceId] names no invoice row. The
+     * @throws IllegalStateException when [BillRecord.clearsSalesInvoiceId] names no invoice row. The
      *   cross-area foreign key `fk_bill_clears_sales_invoice_id__id` (`ON DELETE RESTRICT`) makes that
      *   unreachable; failing keeps the DSFinV-K export from silently dropping a reference.
      */
-    fun originalBillIdOfClearing(bill: Bill): Long?
+    fun originalBillIdOfClearing(bill: BillRecord): Long?
 }

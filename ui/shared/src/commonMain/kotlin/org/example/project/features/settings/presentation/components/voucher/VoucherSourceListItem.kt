@@ -43,7 +43,7 @@ import org.example.project.core.presentation.strings.str
 import org.example.project.core.utils.enumStrings.getName
 import org.example.project.ui.components.*
 
-private const val SEEDED_DEFAULT_NAME = "Internal System Vouchers"
+private const val SEEDED_DEFAULT_NAME_STORED = "Internal System Vouchers"
 private const val SEEDED_DEFAULT_DESCRIPTION = "Vouchers created and sold through the POS system"
 
 /**
@@ -73,8 +73,8 @@ fun VoucherSourceListItem(
     deletable: Boolean = true,
 ) {
     // Display only: the stored name/description stay as saved (the seeded default is English).
-    val isSeededDefault = item.type == VoucherSourceType.INTERNAL && item.name == SEEDED_DEFAULT_NAME
-    val displayName = if (isSeededDefault) getString(EnumKeys.voucherSourceDefaultName, language) else item.name
+    val isSeededDefault = item.type == VoucherSourceType.INTERNAL && item.name == SEEDED_DEFAULT_NAME_STORED
+    val displayName = item.displayName(language)
     val displayDescription =
         if (isSeededDefault && item.description == SEEDED_DEFAULT_DESCRIPTION) {
             getString(EnumKeys.voucherSourceDefaultDescription, language)

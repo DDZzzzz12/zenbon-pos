@@ -1,0 +1,30 @@
+-- tse_explanation: the append-only TSE explanation register. Rows are inserted, never UPDATEd or DELETEd; a
+-- correction is a new row naming the one it replaces in supersedes_id. category and "source" are bound as the
+-- TseExplanationCategory / TseExplanationSource names. "source" is quoted, table-qualified (Exposed quotes it on
+-- H2, see FiscalQuotedIdentifiersTest); text is not, because Exposed does not quote it.
+
+selectById:
+SELECT tse_explanation.id, tse_explanation.tse_serial_hex, tse_explanation.tanr_from, tse_explanation.tanr_to,
+       tse_explanation.category, tse_explanation.text, tse_explanation."source", tse_explanation.created_at,
+       tse_explanation.created_by_employee_id, tse_explanation.supersedes_id
+FROM tse_explanation WHERE tse_explanation.id = :id;
+
+-- Whether any entry names :id as the one it replaces.
+selectSupersededBy:
+SELECT tse_explanation.id
+FROM tse_explanation WHERE tse_explanation.supersedes_id = :id
+ORDER BY tse_explanation.id
+LIMIT 1;
+
+-- The whole register in write order, superseded entries included.
+selectAll:
+SELECT tse_explanation.id, tse_explanation.tse_serial_hex, tse_explanation.tanr_from, tse_explanation.tanr_to,
+       tse_explanation.category, tse_explanation.text, tse_explanation."source", tse_explanation.created_at,
+       tse_explanation.created_by_employee_id, tse_explanation.supersedes_id
+FROM tse_explanation
+ORDER BY tse_explanation.id;
+
+insert:
+INSERT INTO tse_explanation (tse_serial_hex, tanr_from, tanr_to, category, text, "source", created_at,
+    created_by_employee_id, supersedes_id)
+VALUES (:tseSerialHex, :tanrFrom, :tanrTo, :category, :text, :source, :createdAt, :createdByEmployeeId, :supersedesId);

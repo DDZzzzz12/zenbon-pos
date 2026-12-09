@@ -1,0 +1,25 @@
+-- time_break (TimeBreakTable). Shared SQL: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode); no column name
+-- here needs quoting. Breaks are read in one batched query per request (selectByEntryIds), ordered by
+-- break_start, id; the open break of an entry is the latest started one without an end.
+
+selectByEntryIds:
+SELECT time_break.id, time_break.time_entry_id, time_break.break_start, time_break.break_end
+FROM time_break
+WHERE time_break.time_entry_id IN :entryIds
+ORDER BY time_break.break_start ASC, time_break.id ASC;
+
+selectOpen:
+SELECT time_break.id, time_break.time_entry_id, time_break.break_start, time_break.break_end
+FROM time_break
+WHERE time_break.time_entry_id = :timeEntryId AND time_break.break_end IS NULL
+ORDER BY time_break.break_start DESC, time_break.id DESC
+LIMIT 1;
+
+insert:
+INSERT INTO time_break (id, time_entry_id, break_start, break_end)
+VALUES (:id, :timeEntryId, :breakStart, :breakEnd);
+
+endBreak:
+UPDATE time_break
+SET break_end = :breakEnd
+WHERE time_break.id = :id;

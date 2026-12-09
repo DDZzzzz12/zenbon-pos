@@ -1,0 +1,69 @@
+-- The five summary tables of a closing (tax_group, zbon_payment_summary, zbon_promotion_summary, employee_zbon_summary,
+-- employee_zbon_payment_breakdown). Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode); no RETURNING,
+-- FOR UPDATE, ON CONFLICT or SELECT *, no SUM over money. Every IN list holds at most 500 ids: the repository chunks.
+-- No column of these tables is an H2 keyword Exposed quotes (FiscalQuotedIdentifiersTest), so none is quoted.
+--
+-- Written once by the closing and never updated. The entity collections these reads replace had no order; every read
+-- here is in id order (the closing inserts in its computed order, so id order is that order). employee_id is the
+-- lower-case canonical uuid text (UUID on PostgreSQL), parsed by the repository. zbon_payment_summary.payment_type_name
+-- holds a payment_type id (a foreign key), not a name. employee_zbon_summary's closing column is z_bon_id.
+
+insertTaxGroup:
+INSERT INTO tax_group (vat_id, net_amount, tax_amount, gross_amount, zbon_id)
+VALUES (:vatId, :netAmount, :vatAmount, :grossAmount, :zBonId);
+
+selectTaxGroupsOfClosing:
+SELECT tax_group.id, tax_group.zbon_id, tax_group.vat_id, tax_group.net_amount, tax_group.tax_amount,
+       tax_group.gross_amount
+FROM tax_group
+WHERE tax_group.zbon_id = :zBonId
+ORDER BY tax_group.id;
+
+insertPaymentSummary:
+INSERT INTO zbon_payment_summary (zbon_id, payment_type_name, currency, amount)
+VALUES (:zBonId, :paymentTypeId, :currency, :amount);
+
+selectPaymentSummariesOfClosing:
+SELECT zbon_payment_summary.id, zbon_payment_summary.zbon_id, zbon_payment_summary.payment_type_name,
+       zbon_payment_summary.currency, zbon_payment_summary.amount
+FROM zbon_payment_summary
+WHERE zbon_payment_summary.zbon_id = :zBonId
+ORDER BY zbon_payment_summary.id;
+
+-- Every column written, times_applied and total_deducted included (their column defaults are never relied on).
+insertPromotionSummary:
+INSERT INTO zbon_promotion_summary (zbon_id, promotion_id, promotion_name, discount_type, times_applied, total_deducted,
+                                    created_at)
+VALUES (:zBonId, :promotionId, :promotionName, :discountType, :timesApplied, :totalDeducted, :createdAt);
+
+selectPromotionSummariesOfClosing:
+SELECT zbon_promotion_summary.id, zbon_promotion_summary.zbon_id, zbon_promotion_summary.promotion_id,
+       zbon_promotion_summary.promotion_name, zbon_promotion_summary.discount_type, zbon_promotion_summary.times_applied,
+       zbon_promotion_summary.total_deducted, zbon_promotion_summary.created_at
+FROM zbon_promotion_summary
+WHERE zbon_promotion_summary.zbon_id = :zBonId
+ORDER BY zbon_promotion_summary.id;
+
+-- The id is read back with lastInsertId().
+insertEmployeeSummary:
+INSERT INTO employee_zbon_summary (z_bon_id, employee_id, tips, total_revenue, created_at)
+VALUES (:zBonId, :employeeId, :tips, :totalRevenue, :createdAt);
+
+selectEmployeeSummariesOfClosing:
+SELECT employee_zbon_summary.id, employee_zbon_summary.z_bon_id, employee_zbon_summary.employee_id,
+       employee_zbon_summary.tips, employee_zbon_summary.total_revenue, employee_zbon_summary.created_at
+FROM employee_zbon_summary
+WHERE employee_zbon_summary.z_bon_id = :zBonId
+ORDER BY employee_zbon_summary.id;
+
+insertBreakdown:
+INSERT INTO employee_zbon_payment_breakdown (employee_zbon_summary_id, payment_type_id, currency, amount)
+VALUES (:summaryId, :paymentTypeId, :currency, :amount);
+
+selectBreakdownsOfSummaries:
+SELECT employee_zbon_payment_breakdown.id, employee_zbon_payment_breakdown.employee_zbon_summary_id,
+       employee_zbon_payment_breakdown.payment_type_id, employee_zbon_payment_breakdown.currency,
+       employee_zbon_payment_breakdown.amount
+FROM employee_zbon_payment_breakdown
+WHERE employee_zbon_payment_breakdown.employee_zbon_summary_id IN :summaryIds
+ORDER BY employee_zbon_payment_breakdown.id;

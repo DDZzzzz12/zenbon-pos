@@ -31,8 +31,6 @@ class TestOnlyApiGuardTest {
                 "org/example/project/features/terminal/data/service/PairAttemptLimiter.kt" to "trackedKeyCount",
                 "org/example/project/features/terminal/data/service/TlsRootCa.kt" to "resetForTests",
                 "org/example/project/features/terminal/data/service/TlsRootCa.kt" to "fileProvider",
-                "org/example/project/features/update/data/repository/UpdateSettingsRepositoryImpl.kt" to "rawCiphertextForTest",
-                "org/example/project/features/issuereport/data/repository/IssueReportSettingsRepositoryImpl.kt" to "rawCiphertextForTest",
                 "org/example/project/features/kassenbuch/data/service/DatevXmlExportServiceImpl.kt" to "mapHeaderToEntries",
                 "org/example/project/features/partner/data/service/DatevStammdatenExportServiceImpl.kt" to "PartyRoles",
                 "org/example/project/features/partner/data/service/DatevStammdatenExportServiceImpl.kt" to "Resolution",
@@ -56,11 +54,13 @@ class TestOnlyApiGuardTest {
                 "org/example/project/features/dsfinvk/data/service/DsfinvkExportServiceImpl.kt" to "aggregateKassenbuchBusinessCases",
                 "org/example/project/features/dsfinvk/data/service/DsfinvkExportServiceImpl.kt" to "appendKassenbuchBonkopfUst",
                 "org/example/project/features/dsfinvk/data/service/DsfinvkExportServiceImpl.kt" to "deriveTseSerialHashHex",
+                "org/example/project/features/dsfinvk/data/service/DsfinvkExportServiceImpl.kt" to "withPackager",
                 "org/example/project/features/zBon/domain/FiscalShopIdentityGuard.kt" to "changesFiscalIdentity",
                 "org/example/project/features/zBon/domain/ClosingSigner.kt" to "unfitReason",
                 "org/example/project/features/tse/data/service/TseConfigurationServiceImpl.kt" to "mapInitResult",
                 "org/example/project/features/tse/data/service/TseConfigurationServiceImpl.kt" to "legacyApplyStatus",
                 "org/example/project/features/tse/data/service/TsePendingSweeper.kt" to "sweep",
+                "org/example/project/features/zBon/data/service/BoundInstant.kt" to "unbound",
             )
 
         val SKIPPED_DIRS = setOf("build", "bin", ".gradle", ".git", ".claude", ".idea", "node_modules", ".kotlin")

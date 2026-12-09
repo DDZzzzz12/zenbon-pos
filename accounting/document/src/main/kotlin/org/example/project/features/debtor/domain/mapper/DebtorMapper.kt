@@ -1,22 +1,21 @@
 package org.example.project.features.debtor.domain.mapper
 
 import org.example.project.core.domain.dto.debtor.DebtorDto
-import org.example.project.features.debtor.domain.models.Debtor
+import org.example.project.features.debtor.domain.models.DebtorRecord
 
 /**
- * Entity → wire. **Requires an ambient transaction.**
+ * Record → wire. Pure: runs no query.
  *
- * Identity (name, address, tax ids, contact) comes from the party; the debtor-specific fields
- * below it — debtor number, revenue account, e-invoice format — stay on the role, because they
- * describe how we invoice this company, not who it is.
+ * Identity (name, address, tax ids, contact) comes from the party; the debtor-specific fields below it — debtor
+ * number, revenue account, e-invoice format — stay on the role, because they describe how we invoice this
+ * company, not who it is.
  *
- * [salesInvoiceCount] is passed in rather than read here: the list endpoint counts every debtor's
- * invoices in one query, and a mapper that issued its own count would turn that into N.
+ * [salesInvoiceCount] is passed in rather than read here: the mapper runs no query, and the service reads the
+ * count in its own transaction.
  */
-fun Debtor.toDto(salesInvoiceCount: Long = 0): DebtorDto.ResponseDto {
-    val party = partner
-    return DebtorDto.ResponseDto(
-        id = id.value,
+fun DebtorRecord.toDto(salesInvoiceCount: Long = 0): DebtorDto.ResponseDto =
+    DebtorDto.ResponseDto(
+        id = id,
         name = party.name,
         legalName = party.legalName,
         vatId = party.vatId,
@@ -36,4 +35,3 @@ fun Debtor.toDto(salesInvoiceCount: Long = 0): DebtorDto.ResponseDto {
         salesInvoiceCount = salesInvoiceCount,
         einvoiceFormat = einvoiceFormat,
     )
-}

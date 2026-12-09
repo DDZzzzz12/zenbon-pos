@@ -71,10 +71,16 @@ object GermanCommonStrings {
             BackOfficeErrorKeys.pdfPasswordRequired to "Dieses PDF ist passwortgeschützt. Bitte das Passwort eingeben, um eine entsperrte Kopie zu speichern.",
             BackOfficeErrorKeys.pdfPasswordIncorrectTitle to "Falsches Passwort",
             BackOfficeErrorKeys.pdfPasswordIncorrect to "Mit diesem Passwort lässt sich das PDF nicht öffnen. Bitte prüfen und erneut versuchen.",
+            BackOfficeErrorKeys.documentDuplicateTitle to "Beleg bereits archiviert",
+            BackOfficeErrorKeys.documentDuplicate to "Ein Beleg mit identischem Inhalt ist bereits im Archiv. Es wurde nichts erneut gespeichert.",
             BackOfficeErrorKeys.systemRecordTitle to "Systemeintrag",
             BackOfficeErrorKeys.systemRecordProtected to
                 "Dieser Eintrag wird vom System selbst angelegt und verwendet und kann nicht geändert oder gelöscht werden.",
             BackOfficeErrorKeys.systemRecordHint to "Systemeintrag",
+            BackOfficeErrorKeys.tableActiveSessionTitle to "Tisch ist besetzt",
+            BackOfficeErrorKeys.tableActiveSession to
+                "Auf diesem Tisch ist noch eine Sitzung offen. Rechnen Sie den Tisch zuerst ab oder schließen Sie die Sitzung, dann versuchen Sie es erneut.",
+            BackOfficeErrorKeys.tableOccupiedHint to "Ein besetzter Tisch kann nicht gelöscht werden",
             BackOfficeErrorKeys.choiceGroupOptionRequiredTitle to "Extra wird noch benötigt",
             BackOfficeErrorKeys.choiceGroupOptionRequired to
                 "Ohne dieses Extra hätte eine Pflicht-Auswahlgruppe weniger Optionen als ihr Minimum. Fügen Sie der Gruppe eine weitere Option hinzu, senken Sie ihr Minimum oder entfernen Sie zuerst die Gruppe.",

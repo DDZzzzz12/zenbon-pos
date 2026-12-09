@@ -14,6 +14,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import org.example.project.core.presentation.strings.keys.EnumKeys
 import org.example.project.core.presentation.strings.keys.ReservationKeys
 import org.example.project.core.presentation.strings.str
 import org.example.project.ui.theme.PosSpacing
@@ -131,12 +132,20 @@ private fun reservationStatusLabel(status: ReservationCardStatus): String =
     }
 
 @Composable
+private fun orderItemStatusLabel(status: OrderItemCardStatus): String =
+    when (status) {
+        OrderItemCardStatus.PAID -> str(EnumKeys.itemStatusPaid)
+        OrderItemCardStatus.OPEN -> str(EnumKeys.itemStatusOpen)
+        OrderItemCardStatus.CANCELLED -> str(EnumKeys.itemStatusCancelled)
+    }
+
+@Composable
 fun OrderItemStatusChip(
     status: OrderItemCardStatus,
     modifier: Modifier = Modifier,
 ) {
     StatusChip(
-        text = status.label,
+        text = orderItemStatusLabel(status),
         statusColor = orderItemStatusColor(status),
         modifier = modifier,
     )
@@ -184,12 +193,11 @@ enum class ReservationCardStatus {
     NO_SHOW,
 }
 
-enum class OrderItemCardStatus(
-    val label: String,
-) {
-    PAID("Paid"),
-    OPEN("Open"),
-    CANCELLED("Cancelled"),
+/** Display text comes from [EnumKeys] via [orderItemStatusLabel], so the chip is localized. */
+enum class OrderItemCardStatus {
+    PAID,
+    OPEN,
+    CANCELLED,
 }
 
 enum class VoucherCardStatus(

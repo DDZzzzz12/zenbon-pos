@@ -19,13 +19,15 @@ import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.setup.Language
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.error.ProblemDetail
-import org.example.project.features.employee.domain.models.Employee
 import org.example.project.features.printer.domain.service.PrinterService
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.orderItemInSession
+import org.example.project.testutils.seed.sales.zBonFullDay
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.loadKoinModules
 import org.koin.dsl.module
@@ -38,6 +40,7 @@ import kotlin.test.assertTrue
  * way the bill print does, instead of a silent 200. A successful print keeps answering 200. Only
  * the printer hardware is replaced; routes, services and the database are the real ones.
  */
+@Tag("testdb")
 @DisplayName("Z-Bon and reference print failures reach the caller")
 class PrintFailureRoutesTest {
     /** Prints nothing; answers with the configured outcome. */
@@ -53,7 +56,7 @@ class PrintFailureRoutesTest {
 
         override suspend fun printBill(
             bill: BillDto.BillResponseDto,
-            employee: Employee,
+            printedBy: String,
             printerId: Long?,
             bewirtungsbeleg: Boolean,
         ) = error("not printed in this test")
@@ -106,21 +109,21 @@ class PrintFailureRoutesTest {
         assertTrue(body.contains("paper out"), "the printer's reason reaches the caller: $body")
     }
 
-    private fun seedZBon(): Long {
-        val admin = TestData.createAdmin()
-        val shop = TestData.createShopInfo()
-        return TestData.createZBonFullDay(shop, admin).id.value
+    private fun TestSeed.seedZBon(): Long {
+        val admin = admin()
+        val shop = shop()
+        return zBonFullDay(shop.shopId, admin.id)
     }
 
     @Test
     fun `a failing printer makes the Z-Bon print answer 502 PRINTER_UNAVAILABLE`() {
         var zbonId = 0L
-        testApp(
-            setupData = {
-                zbonId = seedZBon()
+        testDbApp(
+            setupData = { db ->
+                zbonId = db.seed.seedZBon()
                 useStubPrinter(success = false)
             },
-        ) { client ->
+        ) { client, _ ->
             val admin = TestAuthHelper.loginAsAdmin(client)
             assertPrinterUnavailable(client.post("/api/z-bon/$zbonId/print") { bearerAuth(admin) })
         }
@@ -129,12 +132,12 @@ class PrintFailureRoutesTest {
     @Test
     fun `a successful Z-Bon print still answers 200 with the printer's outcome`() {
         var zbonId = 0L
-        testApp(
-            setupData = {
-                zbonId = seedZBon()
+        testDbApp(
+            setupData = { db ->
+                zbonId = db.seed.seedZBon()
                 useStubPrinter(success = true)
             },
-        ) { client ->
+        ) { client, _ ->
             val admin = TestAuthHelper.loginAsAdmin(client)
             val response = client.post("/api/z-bon/$zbonId/print") { bearerAuth(admin) }
             assertEquals(HttpStatusCode.OK, response.status, response.bodyAsText())
@@ -142,12 +145,12 @@ class PrintFailureRoutesTest {
         }
     }
 
-    private fun seedTableWithItem(): Pair<Long, Long> {
-        TestData.createAdmin()
-        TestData.createShopInfo()
-        val fixture = TestData.createTableWithSession("REF")
-        val item = TestData.createOrderItemInSession(fixture.session, ItemStatus.OPEN)
-        return fixture.table.id.value to item.id.value
+    private fun TestSeed.seedTableWithItem(): Pair<Long, Long> {
+        admin()
+        shop()
+        val fixture = tableWithSession("REF")
+        val item = orderItemInSession(fixture.sessionId, ItemStatus.OPEN)
+        return fixture.tableId to item
     }
 
     private suspend fun HttpClient.referencePrint(
@@ -163,12 +166,12 @@ class PrintFailureRoutesTest {
     @Test
     fun `a failing printer makes the reference print answer 502 PRINTER_UNAVAILABLE`() {
         var ids = 0L to 0L
-        testApp(
-            setupData = {
-                ids = seedTableWithItem()
+        testDbApp(
+            setupData = { db ->
+                ids = db.seed.seedTableWithItem()
                 useStubPrinter(success = false)
             },
-        ) { client ->
+        ) { client, _ ->
             val admin = TestAuthHelper.loginAsAdmin(client)
             client.setPrinting(admin, enabled = true)
             try {
@@ -182,12 +185,12 @@ class PrintFailureRoutesTest {
     @Test
     fun `a successful reference print still answers 200`() {
         var ids = 0L to 0L
-        testApp(
-            setupData = {
-                ids = seedTableWithItem()
+        testDbApp(
+            setupData = { db ->
+                ids = db.seed.seedTableWithItem()
                 useStubPrinter(success = true)
             },
-        ) { client ->
+        ) { client, _ ->
             val admin = TestAuthHelper.loginAsAdmin(client)
             client.setPrinting(admin, enabled = true)
             try {

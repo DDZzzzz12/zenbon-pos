@@ -46,9 +46,9 @@ class LogScrubberTest {
                 listOf("anna.mueller"),
                 listOf("Failed login attempt for identifier"),
             ),
-            // TableSessionRepositoryImpl.kt: a lowercase username after a plain space.
+            // TableSessionLifecycle.kt: a lowercase username after a plain space.
             Case(
-                "org.example.project.features.table.data.repository.TableSessionRepositoryImpl",
+                "org.example.project.features.table.data.service.TableSessionLifecycle",
                 "Created new session: 77 for table T5 by employee anna.mueller",
                 listOf("anna.mueller"),
                 listOf("Created new session", "by employee"),

@@ -1,0 +1,29 @@
+-- supplier_bank_account: the IBANs known for a party (an IBAN is the company's, not one role's). Stored as
+-- given, so equality is exact; one row per (partner_id, iban), idx_supplier_bank_account_partner_iban.
+
+insertBankAccount:
+INSERT INTO supplier_bank_account (partner_id, iban, bic, first_seen_on_invoice_id, verified)
+VALUES (:partnerId, :iban, :bic, :firstSeenOnInvoiceId, FALSE);
+
+countByPartnerAndIban:
+SELECT COUNT(*) FROM supplier_bank_account
+WHERE supplier_bank_account.partner_id = :partnerId AND supplier_bank_account.iban = :iban;
+
+selectByPartnerIds:
+SELECT supplier_bank_account.id, supplier_bank_account.partner_id, supplier_bank_account.iban,
+       supplier_bank_account.bic, supplier_bank_account.first_seen_on_invoice_id, supplier_bank_account.verified
+FROM supplier_bank_account
+WHERE supplier_bank_account.partner_id IN ?
+ORDER BY supplier_bank_account.id;
+
+-- A partner merge: an IBAN the survivor already holds is one account, so the loser's copy is dropped
+-- ((partner_id, iban) is unique, moving it would fail), then the rest move to the survivor.
+deleteDuplicatesOf:
+DELETE FROM supplier_bank_account
+WHERE supplier_bank_account.partner_id = :fromPartnerId
+  AND supplier_bank_account.iban IN (
+      SELECT survivor.iban FROM supplier_bank_account survivor WHERE survivor.partner_id = :toPartnerId
+  );
+
+moveAll:
+UPDATE supplier_bank_account SET partner_id = :toPartnerId WHERE supplier_bank_account.partner_id = :fromPartnerId;

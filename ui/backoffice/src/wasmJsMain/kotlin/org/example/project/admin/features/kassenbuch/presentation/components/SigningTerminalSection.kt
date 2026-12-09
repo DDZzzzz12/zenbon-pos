@@ -38,6 +38,12 @@ fun SigningTerminalSection(
     if (!picker.visible) return
     var expanded by remember { mutableStateOf(false) }
     val unsetLabel = str(AdminStringKeys.CashBookSigningTerminalUnset)
+    val staleLabel =
+        if (picker.showsStale) {
+            str(AdminStringKeys.CashBookSigningTerminalStale, picker.savedName ?: "#${picker.savedId}")
+        } else {
+            null
+        }
     val enabled = !picker.isSaving && picker.candidates.isNotEmpty()
 
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -48,7 +54,7 @@ fun SigningTerminalSection(
         )
         Box {
             PosPickerField(
-                value = picker.selectedName ?: unsetLabel,
+                value = picker.selectedName ?: staleLabel ?: unsetLabel,
                 onClick = { if (enabled) expanded = true },
                 label = str(AdminStringKeys.CashBookSigningTerminalLabel),
                 enabled = enabled,
@@ -80,6 +86,13 @@ fun SigningTerminalSection(
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
+        if (picker.showsStale) {
+            Text(
+                text = str(AdminStringKeys.CashBookSigningTerminalStaleNote),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
         if (picker.isProposal) {
             Text(
                 text = str(AdminStringKeys.CashBookSigningTerminalProposal),

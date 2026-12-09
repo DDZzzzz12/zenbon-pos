@@ -1,22 +1,16 @@
 package org.example.project.features.customexport
 
-import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.customexport.CustomExportDto
 import org.example.project.core.domain.enums.auth.Capability
-import org.example.project.features.customexport.data.service.CustomExportServiceImpl
 import org.example.project.features.customexport.domain.catalogue.ExportCatalogue
 import org.example.project.features.customexport.domain.catalogue.ExportRelationPath
 import org.example.project.features.customexport.domain.catalogue.SchemaGraph
-import org.example.project.features.debtor.database.tables.DebtorTable
-import org.example.project.features.partner.database.tables.BusinessPartnerTable
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.supplier.database.tables.SupplierTable
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.documents.partnerRow
+import org.example.project.utils.formatter.currentTimeStamp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
@@ -46,10 +40,9 @@ import kotlin.test.assertTrue
  * from. Every test below now runs against that real path, so the fixture and the catalogue can no
  * longer disagree — and the run-time refusal names a capability nothing else on the path requires.
  */
+@Tag("testdb")
 @DisplayName("Path capability")
 class PathCapabilityTest {
-    private val service = CustomExportServiceImpl()
-
     /** The creditor role's group heading — `SupplierTable`'s registry label. */
     private val creditorRole = "Kreditor-Rolle"
 
@@ -77,7 +70,7 @@ class PathCapabilityTest {
      */
     private fun debtorPath(): ExportRelationPath =
         assertNotNull(
-            SchemaGraph.pathsFrom(BusinessPartnerTable).firstOrNull { it.target == DebtorTable },
+            SchemaGraph.pathsFrom("business_partner").firstOrNull { it.target == "debtor" },
             "the debtor role must be reachable from the partner root, or the tests below prove nothing",
         )
 
@@ -172,7 +165,7 @@ class PathCapabilityTest {
     @Test
     fun `a relation field's requirement is its whole path's`() {
         val subject = assertNotNull(ExportCatalogue.subject("partner"))
-        val path = assertNotNull(subject.paths.firstOrNull { it.target == SupplierTable })
+        val path = assertNotNull(subject.paths.firstOrNull { it.target == "supplier" })
 
         assertEquals(path.requiredCapabilities, subject.capabilityRequirements()[creditorNoField])
     }
@@ -240,21 +233,20 @@ class PathCapabilityTest {
      */
     @Test
     fun `a stored definition naming a relation field is refused when the runner lacks a capability on its path`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                partner(firstShop(), name = "Alpha GmbH")
+        exportTest { shop ->
+            val service = customExportService()
+            partner(shop, name = "Alpha GmbH")
 
-                val saved = service.save(relationFieldRequest(), setOf(Capability.CREDITOR_READ), "admin")
+            val saved = service.save(relationFieldRequest(), setOf(Capability.CREDITOR_READ), "admin")
 
-                val thrown = failureOf { service.run(saved.id, emptySet()) }
-                assertTrue(thrown is PosException, "expected a refusal, but got: $thrown")
-                assertContains(
-                    thrown.message.orEmpty(),
-                    Capability.CREDITOR_READ.name,
-                    message = "a refusal that does not name the missing capability sends the operator to the wrong person",
-                )
-                assertContains(thrown.message.orEmpty(), creditorNoField)
-            }
+            val thrown = failureOf { service.run(saved.id, emptySet()) }
+            assertTrue(thrown is PosException, "expected a refusal, but got: $thrown")
+            assertContains(
+                thrown.message.orEmpty(),
+                Capability.CREDITOR_READ.name,
+                message = "a refusal that does not name the missing capability sends the operator to the wrong person",
+            )
+            assertContains(thrown.message.orEmpty(), creditorNoField)
         }
     }
 
@@ -270,39 +262,37 @@ class PathCapabilityTest {
      */
     @Test
     fun `a runner holding the field's own capability is refused for one further along its path, by name`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                partner(firstShop(), name = "Alpha GmbH")
+        exportTest { shop ->
+            val service = customExportService()
+            partner(shop, name = "Alpha GmbH")
 
-                val bothRoles = setOf(Capability.CREDITOR_READ, Capability.DEBTOR_READ)
-                val saved = service.save(debtorFieldRequest(), bothRoles, "admin")
+            val bothRoles = setOf(Capability.CREDITOR_READ, Capability.DEBTOR_READ)
+            val saved = service.save(debtorFieldRequest(), bothRoles, "admin")
 
-                // Holds DEBTOR_READ — the capability of the table the column lives on — and nothing else.
-                val thrown = failureOf { service.run(saved.id, setOf(Capability.DEBTOR_READ)) }
-                assertTrue(thrown is PosException, "expected a refusal, but got: $thrown")
-                assertContains(
-                    thrown.message.orEmpty(),
-                    Capability.CREDITOR_READ.name,
-                    message = "the refusal must name the capability that is actually missing, not the one held",
-                )
-                assertContains(thrown.message.orEmpty(), debtorNoField)
-            }
+            // Holds DEBTOR_READ — the capability of the table the column lives on — and nothing else.
+            val thrown = failureOf { service.run(saved.id, setOf(Capability.DEBTOR_READ)) }
+            assertTrue(thrown is PosException, "expected a refusal, but got: $thrown")
+            assertContains(
+                thrown.message.orEmpty(),
+                Capability.CREDITOR_READ.name,
+                message = "the refusal must name the capability that is actually missing, not the one held",
+            )
+            assertContains(thrown.message.orEmpty(), debtorNoField)
         }
     }
 
     /** The same definition run by someone holding the whole path succeeds. */
     @Test
     fun `holding every capability on the path runs it`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                partner(firstShop(), name = "Alpha GmbH")
+        exportTest { shop ->
+            val service = customExportService()
+            partner(shop, name = "Alpha GmbH")
 
-                val bothRoles = setOf(Capability.CREDITOR_READ, Capability.DEBTOR_READ)
-                val saved = service.save(debtorFieldRequest(), bothRoles, "admin")
+            val bothRoles = setOf(Capability.CREDITOR_READ, Capability.DEBTOR_READ)
+            val saved = service.save(debtorFieldRequest(), bothRoles, "admin")
 
-                val result = service.run(saved.id, bothRoles)
-                assertEquals(1, result.rowCount, "a partner with no debtor role is still a partner: left join, one row")
-            }
+            val result = service.run(saved.id, bothRoles)
+            assertEquals(1, result.rowCount, "a partner with no debtor role is still a partner: left join, one row")
         }
     }
 
@@ -327,18 +317,11 @@ class PathCapabilityTest {
             fields = listOf(CustomExportDto.DefinitionFieldDto(creditorNoField, 0, "Kreditorennummer")),
         )
 
-    private fun firstShop(): ShopInfo = transaction { ShopInfo.all().first() }
-
-    private fun partner(
-        shop: ShopInfo,
+    private fun TestDbScope.partner(
+        shop: Long,
         name: String,
     ) {
-        transaction {
-            BusinessPartnerTable.insert {
-                it[BusinessPartnerTable.shopId] = shop.id
-                it[BusinessPartnerTable.name] = name
-            }
-        }
+        seed.partnerRow(shop, name, createdAt = currentTimeStamp())
     }
 
     /**

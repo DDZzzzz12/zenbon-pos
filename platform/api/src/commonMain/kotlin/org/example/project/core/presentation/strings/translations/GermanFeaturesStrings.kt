@@ -309,6 +309,7 @@ object GermanFeaturesStrings {
             KassenbuchKeys.showLinkedPdf to "Anzeigen",
             KassenbuchKeys.unlinkDocument to "Verknüpfung lösen",
             KassenbuchKeys.linkedDocumentCount to "{0} Dokumente",
+            KassenbuchKeys.linkedDocumentCountOne to "1 Dokument",
             KassenbuchKeys.linkedDocument to "Beleg",
             KassenbuchKeys.loadingDetails to "Lade Details...",
             KassenbuchKeys.subBalance to "Zwischensaldo",
@@ -1616,6 +1617,7 @@ object GermanFeaturesStrings {
             TseDetailKeys.lateSigningPending to "TSE-Signatur ausstehend – wird nachsigniert",
             TseDetailKeys.lateSigningDone to "Nachsigniert am {0}",
             TseDetailKeys.lateSigningAbandoned to "Nachsignierung abgebrochen",
+            TseDetailKeys.lateSigningFailed to "Nachsignierung fehlgeschlagen",
             TseDetailKeys.lateSigningReason to "Grund",
             TseDetailKeys.lateSigningQueuedAt to "In Warteschlange seit",
             // CapabilityKeys — permission-group screens (admin19 NOTE-c)

@@ -139,21 +139,6 @@ object TseSigningQueueDto {
     )
 
     /**
-     * Response DTO for single entry retry/cancel operations.
-     */
-    @Serializable
-    data class EntryOperationResponseDto(
-        /** Whether the operation succeeded */
-        val success: Boolean,
-        /** The affected queue entry ID */
-        val entryId: Long,
-        /** New status after operation */
-        val newStatus: TseSigningStatus?,
-        /** Human-readable result message */
-        val message: String,
-    )
-
-    /**
      * Request DTO for abandoning a queued signature.
      *
      * The reason travels in the body rather than a query parameter: it is operator-entered free

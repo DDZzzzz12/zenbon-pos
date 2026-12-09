@@ -142,6 +142,25 @@ object SalesInvoiceDto {
         val total: Long,
     )
 
+    /** Longest buyer values an invoice holds (the `sales_invoice.buyer_*` column widths). */
+    object BuyerLimits {
+        const val NAME = 255
+        const val VAT_ID = 50
+        const val STREET = 255
+        const val ZIP = 20
+        const val CITY = 100
+        const val COUNTRY = 50
+        const val EMAIL = 255
+    }
+
+    private fun MutableList<String>.requireMaxLength(
+        field: String,
+        value: String?,
+        max: Int,
+    ) {
+        if (value != null && value.length > max) add("$field must be at most $max characters")
+    }
+
     /** Create a draft invoice for a bill the guest already paid at the till. */
     @Serializable
     data class CreateFromBillRequestDto(
@@ -158,6 +177,13 @@ object SalesInvoiceDto {
             buildList {
                 if (billId <= 0L) add("billId must be positive")
                 if (buyerName.isBlank()) add("buyerName is required (§14 Abs. 4 Nr. 1 UStG)")
+                requireMaxLength("buyerName", buyerName, BuyerLimits.NAME)
+                requireMaxLength("buyerVatId", buyerVatId, BuyerLimits.VAT_ID)
+                requireMaxLength("buyerStreet", buyerStreet, BuyerLimits.STREET)
+                requireMaxLength("buyerZip", buyerZip, BuyerLimits.ZIP)
+                requireMaxLength("buyerCity", buyerCity, BuyerLimits.CITY)
+                requireMaxLength("buyerCountry", buyerCountry, BuyerLimits.COUNTRY)
+                requireMaxLength("buyerEmail", buyerEmail, BuyerLimits.EMAIL)
             }
     }
 
@@ -212,6 +238,13 @@ object SalesInvoiceDto {
         fun validate(): List<String> =
             buildList {
                 if (buyerName.isBlank()) add("buyerName is required (§14 Abs. 4 Nr. 1 UStG)")
+                requireMaxLength("buyerName", buyerName, BuyerLimits.NAME)
+                requireMaxLength("buyerVatId", buyerVatId, BuyerLimits.VAT_ID)
+                requireMaxLength("buyerStreet", buyerStreet, BuyerLimits.STREET)
+                requireMaxLength("buyerZip", buyerZip, BuyerLimits.ZIP)
+                requireMaxLength("buyerCity", buyerCity, BuyerLimits.CITY)
+                requireMaxLength("buyerCountry", buyerCountry, BuyerLimits.COUNTRY)
+                requireMaxLength("buyerEmail", buyerEmail, BuyerLimits.EMAIL)
                 if (serviceDate.isBlank()) add("serviceDate is required (§14 Abs. 4 Nr. 6 UStG)")
                 if (lines.isEmpty()) add("lines: an invoice needs at least one line")
                 lines.forEachIndexed { index, line ->
@@ -249,6 +282,13 @@ object SalesInvoiceDto {
         fun validate(): List<String> =
             buildList {
                 if (buyerName.isBlank()) add("buyerName is required (§14 Abs. 4 Nr. 1 UStG)")
+                requireMaxLength("buyerName", buyerName, BuyerLimits.NAME)
+                requireMaxLength("buyerVatId", buyerVatId, BuyerLimits.VAT_ID)
+                requireMaxLength("buyerStreet", buyerStreet, BuyerLimits.STREET)
+                requireMaxLength("buyerZip", buyerZip, BuyerLimits.ZIP)
+                requireMaxLength("buyerCity", buyerCity, BuyerLimits.CITY)
+                requireMaxLength("buyerCountry", buyerCountry, BuyerLimits.COUNTRY)
+                requireMaxLength("buyerEmail", buyerEmail, BuyerLimits.EMAIL)
                 if (serviceDate.isBlank()) add("serviceDate is required (§14 Abs. 4 Nr. 6 UStG)")
                 if (lines.isEmpty()) add("lines: an invoice needs at least one line")
                 lines.forEachIndexed { index, line ->

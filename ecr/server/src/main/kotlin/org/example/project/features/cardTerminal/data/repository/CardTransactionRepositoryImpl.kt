@@ -1,100 +1,107 @@
 package org.example.project.features.cardTerminal.data.repository
 
 import kotlinx.datetime.LocalDateTime
-import org.example.project.features.cardTerminal.database.tables.CardTransactionTable
-import org.example.project.features.cardTerminal.domain.models.CardTerminal
-import org.example.project.features.cardTerminal.domain.models.CardTransaction
+import org.example.project.db.DatabaseEngine
+import org.example.project.ecr.db.EcrDatabases
+import org.example.project.features.cardTerminal.domain.models.CardTransactionRecord
+import org.example.project.features.cardTerminal.domain.models.NewCardTransaction
 import org.example.project.features.cardTerminal.domain.repository.CardTransactionRepository
-import org.example.project.features.payment.domain.models.Payment
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.jdbc.*
 
 /**
- * Implementation of CardTransactionRepository using Exposed ORM.
+ * [CardTransactionRepository] on any [DatabaseEngine] (SQLite or PostgreSQL): one set
+ * of queries (`CardTransaction.sq`). Never opens a transaction; the calling service owns it.
  *
- * Provides data access operations for CardTransaction entities. Returns plain entities;
- * exceptions propagate naturally to the service layer.
+ * [now] supplies `created_at`; `transaction_time` is the caller's.
  */
-class CardTransactionRepositoryImpl : CardTransactionRepository {
-    override fun getById(id: Long): CardTransaction? = CardTransaction.findById(id)
+class CardTransactionRepositoryImpl(
+    private val engine: DatabaseEngine,
+    private val now: () -> LocalDateTime = ::currentTimeStamp,
+) : CardTransactionRepository {
+    private val queries = EcrDatabases.create(engine.driver).cardTransactionQueries
 
-    override fun getByPaymentId(paymentId: Long): CardTransaction? =
-        CardTransaction
-            .find {
-                CardTransactionTable.paymentId eq paymentId
-            }.firstOrNull()
+    override fun create(new: NewCardTransaction): CardTransactionRecord {
+        queries.insert(
+            card_terminal_id = new.cardTerminalId,
+            trace_number = new.traceNumber,
+            receipt_number = new.receiptNumber,
+            amount_cents = new.amountCents,
+            currency = new.currency,
+            card_type = new.cardType?.toLong(),
+            card_type_name = new.cardTypeName,
+            pan_last4 = new.panLast4,
+            expiry_date = new.expiryDate,
+            aid = new.aid,
+            payment_type = new.paymentType,
+            result_code = new.resultCode.toLong(),
+            receipt_text_merchant = new.receiptTextMerchant,
+            receipt_text_customer = new.receiptTextCustomer,
+            transaction_time = new.transactionTime,
+            created_at = now(),
+        )
+        val id = engine.sql.lastInsertId()
+        return checkNotNull(queries.selectById(id, ::toRecord).executeAsOneOrNull()) { "Card transaction $id vanished after its insert" }
+    }
 
-    override fun getByTerminalId(terminalId: Long): List<CardTransaction> =
-        CardTransaction
-            .find {
-                CardTransactionTable.cardTerminalId eq terminalId
-            }.toList()
-
-    override fun getByTerminalIdSinceLastSettlement(
+    override fun listByTerminalSince(
         terminalId: Long,
-        lastSettlementTime: LocalDateTime?,
-    ): List<CardTransaction> =
-        if (lastSettlementTime != null) {
-            CardTransaction
-                .find {
-                    (CardTransactionTable.cardTerminalId eq terminalId) and
-                        (CardTransactionTable.transactionTime greater lastSettlementTime)
-                }.toList()
+        since: LocalDateTime?,
+    ): List<CardTransactionRecord> =
+        if (since == null) {
+            queries.selectByTerminal(terminalId, ::toRecord).executeAsList()
         } else {
-            CardTransaction.find { CardTransactionTable.cardTerminalId eq terminalId }.toList()
+            queries.selectByTerminalSince(terminalId, since, ::toRecord).executeAsList()
         }
 
-    override fun create(
+    override fun exists(id: Long): Boolean = queries.countById(id).executeAsOne() > 0
+
+    override fun paymentExists(paymentId: Long): Boolean = queries.paymentExists(paymentId).executeAsOne() > 0
+
+    override fun setPayment(
+        id: Long,
+        paymentId: Long,
+    ) {
+        queries.setPayment(paymentId = paymentId, id = id)
+    }
+
+    @Suppress("LongParameterList") // the column list of a card_transaction row
+    private fun toRecord(
+        id: Long,
+        paymentId: Long?,
         cardTerminalId: Long,
         traceNumber: String,
         receiptNumber: String?,
         amountCents: Long,
         currency: String,
-        cardType: Int?,
+        cardType: Long?,
         cardTypeName: String?,
         panLast4: String?,
         expiryDate: String?,
         aid: String?,
         paymentType: String,
-        resultCode: Int,
+        resultCode: Long,
         receiptTextMerchant: String?,
         receiptTextCustomer: String?,
         transactionTime: LocalDateTime,
-    ): CardTransaction {
-        val terminal =
-            CardTerminal.findById(cardTerminalId)
-                ?: throw NoSuchElementException("CardTerminal not found: $cardTerminalId")
-        return CardTransaction.new {
-            this.cardTerminal = terminal
-            this.traceNumber = traceNumber
-            this.receiptNumber = receiptNumber
-            this.amountCents = amountCents
-            this.currency = currency
-            this.cardType = cardType
-            this.cardTypeName = cardTypeName
-            this.panLast4 = panLast4
-            this.expiryDate = expiryDate
-            this.aid = aid
-            this.paymentType = paymentType
-            this.resultCode = resultCode
-            this.receiptTextMerchant = receiptTextMerchant
-            this.receiptTextCustomer = receiptTextCustomer
-            this.transactionTime = transactionTime
-            this.createdAt = currentTimeStamp()
-        }
-    }
-
-    override fun linkToPayment(
-        cardTransactionId: Long,
-        paymentId: Long,
-    ) {
-        val transaction =
-            CardTransaction.findById(cardTransactionId)
-                ?: throw NoSuchElementException("CardTransaction not found: $cardTransactionId")
-        val payment =
-            Payment.findById(paymentId)
-                ?: throw NoSuchElementException("Payment not found: $paymentId")
-        transaction.payment = payment
-    }
+        createdAt: LocalDateTime,
+    ) = CardTransactionRecord(
+        id = id,
+        paymentId = paymentId,
+        cardTerminalId = cardTerminalId,
+        traceNumber = traceNumber,
+        receiptNumber = receiptNumber,
+        amountCents = amountCents,
+        currency = currency,
+        cardType = cardType?.toInt(),
+        cardTypeName = cardTypeName,
+        panLast4 = panLast4,
+        expiryDate = expiryDate,
+        aid = aid,
+        paymentType = paymentType,
+        resultCode = resultCode.toInt(),
+        receiptTextMerchant = receiptTextMerchant,
+        receiptTextCustomer = receiptTextCustomer,
+        transactionTime = transactionTime,
+        createdAt = createdAt,
+    )
 }

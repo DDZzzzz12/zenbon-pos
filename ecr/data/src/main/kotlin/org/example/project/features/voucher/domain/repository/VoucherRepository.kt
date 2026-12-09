@@ -1,176 +1,111 @@
-/**
- * Repository interface for Voucher data operations.
- *
- * Defines the contract for Voucher data access operations. Returns plain entities
- * or nullable types; exceptions propagate naturally to the service layer.
- * Supports CRUD operations, redemption management, and voucher-specific queries
- * for gift voucher and store credit functionality.
- *
- * @since 1.0.0
- * @author Generated with Claude Code
- */
 package org.example.project.features.voucher.domain.repository
 
+import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.voucher.VoucherDto
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.voucher.domain.models.Voucher
-import java.math.BigDecimal
+import org.example.project.core.domain.enums.voucher.VoucherInvalidationSource
+import org.example.project.features.voucher.domain.models.NewVoucher
+import org.example.project.features.voucher.domain.models.VoucherRecord
+import org.example.project.money.Decimal
 
 /**
- * Repository interface for Voucher operations.
- *
- * Provides data access methods for voucher management including
- * CRUD operations, redemption tracking, balance management,
- * and voucher lifecycle operations.
+ * The `voucher` table. Non-suspend and never opens a transaction: the calling service owns it. Every read
+ * returns [VoucherRecord] with the issuing employee's id; lists are ordered and paged by id.
  */
 interface VoucherRepository {
-    /**
-     * Retrieve all vouchers with optional pagination and filtering.
-     *
-     * @param limit Maximum number of vouchers to return (null = all)
-     * @param offset Number of vouchers to skip (default = 0)
-     * @param includeRedeemed Include fully redeemed vouchers (default = true)
-     * @return List of vouchers
-     */
-    fun getAllVouchers(
-        limit: Int? = null,
-        offset: Int = 0,
-        includeRedeemed: Boolean = true,
-    ): List<Voucher>
+    /** The voucher numbered exactly [voucherNumber], or null. */
+    fun findByNumber(voucherNumber: String): VoucherRecord?
+
+    /** Vouchers still ACTIVE, not fully redeemed and with a non-zero balance; `limit` null = all. */
+    fun active(
+        limit: Int?,
+        offset: Int,
+    ): List<VoucherRecord>
+
+    /** Vouchers whose number contains [term], case-insensitively; `limit` null = all. */
+    fun searchByNumber(
+        term: String,
+        limit: Int?,
+        offset: Int,
+    ): List<VoucherRecord>
+
+    /** Vouchers created in `[start, end]` (both inclusive), ordered by creation time, then id. */
+    fun createdBetween(
+        start: LocalDateTime,
+        end: LocalDateTime,
+    ): List<VoucherRecord>
 
     /**
-     * Retrieve a voucher by its ID.
-     *
-     * @param id Voucher ID to search for
-     * @return Voucher entity or null if not found
+     * Counts and value totals over every voucher, summed exactly. "Active" and the remaining value share one
+     * predicate (ACTIVE and not fully redeemed); redeemed = issued − remaining − invalidated.
      */
-    fun getVoucherById(id: Long): Voucher?
+    fun statistics(): VoucherDto.VoucherStatistics
+
+    /** The voucher with [id], or null. */
+    fun findById(id: Long): VoucherRecord?
+
+    /** The remaining value of each voucher among [ids] that exists, keyed by id. An empty [ids] runs no query. */
+    fun remainingValuesOf(ids: Collection<Long>): Map<Long, Decimal>
 
     /**
-     * Retrieve a voucher by its voucher number.
-     *
-     * @param voucherNumber Voucher number to search for
-     * @return Voucher entity or null if not found
+     * Inserts [voucher] with its full value remaining, stamped now, and returns it as stored (re-read by
+     * number). A taken number fails on the unique index.
      */
-    fun getVoucherByNumber(voucherNumber: String): Voucher?
+    fun create(voucher: NewVoucher): VoucherRecord
+
+    /** Vouchers created in `[from, until)`: [from] inclusive, [until] exclusive. Feeds the next voucher number. */
+    fun countCreatedBetween(
+        from: LocalDateTime,
+        until: LocalDateTime,
+    ): Long
 
     /**
-     * Retrieve active vouchers (with remaining balance).
-     *
-     * @param limit Maximum number of vouchers to return (null = all)
-     * @param offset Number of vouchers to skip (default = 0)
-     * @return List of active vouchers
+     * Sets the balance of voucher [id] to [remaining] and its `fully_redeemed_at` to [fullyRedeemedAt], but
+     * only while the stored balance still equals [expected]. True iff exactly one row changed; false when
+     * the balance moved since it was read, or there is no such voucher. The caller computes [remaining].
      */
-    fun getActiveVouchers(
-        limit: Int? = null,
-        offset: Int = 0,
-    ): List<Voucher>
-
-    /**
-     * Search vouchers by voucher number pattern.
-     *
-     * @param searchTerm Search term to match against voucher numbers
-     * @param limit Maximum number of vouchers to return (null = all)
-     * @param offset Number of vouchers to skip (default = 0)
-     * @return List of matching vouchers
-     */
-    fun searchVouchersByNumber(
-        searchTerm: String,
-        limit: Int? = null,
-        offset: Int = 0,
-    ): List<Voucher>
-
-    /**
-     * Create a new voucher.
-     *
-     * @param voucherNumber Unique voucher number
-     * @param originalValue Original voucher value
-     * @return Created voucher entity
-     */
-    fun createVoucher(
-        voucherNumber: String,
-        originalValue: BigDecimal,
-    ): Voucher
-
-    /**
-     * Check if voucher number exists.
-     *
-     * @param voucherNumber Voucher number to check
-     * @param excludeId Voucher ID to exclude from check (for updates)
-     * @return true if exists, false otherwise
-     */
-    fun voucherNumberExists(
-        voucherNumber: String,
-        excludeId: Long? = null,
+    fun compareAndSetBalance(
+        id: Long,
+        expected: Decimal,
+        remaining: Decimal,
+        fullyRedeemedAt: LocalDateTime?,
     ): Boolean
 
     /**
-     * Get total voucher statistics.
-     *
-     * @return Voucher statistics summary
+     * Invalidates voucher [id] while it is still unused, in one conditional `UPDATE`: only while it is
+     * ACTIVE and its balance equals its original value, so a concurrent debit and this guard cannot be
+     * separated. Writes status INVALIDATED, [reason], [source], `invalidated_at` = now and a balance of
+     * `0.00`. True iff the row changed; false for a (partly) spent, already invalidated or unknown voucher.
      */
-    fun getVoucherStatistics(employeeId: String?): VoucherDto.VoucherStatistics
+    fun invalidateIfUnused(
+        id: Long,
+        reason: String,
+        source: VoucherInvalidationSource,
+    ): Boolean
 
     /**
-     * Get voucher redemption history by voucher ID.
-     *
-     * @param voucherId Voucher ID to get redemption history for
-     * @return List of voucher redemptions
+     * The voucher of each of [orderItemIds] that has one, keyed by order-item id; an item with several
+     * gets its lowest-id voucher. Unknown ids are left out; an empty collection runs no query.
      */
-    fun getVoucherRedemptionHistory(voucherId: Long): List<org.example.project.features.voucher.domain.models.VoucherRedeem>
+    fun byOrderItemIds(orderItemIds: Collection<Long>): Map<Long, VoucherRecord>
 
-    /**
-     * Creates a new voucher for a counter sale (sold directly, no table session).
-     *
-     * This method handles creating the voucher with order item reference.
-     * Session and bill creation are handled by the service layer.
-     *
-     * @param voucherNumber Generated unique voucher number
-     * @param voucherValue The value of the voucher
-     * @param orderItemId The order item ID associated with this voucher
-     * @return Created voucher entity
-     */
-    fun createVoucherWithOrderItem(
-        voucherNumber: String,
-        voucherValue: BigDecimal,
+    /** Points voucher [id] at order item [orderItemId]. True iff the voucher exists. */
+    fun relinkOrderItem(
+        id: Long,
         orderItemId: Long,
-    ): Voucher
+    ): Boolean
 
-    /**
-     * Count vouchers created in a specific year.
-     *
-     * Used for generating sequential voucher numbers within a year.
-     *
-     * @param year Year to count vouchers for (e.g., 2025)
-     * @return Voucher count for the year
-     */
-    fun countVouchersByYear(year: Int): Long
+    /** The ids of the vouchers in no Z-Bon yet created strictly between [start] and [end] (both exclusive); ascending. */
+    fun unclosedIdsCreatedIn(
+        start: LocalDateTime,
+        end: LocalDateTime,
+    ): List<Long>
 
-    /**
-     * Get vouchers created within a specific date range.
-     *
-     * @param startDate Start of date range (LocalDateTime)
-     * @param endDate End of date range (LocalDateTime)
-     * @param employee Optional employee number to filter by
-     * @return List of vouchers created in the date range
-     */
-    fun getVouchersCreatedInRange(
-        startDate: kotlinx.datetime.LocalDateTime,
-        endDate: kotlinx.datetime.LocalDateTime,
-        employee: Employee? = null,
-    ): List<Voucher>
+    /** Sets `zbon_id` of exactly the vouchers [ids] to [zBonId] and nothing else; returns the rows changed (repeated ids count once). */
+    fun stampZBon(
+        ids: Collection<Long>,
+        zBonId: Long,
+    ): Int
 
-    /**
-     * Get voucher redemptions within a specific date range.
-     *
-     * @param startDate Start of date range (LocalDateTime)
-     * @param endDate End of date range (LocalDateTime)
-     * @param employee Optional employee number to filter by who processed the redemption
-     * @return List of voucher redemptions in the date range
-     */
-    fun getVoucherRedemptionsInRange(
-        startDate: kotlinx.datetime.LocalDateTime,
-        endDate: kotlinx.datetime.LocalDateTime,
-        employee: Employee? = null,
-    ): List<org.example.project.features.voucher.domain.models.VoucherRedeem>
+    /** The vouchers of Z-Bon [zBonId], by id. */
+    fun byZBon(zBonId: Long): List<VoucherRecord>
 }

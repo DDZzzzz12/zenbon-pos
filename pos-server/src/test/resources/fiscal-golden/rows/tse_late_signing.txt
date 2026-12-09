@@ -1,0 +1,3 @@
+id|entity_type|reference_id|queued_at|reason_code|reason_text|signed_at|tse_transaction_id|abandoned_at
+1|KASSENBUCH|15|2026-03-02 17:00:00|TSE_UNAVAILABLE|TSE_UNREACHABLE: TSE Server is unavailable|2026-03-02 18:00:00|29|∅
+2|BILL|14|2026-03-02 17:00:00|TSE_UNAVAILABLE|TSE_UNREACHABLE: TSE Server is unavailable|2026-03-02 18:00:00|30|∅

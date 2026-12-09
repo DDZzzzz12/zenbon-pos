@@ -36,6 +36,12 @@ class UpdateBootReconciler(
     private val runningVersion: String,
     private val recordAudit: suspend (operation: String, detail: String) -> Unit,
     private val recordStatus: suspend (UpdateCheckOutcome) -> Unit = {},
+    /**
+     * The recovery sentence of the rollback audit entry. The default is the PostgreSQL advice (restore the pre-apply
+     * backup archive); the host passes an engine-aware one, because on SQLite that archive cannot be restored into a
+     * file the new build already upgraded (a SQLite restore needs the same schema version).
+     */
+    private val databaseRecoveryAdvice: (UpdateMarker) -> String = { "restore ${it.databaseBackupPath}" },
 ) {
     /** Reads the marker if there is one, records the outcome, and clears it. Never throws. */
     suspend fun reconcile() {
@@ -64,7 +70,7 @@ class UpdateBootReconciler(
             OPERATION_ROLLED_BACK,
             "Update to ${marker.targetVersion} did not take: running $runningVersion after the restart guard " +
                 "swapped the previous jar back in (started ${marker.startedAt}). A jar rollback does NOT undo a " +
-                "schema migration -- if the new build migrated the database, restore ${marker.databaseBackupPath}.",
+                "schema migration -- if the new build migrated the database, ${databaseRecoveryAdvice(marker)}.",
         )
         // The status row still says UPDATE_APPLYING from the apply; without this the operator's
         // screen reads "installing" forever after the guard has already reverted the jar.

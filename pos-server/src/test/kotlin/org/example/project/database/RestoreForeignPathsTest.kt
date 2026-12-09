@@ -1,8 +1,6 @@
 package org.example.project.database
 
 import kotlinx.coroutines.runBlocking
-import kotlinx.datetime.TimeZone
-import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
@@ -18,21 +16,18 @@ import org.example.project.core.domain.enums.setting.RestoredPathSetting
 import org.example.project.core.error.PosErrorCode
 import org.example.project.features.backup.data.service.BackupRestoreServiceImpl
 import org.example.project.features.kassenbuch.data.service.DatevXmlExportServiceImpl
-import org.example.project.features.scheduler.data.repository.JobExecutionRepositoryImpl
-import org.example.project.features.scheduler.data.repository.ScheduledJobRepositoryImpl
-import org.example.project.features.scheduler.data.service.SchedulerEngine
-import org.example.project.features.scheduler.database.tables.JobExecutionEntity
-import org.example.project.features.scheduler.database.tables.JobExecutions
-import org.example.project.features.scheduler.database.tables.ScheduledJobEntity
+import org.example.project.features.kassenbuch.data.service.KassenbuchExportSource
+import org.example.project.features.kassenbuch.domain.service.KassenbuchEntryViewLoader
+import org.example.project.features.scheduler.SchedulerTestStore
+import org.example.project.features.scheduler.domain.models.ScheduledJob
 import org.example.project.features.scheduler.domain.service.ScheduledJobExecutor
-import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.features.setup.database.tables.ConfigKey
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.infrastructure.plugins.initDB
 import org.example.project.pdf.util.FileStorageHelper
 import org.example.project.testutils.PostgresTestDatabase
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.testConfigurationRepository
+import org.example.project.testutils.testTransactor
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.DisplayName
@@ -90,18 +85,24 @@ class RestoreForeignPathsTest {
 
     private val service by lazy {
         BackupRestoreServiceImpl(
-            ConfigurationRepository(),
+            testConfigurationRepository(),
+            testTransactor(),
             configManager,
-            org.example.project.database
-                .LiveDataSourceProvider {
-                    org.example.project.database.DatabaseFactory
-                        .getDataSource()
-                },
+            org.example.project.features.backup.data.service.PostgresBackupEngine(
+                org.example.project.database
+                    .LiveDataSourceProvider {
+                        org.example.project.database.DatabaseFactory
+                            .getDataSource()
+                    },
+            ),
             { thisInstall.absolutePath },
             postRestoreHooks =
                 listOf(
                     org.example.project.features.zBon.domain
-                        .KassenSwVersionPostRestoreHook(ConfigurationRepository()),
+                        .KassenSwVersionPostRestoreHook(
+                            org.example.project.testutils
+                                .testKassenSwVersionSync(),
+                        ),
                 ),
         ) {
             error("BuiltInJobsSeeder is never used by the restore path")
@@ -164,7 +165,7 @@ class RestoreForeignPathsTest {
         val refusal =
             assertFailsWith<PosException> {
                 runBlocking {
-                    DatevXmlExportServiceImpl(unused(), unused(), unused(), configManager, unused(), unused())
+                    DatevXmlExportServiceImpl(unusedExportSource(), unused(), configManager, unused(), unused())
                         .export("2026-08-01", "2026-08-31", UUID.randomUUID(), "2026-08", DatevExportSource.MANUAL, null)
                 }
             }
@@ -235,9 +236,7 @@ class RestoreForeignPathsTest {
     // ------------------------------------------------------------------------------------------
 
     private fun engine(target: File = originalShop) =
-        SchedulerEngine(
-            ScheduledJobRepositoryImpl(),
-            JobExecutionRepositoryImpl(),
+        SchedulerTestStore.engine(
             listOf(writingDatevExecutor(target)),
             pendingRestoredPaths = { configManager.getRestoredPathsPendingReview().keys },
         )
@@ -394,43 +393,43 @@ class RestoreForeignPathsTest {
     private fun seedDueDatevJob(target: File = originalShop): UUID {
         val id = UUID.randomUUID()
         val now = Instant.now()
-        transaction {
-            ScheduledJobEntity.new(id) {
-                name = "DATEV auto export → ${target.name}"
-                type = ScheduledJobType.DATEV_AUTO_EXPORT.name
-                enabled = true
-                frequency = JobFrequency.DAILY.name
-                timeOfDay = "03:00"
-                dayOfWeek = null
-                dayOfMonth = null
-                parametersJson = "{}"
-                timezone = "Europe/Berlin"
-                nextRunAt = now.minusSeconds(3600).toUtcLocal()
-                lastRunAt = null
-                lastStatus = null
-                createdAt = now.toUtcLocal()
-                updatedAt = now.toUtcLocal()
-            }
-        }
+        SchedulerTestStore.seed(
+            ScheduledJob(
+                id = id,
+                name = "DATEV auto export → ${target.name}",
+                type = ScheduledJobType.DATEV_AUTO_EXPORT,
+                enabled = true,
+                frequency = JobFrequency.DAILY,
+                timeOfDay = "03:00",
+                dayOfWeek = null,
+                dayOfMonth = null,
+                parametersJson = "{}",
+                timezone = "Europe/Berlin",
+                nextRunAt = now.minusSeconds(3600),
+                lastRunAt = null,
+                lastStatus = null,
+                createdAt = now,
+                updatedAt = now,
+            ),
+        )
         return id
     }
 
     private fun awaitStatuses(jobId: UUID): List<String> {
         repeat(50) {
-            val statuses = transaction { JobExecutionEntity.find { JobExecutions.jobId eq jobId }.map { it.status } }
+            val statuses = SchedulerTestStore.executionsOf(jobId).map { it.status.name }
             if (statuses.isNotEmpty() && JobStatus.RUNNING.name !in statuses) return statuses
             Thread.sleep(100)
         }
         error("job $jobId did not finish")
     }
 
+    /** The Kassenbuch export source over repositories that all fail on use. */
+    private fun unusedExportSource() =
+        KassenbuchExportSource(unused(), KassenbuchEntryViewLoader(unused(), unused(), unused(), unused(), unused(), unused()), unused(), unused(), unused())
+
     private inline fun <reified T : Any> unused(): T =
         Proxy.newProxyInstance(T::class.java.classLoader, arrayOf(T::class.java)) { _, method, _ ->
             error("${T::class.simpleName}.${method.name} must not be reached")
         } as T
-
-    private fun Instant.toUtcLocal() =
-        kotlinx.datetime.Instant
-            .fromEpochMilliseconds(toEpochMilli())
-            .toLocalDateTime(TimeZone.UTC)
 }

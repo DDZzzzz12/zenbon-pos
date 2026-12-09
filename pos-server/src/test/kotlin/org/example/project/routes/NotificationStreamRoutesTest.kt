@@ -25,15 +25,15 @@ import org.example.project.core.utils.DeviceIdentifiers
 import org.example.project.core.websocket.NotificationHub
 import org.example.project.core.websocket.OutgoingFrame
 import org.example.project.features.terminal.data.service.PairAttemptLimiter
-import org.example.project.features.terminal.domain.TerminalEmployee
-import org.example.project.features.terminal.domain.models.Terminal
 import org.example.project.features.tse.domain.session.TseAdminSession
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.terminalDeviceEmployee
+import org.example.project.testutils.seed.setTseMode
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Timeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -41,6 +41,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 
+@Tag("testdb")
 class NotificationStreamRoutesTest {
     // Pair attempts are rate-limited per source IP and the TSE admin sitting is process-wide; both
     // outlive a single test class in this JVM (see TerminalRoutesTest).
@@ -52,7 +53,7 @@ class NotificationStreamRoutesTest {
 
     @Test
     fun `stream rejects unauthenticated requests`() =
-        testApp { client ->
+        testDbApp { client, _ ->
             val response = client.get("/api/notifications/stream")
             assertTrue(
                 response.status == HttpStatusCode.Unauthorized || response.status == HttpStatusCode.Forbidden,
@@ -63,13 +64,13 @@ class NotificationStreamRoutesTest {
     @Test
     @Timeout(60)
     fun `an order station opening the stream records its app version on its terminal`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createTerminalDeviceEmployee()
-                TestData.setTseMode(TseMode.SIMULATION)
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.terminalDeviceEmployee()
+                db.seed.setTseMode(TseMode.SIMULATION)
             },
-        ) { client ->
+        ) { client, db ->
             // An ORDER_STATION has no login, so the version it sent at pairing was never refreshed.
             val admin = TestAuthHelper.loginAsAdmin(client)
             val created =
@@ -104,7 +105,7 @@ class NotificationStreamRoutesTest {
                     header(DeviceIdentifiers.APP_VERSION_HEADER, "1.1.0")
                 }.execute { response -> assertEquals(HttpStatusCode.OK, response.status) }
 
-            assertEquals("1.1.0", transaction { Terminal.findById(created.id)!!.terminalSwVersion })
+            assertEquals("1.1.0", db.sql.string("SELECT terminal_sw_version FROM terminals WHERE id = ?", created.id))
         }
 
     /**
@@ -152,17 +153,15 @@ class NotificationStreamRoutesTest {
      * in for by a directly-registered connection rather than a second real stream through the route.
      */
     private suspend fun withSiblingStation(
+        db: TestDbScope,
         deviceId: String,
         block: suspend (sibling: Channel<OutgoingFrame>) -> Unit,
     ) {
         val terminalEmployeeId =
-            transaction {
-                TerminalEmployee
-                    .requireRow()
-                    .id
-                    .value
-                    .toString()
-            }
+            db.seed
+                .terminalDeviceEmployee()
+                .id
+                .toString()
         val sibling = Channel<OutgoingFrame>(Channel.UNLIMITED)
         val siblingId =
             NotificationHub.addSseConnection(
@@ -183,16 +182,16 @@ class NotificationStreamRoutesTest {
     @Test
     @Timeout(60)
     fun `a station opening its stream does not evict a sibling station sharing the terminal employee`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createTerminalDeviceEmployee()
-                TestData.setTseMode(TseMode.SIMULATION)
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.terminalDeviceEmployee()
+                db.seed.setTseMode(TseMode.SIMULATION)
             },
-        ) { client ->
+        ) { client, db ->
             val admin = TestAuthHelper.loginAsAdmin(client)
             val stationA = openStationSession(client, admin, name = "Station A", deviceId = "station-a")
-            withSiblingStation(deviceId = "station-b") { sibling ->
+            withSiblingStation(db, deviceId = "station-b") { sibling ->
                 client.prepareGet("/api/notifications/stream") { bearerAuth(stationA) }.execute { response ->
                     assertEquals(HttpStatusCode.OK, response.status)
                 }
@@ -205,16 +204,16 @@ class NotificationStreamRoutesTest {
 
     @Test
     fun `a station cannot log out the shared terminal employee and close other stations' streams`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createTerminalDeviceEmployee()
-                TestData.setTseMode(TseMode.SIMULATION)
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.terminalDeviceEmployee()
+                db.seed.setTseMode(TseMode.SIMULATION)
             },
-        ) { client ->
+        ) { client, db ->
             val admin = TestAuthHelper.loginAsAdmin(client)
             val station = openStationSession(client, admin, name = "Station A", deviceId = "station-a")
-            withSiblingStation(deviceId = "station-b") { otherStation ->
+            withSiblingStation(db, deviceId = "station-b") { otherStation ->
                 val response = client.post("/api/auth/logout") { bearerAuth(station) }
                 // ORDER_STATION_MASK carries no SELF_WRITE, so the refusal happens before the handler
                 // could reach revokeAllForEmployee(terminal-device) — the premise of keeping
@@ -246,11 +245,11 @@ class NotificationStreamRoutesTest {
     @Test
     @Timeout(60)
     fun `the stream opens with a server_hello carrying the server version and it is not replayed on reconnect`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
             },
-        ) { client ->
+        ) { client, db ->
             val admin = TestAuthHelper.loginAsAdmin(client)
 
             val (helloId, hello) = client.firstFrame(admin)
@@ -279,11 +278,11 @@ class NotificationStreamRoutesTest {
     @Test
     @Timeout(60)
     fun `the server_hello precedes replayed events on a fresh stream and on a reconnect`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
             },
-        ) { client ->
+        ) { client, db ->
             val admin = TestAuthHelper.loginAsAdmin(client)
             NotificationHub.broadcastToAll(productChanged("before-first-connect"))
 

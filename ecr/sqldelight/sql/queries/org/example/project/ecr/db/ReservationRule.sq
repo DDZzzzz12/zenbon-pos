@@ -1,0 +1,38 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- rule_date is unique, so a create reads its row back by date. rule_type is the enum name (VARCHAR(20)).
+
+selectById:
+SELECT id, rule_date, rule_type, duration_minutes, time_slots, start_time, end_time, created_at
+FROM reservation_rules
+WHERE id = ?;
+
+selectByDate:
+SELECT id, rule_date, rule_type, duration_minutes, time_slots, start_time, end_time, created_at
+FROM reservation_rules
+WHERE rule_date = ?;
+
+-- Both ends inclusive.
+selectByDateRange:
+SELECT id, rule_date, rule_type, duration_minutes, time_slots, start_time, end_time, created_at
+FROM reservation_rules
+WHERE rule_date >= :startDate AND rule_date <= :endDate
+ORDER BY rule_date;
+
+insert:
+INSERT INTO reservation_rules(rule_date, rule_type, duration_minutes, time_slots, start_time, end_time, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?);
+
+-- Writes the merged values whole (null clears a column); created_at stays.
+update:
+UPDATE reservation_rules
+SET rule_type = :ruleType,
+    duration_minutes = :durationMinutes,
+    time_slots = :timeSlots,
+    start_time = :startTime,
+    end_time = :endTime
+WHERE id = :id;
+
+deleteById:
+DELETE FROM reservation_rules WHERE id = ?;

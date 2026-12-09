@@ -1,0 +1,313 @@
+-- supplier (the creditor role) and the creditor side of business_partner (the company). Every supplier read
+-- joins its party (one creditor role per party, idx_supplier_partner_unique), with both column lists written
+-- out in the order SupplierRepositoryImpl maps them. "name" is the only quoted identifier: bare as an INSERT
+-- column and SET target, business_partner."name" everywhere else. VAT ids, tax numbers and normalized names
+-- are stored canonical by the repository, so equality here is a plain comparison. The party itself is written
+-- only through BusinessPartner.sq; this file writes the creditor role and reads the party.
+
+selectFirstShopId:
+SELECT shop_info.shop_id FROM shop_info ORDER BY shop_info.shop_id LIMIT 1;
+
+insertSupplier:
+INSERT INTO supplier (partner_id, creditor_no, sepa_creditor_id, default_account_no, default_bu_code,
+                      default_cost_center, payment_terms_days, is_provisional, notes, created_at)
+VALUES (:partnerId, :creditorNo, :sepaCreditorId, :defaultAccountNo, :defaultBuCode, :defaultCostCenter,
+        :paymentTermsDays, :isProvisional, :notes, :createdAt);
+
+updateSupplierRole:
+UPDATE supplier
+SET creditor_no = :creditorNo, sepa_creditor_id = :sepaCreditorId, default_account_no = :defaultAccountNo,
+    default_bu_code = :defaultBuCode, default_cost_center = :defaultCostCenter,
+    payment_terms_days = :paymentTermsDays, notes = :notes, is_active = :isActive,
+    is_provisional = :isProvisional, updated_at = :updatedAt
+WHERE supplier.id = :id;
+
+selectSupplierById:
+SELECT supplier.id, supplier.partner_id, supplier.creditor_no, supplier.sepa_creditor_id, supplier.default_account_no,
+       supplier.default_bu_code, supplier.default_cost_center, supplier.payment_terms_days, supplier.is_provisional,
+       supplier.is_active, supplier.notes, supplier.created_at, supplier.updated_at,
+       business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM supplier JOIN business_partner ON business_partner.id = supplier.partner_id
+WHERE supplier.id = :id;
+
+-- business_partner.vat_id is deliberately not unique: the lowest supplier id wins.
+selectSupplierByVatId:
+SELECT supplier.id, supplier.partner_id, supplier.creditor_no, supplier.sepa_creditor_id, supplier.default_account_no,
+       supplier.default_bu_code, supplier.default_cost_center, supplier.payment_terms_days, supplier.is_provisional,
+       supplier.is_active, supplier.notes, supplier.created_at, supplier.updated_at,
+       business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM supplier JOIN business_partner ON business_partner.id = supplier.partner_id
+WHERE business_partner.vat_id = :vatId
+ORDER BY supplier.id
+LIMIT 1;
+
+selectSupplierByPartnerId:
+SELECT supplier.id, supplier.partner_id, supplier.creditor_no, supplier.sepa_creditor_id, supplier.default_account_no,
+       supplier.default_bu_code, supplier.default_cost_center, supplier.payment_terms_days, supplier.is_provisional,
+       supplier.is_active, supplier.notes, supplier.created_at, supplier.updated_at,
+       business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM supplier JOIN business_partner ON business_partner.id = supplier.partner_id
+WHERE supplier.partner_id = :partnerId;
+
+selectSuppliersByPartnerIds:
+SELECT supplier.id, supplier.partner_id, supplier.creditor_no, supplier.sepa_creditor_id, supplier.default_account_no,
+       supplier.default_bu_code, supplier.default_cost_center, supplier.payment_terms_days, supplier.is_provisional,
+       supplier.is_active, supplier.notes, supplier.created_at, supplier.updated_at,
+       business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM supplier JOIN business_partner ON business_partner.id = supplier.partner_id
+WHERE supplier.partner_id IN ?
+ORDER BY supplier.id;
+
+-- The three rungs of findPartner: the live (unmerged) party with a creditor role first, then the lowest id.
+selectPartyByVatIdPreferringCreditor:
+SELECT business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM business_partner LEFT JOIN supplier ON supplier.partner_id = business_partner.id
+WHERE business_partner.vat_id = :vatId AND business_partner.merged_into_partner_id IS NULL
+ORDER BY (supplier.id IS NULL), business_partner.id
+LIMIT 1;
+
+selectPartyByTaxNumberPreferringCreditor:
+SELECT business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM business_partner LEFT JOIN supplier ON supplier.partner_id = business_partner.id
+WHERE business_partner.tax_number = :taxNumber AND business_partner.merged_into_partner_id IS NULL
+ORDER BY (supplier.id IS NULL), business_partner.id
+LIMIT 1;
+
+selectPartyByNormalizedNamePreferringCreditor:
+SELECT business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM business_partner LEFT JOIN supplier ON supplier.partner_id = business_partner.id
+WHERE business_partner.normalized_name = :normalizedName AND business_partner.merged_into_partner_id IS NULL
+ORDER BY (supplier.id IS NULL), business_partner.id
+LIMIT 1;
+
+-- The party of the first (lowest id) account with this IBAN, merged or not: the repository returns null for a
+-- merged party rather than looking further.
+selectPartyByIban:
+SELECT business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM supplier_bank_account JOIN business_partner ON business_partner.id = supplier_bank_account.partner_id
+WHERE supplier_bank_account.iban = :iban
+ORDER BY supplier_bank_account.id
+LIMIT 1;
+
+-- The list pages: one filter, written out in each query (active, optionally provisional only, optional
+-- lower-cased search pattern over name, VAT id and creditor no.). Every order ends in supplier.id in the
+-- sort's direction; a NULL VAT id or creditor no. sorts last ascending and first descending on every engine.
+-- :provisionalOnly is 'Y' or NULL; it is also compared with 'Y' because SQLDelight cannot type a parameter
+-- that appears only under IS NULL.
+
+selectPageByNameAsc:
+SELECT supplier.id, supplier.partner_id, supplier.creditor_no, supplier.sepa_creditor_id, supplier.default_account_no,
+       supplier.default_bu_code, supplier.default_cost_center, supplier.payment_terms_days, supplier.is_provisional,
+       supplier.is_active, supplier.notes, supplier.created_at, supplier.updated_at,
+       business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM supplier JOIN business_partner ON business_partner.id = supplier.partner_id
+WHERE supplier.is_active = TRUE
+  AND (CAST(:provisionalOnly AS TEXT) IS NULL OR (CAST(:provisionalOnly AS TEXT) = 'Y' AND supplier.is_provisional = TRUE))
+  AND (CAST(:pattern AS TEXT) IS NULL
+       OR lower(business_partner."name") LIKE CAST(:pattern AS TEXT)
+       OR lower(business_partner.vat_id) LIKE CAST(:pattern AS TEXT)
+       OR lower(supplier.creditor_no) LIKE CAST(:pattern AS TEXT))
+ORDER BY business_partner."name" ASC, supplier.id ASC
+LIMIT :limit OFFSET :offset;
+
+selectPageByNameDesc:
+SELECT supplier.id, supplier.partner_id, supplier.creditor_no, supplier.sepa_creditor_id, supplier.default_account_no,
+       supplier.default_bu_code, supplier.default_cost_center, supplier.payment_terms_days, supplier.is_provisional,
+       supplier.is_active, supplier.notes, supplier.created_at, supplier.updated_at,
+       business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM supplier JOIN business_partner ON business_partner.id = supplier.partner_id
+WHERE supplier.is_active = TRUE
+  AND (CAST(:provisionalOnly AS TEXT) IS NULL OR (CAST(:provisionalOnly AS TEXT) = 'Y' AND supplier.is_provisional = TRUE))
+  AND (CAST(:pattern AS TEXT) IS NULL
+       OR lower(business_partner."name") LIKE CAST(:pattern AS TEXT)
+       OR lower(business_partner.vat_id) LIKE CAST(:pattern AS TEXT)
+       OR lower(supplier.creditor_no) LIKE CAST(:pattern AS TEXT))
+ORDER BY business_partner."name" DESC, supplier.id DESC
+LIMIT :limit OFFSET :offset;
+
+selectPageByVatIdAsc:
+SELECT supplier.id, supplier.partner_id, supplier.creditor_no, supplier.sepa_creditor_id, supplier.default_account_no,
+       supplier.default_bu_code, supplier.default_cost_center, supplier.payment_terms_days, supplier.is_provisional,
+       supplier.is_active, supplier.notes, supplier.created_at, supplier.updated_at,
+       business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM supplier JOIN business_partner ON business_partner.id = supplier.partner_id
+WHERE supplier.is_active = TRUE
+  AND (CAST(:provisionalOnly AS TEXT) IS NULL OR (CAST(:provisionalOnly AS TEXT) = 'Y' AND supplier.is_provisional = TRUE))
+  AND (CAST(:pattern AS TEXT) IS NULL
+       OR lower(business_partner."name") LIKE CAST(:pattern AS TEXT)
+       OR lower(business_partner.vat_id) LIKE CAST(:pattern AS TEXT)
+       OR lower(supplier.creditor_no) LIKE CAST(:pattern AS TEXT))
+ORDER BY (business_partner.vat_id IS NULL) ASC, business_partner.vat_id ASC, supplier.id ASC
+LIMIT :limit OFFSET :offset;
+
+selectPageByVatIdDesc:
+SELECT supplier.id, supplier.partner_id, supplier.creditor_no, supplier.sepa_creditor_id, supplier.default_account_no,
+       supplier.default_bu_code, supplier.default_cost_center, supplier.payment_terms_days, supplier.is_provisional,
+       supplier.is_active, supplier.notes, supplier.created_at, supplier.updated_at,
+       business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM supplier JOIN business_partner ON business_partner.id = supplier.partner_id
+WHERE supplier.is_active = TRUE
+  AND (CAST(:provisionalOnly AS TEXT) IS NULL OR (CAST(:provisionalOnly AS TEXT) = 'Y' AND supplier.is_provisional = TRUE))
+  AND (CAST(:pattern AS TEXT) IS NULL
+       OR lower(business_partner."name") LIKE CAST(:pattern AS TEXT)
+       OR lower(business_partner.vat_id) LIKE CAST(:pattern AS TEXT)
+       OR lower(supplier.creditor_no) LIKE CAST(:pattern AS TEXT))
+ORDER BY (business_partner.vat_id IS NULL) DESC, business_partner.vat_id DESC, supplier.id DESC
+LIMIT :limit OFFSET :offset;
+
+selectPageByCreditorNoAsc:
+SELECT supplier.id, supplier.partner_id, supplier.creditor_no, supplier.sepa_creditor_id, supplier.default_account_no,
+       supplier.default_bu_code, supplier.default_cost_center, supplier.payment_terms_days, supplier.is_provisional,
+       supplier.is_active, supplier.notes, supplier.created_at, supplier.updated_at,
+       business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM supplier JOIN business_partner ON business_partner.id = supplier.partner_id
+WHERE supplier.is_active = TRUE
+  AND (CAST(:provisionalOnly AS TEXT) IS NULL OR (CAST(:provisionalOnly AS TEXT) = 'Y' AND supplier.is_provisional = TRUE))
+  AND (CAST(:pattern AS TEXT) IS NULL
+       OR lower(business_partner."name") LIKE CAST(:pattern AS TEXT)
+       OR lower(business_partner.vat_id) LIKE CAST(:pattern AS TEXT)
+       OR lower(supplier.creditor_no) LIKE CAST(:pattern AS TEXT))
+ORDER BY (supplier.creditor_no IS NULL) ASC, supplier.creditor_no ASC, supplier.id ASC
+LIMIT :limit OFFSET :offset;
+
+selectPageByCreditorNoDesc:
+SELECT supplier.id, supplier.partner_id, supplier.creditor_no, supplier.sepa_creditor_id, supplier.default_account_no,
+       supplier.default_bu_code, supplier.default_cost_center, supplier.payment_terms_days, supplier.is_provisional,
+       supplier.is_active, supplier.notes, supplier.created_at, supplier.updated_at,
+       business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM supplier JOIN business_partner ON business_partner.id = supplier.partner_id
+WHERE supplier.is_active = TRUE
+  AND (CAST(:provisionalOnly AS TEXT) IS NULL OR (CAST(:provisionalOnly AS TEXT) = 'Y' AND supplier.is_provisional = TRUE))
+  AND (CAST(:pattern AS TEXT) IS NULL
+       OR lower(business_partner."name") LIKE CAST(:pattern AS TEXT)
+       OR lower(business_partner.vat_id) LIKE CAST(:pattern AS TEXT)
+       OR lower(supplier.creditor_no) LIKE CAST(:pattern AS TEXT))
+ORDER BY (supplier.creditor_no IS NULL) DESC, supplier.creditor_no DESC, supplier.id DESC
+LIMIT :limit OFFSET :offset;
+
+selectPageByStatusAsc:
+SELECT supplier.id, supplier.partner_id, supplier.creditor_no, supplier.sepa_creditor_id, supplier.default_account_no,
+       supplier.default_bu_code, supplier.default_cost_center, supplier.payment_terms_days, supplier.is_provisional,
+       supplier.is_active, supplier.notes, supplier.created_at, supplier.updated_at,
+       business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM supplier JOIN business_partner ON business_partner.id = supplier.partner_id
+WHERE supplier.is_active = TRUE
+  AND (CAST(:provisionalOnly AS TEXT) IS NULL OR (CAST(:provisionalOnly AS TEXT) = 'Y' AND supplier.is_provisional = TRUE))
+  AND (CAST(:pattern AS TEXT) IS NULL
+       OR lower(business_partner."name") LIKE CAST(:pattern AS TEXT)
+       OR lower(business_partner.vat_id) LIKE CAST(:pattern AS TEXT)
+       OR lower(supplier.creditor_no) LIKE CAST(:pattern AS TEXT))
+ORDER BY supplier.is_provisional ASC, supplier.id ASC
+LIMIT :limit OFFSET :offset;
+
+selectPageByStatusDesc:
+SELECT supplier.id, supplier.partner_id, supplier.creditor_no, supplier.sepa_creditor_id, supplier.default_account_no,
+       supplier.default_bu_code, supplier.default_cost_center, supplier.payment_terms_days, supplier.is_provisional,
+       supplier.is_active, supplier.notes, supplier.created_at, supplier.updated_at,
+       business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM supplier JOIN business_partner ON business_partner.id = supplier.partner_id
+WHERE supplier.is_active = TRUE
+  AND (CAST(:provisionalOnly AS TEXT) IS NULL OR (CAST(:provisionalOnly AS TEXT) = 'Y' AND supplier.is_provisional = TRUE))
+  AND (CAST(:pattern AS TEXT) IS NULL
+       OR lower(business_partner."name") LIKE CAST(:pattern AS TEXT)
+       OR lower(business_partner.vat_id) LIKE CAST(:pattern AS TEXT)
+       OR lower(supplier.creditor_no) LIKE CAST(:pattern AS TEXT))
+ORDER BY supplier.is_provisional DESC, supplier.id DESC
+LIMIT :limit OFFSET :offset;
+
+-- Every filtered supplier, for the aggregate sorts: the totals are computed and sorted in Kotlin before paging.
+selectAllFiltered:
+SELECT supplier.id, supplier.partner_id, supplier.creditor_no, supplier.sepa_creditor_id, supplier.default_account_no,
+       supplier.default_bu_code, supplier.default_cost_center, supplier.payment_terms_days, supplier.is_provisional,
+       supplier.is_active, supplier.notes, supplier.created_at, supplier.updated_at,
+       business_partner.id, business_partner.shop_id, business_partner."name", business_partner.legal_name,
+       business_partner.vat_id, business_partner.tax_number, business_partner.street, business_partner.zip,
+       business_partner.city, business_partner.country, business_partner.email, business_partner.phone,
+       business_partner.normalized_name, business_partner.merged_into_partner_id, business_partner.is_active,
+       business_partner.notes, business_partner.created_at, business_partner.updated_at
+FROM supplier JOIN business_partner ON business_partner.id = supplier.partner_id
+WHERE supplier.is_active = TRUE
+  AND (CAST(:provisionalOnly AS TEXT) IS NULL OR (CAST(:provisionalOnly AS TEXT) = 'Y' AND supplier.is_provisional = TRUE))
+  AND (CAST(:pattern AS TEXT) IS NULL
+       OR lower(business_partner."name") LIKE CAST(:pattern AS TEXT)
+       OR lower(business_partner.vat_id) LIKE CAST(:pattern AS TEXT)
+       OR lower(supplier.creditor_no) LIKE CAST(:pattern AS TEXT))
+ORDER BY business_partner."name", supplier.id;
+
+countFiltered:
+SELECT COUNT(*)
+FROM supplier JOIN business_partner ON business_partner.id = supplier.partner_id
+WHERE supplier.is_active = TRUE
+  AND (CAST(:provisionalOnly AS TEXT) IS NULL OR (CAST(:provisionalOnly AS TEXT) = 'Y' AND supplier.is_provisional = TRUE))
+  AND (CAST(:pattern AS TEXT) IS NULL
+       OR lower(business_partner."name") LIKE CAST(:pattern AS TEXT)
+       OR lower(business_partner.vat_id) LIKE CAST(:pattern AS TEXT)
+       OR lower(supplier.creditor_no) LIKE CAST(:pattern AS TEXT));
+
+-- A partner merge re-points the losing party's creditor role at the survivor.
+movePartner:
+UPDATE supplier SET partner_id = :partnerId, updated_at = :updatedAt WHERE supplier.id = :id;

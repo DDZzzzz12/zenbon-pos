@@ -1,0 +1,75 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- The name column is always written quoted, and in expressions qualified: payment_type."name" (NAME is
+-- an SQL:2003 keyword; Exposed creates the column quoted, so on H2 an unquoted reference does not find it).
+-- Do not write SELECT *: its expansion is unquoted.
+
+selectAll:
+SELECT id, payment_type."name", en_name, ch_name, is_cash, is_voucher, creates_receivable, is_active, updated_at
+FROM payment_type
+ORDER BY payment_type."name";
+
+selectActive:
+SELECT id, payment_type."name", en_name, ch_name, is_cash, is_voucher, creates_receivable, is_active, updated_at
+FROM payment_type
+WHERE is_active = TRUE
+ORDER BY payment_type."name";
+
+selectById:
+SELECT id, payment_type."name", en_name, ch_name, is_cash, is_voucher, creates_receivable, is_active, updated_at
+FROM payment_type
+WHERE id = ?;
+
+-- Names are unique, so this reads back the id the database just assigned: shared SQL has no RETURNING,
+-- and last_insert_rowid() is SQLite-only.
+selectIdByName:
+SELECT id FROM payment_type WHERE payment_type."name" = ?;
+
+selectByName:
+SELECT id, payment_type."name", en_name, ch_name, is_cash, is_voucher, creates_receivable, is_active, updated_at
+FROM payment_type
+WHERE payment_type."name" = ?;
+
+countByName:
+SELECT COUNT(*) FROM payment_type WHERE payment_type."name" = ?;
+
+countByNameExcludingId:
+SELECT COUNT(*) FROM payment_type WHERE payment_type."name" = :name AND id <> :excludedId;
+
+countAll:
+SELECT COUNT(*) FROM payment_type;
+
+countActive:
+SELECT COUNT(*) FROM payment_type WHERE is_active = TRUE;
+
+-- Strict, active only, in the order a sync client applies them.
+selectUpdatedAfter:
+SELECT id, payment_type."name", en_name, ch_name, is_cash, is_voucher, creates_receivable, is_active, updated_at
+FROM payment_type
+WHERE updated_at > :since AND is_active = TRUE
+ORDER BY updated_at, id;
+
+insert:
+INSERT INTO payment_type("name", en_name, ch_name, is_cash, is_voucher, creates_receivable, is_active, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+
+-- A null parameter keeps the column: an update cannot clear a name. updated_at is always stamped.
+update:
+UPDATE payment_type
+SET "name" = COALESCE(:name, payment_type."name"),
+    en_name = COALESCE(:enName, payment_type.en_name),
+    ch_name = COALESCE(:chName, payment_type.ch_name),
+    is_cash = COALESCE(:isCash, payment_type.is_cash),
+    is_voucher = COALESCE(:isVoucher, payment_type.is_voucher),
+    is_active = COALESCE(:isActive, payment_type.is_active),
+    creates_receivable = COALESCE(:createsReceivable, payment_type.creates_receivable),
+    updated_at = :updatedAt
+WHERE id = :id;
+
+-- Soft delete: deactivates and leaves updated_at (parity with the Exposed delete).
+deactivate:
+UPDATE payment_type SET is_active = FALSE WHERE id = ?;
+
+deleteAll:
+DELETE FROM payment_type;

@@ -4,10 +4,10 @@ import io.ktor.client.request.*
 import io.ktor.http.*
 import io.ktor.http.content.*
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 
@@ -23,6 +23,7 @@ import kotlin.test.assertEquals
  * ordering) are covered by the direct service tests in
  * [org.example.project.features.kassenbuch.CashBookCloseTest].
  */
+@Tag("testdb")
 @DisplayName("Cash Book Close Routes")
 class CashBookCloseRoutesTest {
     @Nested
@@ -30,16 +31,16 @@ class CashBookCloseRoutesTest {
     inner class ListBooks {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/v1/kassenbuch/books")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 403 for cashier role`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response = client.get("/api/v1/kassenbuch/books") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.Forbidden, response.status)
@@ -51,7 +52,7 @@ class CashBookCloseRoutesTest {
     inner class CreateBook {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/v1/kassenbuch/books") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -61,9 +62,9 @@ class CashBookCloseRoutesTest {
 
         @Test
         fun `returns 403 for cashier role`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response =
                     client.post("/api/v1/kassenbuch/books") {
@@ -80,9 +81,9 @@ class CashBookCloseRoutesTest {
 
         @Test
         fun `returns 400 for invalid request body`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/v1/kassenbuch/books") {
@@ -98,7 +99,7 @@ class CashBookCloseRoutesTest {
     inner class UpdateBook {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.put("/api/v1/kassenbuch/books/1") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -108,9 +109,9 @@ class CashBookCloseRoutesTest {
 
         @Test
         fun `returns 403 for cashier role`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response =
                     client.put("/api/v1/kassenbuch/books/1") {
@@ -127,9 +128,9 @@ class CashBookCloseRoutesTest {
 
         @Test
         fun `returns 400 for invalid request body`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.put("/api/v1/kassenbuch/books/1") {
@@ -145,16 +146,16 @@ class CashBookCloseRoutesTest {
     inner class Preview {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/v1/kassenbuch/books/1/close/preview")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 403 for cashier role`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response =
                     client.get("/api/v1/kassenbuch/books/1/close/preview") {
@@ -169,7 +170,7 @@ class CashBookCloseRoutesTest {
     inner class Close {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/v1/kassenbuch/books/1/close") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -179,9 +180,9 @@ class CashBookCloseRoutesTest {
 
         @Test
         fun `returns 403 for cashier role`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response =
                     client.post("/api/v1/kassenbuch/books/1/close") {
@@ -193,9 +194,9 @@ class CashBookCloseRoutesTest {
 
         @Test
         fun `returns 400 for negative countedBalance`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/v1/kassenbuch/books/1/close") {
@@ -207,9 +208,9 @@ class CashBookCloseRoutesTest {
 
         @Test
         fun `returns 400 for non-decimal countedBalance`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/v1/kassenbuch/books/1/close") {
@@ -225,16 +226,16 @@ class CashBookCloseRoutesTest {
     inner class CloseHistory {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/v1/kassenbuch/books/1/closes")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 403 for cashier role`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response =
                     client.get("/api/v1/kassenbuch/books/1/closes") {

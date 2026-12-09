@@ -1,0 +1,147 @@
+-- contract and contract_instalment (ContractRepositoryImpl). contract."name" and contract."interval" are the
+-- only quoted identifiers of the two tables: bare as INSERT columns and SET targets, table-qualified
+-- everywhere else; business_partner."name" likewise. Money is never summed or ordered in SQL: the allocated
+-- total is reduced in Kotlin over the detail rows. The reads of supplier ⋈ business_partner, documents,
+-- invoice and payment_allocation are read-only here; their writes belong to slices 2, 4, 5 and 7.
+
+insertContract:
+INSERT INTO contract (shop_id, supplier_id, "name", description, expected_amount, tolerance_pct, tolerance_abs,
+                      "interval", due_day, due_weekday, start_date, end_date, notice_period_days, expects_invoice,
+                      sepa_mandate_id, default_account_no, default_bu_code, default_cost_center, document_id,
+                      is_active, created_at)
+VALUES (:shopId, :supplierId, :name, :description, :expectedAmount, :tolerancePct, :toleranceAbs, :interval,
+        :dueDay, :dueWeekday, :startDate, :endDate, :noticePeriodDays, :expectsInvoice, :sepaMandateId,
+        :defaultAccountNo, :defaultBuCode, :defaultCostCenter, :documentId, :isActive, :createdAt);
+
+updateContract:
+UPDATE contract
+SET supplier_id = :supplierId, "name" = :name, description = :description, expected_amount = :expectedAmount,
+    tolerance_pct = :tolerancePct, tolerance_abs = :toleranceAbs, "interval" = :interval, due_day = :dueDay,
+    due_weekday = :dueWeekday, start_date = :startDate, end_date = :endDate,
+    notice_period_days = :noticePeriodDays, expects_invoice = :expectsInvoice, sepa_mandate_id = :sepaMandateId,
+    default_account_no = :defaultAccountNo, default_bu_code = :defaultBuCode,
+    default_cost_center = :defaultCostCenter, document_id = :documentId, is_active = :isActive,
+    updated_at = :updatedAt
+WHERE contract.id = :id;
+
+selectContractById:
+SELECT contract.id, contract.shop_id, contract.supplier_id, contract."name", contract.description,
+       contract.expected_amount, contract.tolerance_pct, contract.tolerance_abs, contract."interval",
+       contract.due_day, contract.due_weekday, contract.start_date, contract.end_date, contract.notice_period_days,
+       contract.expects_invoice, contract.sepa_mandate_id, contract.default_account_no, contract.default_bu_code,
+       contract.default_cost_center, contract.document_id, contract.is_active, contract.created_at,
+       contract.updated_at
+FROM contract
+WHERE contract.id = :id;
+
+selectActiveContracts:
+SELECT contract.id, contract.shop_id, contract.supplier_id, contract."name", contract.description,
+       contract.expected_amount, contract.tolerance_pct, contract.tolerance_abs, contract."interval",
+       contract.due_day, contract.due_weekday, contract.start_date, contract.end_date, contract.notice_period_days,
+       contract.expects_invoice, contract.sepa_mandate_id, contract.default_account_no, contract.default_bu_code,
+       contract.default_cost_center, contract.document_id, contract.is_active, contract.created_at,
+       contract.updated_at
+FROM contract
+WHERE contract.is_active = TRUE
+ORDER BY contract.id;
+
+-- :includeInactive is 'Y' to include switched-off contracts, 'N' for active only (not null/non-null: a
+-- parameter used once, as CAST(:p AS TEXT) IS [NOT] NULL, gets no type SQLDelight can bind). :pattern is
+-- '%term%' lower-cased, or null for no search. lower() is Unicode-aware on SQLite too (UnicodeLowerFunction).
+selectContracts:
+SELECT contract.id, contract.shop_id, contract.supplier_id, contract."name", contract.description,
+       contract.expected_amount, contract.tolerance_pct, contract.tolerance_abs, contract."interval",
+       contract.due_day, contract.due_weekday, contract.start_date, contract.end_date, contract.notice_period_days,
+       contract.expects_invoice, contract.sepa_mandate_id, contract.default_account_no, contract.default_bu_code,
+       contract.default_cost_center, contract.document_id, contract.is_active, contract.created_at,
+       contract.updated_at
+FROM contract
+WHERE (CAST(:includeInactive AS TEXT) = 'Y' OR contract.is_active = TRUE)
+  AND (CAST(:pattern AS TEXT) IS NULL
+       OR lower(contract."name") LIKE CAST(:pattern AS TEXT)
+       OR lower(contract.description) LIKE CAST(:pattern AS TEXT))
+ORDER BY contract."name", contract.id;
+
+insertInstalment:
+INSERT INTO contract_instalment (contract_id, due_date, expected_amount, status, created_at)
+VALUES (:contractId, :dueDate, :expectedAmount, 'OPEN', :createdAt);
+
+-- The generator's idempotency check; contract_instalment_contract_id_due_date_unique is the real guarantee.
+countInstalmentAt:
+SELECT COUNT(contract_instalment.id)
+FROM contract_instalment
+WHERE contract_instalment.contract_id = :contractId AND contract_instalment.due_date = :dueDate;
+
+selectInstalmentById:
+SELECT contract_instalment.id, contract_instalment.contract_id, contract_instalment.due_date,
+       contract_instalment.expected_amount, contract_instalment.invoice_id, contract_instalment.status,
+       contract_instalment.open_amount, contract_instalment.created_at
+FROM contract_instalment
+WHERE contract_instalment.id = :id;
+
+selectInstalmentsByContract:
+SELECT contract_instalment.id, contract_instalment.contract_id, contract_instalment.due_date,
+       contract_instalment.expected_amount, contract_instalment.invoice_id, contract_instalment.status,
+       contract_instalment.open_amount, contract_instalment.created_at
+FROM contract_instalment
+WHERE contract_instalment.contract_id = :contractId
+ORDER BY contract_instalment.due_date, contract_instalment.id;
+
+selectInstalmentsByContracts:
+SELECT contract_instalment.id, contract_instalment.contract_id, contract_instalment.due_date,
+       contract_instalment.expected_amount, contract_instalment.invoice_id, contract_instalment.status,
+       contract_instalment.open_amount, contract_instalment.created_at
+FROM contract_instalment
+WHERE contract_instalment.contract_id IN ?
+ORDER BY contract_instalment.due_date, contract_instalment.id;
+
+-- Kotlin takes amount_due, else tax_inclusive_total, and omits a row with neither.
+selectInvoiceTotalsForInstalments:
+SELECT contract_instalment.id, invoice.amount_due, invoice.tax_inclusive_total
+FROM contract_instalment JOIN invoice ON invoice.id = contract_instalment.invoice_id
+WHERE contract_instalment.id IN ?;
+
+selectInvoiceNumbers:
+SELECT invoice.id, invoice.invoice_number
+FROM invoice
+WHERE invoice.id IN ? AND invoice.invoice_number IS NOT NULL;
+
+-- Detail rows; the per-instalment total is reduced in Kotlin.
+selectAllocatedAmountsForInstalments:
+SELECT payment_allocation.contract_instalment_id, payment_allocation.amount
+FROM payment_allocation
+WHERE payment_allocation.contract_instalment_id IN ?
+ORDER BY payment_allocation.id;
+
+selectSupplierNames:
+SELECT supplier.id, business_partner."name"
+FROM supplier JOIN business_partner ON business_partner.id = supplier.partner_id
+WHERE supplier.id IN ?;
+
+selectDocumentId:
+SELECT documents.id
+FROM documents
+WHERE documents.id = :id;
+
+selectInstalmentsByIds:
+SELECT contract_instalment.id, contract_instalment.contract_id, contract_instalment.due_date,
+       contract_instalment.expected_amount, contract_instalment.invoice_id, contract_instalment.status,
+       contract_instalment.open_amount, contract_instalment.created_at
+FROM contract_instalment
+WHERE contract_instalment.id IN ?
+ORDER BY contract_instalment.id;
+
+-- The allocation residual, recomputed by AllocationWriter from the surviving payment_allocation rows.
+setInstalmentOpenAmount:
+UPDATE contract_instalment SET open_amount = :openAmount WHERE contract_instalment.id = :id;
+
+selectContractsByIds:
+SELECT contract.id, contract.shop_id, contract.supplier_id, contract."name", contract.description,
+       contract.expected_amount, contract.tolerance_pct, contract.tolerance_abs, contract."interval",
+       contract.due_day, contract.due_weekday, contract.start_date, contract.end_date, contract.notice_period_days,
+       contract.expects_invoice, contract.sepa_mandate_id, contract.default_account_no, contract.default_bu_code,
+       contract.default_cost_center, contract.document_id, contract.is_active, contract.created_at,
+       contract.updated_at
+FROM contract
+WHERE contract.id IN ?
+ORDER BY contract.id;

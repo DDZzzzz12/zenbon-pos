@@ -1,106 +1,123 @@
 package org.example.project.features.kassenbuch
 
 import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
-import org.example.project.core.domain.dto.document.DocumentDto
+import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.enums.kassenbuch.CorrectionRole
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchLineKind
-import org.example.project.features.document.domain.models.Document
+import org.example.project.core.domain.enums.setup.TseMode
+import org.example.project.core.domain.enums.tse.TseSigningStatus
+import org.example.project.features.document.domain.models.GeneratedPdfFile
 import org.example.project.features.document.domain.service.DocumentManagementService
 import org.example.project.features.document.domain.service.PdfGenerationService
-import org.example.project.features.employee.data.repository.EmployeeRepositoryImpl
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
+import org.example.project.features.employee.domain.models.EmployeeRecord
+import org.example.project.features.kassenbuch.data.repository.KassenbuchRecordRepositoryImpl
 import org.example.project.features.kassenbuch.data.service.KassenbuchServiceImpl
-import org.example.project.features.kassenbuch.database.tables.KassenbuchHeaderTable
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.setup.data.repository.ShopInfoRepositoryImpl
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.terminal.data.repository.TerminalRepositoryImpl
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.tse.data.service.TseVorgangSigner
-import org.example.project.features.zBon.data.repository.ZBonRepositoryImpl
+import org.example.project.features.setup.domain.models.ShopInfoRecord
+import org.example.project.features.tse.CancellingTseSignProvider
+import org.example.project.features.tse.ScriptedTseSignProvider
+import org.example.project.features.tse.data.repository.TseTransactionRepositoryImpl
+import org.example.project.features.tse.domain.factory.TseServiceFactory
+import org.example.project.infrastructure.di.httpClientModule
+import org.example.project.infrastructure.di.reposModuleOn
+import org.example.project.infrastructure.di.serializationModule
+import org.example.project.infrastructure.di.servicesModule
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testKassenbuchDocuments
+import org.example.project.testutils.seed.EngineEigenbelegPdf
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.ClosingDocuments
+import org.example.project.testutils.seed.closing.fiscalRows
+import org.example.project.testutils.seed.closing.fundFirstShop
+import org.example.project.testutils.seed.closing.header
+import org.example.project.testutils.seed.closing.headerIds
+import org.example.project.testutils.seed.closing.kassenbuchServiceOf
+import org.example.project.testutils.seed.closing.linesOf
+import org.example.project.testutils.seed.closing.linkDocument
+import org.example.project.testutils.seed.kassenbuchDocuments
+import org.example.project.testutils.seed.kassenbuchEntry
+import org.example.project.testutils.seed.kassenbuchTseSigner
+import org.example.project.testutils.seed.terminal
+import org.example.project.testutils.seed.tseVorgangSigner
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
+import org.koin.core.context.GlobalContext
+import org.koin.core.context.startKoin
 import java.lang.reflect.Proxy
+import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 @DisplayName("KassenbuchServiceImpl signed-entry and correction-guard behavior")
+@Tag("testdb")
 class KassenbuchSignedEntryServiceTest {
+    private lateinit var db: TestDbScope
+
     private val DEV = "test-device"
 
     private lateinit var service: KassenbuchServiceImpl
-    private lateinit var repository: KassenbuchRepositoryImpl
-    private lateinit var shop: ShopInfo
-    private lateinit var employee: Employee
+    private lateinit var shop: ShopInfoRecord
+    private lateinit var employee: EmployeeRecord
     private lateinit var emp: String
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
-        repository = KassenbuchRepositoryImpl(testKassenbuchDocuments())
+        db = TestDbScope.open()
 
         // Real TseServiceFactory: with no global TSE config it falls back to DISABLED mode,
         // whose signTransaction returns null (no signing, no FAIL/QUEUE branch). The repo/client
         // collaborators are never touched in DISABLED mode, so noop proxies are safe.
         val tseFactory =
             org.example.project.features.tse.domain.factory.TseServiceFactory(
-                tseTransactionRepository = noopProxy(),
                 tseSignClient = noopProxy(),
-                signer = TseVorgangSigner(noopProxy(), noopProxy(), noopProxy()),
+                signer = db.seed.tseVorgangSigner(noopProxy(), noopProxy(), noopProxy()),
             )
 
         service =
-            KassenbuchServiceImpl(
-                kassenbuchRepository = repository,
-                zBonRepository = ZBonRepositoryImpl(),
-                employeeRepository = EmployeeRepositoryImpl(),
-                shopInfoRepository = ShopInfoRepositoryImpl(),
-                tseServiceFactory = tseFactory,
-                tseSigningQueueService = noopProxy(),
-                terminalRepository = TerminalRepositoryImpl(),
-                documents = testKassenbuchDocuments(pdfGenerationService = fakePdfGenerationService, documentManagementService = fakeDocumentManagementService),
+            db.seed.kassenbuchServiceOf(
+                terminalRepository = db.seed.repository(),
+                documents =
+                    db.seed.kassenbuchDocuments(
+                        pdfGenerationService = fakePdfGenerationService,
+                        documentManagementService = fakeDocumentManagementService,
+                    ),
                 configManager = disabledTseConfigManager,
+                signer = db.seed.kassenbuchTseSigner(disabledTseConfigManager, tseFactory, noopProxy()),
             )
 
-        shop = TestData.createShopInfo()
-        employee = TestData.createAdmin()
-        emp = employee.id.value.toString()
+        shop = db.seed.shop()
+        employee = db.seed.admin()
+        emp = employee.id.toString()
 
         // Terminal so terminalRepository.findByDeviceId(DEV) resolves with a clientId.
-        transaction {
-            Terminal.new {
-                this.deviceId = DEV
-                this.clientId = "client-1"
-                this.terminalBrand = "TestBrand"
-                this.terminalModel = "TestModel"
-                this.terminalSerialNr = "SN-1"
-                this.terminalSwBrand = "SwBrand"
-                this.terminalSwVersion = "1.0"
-                this.isActive = true
-                this.tseClientRegistered = true
-                this.registeredAt = currentTimeStamp()
-                this.lastSeenAt = currentTimeStamp()
-            }
+        run {
+            db.fiscalRows.terminal(
+                deviceId = DEV,
+                clientId = "client-1",
+                terminalBrand = "TestBrand",
+                terminalModel = "TestModel",
+                terminalSerialNr = "SN-1",
+                terminalSwBrand = "SwBrand",
+                terminalSwVersion = "1.0",
+                isActive = true,
+                tseClientRegistered = true,
+                registeredAt = currentTimeStamp(),
+                lastSeenAt = currentTimeStamp(),
+            )
         }
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     // -------------------------------------------------------------------------
@@ -150,48 +167,32 @@ class KassenbuchSignedEntryServiceTest {
     private var docCounter = 0
 
     private fun newDocumentId(filename: String): Long =
-        transaction {
-            Document
-                .new {
-                    this.filename = filename
-                    this.fileType = "INVOICE"
-                    this.filePath = "/tmp/test/${++docCounter}-$filename"
-                    this.fileSize = 1024L
-                    this.uploadedAt = currentTimeStamp()
-                    this.uploadedBy = employee
-                    this.isActive = true
-                    this.contentHash = "hash-$docCounter-$filename"
-                    this.mediaType = "application/pdf"
-                }.id.value
+        run {
+            ClosingDocuments(db.seed)
+                .create(
+                    filename = filename,
+                    fileType = "INVOICE",
+                    filePath = "/tmp/test/${++docCounter}-$filename",
+                    fileSize = 1024L,
+                    uploadedAt = currentTimeStamp(),
+                    uploadedBy = employee.id,
+                    contentHash = "hash-$docCounter-$filename",
+                    mediaType = "application/pdf",
+                ).id
         }
 
-    /** PdfGenerationService fake: generateEigenbelegPdf creates a real Document, returns its summary. */
+    /** PdfGenerationService fake: the Eigenbeleg render fabricates a file, its record inserts a real `documents` row. */
     private val fakePdfGenerationService: PdfGenerationService by lazy {
         @Suppress("UNCHECKED_CAST")
         Proxy.newProxyInstance(
             PdfGenerationService::class.java.classLoader,
             arrayOf(PdfGenerationService::class.java),
-        ) { _, method, _ ->
-            if (method.name == "generateEigenbelegPdf") {
-                // Mirror the real impl: it persists a Document + maps the entity, so it MUST
-                // run within a transaction. This guards against the caller forgetting dbQuery.
-                org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
-                    .currentOrNull()
-                    ?: error("generateEigenbelegPdf must be called within a transaction")
-                val id = newDocumentId("storno-eigenbeleg.pdf")
-                DocumentDto.DocumentResponseDto(
-                    id = id,
-                    filename = "storno-eigenbeleg.pdf",
-                    fileType = "INVOICE",
-                    fileSize = 1024L,
-                    uploadedAt = "2026-06-24T00:00:00",
-                    uploadedBy = emp,
-                    downloadUrl = "/download/$id",
-                    formattedFileSize = "1.0 KB",
-                    monthFolder = "2026-06",
-                )
-            } else {
-                throw NotImplementedError("PdfGenerationService.${method.name} should not be called")
+        ) { _, method, args ->
+            when (method.name) {
+                // The correction renders its Storno-Eigenbeleg outside any transaction, then records its row in one.
+                "renderEigenbelegPdf" -> EngineEigenbelegPdf(db.engine).render("storno-eigenbeleg.pdf")
+                "recordGeneratedPdf" -> EngineEigenbelegPdf(db.engine).record(args!![0] as GeneratedPdfFile, args[2] as UUID, ::newDocumentId)
+                else -> throw NotImplementedError("PdfGenerationService.${method.name} should not be called")
             }
         } as PdfGenerationService
     }
@@ -228,6 +229,62 @@ class KassenbuchSignedEntryServiceTest {
     // -------------------------------------------------------------------------
 
     @Test
+    fun `a cancelled caller after signing still links the entry`() {
+        runBlocking {
+            service.createEntry(
+                employee = emp,
+                deviceId = DEV,
+                request = correctedEntryRequest("12.50").copy(documentId = newDocumentId("cancelled-signing.pdf")),
+            )
+        }
+        val headerId =
+            run {
+                db.headerIds().last()
+            }
+        // TseServiceFactory reads the process-global ShopConfigurationManager, whose setter persists through Koin;
+        // both are restored in the finally below.
+        GlobalContext.getOrNull()?.let { GlobalContext.stopKoin() }
+        startKoin { modules(serializationModule, httpClientModule, reposModuleOn { db.engine }, servicesModule) }
+        runBlocking {
+            ShopConfigurationManager.setTseConfig(
+                org.example.project.core.domain.dto.tse.TseConfigDto
+                    .TseConfig(mode = TseMode.NORMAL, timeAdminPin = "12345"),
+            )
+        }
+        try {
+            val device = ScriptedTseSignProvider(mode = "SIMULATION")
+            val cancelling = CancellingTseSignProvider(device, "quickSign")
+            val signer =
+                db.seed.kassenbuchTseSigner(
+                    configManager = ShopConfigurationManager,
+                    tseServiceFactory =
+                        TseServiceFactory(
+                            cancelling,
+                            db.seed.tseVorgangSigner(cancelling, TseTransactionRepositoryImpl(db.engine), noopProxy()),
+                        ),
+                    tseSigningQueueService = noopProxy(),
+                )
+
+            runBlocking { launch { runCatching { signer.sign(headerId, "1", "Kassenbeleg-V1-data", "Kassenbeleg-V1", "client-1") } }.join() }
+
+            assertEquals(listOf("quickSign"), device.calls)
+            run {
+                val header = db.seed.header(headerId)
+                assertNotNull(header.tseTransactionId, "the signature the device gave is linked even though the caller was cancelled")
+                assertEquals(TseSigningStatus.SIGNED, header.tseSigningStatus)
+            }
+        } finally {
+            runBlocking {
+                ShopConfigurationManager.setTseConfig(
+                    org.example.project.core.domain.dto.tse.TseConfigDto
+                        .TseConfig(mode = TseMode.DISABLED, timeAdminPin = "12345"),
+                )
+            }
+            GlobalContext.stopKoin()
+        }
+    }
+
+    @Test
     fun `signed expense entry stores cash-flow signs, kinds, and canonical rates`() =
         runBlocking {
             // Round-7 D1: this fixture used to use GUTSCHEIN lines here. `getGvTyp`'s per-line
@@ -239,7 +296,7 @@ class KassenbuchSignedEntryServiceTest {
             // the same sign-correction and canonicalization paths.
             // F59: a 30.56 Barausgabe needs that much in the Ladenkasse (Kassenminus guard). The
             // deposit is booked first, so the expense is still the newest header asserted below.
-            TestData.fundCashBook("30.56")
+            db.seed.fundFirstShop("30.56")
             val docId = newDocumentId("metro.pdf")
             service.createEntry(
                 employee = emp,
@@ -258,10 +315,10 @@ class KassenbuchSignedEntryServiceTest {
                         documentId = docId,
                     ),
             )
-            transaction {
-                val header = KassenbuchHeader.all().orderBy(KassenbuchHeaderTable.id to SortOrder.DESC).first()
+            run {
+                val header = db.seed.header(db.headerIds().last())
                 assertEquals(0, java.math.BigDecimal("-30.56").compareTo(header.totalAmount))
-                val lines = header.lineItems.sortedBy { it.lineNumber }
+                val lines = db.seed.linesOf(header.id)
                 assertEquals(
                     listOf("-23.78", "-131.78", "19.11", "105.89"),
                     lines.map { it.vorzBetrag.toPlainString() },
@@ -358,12 +415,8 @@ class KassenbuchSignedEntryServiceTest {
                     ),
             )
             val originalId =
-                transaction {
-                    KassenbuchHeader
-                        .all()
-                        .orderBy(KassenbuchHeaderTable.id to SortOrder.DESC)
-                        .first()
-                        .id.value
+                run {
+                    db.headerIds().last()
                 }
 
             service.createCorrection(
@@ -383,13 +436,14 @@ class KassenbuchSignedEntryServiceTest {
                     ),
             )
 
-            transaction {
+            run {
+                val records = KassenbuchRecordRepositoryImpl(db.engine)
                 val reversal =
-                    repository
-                        .findCorrectionsFor(originalId)
+                    records
+                        .correctionsOf(originalId)
                         .first { it.correctionRole == CorrectionRole.REVERSAL }
                 assertEquals(KassenbuchEntryType.CORRECTION_OUT, reversal.entryType)
-                val lines = reversal.lineItems.sortedBy { it.lineNumber }
+                val lines = records.linesOf(listOf(reversal.id)).getValue(reversal.id).sortedBy { it.lineNumber }
                 // cash-flow signs inverted line-by-line: +100/-20 -> -100/+20
                 assertEquals(listOf("-100.00", "20.00"), lines.map { it.vorzBetrag.toPlainString() })
                 assertEquals(
@@ -404,11 +458,11 @@ class KassenbuchSignedEntryServiceTest {
         runBlocking {
             val docId = newDocumentId("zbon.pdf")
             val headerId =
-                transaction {
+                run {
                     val header =
-                        repository.createEntry(
-                            shop = shop,
-                            employee = employee,
+                        db.seed.kassenbuchEntry(
+                            shopId = shop.shopId,
+                            employeeId = employee.id,
                             headerData =
                                 KassenbuchDto.KassenbuchData(
                                     entryType = KassenbuchEntryType.CASH_SALE,
@@ -423,10 +477,10 @@ class KassenbuchSignedEntryServiceTest {
                                     KassenbuchDto.LineItemData(vorzBetrag = "-20.0", kind = KassenbuchLineKind.NON_CASH_PAYMENT),
                                 ),
                         )
-                    repository.linkDocument(header.id.value, docId)
-                    header.id.value
+                    db.seed.linkDocument(header, docId)
+                    header
                 }
-            val documentsBefore = transaction { Document.all().count() }
+            val documentsBefore = db.sql.long("SELECT count(*) FROM documents")
 
             val ex =
                 assertFailsWith<PosException> {
@@ -442,7 +496,7 @@ class KassenbuchSignedEntryServiceTest {
                     )
                 }
             assertTrue(ex.message!!.contains("cannot be corrected"))
-            assertEquals(documentsBefore, transaction { Document.all().count() }, "no Storno-Eigenbeleg persisted")
+            assertEquals(documentsBefore, db.sql.long("SELECT count(*) FROM documents"), "no Storno-Eigenbeleg persisted")
             Unit
         }
 
@@ -451,11 +505,11 @@ class KassenbuchSignedEntryServiceTest {
         runBlocking {
             val docId = newDocumentId("agg.pdf")
             val headerId =
-                transaction {
+                run {
                     val header =
-                        repository.createEntry(
-                            shop = shop,
-                            employee = employee,
+                        db.seed.kassenbuchEntry(
+                            shopId = shop.shopId,
+                            employeeId = employee.id,
                             headerData =
                                 KassenbuchDto.KassenbuchData(
                                     entryType = KassenbuchEntryType.CASH_SALE,
@@ -468,10 +522,10 @@ class KassenbuchSignedEntryServiceTest {
                             // all-cash day: only a STANDARD line, NO NON_CASH_PAYMENT line
                             lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = "100.0", ustSatz = "19")),
                         )
-                    repository.linkDocument(header.id.value, docId)
-                    header.id.value
+                    db.seed.linkDocument(header, docId)
+                    header
                 }
-            val documentsBefore = transaction { Document.all().count() }
+            val documentsBefore = db.sql.long("SELECT count(*) FROM documents")
 
             val ex =
                 assertFailsWith<PosException> {
@@ -488,7 +542,7 @@ class KassenbuchSignedEntryServiceTest {
                 }
             assertEquals(HttpStatusCode.UnprocessableEntity, ex.httpStatus)
             assertTrue(ex.message!!.contains("Z-Bon aggregate"))
-            assertEquals(documentsBefore, transaction { Document.all().count() }, "no Eigenbeleg persisted")
+            assertEquals(documentsBefore, db.sql.long("SELECT count(*) FROM documents"), "no Eigenbeleg persisted")
             Unit
         }
 

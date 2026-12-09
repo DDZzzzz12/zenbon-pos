@@ -1,21 +1,17 @@
 package org.example.project.features.customexport.domain.catalogue.subjects
 
-import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.enums.auth.Capability
+import org.example.project.features.customexport.domain.catalogue.ExportPredicate
+import org.example.project.features.customexport.domain.catalogue.ExportResidualPredicates
 import org.example.project.features.customexport.domain.catalogue.ExportSubject
 import org.example.project.features.customexport.domain.catalogue.ExportToggle
 import org.example.project.features.customexport.domain.catalogue.SchemaGraph
-import org.example.project.features.document.data.repository.InvoiceResidual
-import org.example.project.features.document.database.tables.InvoiceBookingTable
-import org.example.project.features.document.database.tables.InvoiceTable
-import org.jetbrains.exposed.v1.core.Column
-import org.jetbrains.exposed.v1.core.and
 
 /**
  * Eingangsrechnungen — the supplier invoices an operator hands their tax advisor, or works through
  * when chasing what is still open.
  *
- * The root is [InvoiceTable] and every related table is derived. The chain the graph finds is the
+ * The root is `invoice` and every related table is derived. The chain the graph finds is the
  * model's own: an invoice points at a **supplier**, which is the creditor *role*, and the role points
  * at a **business partner**, which is the company. The name an operator means by "Lieferant" is the
  * party's, not the role's — the role holds only what is specific to being a creditor (Kreditorenkonto,
@@ -40,7 +36,7 @@ import org.jetbrains.exposed.v1.core.and
  * get wrong.
  *
  * `invoice_booking` is left-joined for the same reason in a different direction: an invoice with no
- * booking row at all is unpaid, and `InvoiceResidual.unpaid()` reads that as a NULL `paid_at`, which
+ * booking row at all is unpaid, and `OpenResidual.INVOICE_OPEN_SQL` reads that as a NULL `paid_at`, which
  * only a left join can produce. Neither join can multiply rows — `supplier_id` is a single reference
  * and `invoice_booking.invoice_id` is uniquely indexed, which is what makes the graph call both paths
  * [org.example.project.features.customexport.domain.catalogue.Cardinality.ONE] and therefore offer
@@ -48,7 +44,7 @@ import org.jetbrains.exposed.v1.core.and
  *
  * ## Why there is no shop column
  *
- * [InvoiceTable] carries none, and neither does `documents` behind it. Nothing in the invoice chain
+ * `invoice` carries none, and neither does `documents` behind it. Nothing in the invoice chain
  * is shop-scoped: the only shop reference anywhere near it is `business_partner.shop_id`, one hop
  * away through the creditor role and absent on precisely the unresolved invoices the left join exists
  * to keep. Declaring *that* column as [ExportSubject.shopColumn] would therefore not scope the export
@@ -72,41 +68,33 @@ import org.jetbrains.exposed.v1.core.and
  * showing it.
  */
 object IncomingInvoiceSubject {
-    /**
-     * The date the range filter applies to.
-     *
-     * `issue_date` is nullable, and [ExportSubject.dateColumn] is typed non-null because
-     * [PartnerSubject]'s `created_at` is. The cast is erased at runtime and the runner only ever
-     * builds `>=` / `<=` against the column, so the effect on an invoice with no issue date is the
-     * one we want: it satisfies neither bound and drops out of a date-ranged export, because there is
-     * no date on which to claim it falls inside the operator's range. Undated invoices still export
-     * fine with no range set.
-     *
-     * Declared **before** [subject]: an `object`'s properties initialise top to bottom, so a
-     * reference from [subject] to a val written below it would read null.
-     */
-    @Suppress("UNCHECKED_CAST")
-    private val issueDate = InvoiceTable.issueDate as Column<LocalDateTime>
-
     val subject: ExportSubject =
         ExportSubject(
             key = "invoice",
             label = "Eingangsrechnungen",
-            root = InvoiceTable,
-            dateColumn = issueDate,
+            root = "invoice",
+            // `issue_date` is nullable. The runner only ever builds `>=` / `<=` against it, so an
+            // invoice with no issue date satisfies neither bound and drops out of a date-ranged
+            // export, because there is no date on which to claim it falls inside the operator's
+            // range. Undated invoices still export fine with no range set.
+            dateColumn = "issue_date",
             shopColumn = null,
             toggles =
                 listOf(
                     ExportToggle(
                         key = "invoice.unpaid_only",
                         label = "Nur offene",
-                        // Reuses `InvoiceResidual` rather than restating it. The definition is subtle —
+                        // `OpenResidual.INVOICE_OPEN_SQL`'s cascade, restated once in `ExportResidualPredicates`
+                        // and proven equivalent to it by `ExportResidualPredicatesTest`. The definition is subtle —
                         // `open_amount` is NULL on every invoice that arrived through the e-invoice
                         // pipeline, so a predicate reading that column alone reports a supplier we owe
                         // thousands as owing nothing — and this codebase has already shipped two
                         // screens that disagreed about the same seven invoices for exactly that
-                        // reason. A third spelling of it here would be the same bug a third time.
-                        predicate = { InvoiceResidual.stillOpen() and InvoiceResidual.unpaid() },
+                        // reason. A spelling that is not pinned to the original would be the same bug a third time.
+                        predicate =
+                            ExportPredicate.And(
+                                listOf(ExportResidualPredicates.invoiceStillOpen, ExportResidualPredicates.invoiceUnpaid),
+                            ),
                     ),
                 ),
             basePredicate = null,
@@ -115,7 +103,7 @@ object IncomingInvoiceSubject {
             // column was ticked.
             alwaysJoined =
                 SchemaGraph
-                    .pathsFrom(InvoiceTable)
-                    .filter { it.target == InvoiceBookingTable },
+                    .pathsFrom("invoice")
+                    .filter { it.target == "invoice_booking" },
         )
 }

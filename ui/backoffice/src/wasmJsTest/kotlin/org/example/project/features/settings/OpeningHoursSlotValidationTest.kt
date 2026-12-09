@@ -97,4 +97,31 @@ class OpeningHoursSlotValidationTest {
             advanceUntilIdle()
             assertEquals("10:00", api.createdOverride?.openTime)
         }
+
+    // rt77 N6: a second override for one date earned the server's English 409 sentence.
+    @Test
+    fun createOverride_forADateThatHasOne_isNotSentAndSaysSoInTheUiLanguage() =
+        runTest(dispatcher) {
+            val api = RecordingOpeningHoursApi()
+            val vm = OpeningHoursViewModel(api)
+            val first = OpeningHoursDto.CreateOverrideRequestDto(overrideDate = "2026-12-24", openTime = "10:00", closeTime = "14:00")
+            api.existingOverrides =
+                listOf(
+                    OpeningHoursDto.OverrideResponseDto(
+                        id = 1,
+                        overrideDate = first.overrideDate,
+                        openTime = "10:00",
+                        closeTime = "14:00",
+                        isClosed = false,
+                        reason = null,
+                        createdAt = "2026-10-03T12:00:00",
+                    ),
+                )
+            vm.onEvent(OpeningHoursEvent.LoadOverrides)
+            advanceUntilIdle()
+            vm.onEvent(OpeningHoursEvent.CreateOverride(first))
+            advanceUntilIdle()
+            assertNull(api.createdOverride)
+            assertNotNull(vm.uiState.value.error)
+        }
 }

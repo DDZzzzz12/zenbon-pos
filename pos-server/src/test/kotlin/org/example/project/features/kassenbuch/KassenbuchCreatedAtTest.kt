@@ -2,18 +2,16 @@ package org.example.project.features.kassenbuch
 
 import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testKassenbuchDocuments
+import org.example.project.features.employee.domain.models.EmployeeRecord
+import org.example.project.features.setup.domain.models.ShopInfoRecord
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.header
+import org.example.project.testutils.seed.kassenbuchEntry
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
@@ -32,7 +30,7 @@ import kotlin.test.assertTrue
  * ## What this test does and does not guard (round-5 correction)
  *
  * This test asserts the OBSERVABLE contract: two entries created via
- * [KassenbuchRepositoryImpl.createEntry] get distinct, non-frozen `createdAt` values. That is worth
+ * the production `KassenbuchEntryWriter.create` (on TestDb since step 5) get distinct, non-frozen `createdAt` values. That is worth
  * pinning, but it is **not** a guard on the column default, and the KDoc previously implied it was.
  *
  * The same commit also added an explicit `this.createdAt = currentTimeStamp()` inside
@@ -49,44 +47,43 @@ import kotlin.test.assertTrue
  * covers the bug class.
  */
 @DisplayName("KassenbuchHeader.createdAt is stamped per insert (KABS-1)")
+@Tag("testdb")
 class KassenbuchCreatedAtTest {
-    private lateinit var repository: KassenbuchRepositoryImpl
-    private lateinit var shop: ShopInfo
-    private lateinit var employee: Employee
+    private lateinit var db: TestDbScope
+    private lateinit var shop: ShopInfoRecord
+    private lateinit var employee: EmployeeRecord
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
-        repository = KassenbuchRepositoryImpl(testKassenbuchDocuments())
-        shop = TestData.createShopInfo()
-        employee = TestData.createAdmin()
+        db = TestDbScope.open()
+        shop = db.seed.shop()
+        employee = db.seed.admin()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     private var belegCounter = 0
 
     @Suppress("DefaultLocale")
     private fun seedEntry(gross: String = "100.0"): Long =
-        transaction {
+        run {
             val belegNr = "2026-07-${String.format("%04d", ++belegCounter)}"
-            repository
-                .createEntry(
-                    shop = shop,
-                    employee = employee,
-                    headerData =
-                        KassenbuchDto.KassenbuchData(
-                            entryType = KassenbuchEntryType.CASH_SALE,
-                            belegNr = belegNr,
-                            vorzBetrag = gross,
-                            belegDatum = "18.07.2026",
-                            belegtext = "KABS-1 timestamp probe",
-                        ),
-                    lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = gross)),
-                ).id.value
+            db.seed.kassenbuchEntry(
+                shopId = shop.shopId,
+                employeeId = employee.id,
+                headerData =
+                    KassenbuchDto.KassenbuchData(
+                        entryType = KassenbuchEntryType.CASH_SALE,
+                        belegNr = belegNr,
+                        vorzBetrag = gross,
+                        belegDatum = "18.07.2026",
+                        belegtext = "KABS-1 timestamp probe",
+                    ),
+                lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = gross)),
+            )
         }
 
     @Test
@@ -96,8 +93,8 @@ class KassenbuchCreatedAtTest {
         val second = seedEntry()
 
         val (a, b) =
-            transaction {
-                KassenbuchHeader.findById(first)!!.createdAt to KassenbuchHeader.findById(second)!!.createdAt
+            run {
+                db.seed.header(first).createdAt to db.seed.header(second).createdAt
             }
 
         assertNotEquals(
@@ -114,7 +111,7 @@ class KassenbuchCreatedAtTest {
         val id = seedEntry()
         val after = currentTimeStamp()
 
-        val createdAt = transaction { KassenbuchHeader.findById(id)!!.createdAt }
+        val createdAt = run { db.seed.header(id).createdAt }
 
         assertTrue(
             createdAt >= before && createdAt <= after,

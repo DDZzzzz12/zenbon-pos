@@ -8,15 +8,20 @@ import org.example.project.einvoice.model.EInvoiceFormat
 import org.example.project.einvoice.model.EInvoiceLine
 import org.example.project.einvoice.model.EInvoiceParty
 import org.example.project.einvoice.model.EInvoiceVatBreakdown
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
 import org.example.project.features.document.data.service.ParsedInvoiceWriter
-import org.example.project.features.document.database.tables.InvoiceTable
-import org.example.project.features.document.domain.models.Invoice
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.features.document.domain.repository.InvoiceRecordRepository
+import org.example.project.features.partner.domain.repository.BusinessPartnerRepository
+import org.example.project.features.supplier.data.service.InvoiceSupplierAssignment
+import org.example.project.features.supplier.data.service.SupplierResolver
+import org.example.project.features.supplier.domain.repository.SupplierRepository
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.documents.createDocument
+import org.example.project.testutils.seed.documents.loadInvoice
+import org.example.project.testutils.seed.documents.loadInvoiceBySourceDocument
+import org.example.project.testutils.seed.documents.upsertInvoiceBooking
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import java.util.UUID
@@ -26,12 +31,26 @@ import kotlin.test.assertNotNull
 /**
  * Pins the bridge between the `:accounting-einvoice` parser and the normalized invoice model.
  *
- * Deliberately split across two transactions: within one transaction Exposed's identity map can
- * serve back the entity just written rather than what the columns actually stored.
+ * Writes and reads are deliberately separate transactions, so a read sees what the columns actually stored.
  */
+@Tag("testdb")
 class ParsedInvoiceWriterTest {
-    private val repo = DocumentRepositoryImpl()
-    private val writer = ParsedInvoiceWriter(repo)
+    private lateinit var repo: TestSeed
+    private lateinit var writer: ParsedInvoiceWriter
+
+    /** Seeds through [db] and builds the writer on its repositories, wired as `ServicesModule` wires it. */
+    private fun open(db: TestDbScope) {
+        repo = db.seed
+        val invoices = db.seed.repository<InvoiceRecordRepository>()
+        writer =
+            ParsedInvoiceWriter(
+                invoices,
+                InvoiceSupplierAssignment(
+                    SupplierResolver(db.seed.repository<SupplierRepository>(), db.seed.repository<BusinessPartnerRepository>()),
+                    invoices,
+                ),
+            )
+    }
 
     private fun seller() =
         EInvoiceParty(
@@ -89,6 +108,49 @@ class ParsedInvoiceWriterTest {
         amountDue = BigDecimal("169.0000"),
     )
 
+    /** Supplier free text has no length limit in EN 16931; the columns have one. The original XML stays archived. */
+    @Test
+    fun `over-long supplier text is cut to the column instead of failing the extraction`() {
+        TestDbScope.open().use { db ->
+            open(db)
+            val long = "x".repeat(600)
+            val parsed =
+                parsedInvoice(
+                    lines = listOf(coffeeLine("1").copy(itemName = long)),
+                    allowancesCharges =
+                        listOf(
+                            EInvoiceAllowanceCharge(
+                                isCharge = false,
+                                amount = BigDecimal("1.0000"),
+                                vatCategoryCode = "S",
+                                vatRate = BigDecimal("19.00"),
+                                reasonText = long,
+                            ),
+                        ),
+                ).let {
+                    it.copy(
+                        seller = seller().copy(name = long, street = long, city = long, phone = long),
+                        paymentTermsText = long,
+                        vatBreakdown = listOf(it.vatBreakdown.last().copy(exemptionReasonText = long)),
+                    )
+                }
+
+            val id = repo.write { writer.write(parsed, null) }
+
+            val stored = repo.loadInvoice(id)!!
+            assertEquals(
+                255,
+                stored.record.header.sellerName!!
+                    .length,
+            )
+            assertEquals(
+                255,
+                stored.record.header.paymentTermsText!!
+                    .length,
+            )
+        }
+    }
+
     private fun coffeeLine(lineId: String) =
         EInvoiceLine(
             lineId = lineId,
@@ -108,7 +170,7 @@ class ParsedInvoiceWriterTest {
     /** Creates a source document through the repository. Paths and hashes must be unique. */
     private fun sourceDocument(uploadedBy: UUID): Long {
         val document =
-            repo.create(
+            repo.createDocument(
                 filename = "ZUGFeRD_Rechnung.pdf",
                 fileType = "INVOICE",
                 filePath = "/tmp/parsed-${System.nanoTime()}.pdf",
@@ -117,50 +179,50 @@ class ParsedInvoiceWriterTest {
                 uploadedBy = uploadedBy,
                 contentHash = "hash-${System.nanoTime()}",
             )
-        return document.id.value
+        return document.id
     }
 
     @Test
     fun `a parsed invoice is written with its lines, VAT breakdown and EINVOICE_XML provenance`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { _ ->
-            val invoiceId = transaction { writer.write(parsedInvoice(), sourceDocumentId = null) }
+        TestDbScope.open().use { db ->
+            open(db)
+            db.seed.shop()
+            db.seed.admin()
+            val invoiceId = repo.write { writer.write(parsedInvoice(), sourceDocumentId = null) }
 
-            transaction {
-                val invoice = assertNotNull(repo.getInvoice(invoiceId))
+            run {
+                val invoice = assertNotNull(repo.loadInvoice(invoiceId))
 
-                assertEquals("EINVOICE_XML", invoice.extractionSource)
-                assertEquals("factur-x", invoice.eInvoiceFormat)
-                assertEquals("RE-2024-0815", invoice.invoiceNumber)
-                assertEquals(LocalDateTime(2024, 3, 4, 0, 0), invoice.issueDate)
-                assertEquals(LocalDateTime(2024, 4, 3, 0, 0), invoice.dueDate)
-                assertEquals(LocalDateTime(2024, 3, 1, 0, 0), invoice.deliveryDate)
-                assertEquals("EUR", invoice.currency)
-                assertEquals("04011000-12345-67", invoice.buyerReference)
+                assertEquals("EINVOICE_XML", invoice.record.header.extractionSource)
+                assertEquals("factur-x", invoice.record.header.eInvoiceFormat)
+                assertEquals("RE-2024-0815", invoice.record.header.invoiceNumber)
+                assertEquals(LocalDateTime(2024, 3, 4, 0, 0), invoice.record.header.issueDate)
+                assertEquals(LocalDateTime(2024, 4, 3, 0, 0), invoice.record.header.dueDate)
+                assertEquals(LocalDateTime(2024, 3, 1, 0, 0), invoice.record.header.deliveryDate)
+                assertEquals("EUR", invoice.record.header.currency)
+                assertEquals("04011000-12345-67", invoice.record.header.buyerReference)
 
-                assertEquals("Kaffeerösterei Nord GmbH", invoice.sellerName)
-                assertEquals("DE123456789", invoice.sellerVatId)
-                assertEquals("12/345/67890", invoice.sellerTaxNumber)
-                assertEquals("Hafenstraße 12", invoice.sellerStreet)
-                assertEquals("20457", invoice.sellerZip)
-                assertEquals("Hamburg", invoice.sellerCity)
-                assertEquals("DE", invoice.sellerCountry)
-                assertEquals("+49 40 123456", invoice.sellerPhone)
-                assertEquals("rechnung@roesterei-nord.de", invoice.sellerEmail)
+                assertEquals("Kaffeerösterei Nord GmbH", invoice.record.header.sellerName)
+                assertEquals("DE123456789", invoice.record.header.sellerVatId)
+                assertEquals("12/345/67890", invoice.record.header.sellerTaxNumber)
+                assertEquals("Hafenstraße 12", invoice.record.header.sellerStreet)
+                assertEquals("20457", invoice.record.header.sellerZip)
+                assertEquals("Hamburg", invoice.record.header.sellerCity)
+                assertEquals("DE", invoice.record.header.sellerCountry)
+                assertEquals("+49 40 123456", invoice.record.header.sellerPhone)
+                assertEquals("rechnung@roesterei-nord.de", invoice.record.header.sellerEmail)
 
-                assertEquals("DE02120300000000202051", invoice.paymentIban)
-                assertEquals("RF18539007547034", invoice.paymentReference)
-                assertEquals("Zahlbar innerhalb 30 Tagen ohne Abzug", invoice.paymentTermsText)
+                assertEquals("DE02120300000000202051", invoice.record.header.paymentIban)
+                assertEquals("RF18539007547034", invoice.record.header.paymentReference)
+                assertEquals("Zahlbar innerhalb 30 Tagen ohne Abzug", invoice.record.header.paymentTermsText)
 
-                assertEquals(BigDecimal("150.0000"), invoice.lineNetTotal)
-                assertEquals(BigDecimal("150.0000"), invoice.taxExclusiveTotal)
-                assertEquals(BigDecimal("19.0000"), invoice.taxTotal)
-                assertEquals(BigDecimal("169.0000"), invoice.taxInclusiveTotal)
-                assertEquals(BigDecimal("169.0000"), invoice.amountDue)
+                assertEquals(BigDecimal("150.0000"), invoice.record.header.lineNetTotal)
+                assertEquals(BigDecimal("150.0000"), invoice.record.header.taxExclusiveTotal)
+                assertEquals(BigDecimal("19.0000"), invoice.record.header.taxTotal)
+                assertEquals(BigDecimal("169.0000"), invoice.record.header.taxInclusiveTotal)
+                assertEquals(BigDecimal("169.0000"), invoice.record.header.amountDue)
 
-                assertEquals(2, invoice.lines.count().toInt())
+                assertEquals(2, invoice.lines.size)
                 val line = invoice.lines.first { it.lineId == "1" }
                 assertEquals("Espresso-Bohnen", line.itemName)
                 assertEquals(BigDecimal("2.0000"), line.quantity)
@@ -175,7 +237,7 @@ class ParsedInvoiceWriterTest {
                 assertEquals("EK-99", line.buyerItemId)
                 assertEquals("4012345678901", line.itemStandardId)
 
-                assertEquals(2, invoice.vatBreakdown.count().toInt())
+                assertEquals(2, invoice.vatBreakdown.size)
                 val standard = invoice.vatBreakdown.first { it.vatCategoryCode == "S" }
                 assertEquals(BigDecimal("19.00"), standard.vatRate)
                 assertEquals(BigDecimal("100.0000"), standard.taxableAmount)
@@ -191,18 +253,16 @@ class ParsedInvoiceWriterTest {
     @Test
     fun `re-parsing the same source document replaces the invoice instead of duplicating it`() {
         var admin: UUID? = null
-        testApp(setupData = {
-            TestData.createShopInfo()
-            admin = TestData.createAdmin().id.value
-        }) { _ ->
+        TestDbScope.open().use { db ->
+            open(db)
+            db.seed.shop()
+            admin = db.seed.admin().id
             val documentId =
-                transaction {
-                    val docId = sourceDocument(admin!!)
-                    writer.write(parsedInvoice(invoiceNumber = "RE-FIRST"), sourceDocumentId = docId)
-                    docId
+                sourceDocument(admin!!).also { docId ->
+                    repo.write { writer.write(parsedInvoice(invoiceNumber = "RE-FIRST"), sourceDocumentId = docId) }
                 }
 
-            transaction {
+            repo.write {
                 writer.write(
                     parsedInvoice(
                         invoiceNumber = "RE-SECOND",
@@ -212,16 +272,62 @@ class ParsedInvoiceWriterTest {
                 )
             }
 
-            transaction {
+            run {
                 assertEquals(
                     1L,
-                    Invoice.find { InvoiceTable.sourceDocumentId eq documentId }.count(),
+                    db.sql.long("SELECT count(*) FROM invoice WHERE source_document_id = ?", documentId),
                 )
-                val invoice = assertNotNull(repo.getInvoiceBySourceDocument(documentId))
-                assertEquals("RE-SECOND", invoice.invoiceNumber)
-                assertEquals(1, invoice.lines.count().toInt())
-                assertEquals(2, invoice.vatBreakdown.count().toInt())
-                assertEquals("EINVOICE_XML", invoice.extractionSource)
+                val invoice = assertNotNull(repo.loadInvoiceBySourceDocument(documentId))
+                assertEquals("RE-SECOND", invoice.record.header.invoiceNumber)
+                assertEquals(1, invoice.lines.size)
+                assertEquals(2, invoice.vatBreakdown.size)
+                assertEquals("EINVOICE_XML", invoice.record.header.extractionSource)
+            }
+        }
+    }
+
+    @Test
+    fun `a re-parse replaces the supplier content and keeps the operator's booking`() {
+        var admin: UUID? = null
+        TestDbScope.open().use { db ->
+            open(db)
+            db.seed.shop()
+            admin = db.seed.admin().id
+            val (documentId, invoiceId) =
+                sourceDocument(admin!!).let { docId ->
+                    docId to repo.write { writer.write(parsedInvoice(invoiceNumber = "RE-FIRST"), sourceDocumentId = docId) }
+                }
+
+            // The operator's bookkeeping decision, made between the two parses.
+            run {
+                repo.upsertInvoiceBooking(
+                    invoiceId = invoiceId,
+                    accountNo = "3400",
+                    bookingText = "Kaffee Maerz",
+                    costAmount = BigDecimal("12.5000"),
+                    paymentDunningBlock = true,
+                )
+            }
+
+            val reparsedId =
+                repo.write {
+                    writer.write(
+                        parsedInvoice(invoiceNumber = "RE-SECOND", lines = listOf(coffeeLine("1"))),
+                        sourceDocumentId = documentId,
+                    )
+                }
+
+            run {
+                assertEquals(invoiceId, reparsedId, "the re-parse replaces the invoice in place")
+                val invoice = assertNotNull(repo.loadInvoice(invoiceId))
+                assertEquals("RE-SECOND", invoice.record.header.invoiceNumber)
+                assertEquals(1, invoice.lines.size)
+
+                val booking = assertNotNull(invoice.booking, "a re-parse must not delete the booking")
+                assertEquals("3400", booking.accountNo)
+                assertEquals("Kaffee Maerz", booking.bookingText)
+                assertEquals(BigDecimal("12.5000"), booking.costAmount)
+                assertEquals(true, booking.paymentDunningBlock)
             }
         }
     }
@@ -229,10 +335,10 @@ class ParsedInvoiceWriterTest {
     @Test
     fun `BT-3 and BT-25 from a parsed credit note reach the invoice row`() {
         var admin: UUID? = null
-        testApp(setupData = {
-            TestData.createShopInfo()
-            admin = TestData.createAdmin().id.value
-        }) { _ ->
+        TestDbScope.open().use { db ->
+            open(db)
+            db.seed.shop()
+            admin = db.seed.admin().id
             val creditNote =
                 parsedInvoice().copy(
                     invoiceTypeCode = "381",
@@ -243,36 +349,34 @@ class ParsedInvoiceWriterTest {
             // same source document. A term added to only one of the two would pass one and fail
             // the other, which is exactly what ParsedInvoiceWriter's KDoc asks this to catch.
             val documentId =
-                transaction {
-                    val docId = sourceDocument(admin!!)
-                    writer.write(creditNote, sourceDocumentId = docId)
-                    docId
+                sourceDocument(admin!!).also { docId ->
+                    repo.write { writer.write(creditNote, sourceDocumentId = docId) }
                 }
 
-            transaction {
-                val invoice = assertNotNull(repo.getInvoiceBySourceDocument(documentId))
-                assertEquals("381", invoice.invoiceTypeCode, "a Gutschrift must be marked as one")
-                assertEquals("RE-2024-0815", invoice.precedingInvoiceReference)
+            run {
+                val invoice = assertNotNull(repo.loadInvoiceBySourceDocument(documentId))
+                assertEquals("381", invoice.record.header.invoiceTypeCode, "a Gutschrift must be marked as one")
+                assertEquals("RE-2024-0815", invoice.record.header.precedingInvoiceReference)
             }
 
-            transaction { writer.write(creditNote, sourceDocumentId = documentId) }
+            repo.write { writer.write(creditNote, sourceDocumentId = documentId) }
 
-            transaction {
-                val invoice = assertNotNull(repo.getInvoiceBySourceDocument(documentId))
-                assertEquals("381", invoice.invoiceTypeCode, "the update leg must carry BT-3 too")
-                assertEquals("RE-2024-0815", invoice.precedingInvoiceReference)
+            run {
+                val invoice = assertNotNull(repo.loadInvoiceBySourceDocument(documentId))
+                assertEquals("381", invoice.record.header.invoiceTypeCode, "the update leg must carry BT-3 too")
+                assertEquals("RE-2024-0815", invoice.record.header.precedingInvoiceReference)
             }
         }
     }
 
     @Test
     fun `document-level allowances and charges are written too`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { _ ->
+        TestDbScope.open().use { db ->
+            open(db)
+            db.seed.shop()
+            db.seed.admin()
             val invoiceId =
-                transaction {
+                repo.write {
                     writer.write(
                         parsedInvoice(
                             allowancesCharges =
@@ -303,9 +407,9 @@ class ParsedInvoiceWriterTest {
                     )
                 }
 
-            transaction {
-                val invoice = assertNotNull(repo.getInvoice(invoiceId))
-                assertEquals(2, invoice.allowancesCharges.count().toInt())
+            run {
+                val invoice = assertNotNull(repo.loadInvoice(invoiceId))
+                assertEquals(2, invoice.allowancesCharges.size)
 
                 val allowance = invoice.allowancesCharges.first { !it.isCharge }
                 assertEquals(BigDecimal("12.3456"), allowance.amount)

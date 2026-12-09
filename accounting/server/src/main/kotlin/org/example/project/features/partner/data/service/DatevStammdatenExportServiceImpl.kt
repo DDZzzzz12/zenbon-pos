@@ -10,25 +10,21 @@ import org.example.project.core.domain.dto.partner.DatevStammdatenExportDto.Stam
 import org.example.project.core.domain.dto.partner.DatevStammdatenExportDto.StammdatenRole
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.utils.VatIdFormat
+import org.example.project.db.Transactor
 import org.example.project.export.datevstammdaten.DatevStammdatenExportBuilder
 import org.example.project.export.datevstammdaten.model.StammdatenAccount
 import org.example.project.export.datevstammdaten.model.StammdatenFileConfig
-import org.example.project.features.debtor.database.tables.DebtorTable
-import org.example.project.features.debtor.domain.models.Debtor
+import org.example.project.features.debtor.domain.repository.DebtorRepository
 import org.example.project.features.kassenbuch.data.service.DatevBuchungsstapelMappingGate
-import org.example.project.features.partner.database.tables.BusinessPartnerTable
-import org.example.project.features.partner.domain.models.BusinessPartner
+import org.example.project.features.partner.domain.models.BusinessPartnerRecord
+import org.example.project.features.partner.domain.repository.BusinessPartnerRepository
 import org.example.project.features.partner.domain.service.DatevStammdatenExportService
 import org.example.project.features.setup.domain.repository.ShopInfoRepository
-import org.example.project.features.supplier.database.tables.SupplierTable
-import org.example.project.features.supplier.domain.models.Supplier
+import org.example.project.features.supplier.domain.models.SupplierBankAccountRecord
+import org.example.project.features.supplier.domain.models.SupplierRecord
+import org.example.project.features.supplier.domain.repository.SupplierRepository
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.utils.TestOnlyApi
-import org.example.project.utils.dbQuery
-import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.core.inList
-import org.jetbrains.exposed.v1.core.isNull
 import java.time.LocalDateTime
 
 /**
@@ -41,22 +37,34 @@ import java.time.LocalDateTime
  * [DatevStammdatenExportBuilder], which by its own contract judges nothing.
  */
 class DatevStammdatenExportServiceImpl(
-    private val shopInfoRepository: ShopInfoRepository,
+    private val shops: ShopInfoRepository,
+    private val partners: BusinessPartnerRepository,
+    private val suppliers: SupplierRepository,
+    private val debtors: DebtorRepository,
     private val configManager: IShopConfigurationManager,
+    private val tx: Transactor,
 ) : DatevStammdatenExportService {
     /**
      * One company together with the accounting roles it carries — the resolver's whole input.
      *
-     * [debtors] is a list because `debtor` has no unique index on `partner_id`, unlike `supplier`.
-     * That is not a hypothetical to paper over: every debtor role is a real account and gets its own
-     * row. It only changes what can be *linked* — see [resolve].
+     * [debtors] is a list although `debtor.partner_id` is unique since V122, as it is on `supplier`, so
+     * the loader puts at most one role in it: the resolver is written for any number of debtor roles per
+     * party. Each debtor role is a real account and gets its own row. It only changes what can be
+     * *linked* — see [resolve].
      */
     @TestOnlyApi
     data class PartyRoles(
-        val partner: BusinessPartner,
-        val creditor: Supplier?,
-        val debtors: List<Debtor>,
-    )
+        val partner: BusinessPartnerRecord,
+        val creditor: SupplierRecord?,
+        val debtors: List<DebtorRole>,
+        val firstBankAccount: SupplierBankAccountRecord?,
+    ) {
+        /** The only thing the resolver reads off a debtor role: its account number. */
+        @TestOnlyApi
+        data class DebtorRole(
+            val debtorNo: String?,
+        )
+    }
 
     /** What [resolve] produces: the rows, and everything the operator should be told about them. */
     @TestOnlyApi
@@ -69,7 +77,7 @@ class DatevStammdatenExportServiceImpl(
     @OptIn(TestOnlyApi::class)
     override suspend fun exportTransient(): DatevStammdatenExportDto.ResultDto {
         val cfg = loadConfig()
-        val resolution = dbQuery { resolve(loadParties()) }
+        val resolution = tx.run { resolve(loadParties()) }
         return DatevStammdatenExportDto.ResultDto(
             bytes = DatevStammdatenExportBuilder.build(cfg, resolution.accounts, LocalDateTime.now()),
             fileName = FILE_NAME,
@@ -82,8 +90,9 @@ class DatevStammdatenExportServiceImpl(
     /**
      * Every party of the shop that still is a company, with its roles attached.
      *
-     * Roles are fetched in two queries and grouped in memory rather than per party: a handover is a
-     * whole-book read, and the per-party form is a few hundred round trips for no gain.
+     * Roles are fetched in bulk (creditor roles, first bank accounts and debtor roles, each one read
+     * for all parties) and grouped in memory rather than per party: a handover is a whole-book read,
+     * and the per-party form is a few hundred round trips for no gain.
      *
      * Inactive parties and inactive roles are **included**. A creditor we stopped buying from can
      * still carry open items, and a master-data handover that omits the account those items post to
@@ -92,7 +101,7 @@ class DatevStammdatenExportServiceImpl(
     @OptIn(TestOnlyApi::class)
     private fun loadParties(): List<PartyRoles> {
         val shop =
-            shopInfoRepository.findById(1L)
+            shops.findById(1L)
                 ?: throw PosException(
                     PosErrorCode.RESOURCE_NOT_FOUND,
                     HttpStatusCode.NotFound,
@@ -101,24 +110,17 @@ class DatevStammdatenExportServiceImpl(
         // Rule 5: a merged-away party is not a company any more. Its roles were re-pointed at the
         // survivor by the merge, so exporting it would either duplicate the survivor's accounts or
         // emit an empty shell.
-        val parties =
-            BusinessPartner
-                .find { (BusinessPartnerTable.shopId eq shop.id) and BusinessPartnerTable.mergedIntoPartnerId.isNull() }
-                .toList()
+        val parties = partners.listLiveByShop(shop.shopId)
         val partyIds = parties.map { it.id }
-        val creditorByParty =
-            Supplier
-                .find { SupplierTable.partnerId inList partyIds }
-                .associateBy { it.partner.id.value }
-        val debtorsByParty =
-            Debtor
-                .find { DebtorTable.partnerId inList partyIds }
-                .groupBy { it.partner.id.value }
+        val creditorByParty = suppliers.creditorRolesFor(partyIds)
+        val bankByParty = suppliers.bankAccountsFor(partyIds)
+        val debtorByParty = debtors.debtorRolesFor(partyIds)
         return parties.map { party ->
             PartyRoles(
                 partner = party,
-                creditor = creditorByParty[party.id.value],
-                debtors = debtorsByParty[party.id.value].orEmpty(),
+                creditor = creditorByParty[party.id],
+                debtors = listOfNotNull(debtorByParty[party.id]?.let { PartyRoles.DebtorRole(it.debtorNo) }),
+                firstBankAccount = bankByParty[party.id]?.firstOrNull(),
             )
         }
     }
@@ -268,7 +270,7 @@ class DatevStammdatenExportServiceImpl(
         ): StammdatenAccount {
             val partner = party.partner
             val vat = splitVatId(partner.vatId)
-            val bank = if (role == StammdatenRole.KREDITOR) partner.bankAccounts.firstOrNull() else null
+            val bank = if (role == StammdatenRole.KREDITOR) party.firstBankAccount else null
             return StammdatenAccount(
                 konto = konto,
                 // Truncated here rather than left to DATEV, so what the advisor reads is what we chose.
@@ -296,7 +298,7 @@ class DatevStammdatenExportServiceImpl(
          * the field and saying so keeps the export usable and leaves the fix visible.
          */
         private fun postcodeOf(
-            partner: BusinessPartner,
+            partner: BusinessPartnerRecord,
             konto: String,
             role: StammdatenRole,
             warnings: MutableList<StammdatenIssueDto>,
@@ -307,7 +309,7 @@ class DatevStammdatenExportServiceImpl(
                 StammdatenIssueDto(
                     code = StammdatenIssueCode.NON_NUMERIC_POSTCODE,
                     role = role,
-                    partnerId = partner.id.value,
+                    partnerId = partner.id,
                     partnerName = partner.name,
                     konto = konto,
                     message =
@@ -338,13 +340,13 @@ class DatevStammdatenExportServiceImpl(
         private fun kontoOf(raw: String?): String? = raw?.trim()?.takeIf { it.isNotEmpty() }
 
         private fun missingNumber(
-            partner: BusinessPartner,
+            partner: BusinessPartnerRecord,
             role: StammdatenRole,
         ): StammdatenIssueDto =
             StammdatenIssueDto(
                 code = StammdatenIssueCode.MISSING_ACCOUNT_NUMBER,
                 role = role,
-                partnerId = partner.id.value,
+                partnerId = partner.id,
                 partnerName = partner.name,
                 konto = null,
                 message =

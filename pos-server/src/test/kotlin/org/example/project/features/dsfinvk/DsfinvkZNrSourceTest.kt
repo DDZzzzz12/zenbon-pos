@@ -3,20 +3,14 @@ package org.example.project.features.dsfinvk
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.bill.PaymentStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -28,51 +22,52 @@ import kotlin.test.assertTrue
  * database primary key, which burns values on failed attempts and diverges from the
  * printed „ZBon Nr.".
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K Z_NR sources zbonNummer (H5)")
 class DsfinvkZNrSourceTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
     fun `exported Z_NR equals zbonNummer not the primary key`() {
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            val cash = TestData.createPaymentType("Cash", isCash = true)
-            val zBon = TestData.createZBonFullDay(shop, admin, nummer = 41L)
-            val tws = TestData.createTableWithSession("ZNR1")
-            val session = TableSession.findById(tws.session.id)!!
-            val now = currentTimeStamp()
-            val bill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "ZNR-1"
-                    this.billAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
-            Payment.new {
-                this.bill = bill
-                this.paymentType = cash
-                this.amount = BigDecimal("10.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
-        }
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val cash = db.seed.paymentType("Cash", isCash = true)
+        val zBon = db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 41L)
+        val tws = db.seed.tableSession("ZNR1")
+        val session = tws.sessionId
+        val now = currentTimeStamp()
+        val bill =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "ZNR-1",
+                billAmount = BigDecimal("10.00"),
+                paidAmount = BigDecimal("10.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
+        db.fiscal.payment(
+            billId = bill,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("10.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
         val zip =
             runBlocking {
@@ -98,37 +93,34 @@ class DsfinvkZNrSourceTest {
     @Test
     fun `bill BON_NR equals the printed bill number, AV rows use their reserved ranges`() {
         var orderId = 0L
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            val zBon = TestData.createZBonFullDay(shop, admin, nummer = 7L)
-            val tws = TestData.createTableWithSession("BNR1")
-            val session = TableSession.findById(tws.session.id)!!
-            val now = currentTimeStamp()
-            Bill.new {
-                this.employeeId = admin
-                this.tableSession = session
-                this.billNumber = "0123" // printed receipt number — Anhang E p. 84
-                this.billAmount = BigDecimal("10.00")
-                this.paidAmount = BigDecimal("10.00")
-                this.tips = BigDecimal.ZERO
-                this.startTime = now
-                this.endTime = now
-                this.zBon = zBon
-            }
-            orderId =
-                org.example.project.features.order.domain.models.Orders
-                    .new {
-                        this.orderNumber = "BNR-ORD"
-                        this.employee = admin
-                        this.tableSession = session
-                        this.orderStatus = org.example.project.core.domain.enums.order.OrderStatus.CONFIRMED
-                        this.orderTime = now
-                        this.orderTotal = BigDecimal("5.00")
-                        this.tseSigningStatus = org.example.project.core.domain.enums.tse.TseSigningStatus.PENDING
-                        this.isTraining = false
-                    }.id.value
-        }
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val zBon = db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 7L)
+        val tws = db.seed.tableSession("BNR1")
+        val session = tws.sessionId
+        val now = currentTimeStamp()
+        db.fiscal.bill(
+            employeeId = admin.id,
+            tableSessionId = session,
+            billNumber = "0123", // printed receipt number — Anhang E p. 84
+            billAmount = BigDecimal("10.00"),
+            paidAmount = BigDecimal("10.00"),
+            tips = BigDecimal.ZERO,
+            startTime = now,
+            endTime = now,
+            zBonId = zBon,
+        )
+        orderId =
+            db.fiscal.order(
+                orderNumber = "BNR-ORD",
+                employeeId = admin.id,
+                tableSessionId = session,
+                orderStatus = org.example.project.core.domain.enums.order.OrderStatus.CONFIRMED,
+                orderTime = now,
+                orderTotal = BigDecimal("5.00"),
+                tseSigningStatus = org.example.project.core.domain.enums.tse.TseSigningStatus.PENDING,
+                isTraining = false,
+            )
 
         val zip =
             runBlocking {

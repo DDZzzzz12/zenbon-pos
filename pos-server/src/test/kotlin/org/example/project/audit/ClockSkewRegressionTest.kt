@@ -5,15 +5,14 @@ import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.enums.setup.LogOperation
 import org.example.project.core.domain.enums.websocket.ChangeEntityType
 import org.example.project.features.audit.data.repository.EntryLogRepositoryImpl
-import org.example.project.features.audit.database.tables.EntryLogTable
-import org.example.project.testutils.TestDatabase
-import org.example.project.utils.dbQuery
-import org.jetbrains.exposed.v1.jdbc.insert
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.services.entryLogRow
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 
 /**
@@ -24,45 +23,36 @@ import org.junit.jupiter.api.Test
  * from the server's perspective, causing rows stamped during the skew window to be
  * permanently excluded — a silent data loss.
  *
- * The new path selects by [EntryLogTable.id] (autoincrement sequence), not by
- * `created_at`. This test proves that a row whose `created_at` is ~1 day in the
+ * The new path selects by `entry_log.id` (autoincrement sequence), not by
+ * `created_at` (on TestDb). This test proves that a row whose `created_at` is ~1 day in the
  * past is still delivered by [EntryLogRepositoryImpl.getChangesSince], because the
  * filter is `id > sinceSeq`, not `created_at > cursor`.
  */
+@Tag("testdb")
 @DisplayName("Clock-skew regression: getChangesSince selects by id, not by timestamp")
 class ClockSkewRegressionTest {
-    private val repository = EntryLogRepositoryImpl()
+    private lateinit var db: TestDbScope
+    private val repository by lazy { EntryLogRepositoryImpl(db.engine) }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
     }
 
     @AfterEach
-    fun tearDown() = TestDatabase.teardown()
+    fun tearDown() = db.close()
 
     /**
      * Insert a row with an explicit (past) [createdAt] and return its generated id.
      * Uses a raw table insert (same pattern as [EntryLogRetentionTest]) so we can
      * set `created_at` to an arbitrary timestamp, simulating clock skew.
      */
-    private suspend fun insertWithPastTimestamp(
+    private fun insertWithPastTimestamp(
         type: ChangeEntityType,
         operation: LogOperation,
         entityId: String,
         createdAt: LocalDateTime,
-    ): Long =
-        dbQuery {
-            val result =
-                EntryLogTable.insert {
-                    it[EntryLogTable.type] = type
-                    it[EntryLogTable.operation] = operation
-                    it[EntryLogTable.entityId] = entityId
-                    it[EntryLogTable.entityName] = "$type-$entityId"
-                    it[EntryLogTable.createdAt] = createdAt
-                }
-            result[EntryLogTable.id].value
-        }
+    ): Long = db.entryLogRow(type, operation, entityId, "$type-$entityId", createdAt)
 
     @Test
     fun `row with created_at in the past is still returned by getChangesSince`() =
@@ -81,7 +71,7 @@ class ClockSkewRegressionTest {
                 )
 
             // Call getChangesSince with sinceSeq = insertedId - 1 (so the row is in range).
-            val changes = dbQuery { repository.getChangesSince(sinceSeq = insertedId - 1, limit = 10) }
+            val changes = db.seed.read { repository.getChangesSince(sinceSeq = insertedId - 1, limit = 10) }
 
             // The row MUST be returned — selection is by id (sequence), not by created_at.
             assertEquals(1, changes.size, "exactly one row should be returned")
@@ -89,10 +79,10 @@ class ClockSkewRegressionTest {
             assertEquals("42", row.entityId, "the expected entity id must match")
             assertEquals(ChangeEntityType.PRODUCT, row.type)
             assertEquals(LogOperation.UPDATE, row.operation)
-            assertTrue(row.id.value >= insertedId, "returned row id must be >= inserted id")
+            assertTrue(row.id >= insertedId, "returned row id must be >= inserted id")
 
             // Sanity: a sinceSeq equal to the row's id excludes it (exclusive boundary).
-            val empty = dbQuery { repository.getChangesSince(sinceSeq = insertedId, limit = 10) }
+            val empty = db.seed.read { repository.getChangesSince(sinceSeq = insertedId, limit = 10) }
             assertEquals(0, empty.size, "sinceSeq equal to insertedId must exclude the row (exclusive)")
         }
 }

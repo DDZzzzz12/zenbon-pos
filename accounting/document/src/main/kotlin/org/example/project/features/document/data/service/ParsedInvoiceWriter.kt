@@ -8,11 +8,13 @@ import org.example.project.einvoice.model.EInvoiceAllowanceCharge
 import org.example.project.einvoice.model.EInvoiceFormat
 import org.example.project.einvoice.model.EInvoiceLine
 import org.example.project.einvoice.model.EInvoiceVatBreakdown
-import org.example.project.features.document.domain.models.Invoice
-import org.example.project.features.document.domain.repository.DocumentRepository
-import org.example.project.features.supplier.data.repository.SupplierRepositoryImpl
+import org.example.project.features.document.domain.models.InvoiceHeader
+import org.example.project.features.document.domain.repository.AllowanceChargeRow
+import org.example.project.features.document.domain.repository.InvoiceLineRow
+import org.example.project.features.document.domain.repository.InvoiceRecordRepository
+import org.example.project.features.document.domain.repository.VatBreakdownRow
+import org.example.project.features.supplier.data.service.InvoiceSupplierAssignment
 import org.example.project.features.supplier.data.service.SupplierResolution
-import org.example.project.features.supplier.data.service.SupplierResolver
 import org.slf4j.LoggerFactory
 
 /**
@@ -20,8 +22,13 @@ import org.slf4j.LoggerFactory
  * format-agnostic `:accounting-einvoice` parser and this project's persistence.
  *
  * The dependency runs one way only: this module may use `:accounting-einvoice`, never the reverse. The class
- * takes a repository and a model and nothing else — no Ktor, no Koin — so it can be exercised
- * directly from a test.
+ * takes a repository, an assignment and a model and nothing else — no Ktor, no Koin — so it can be
+ * exercised directly from a test. It opens no transaction: each call runs inside the caller's `tx.run`.
+ *
+ * ### Two steps, two transactions
+ * [write] stores the invoice; [linkSupplier] resolves and links its creditor. The caller runs them in
+ * **separate** transactions, the link after the invoice has committed, so a creditor resolution failure
+ * (on PostgreSQL a failed statement aborts its transaction) can cost the link but never the invoice.
  *
  * ### Provenance
  * Everything written here is marked `extraction_source = EINVOICE_XML`. That is not decoration: it
@@ -30,7 +37,7 @@ import org.slf4j.LoggerFactory
  * exactly that basis. `e_invoice_format` records *which* payload.
  *
  * ### Re-parsing replaces, it does not duplicate
- * Keyed on [DocumentRepository.getInvoiceBySourceDocument]: an invoice already extracted from the
+ * Keyed on [InvoiceRecordRepository.firstBySourceDocument]: an invoice already extracted from the
  * same source document is updated in place and its child rows replaced, matching the discipline
  * the legacy backfill uses. `source_document_id` is a plain index, not unique, so without this
  * check a second parse of one upload would leave two invoices behind and every downstream
@@ -39,20 +46,16 @@ import org.slf4j.LoggerFactory
  * An invoice with no source document (`sourceDocumentId == null`, a bare XRechnung XML) has no key
  * to match on and is always created.
  *
- * ### Full replace of the header
- * The update leg goes through [DocumentRepository.updateInvoice], which replaces every
+ * ### Full replace of the header, never the booking
+ * The update leg goes through [InvoiceRecordRepository.updateHeader], which replaces every
  * supplier-asserted field including the nulls. That is correct here — the parse result is a
  * complete picture of the invoice — and it means a term that disappeared from the re-issued XML is
- * cleared rather than left stale. Booking fields are untouched: they live on a separate table
+ * cleared rather than left stale. The booking is **never** written: it lives on a separate table
  * precisely so a re-parse cannot erase an operator's bookkeeping decision.
- *
- * Requires an ambient transaction — it reads and writes entities directly, like the repository it
- * calls.
  */
 class ParsedInvoiceWriter(
-    private val repository: DocumentRepository,
-    private val supplierResolver: SupplierResolver =
-        SupplierResolver(SupplierRepositoryImpl()),
+    private val invoices: InvoiceRecordRepository,
+    private val supplierAssignment: InvoiceSupplierAssignment,
 ) {
     private val logger = LoggerFactory.getLogger(ParsedInvoiceWriter::class.java)
 
@@ -75,36 +78,42 @@ class ParsedInvoiceWriter(
     }
 
     /**
-     * Persists [invoice], linked to [sourceDocumentId] when the payload arrived inside a stored
-     * file. Returns the invoice id, whether it was created or replaced.
+     * Persists [invoice] — the header (created, or replaced in full) and its three child sets — linked to
+     * [sourceDocumentId] when the payload arrived inside a stored file. Returns the invoice id, whether it
+     * was created or replaced. Writes no booking and links no creditor (see [linkSupplier]).
      */
     fun write(
         invoice: EInvoice,
         sourceDocumentId: Long?,
     ): Long {
-        val existing = sourceDocumentId?.let { repository.getInvoiceBySourceDocument(it) }
-        val written = writeHeader(invoice, sourceDocumentId, existing)
-        val invoiceId = written.id.value
+        val header = headerOf(invoice)
+        val existing = sourceDocumentId?.let { invoices.firstBySourceDocument(it) }
+        val invoiceId =
+            if (existing == null) {
+                invoices.create(sourceDocumentId, header).id
+            } else {
+                // Provenance travels with the content: the row being replaced may be a MANUAL one an
+                // operator typed; every field is about to come from the supplier's XML, so the label
+                // follows, or `updateInvoiceSupplierContent`'s read-only guard stays off on parsed content.
+                check(invoices.updateHeader(existing.id, header)) { "Invoice ${existing.id} vanished during re-parse" }
+                existing.id
+            }
 
-        // Master data resolution is best-effort: an unresolvable creditor should not cost us the
-        // invoice, which is still good on its own and can be linked by hand later.
-        //
-        // "Should not" rather than "cannot": this runs inside the caller's transaction, so a
-        // resolver failure that is a *database* error — a unique-violation on `supplier.vat_id`
-        // from two concurrent uploads of the same new creditor, say — leaves the transaction
-        // poisoned and the `replace…` calls below will fail regardless of this catch. The blast
-        // radius is bounded: parsing already runs in its own transaction after the document is
-        // committed, so the upload survives and the document lands in `FAILED`. Making resolution
-        // genuinely unable to fail the parse would need a savepoint around it.
-        runCatching { supplierResolver.resolveAndLink(written) }
-            .onSuccess { reportUnknownIban(invoiceId, invoice.paymentIban, it) }
-            .onFailure { logger.warn("Supplier resolution failed for invoice {}", invoiceId, it) }
-
-        repository.replaceVatBreakdown(invoiceId, invoice.vatBreakdown.map(::toVatRow))
-        repository.replaceInvoiceLines(invoiceId, invoice.lines.map(::toLineRow))
-        repository.replaceAllowancesCharges(invoiceId, invoice.allowancesCharges.map(::toAllowanceChargeRow))
-
+        invoices.replaceVatBreakdown(invoiceId, invoice.vatBreakdown.map(::toVatRow))
+        invoices.replaceLines(invoiceId, invoice.lines.map(::toLineRow))
+        invoices.replaceAllowancesCharges(invoiceId, invoice.allowancesCharges.map(::toAllowanceChargeRow))
         return invoiceId
+    }
+
+    /**
+     * Resolves and links the creditor of the stored invoice [invoiceId]; null when the invoice is gone.
+     * Reports an IBAN the creditor has never used. Run it in its own transaction, after [write]'s committed.
+     */
+    fun linkSupplier(invoiceId: Long): SupplierResolution? {
+        val invoice = invoices.findById(invoiceId) ?: return null
+        val resolution = supplierAssignment.assign(invoice)
+        reportUnknownIban(invoiceId, invoice.header.paymentIban, resolution)
+        return resolution
     }
 
     /**
@@ -129,90 +138,54 @@ class ParsedInvoiceWriter(
                 "verify the bank details over a known phone number before paying (payment-redirection risk).",
             invoiceId,
             iban,
-            resolution.supplier?.id?.value,
+            resolution.supplier?.id,
         )
     }
 
     /**
-     * The create and update argument lists are kept adjacent so a term added to one is visibly
-     * missing from the other. `updateInvoice` takes no defaults by design, and both legs stamp
-     * `extractionSource` — the update leg may be replacing a row captured by hand as `MANUAL`, so
-     * provenance has to move with the content. `sourceDocumentId` is identity rather
-     * than content and remains reachable only from the create leg.
+     * One header for both legs, every field named ([InvoiceHeader] has no defaults). `sourceDocumentId` is
+     * identity rather than content and is written by the create leg only.
      */
-    private fun writeHeader(
-        invoice: EInvoice,
-        sourceDocumentId: Long?,
-        existing: Invoice?,
-    ): Invoice =
-        if (existing == null) {
-            repository.createInvoice(
-                sourceDocumentId = sourceDocumentId,
-                eInvoiceFormat = formatCode(invoice.format),
-                extractionSource = EXTRACTION_SOURCE,
-                invoiceNumber = invoice.invoiceNumber,
-                issueDate = invoice.issueDate.atStartOfDay(),
-                dueDate = invoice.dueDate?.atStartOfDay(),
-                deliveryDate = invoice.deliveryDate?.atStartOfDay(),
-                currency = invoice.currency,
-                invoiceTypeCode = invoice.invoiceTypeCode ?: DEFAULT_INVOICE_TYPE_CODE,
-                precedingInvoiceReference = invoice.precedingInvoiceReference,
-                buyerReference = invoice.buyerReference,
-                sellerName = invoice.seller.name,
-                sellerVatId = invoice.seller.vatId,
-                sellerTaxNumber = invoice.seller.taxNumber,
-                sellerStreet = invoice.seller.street,
-                sellerZip = invoice.seller.zip,
-                sellerCity = invoice.seller.city,
-                sellerCountry = invoice.seller.country,
-                sellerPhone = invoice.seller.phone,
-                sellerEmail = invoice.seller.email,
-                paymentIban = invoice.paymentIban,
-                paymentReference = invoice.paymentReference,
-                paymentTermsText = invoice.paymentTermsText,
-                lineNetTotal = invoice.lineNetTotal,
-                taxExclusiveTotal = invoice.taxExclusiveTotal,
-                taxTotal = invoice.taxTotal,
-                taxInclusiveTotal = invoice.taxInclusiveTotal,
-                amountDue = invoice.amountDue,
-            )
-        } else {
-            repository.updateInvoice(
-                invoiceId = existing.id.value,
-                eInvoiceFormat = formatCode(invoice.format),
-                // Provenance travels with the content. The row being updated may be a MANUAL one an
-                // operator typed through `POST /api/documents/{id}/invoice`; every one of its
-                // fields is about to be replaced by a value read out of the supplier's XML, so the
-                // label has to follow, or `updateInvoiceSupplierContent`'s read-only guard — which
-                // keys on EINVOICE_XML — stays off on parsed content.
-                extractionSource = EXTRACTION_SOURCE,
-                invoiceNumber = invoice.invoiceNumber,
-                issueDate = invoice.issueDate.atStartOfDay(),
-                dueDate = invoice.dueDate?.atStartOfDay(),
-                deliveryDate = invoice.deliveryDate?.atStartOfDay(),
-                currency = invoice.currency,
-                invoiceTypeCode = invoice.invoiceTypeCode ?: DEFAULT_INVOICE_TYPE_CODE,
-                precedingInvoiceReference = invoice.precedingInvoiceReference,
-                buyerReference = invoice.buyerReference,
-                sellerName = invoice.seller.name,
-                sellerVatId = invoice.seller.vatId,
-                sellerTaxNumber = invoice.seller.taxNumber,
-                sellerStreet = invoice.seller.street,
-                sellerZip = invoice.seller.zip,
-                sellerCity = invoice.seller.city,
-                sellerCountry = invoice.seller.country,
-                sellerPhone = invoice.seller.phone,
-                sellerEmail = invoice.seller.email,
-                paymentIban = invoice.paymentIban,
-                paymentReference = invoice.paymentReference,
-                paymentTermsText = invoice.paymentTermsText,
-                lineNetTotal = invoice.lineNetTotal,
-                taxExclusiveTotal = invoice.taxExclusiveTotal,
-                taxTotal = invoice.taxTotal,
-                taxInclusiveTotal = invoice.taxInclusiveTotal,
-                amountDue = invoice.amountDue,
-            )
-        }
+    private fun headerOf(invoice: EInvoice): InvoiceHeader =
+        InvoiceHeader(
+            eInvoiceFormat = formatCode(invoice.format),
+            extractionSource = EXTRACTION_SOURCE,
+            invoiceNumber = invoice.invoiceNumber,
+            issueDate = invoice.issueDate.atStartOfDay(),
+            dueDate = invoice.dueDate?.atStartOfDay(),
+            deliveryDate = invoice.deliveryDate?.atStartOfDay(),
+            currency = invoice.currency,
+            invoiceTypeCode = invoice.invoiceTypeCode ?: DEFAULT_INVOICE_TYPE_CODE,
+            precedingInvoiceReference = invoice.precedingInvoiceReference,
+            buyerReference = invoice.buyerReference,
+            sellerName = invoice.seller.name.cutTo(255),
+            sellerVatId = invoice.seller.vatId,
+            sellerTaxNumber = invoice.seller.taxNumber,
+            sellerStreet = invoice.seller.street.cutTo(255),
+            sellerZip = invoice.seller.zip,
+            sellerCity = invoice.seller.city.cutTo(100),
+            sellerCountry = invoice.seller.country,
+            sellerPhone = invoice.seller.phone.cutTo(50),
+            sellerEmail = invoice.seller.email,
+            paymentIban = invoice.paymentIban,
+            paymentReference = invoice.paymentReference,
+            paymentTermsText = invoice.paymentTermsText.cutTo(255),
+            lineNetTotal = invoice.lineNetTotal,
+            taxExclusiveTotal = invoice.taxExclusiveTotal,
+            taxTotal = invoice.taxTotal,
+            taxInclusiveTotal = invoice.taxInclusiveTotal,
+            amountDue = invoice.amountDue,
+        )
+
+    /**
+     * Cuts supplier free text to its column width: EN 16931 sets no limit, and one long value must not cost the
+     * whole extraction (the original XML stays archived). Identifiers (numbers, VAT ID, IBAN, references, e-mail)
+     * are never cut, because a shortened one is a different value. Never leaves half a surrogate pair behind.
+     */
+    @JvmName("cutToOrNull")
+    private fun String?.cutTo(max: Int): String? = this?.cutTo(max)
+
+    private fun String.cutTo(max: Int): String = if (length <= max) this else take(max).let { if (it.last().isHighSurrogate()) it.dropLast(1) else it }
 
     /**
      * The `e_invoice_format` column's declared domain is `zugferd | factur-x | xrechnung | ubl`,
@@ -225,22 +198,22 @@ class ParsedInvoiceWriter(
     private fun LocalDate.atStartOfDay(): LocalDateTime = atTime(0, 0)
 
     private fun toVatRow(row: EInvoiceVatBreakdown) =
-        DocumentRepository.VatBreakdownRow(
+        VatBreakdownRow(
             vatCategoryCode = row.categoryCode,
             vatRate = row.rate,
             taxableAmount = row.taxableAmount,
             vatAmount = row.vatAmount,
             exemptionReasonCode = row.exemptionReasonCode,
-            exemptionReasonText = row.exemptionReasonText,
+            exemptionReasonText = row.exemptionReasonText.cutTo(500),
             // `description` is the per-line DATEV booking-text override, an internal bookkeeping
             // decision. An e-invoice has no such term, so it stays null rather than borrowing the
             // exemption text.
         )
 
     private fun toLineRow(line: EInvoiceLine) =
-        DocumentRepository.InvoiceLineRow(
+        InvoiceLineRow(
             lineId = line.lineId,
-            itemName = line.itemName,
+            itemName = line.itemName.cutTo(500),
             quantity = line.quantity,
             unitCode = line.unitCode,
             netUnitPrice = line.netUnitPrice,
@@ -254,7 +227,7 @@ class ParsedInvoiceWriter(
         )
 
     private fun toAllowanceChargeRow(row: EInvoiceAllowanceCharge) =
-        DocumentRepository.AllowanceChargeRow(
+        AllowanceChargeRow(
             isCharge = row.isCharge,
             amount = row.amount,
             vatCategoryCode = row.vatCategoryCode,
@@ -262,6 +235,6 @@ class ParsedInvoiceWriter(
             baseAmount = row.baseAmount,
             percentage = row.percentage,
             reasonCode = row.reasonCode,
-            reasonText = row.reasonText,
+            reasonText = row.reasonText.cutTo(500),
         )
 }

@@ -12,31 +12,26 @@ import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchLineKind
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.audit.database.tables.TransactionAuditLogTable
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.database.tables.BillTable
-import org.example.project.features.document.database.tables.DocumentTable
-import org.example.project.features.employee.database.tables.EmployeePermissionGroupTable
-import org.example.project.features.employee.database.tables.PermissionGroupCapabilityTable
-import org.example.project.features.employee.database.tables.PermissionGroupTable
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
+import org.example.project.features.employee.domain.repository.EmployeeRepository
+import org.example.project.features.employee.domain.repository.PermissionGroupRepository
+import org.example.project.features.kassenbuch.domain.models.KassenbuchHeaderRecord
 import org.example.project.features.kassenbuch.domain.service.KassenbuchService
-import org.example.project.features.zBon.database.tables.EmployeeTipPayoutTable
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.testutils.TippedDayFixture
-import org.example.project.testutils.TippedDayFixture.Sale
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.SeededTippedDay.Sale
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.ClosingTippedDay
+import org.example.project.testutils.seed.closing.header
+import org.example.project.testutils.seed.closing.headers
+import org.example.project.testutils.seed.closing.linesOf
+import org.example.project.testutils.seed.fiscal.count
+import org.example.project.testutils.seed.fiscal.transactionAuditRows
+import org.example.project.testutils.seed.testDbApp
+import org.example.project.testutils.seed.zbon.cashBookById
+import org.example.project.testutils.seed.zbon.zBon
 import org.example.project.testutils.testJson
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.insertAndGetId
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
-import org.jetbrains.exposed.v1.jdbc.update
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
@@ -57,9 +52,11 @@ import kotlin.test.assertTrue
  * failure that matters.
  */
 @DisplayName("Employee-tip payout inside the Z-Bon (F58)")
+@Tag("testdb")
 class ZBonInClosingTipPayoutTest {
     private val deviceId = "tip-closing-device"
-    private val fixture = TippedDayFixture(deviceId, "TIC")
+    private lateinit var db: TestDbScope
+    private val fixture by lazy { ClosingTippedDay(db.seed, deviceId, "TIC") }
 
     private val day =
         listOf(
@@ -88,7 +85,10 @@ class ZBonInClosingTipPayoutTest {
 
     @Test
     fun `the open-period preview lists each employee's tips, split cash and card`() =
-        testApp(setupData = { fixture.seed(day) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(day)
+        }) { client, _ ->
             val response = fixture.openPeriodTips(client)
             assertEquals(HttpStatusCode.OK, response.status, response.bodyAsText())
             val tips =
@@ -116,7 +116,10 @@ class ZBonInClosingTipPayoutTest {
 
     @Test
     fun `payouts in the closing are booked, signed and swept into that same closing`() =
-        testApp(setupData = { fixture.seed(day) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(day)
+        }) { client, _ ->
             ShopConfigurationManager.setTseConfig(TseConfigDto.TseConfig(mode = TseMode.SIMULATION, timeAdminPin = "86420"))
             val zBon =
                 try {
@@ -131,12 +134,13 @@ class ZBonInClosingTipPayoutTest {
                 assertDecimal(it.tipTotal, it.paidOut)
             }
 
-            transaction {
-                val aggregate = KassenbuchHeader.all().single { it.isZbonAggregate }
+            run {
+                val aggregate = db.headers().single { it.isZbonAggregate }
                 assertDecimal("47.00", aggregate.totalAmount.toPlainString(), "the aggregate still books the day's takings, tips included")
                 assertDecimal(
                     "9.00",
-                    aggregate.lineItems
+                    db.seed
+                        .linesOf(aggregate.id)
                         .single { it.kind == KassenbuchLineKind.EMPLOYEE_TIP }
                         .vorzBetrag
                         .toPlainString(),
@@ -146,35 +150,27 @@ class ZBonInClosingTipPayoutTest {
                 assertEquals(2, payouts.size)
                 payouts.forEach { header ->
                     assertEquals(KassenbuchEntryType.CASH_WITHDRAWAL, header.entryType)
-                    assertEquals(zBon.id, header.zBon?.id?.value, "${header.belegNr}: booked IN this closing")
+                    assertEquals(zBon.id, header.zBonId, "${header.belegNr}: booked IN this closing")
                     assertTrue(header.isLocked, "${header.belegNr}: swept by this closing")
-                    assertTrue(header.cashBook.isFiscal)
+                    assertTrue(db.seed.cashBookById(header.cashBookId).isFiscal)
                     assertNotNull(header.linkedDocumentId, "${header.belegNr}: an Eigenbeleg, as for every payout")
-                    assertNotNull(header.tseTransaction, "${header.belegNr}: TSE-signed in phase 2")
+                    assertNotNull(header.tseTransactionId, "${header.belegNr}: TSE-signed in phase 2")
                     assertTrue(header.belegNr > aggregate.belegNr, "booked after the aggregate whose line credits the tips")
                     assertTrue(header.belegtext.startsWith("TA:Trinkgeld-Auszahlung"), header.belegtext)
                 }
-                val links = EmployeeTipPayoutTable.selectAll().toList()
-                assertEquals(setOf(zBon.id), links.map { it[EmployeeTipPayoutTable.zBonId].value }.toSet(), "linked to the closing whose tips they pay")
-                assertEquals(payouts.map { it.id.value }.toSet(), links.map { it[EmployeeTipPayoutTable.kassenbuchHeaderId]?.value }.toSet())
+                val links = db.sql.rows("SELECT zbon_id, kassenbuch_header_id FROM employee_tip_payout ORDER BY id")
+                assertEquals(setOf(zBon.id), links.map { it["zbon_id"] as Long }.toSet(), "linked to the closing whose tips they pay")
+                assertEquals(payouts.map { it.id }.toSet(), links.map { it["kassenbuch_header_id"] as Long? }.toSet())
 
-                val closing = ZBon.findById(zBon.id)!!
+                val closing = db.seed.zBon(zBon.id)
                 assertDecimal("47.00", closing.cashRevenue.toPlainString(), "takings are unchanged by the payout")
                 assertDecimal("-9.00", closing.expenses.toPlainString(), "the payouts leave the drawer in this closing")
                 assertDecimal("38.00", closing.closingBalance.toPlainString(), "expected cash at closing excludes the paid-out tips")
 
+                val audit = db.transactionAuditRows().filter { it.operation == "PAY_OUT_EMPLOYEE_TIP" }
                 listOf(payouts[0], payouts[1]).forEach { header ->
-                    val row =
-                        TransactionAuditLogTable
-                            .selectAll()
-                            .where { TransactionAuditLogTable.operation eq "PAY_OUT_EMPLOYEE_TIP" }
-                            .single { it[TransactionAuditLogTable.entityId] == header.id.value.toString() }
-                    assertEquals(
-                        header.tseTransaction!!
-                            .id.value
-                            .toString(),
-                        row[TransactionAuditLogTable.fiscalRecordId],
-                    )
+                    val row = audit.single { it.entityId == header.id.toString() }
+                    assertEquals(header.tseTransactionId!!.toString(), row.fiscalRecordId)
                 }
             }
             assertDecimal("38.00", kassenbuch().getCurrentBalance(null), "the book balance carries the payouts")
@@ -182,7 +178,10 @@ class ZBonInClosingTipPayoutTest {
 
     @Test
     fun `the drawer count is compared against the drawer after the payouts`() =
-        testApp(setupData = { fixture.seed(day) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(day)
+        }) { client, _ ->
             closeOk(client, ZBonDto.CreateZBonRequestDto(countedAmount = "38.00", tipPayouts = everything()))
             assertEquals(0, differenceEntries(), "38.00 counted after paying out 9.00 of tips is an exact drawer")
         }
@@ -190,12 +189,13 @@ class ZBonInClosingTipPayoutTest {
     /** Negative control for the count: without the payouts, the same 38.00 is a 9.00 shortage. */
     @Test
     fun `negative control - the same count without payouts books a shortage of the tips`() =
-        testApp(setupData = { fixture.seed(day) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(day)
+        }) { client, _ ->
             closeOk(client, ZBonDto.CreateZBonRequestDto(countedAmount = "38.00"))
-            transaction {
-                val difference = KassenbuchHeader.all().single { it.entryType == KassenbuchEntryType.CASH_SHORTAGE }
-                assertDecimal("-9.00", difference.totalAmount.toPlainString())
-            }
+            val difference = db.headers().single { it.entryType == KassenbuchEntryType.CASH_SHORTAGE }
+            assertDecimal("-9.00", difference.totalAmount.toPlainString())
         }
 
     // ============================================
@@ -204,7 +204,10 @@ class ZBonInClosingTipPayoutTest {
 
     @Test
     fun `an over-limit payout refuses the closing and books nothing, not even the count`() =
-        testApp(setupData = { fixture.seed(day) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(day)
+        }) { client, _ ->
             val documents = documentCount()
             val response =
                 fixture.closeWith(
@@ -222,10 +225,11 @@ class ZBonInClosingTipPayoutTest {
 
     @Test
     fun `an open table refuses the closing before any payout is booked`() =
-        testApp(setupData = {
+        testDbApp(setupData = {
+            db = it
             fixture.seed(day)
             fixture.leaveTableOpen()
-        }) { client ->
+        }) { client, _ ->
             val documents = documentCount()
             val response = fixture.closeWith(client, ZBonDto.CreateZBonRequestDto(countedAmount = "38.00", tipPayouts = everything()))
             assertEquals(HttpStatusCode.Conflict, response.status, response.bodyAsText())
@@ -235,10 +239,16 @@ class ZBonInClosingTipPayoutTest {
 
     @Test
     fun `an operator without CASHBOOK_WRITE gets a 403 for payouts and nothing is written`() =
-        testApp(setupData = {
+        testDbApp(setupData = {
+            db = it
             fixture.seed(day)
-            moveToGroup("cashier", ZBON_CLOSER_ONLY, setOf(Capability.SELF_READ, Capability.ZBON_READ, Capability.ZBON_CLOSE))
-        }) { client ->
+            moveToGroup(
+                it,
+                "cashier",
+                ZBON_CLOSER_ONLY,
+                setOf(Capability.SELF_READ, Capability.ZBON_READ, Capability.ZBON_CLOSE),
+            )
+        }) { client, _ ->
             val documents = documentCount()
             val response = fixture.closeWith(client, ZBonDto.CreateZBonRequestDto(tipPayouts = everything()), username = "cashier")
             assertEquals(HttpStatusCode.Forbidden, response.status, response.bodyAsText())
@@ -256,14 +266,16 @@ class ZBonInClosingTipPayoutTest {
 
     @Test
     fun `a cash-book reader may see the open-period tips but not pay them out`() =
-        testApp(setupData = {
+        testDbApp(setupData = {
+            db = it
             fixture.seed(day)
             moveToGroup(
+                it,
                 "cashier",
                 CASHBOOK_READER,
                 setOf(Capability.SELF_READ, Capability.ZBON_READ, Capability.ZBON_CLOSE, Capability.CASHBOOK_READ),
             )
-        }) { client ->
+        }) { client, _ ->
             // The preview books nothing, so it is a read: CASHBOOK_READ, like the dialog's other lookups.
             val preview = fixture.openPeriodTips(client, username = "cashier")
             assertEquals(HttpStatusCode.OK, preview.status, preview.bodyAsText())
@@ -277,15 +289,15 @@ class ZBonInClosingTipPayoutTest {
 
     @Test
     fun `an employee without tips, a repeated employee and a malformed amount are refused`() =
-        testApp(setupData = { fixture.seed(day) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(day)
+        }) { client, _ ->
             val cashier =
-                transaction {
-                    Employee
-                        .all()
-                        .single { it.username == "cashier" }
-                        .id.value
-                        .toString()
-                }
+                db.seed
+                    .employeeByUsername("cashier")
+                    .id
+                    .toString()
             val documents = documentCount()
 
             val noTips = fixture.closeWith(client, ZBonDto.CreateZBonRequestDto(tipPayouts = listOf(payout(cashier, "1.00"))))
@@ -310,17 +322,29 @@ class ZBonInClosingTipPayoutTest {
 
     @Test
     fun `an empty payout list closes exactly as before`() =
-        testApp(setupData = { fixture.seed(day) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(day)
+        }) { client, _ ->
             val zBon = closeOk(client, ZBonDto.CreateZBonRequestDto(tipPayouts = emptyList()))
             assertEquals(0, payoutRows())
             assertEquals(0, payoutEntries().size)
             assertDecimal("5.00", zBon.tipPayouts.single { it.employeeId == anna() }.remaining, "everything stays open")
-            transaction { assertDecimal("47.00", ZBon.findById(zBon.id)!!.closingBalance.toPlainString()) }
+            assertDecimal(
+                "47.00",
+                db.seed
+                    .zBon(zBon.id)
+                    .closingBalance
+                    .toPlainString(),
+            )
         }
 
     @Test
     fun `the remainder is paid after the closing, into the next period, up to the tip and no further`() =
-        testApp(setupData = { fixture.seed(day) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(day)
+        }) { client, _ ->
             val zBon = closeOk(client, ZBonDto.CreateZBonRequestDto(tipPayouts = listOf(payout(anna(), "2.00"))))
             assertDecimal("3.00", zBon.tipPayouts.single { it.employeeId == anna() }.remaining, "the reduced row leaves 3.00 open")
 
@@ -331,11 +355,9 @@ class ZBonInClosingTipPayoutTest {
             assertDecimal("5.00", result.status.paidOut, "in-closing and after-closing payouts count against the same tips")
             assertEquals(2, result.status.payouts.size)
 
-            transaction {
-                val header = KassenbuchHeader.findById(result.kassenbuchHeaderId!!)!!
-                assertNull(header.zBon, "a payout after the closing is open business of the NEXT period")
-                assertTrue(!header.isLocked)
-            }
+            val header = db.seed.header(result.kassenbuchHeaderId!!)
+            assertNull(header.zBonId, "a payout after the closing is open business of the NEXT period")
+            assertTrue(!header.isLocked)
 
             val tooMuch = fixture.payOut(client, zBon.id, anna(), "0.01")
             assertEquals(HttpStatusCode.Conflict, tooMuch.status, "nothing is left to pay")
@@ -343,7 +365,10 @@ class ZBonInClosingTipPayoutTest {
 
     @Test
     fun `an in-closing payout can be stornoed after the closing, freeing its amount`() =
-        testApp(setupData = { fixture.seed(day) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(day)
+        }) { client, _ ->
             val zBon = closeOk(client, ZBonDto.CreateZBonRequestDto(tipPayouts = listOf(payout(bert(), "4.00"))))
             val record =
                 zBon.tipPayouts
@@ -360,7 +385,10 @@ class ZBonInClosingTipPayoutTest {
     /** One payload definition for both paths: the same amount signs the identical processData. */
     @Test
     fun `an in-closing payout signs the same payload as a payout after the closing`() =
-        testApp(setupData = { fixture.seed(day) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(day)
+        }) { client, _ ->
             ShopConfigurationManager.setTseConfig(TseConfigDto.TseConfig(mode = TseMode.SIMULATION, timeAdminPin = "86420"))
             try {
                 val zBon = closeOk(client, ZBonDto.CreateZBonRequestDto(tipPayouts = listOf(payout(anna(), "2.00"))))
@@ -368,12 +396,14 @@ class ZBonInClosingTipPayoutTest {
             } finally {
                 ShopConfigurationManager.setTseConfig(TseConfigDto.TseConfig(mode = TseMode.DISABLED, timeAdminPin = "86420"))
             }
-            transaction {
-                val (inClosing, after) = payoutEntries().sortedBy { it.id.value }.map { assertNotNull(it.tseTransaction) }
-                assertEquals(inClosing.processType, after.processType)
-                assertNotNull(inClosing.processDataHash)
-                assertEquals(inClosing.processDataHash, after.processDataHash, "byte-identical signed processData")
-            }
+            val (inClosing, after) =
+                payoutEntries().sortedBy { it.id }.map {
+                    val tseId = assertNotNull(it.tseTransactionId)
+                    db.sql.rows("SELECT process_type, process_data_hash FROM tse_transaction WHERE id = ?", tseId).single()
+                }
+            assertEquals(inClosing["process_type"], after["process_type"])
+            assertNotNull(inClosing["process_data_hash"])
+            assertEquals(inClosing["process_data_hash"], after["process_data_hash"], "byte-identical signed processData")
         }
 
     // ============================================
@@ -389,66 +419,47 @@ class ZBonInClosingTipPayoutTest {
         return testJson.decodeFromString(ZBonDto.ZBonResponseDto.serializer(), response.bodyAsText())
     }
 
-    private fun documentCount(): Long = transaction { DocumentTable.selectAll().count() }
+    private fun documentCount(): Long = db.count("documents")
 
     private fun assertNothingWritten(documentsBefore: Long) {
-        transaction {
-            assertEquals(0, ZBon.all().count(), "no closing")
-            assertEquals(0, KassenbuchHeader.all().count(), "no Kassenbuch entry — payout, count difference or aggregate")
-            assertEquals(0, EmployeeTipPayoutTable.selectAll().count(), "no payout link row")
-            assertEquals(documentsBefore, DocumentTable.selectAll().count(), "no Eigenbeleg")
-            assertEquals(3, BillTable.selectAll().count { it[BillTable.zBonId] == null }, "every bill still open")
-        }
+        assertEquals(0, db.count("zbon"), "no closing")
+        assertEquals(0, db.count("kassenbuch_header"), "no Kassenbuch entry — payout, count difference or aggregate")
+        assertEquals(0, db.count("employee_tip_payout"), "no payout link row")
+        assertEquals(documentsBefore, db.count("documents"), "no Eigenbeleg")
+        assertEquals(3, db.sql.long("SELECT count(*) FROM bill WHERE zbon_id IS NULL"), "every bill still open")
     }
 
     /** Kassenbuch entries carrying an EMPLOYEE_TIP line, excluding the closing's own aggregate. */
-    private fun payoutEntries(): List<KassenbuchHeader> =
-        transaction {
-            KassenbuchHeader
-                .all()
-                .filter { !it.isZbonAggregate && it.lineItems.any { li -> li.kind == KassenbuchLineKind.EMPLOYEE_TIP } }
-                .sortedBy { it.belegNr }
-        }
+    private fun payoutEntries(): List<KassenbuchHeaderRecord> =
+        db
+            .headers()
+            .filter { !it.isZbonAggregate && db.seed.linesOf(it.id).any { li -> li.kind == KassenbuchLineKind.EMPLOYEE_TIP } }
+            .sortedBy { it.belegNr }
 
     private fun differenceEntries(): Int =
-        transaction {
-            KassenbuchHeader.all().count {
-                it.entryType == KassenbuchEntryType.CASH_SURPLUS || it.entryType == KassenbuchEntryType.CASH_SHORTAGE
-            }
+        db.headers().count {
+            it.entryType == KassenbuchEntryType.CASH_SURPLUS || it.entryType == KassenbuchEntryType.CASH_SHORTAGE
         }
 
-    private fun payoutRows(): Int = transaction { EmployeeTipPayoutTable.selectAll().count().toInt() }
+    private fun payoutRows(): Int = db.count("employee_tip_payout").toInt()
 
     private fun kassenbuch(): KassenbuchService = GlobalContext.get().get()
 
-    /** Re-homes [username] into a fresh group holding exactly [capabilities]. */
+    /**
+     * Re-homes [username] into a fresh group holding exactly [capabilities], through the permission-group and employee
+     * repositories (the H2 test inserted the group, its capability rows and the assignment with table objects).
+     */
     private fun moveToGroup(
+        scope: TestDbScope,
         username: String,
         code: String,
         capabilities: Set<Capability>,
     ) {
-        transaction {
-            val now = currentTimeStamp()
-            val groupId =
-                PermissionGroupTable.insertAndGetId {
-                    it[PermissionGroupTable.code] = code
-                    it[name] = code
-                    it[description] = "test group"
-                    it[isSystem] = false
-                    it[isDeletable] = true
-                    it[createdAt] = now
-                    it[updatedAt] = now
-                }
-            capabilities.forEach { capability ->
-                PermissionGroupCapabilityTable.insert {
-                    it[group] = groupId
-                    it[this.capability] = capability.name
-                }
-            }
-            val employee = Employee.all().single { it.username == username }
-            EmployeePermissionGroupTable.update({ EmployeePermissionGroupTable.employee eq employee.id }) {
-                it[group] = groupId
-            }
+        val seed = scope.seed
+        val employee = seed.employeeByUsername(username).id
+        seed.write {
+            check(seed.repository<PermissionGroupRepository>().createGroup(code, code, "test group", capabilities)) { "group $code exists" }
+            check(seed.repository<EmployeeRepository>().setPermissionGroupByCode(employee, code)) { "no employee $username" }
         }
     }
 

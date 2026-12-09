@@ -4,56 +4,47 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.enums.tse.TseEntityType
 import org.example.project.core.domain.enums.tse.TseLateSigningReason
 import org.example.project.core.domain.enums.tse.TseSigningStatus
-import org.example.project.features.bill.domain.models.Bill
 import org.example.project.features.bill.domain.service.BillService
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.tse.data.repository.TseLateSigningRepositoryImpl
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.features.tse.domain.repository.TseLateSigningRepository
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.sales.BillRow
+import org.example.project.testutils.seed.sales.historicBill
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
-import java.math.BigDecimal
+import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-/** A single-bill read carries the Nachsignierung note (tse_late_signing); a bill signed on time none. */
+/**
+ * A single-bill read carries the Nachsignierung note (tse_late_signing); a bill signed on time none. On TestDb (step 5
+ * S4e): the QUEUED bills are historic rows (the row builder), the note goes through `TseLateSigningRepository`.
+ */
+@Tag("testdb")
 class BillSigningNoteTest {
-    private fun newBill(
+    private fun TestSeed.newBill(
         number: String,
-        admin: Employee,
-    ): Long =
-        transaction {
-            val tws = TestData.createTableWithSession("BSN$number")
-            val now = currentTimeStamp()
-            Bill
-                .new {
-                    this.employeeId = admin
-                    this.tableSession = TableSession.findById(tws.session.id)!!
-                    this.billNumber = number
-                    this.billAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.tseSigningStatus = TseSigningStatus.QUEUED
-                }.id.value
-        }
+        admin: UUID,
+    ): Long {
+        val tws = tableWithSession("BSN$number")
+        val now = currentTimeStamp()
+        return historicBill(BillRow(admin, tws.sessionId, number, "10.00", "10.00", now, now, signingStatus = TseSigningStatus.QUEUED))
+    }
 
     @Test
     fun `a queued bill's detail carries its reason, and a bill never queued carries none`() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                val admin = TestData.createAdmin()
-                val queuedId = newBill("7001", admin)
-                val onTimeId = newBill("7002", admin)
-                transaction {
-                    TseLateSigningRepositoryImpl().recordQueued(
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                val admin = db.seed.admin().id
+                val queuedId = db.seed.newBill("7001", admin)
+                val onTimeId = db.seed.newBill("7002", admin)
+                db.seed.write {
+                    db.seed.repository<TseLateSigningRepository>().recordQueued(
                         TseEntityType.BILL,
                         queuedId.toString(),
                         currentTimeStamp(),
@@ -72,5 +63,5 @@ class BillSigningNoteTest {
                 assertNull(runBlocking { service.getBillByNumber("7002") }.tseSigningNote)
                 assertNull(runBlocking { service.getBillById(onTimeId.toString()) }.tseSigningNote)
             },
-        ) { _ -> }
+        ) { _, _ -> }
 }

@@ -1,6 +1,6 @@
 package org.example.project.features.supplier.data.service
 
-import org.example.project.features.supplier.domain.models.Supplier
+import org.example.project.features.supplier.domain.models.SupplierRecord
 
 /**
  * What resolution decided, for the caller to surface.
@@ -15,7 +15,7 @@ import org.example.project.features.supplier.domain.models.Supplier
  * Persisting the warning is the capture UI's problem, not this layer's.
  */
 data class SupplierResolution(
-    val supplier: Supplier?,
+    val supplier: SupplierRecord?,
     val created: Boolean,
     val ibanWasUnknown: Boolean,
 )

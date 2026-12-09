@@ -252,7 +252,7 @@ fun Routing.statisticsRoutes() {
             /**
              * Get sales trends.
              *
-             * Description: Turnover over time, for the trend chart. The required `start_date` and `end_date` query parameters bound the window as ISO-8601 date-times. `employee_id` narrows to one employee and `training_only=true` switches to training-mode data — both are manager-only; without them a caller sees their own figures.
+             * Description: Turnover over time, for the trend chart. Every series sums the overview's `totalRevenue` (paid less employee tips, over the same revenue bills), so the chart adds up to the headline above it. The required `start_date` and `end_date` query parameters bound the window as ISO-8601 date-times. `employee_id` narrows to one employee and `training_only=true` switches to training-mode data — both are manager-only; without them a caller sees their own figures.
              *
              * Tag: statistics
              * Response: 400 start_date or end_date is missing, or is not an ISO-8601 date-time.

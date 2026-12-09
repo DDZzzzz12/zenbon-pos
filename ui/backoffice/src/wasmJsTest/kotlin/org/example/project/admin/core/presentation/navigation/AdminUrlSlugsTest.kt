@@ -33,6 +33,13 @@ class AdminUrlSlugsTest {
     }
 
     @Test
+    fun `the address suffix is a fragment, never a path segment`() {
+        // bindToBrowserNavigation appends a custom mapper's result to origin + pathname verbatim (rt77 N6).
+        assertEquals("#permission-groups", AdminUrlSlugs.asFragment("permission-groups"))
+        assertEquals("#document-detail/42", AdminUrlSlugs.asFragment("document-detail/42"))
+    }
+
+    @Test
     fun `a missing path argument or a foreign route has no slug`() {
         assertNull(AdminUrlSlugs.slugOf("${p}DocumentDetailRoute/{documentId}", emptyMap()))
         assertNull(AdminUrlSlugs.slugOf("some.other.Thing", emptyMap()))
@@ -51,12 +58,47 @@ class AdminUrlSlugsTest {
     fun `every route name survives the round trip`() {
         val names =
             listOf(
-                "Dashboard", "Products", "Tables", "FloorPlanEditor", "Staff", "TseAdmin", "TseFindings", "Terminals",
-                "PermissionGroups", "ScheduledJobs", "Update", "Analytics", "DailyReport", "ZBonList", "AuditLog",
-                "Settings", "Kassenbuch", "ZBonDetail", "FirstTerminalSetup", "Vouchers", "Printer", "Kassenmeldung",
-                "DataExport", "Documents", "DocumentDetail", "Suppliers", "BankAccounts", "SupplierDetail",
-                "InvoiceCapture", "InvoiceEdit", "Invoices", "SalesInvoices", "SalesInvoiceEditor", "SalesInvoiceEdit",
-                "Debtors", "DebtorDetail", "DebtorCreate", "Allocations", "Contracts", "ContractDetail", "CustomExport",
+                "Dashboard",
+                "Products",
+                "Tables",
+                "FloorPlanEditor",
+                "Staff",
+                "TseAdmin",
+                "TseFindings",
+                "Terminals",
+                "PermissionGroups",
+                "ScheduledJobs",
+                "Update",
+                "Analytics",
+                "DailyReport",
+                "ZBonList",
+                "AuditLog",
+                "Settings",
+                "Kassenbuch",
+                "ZBonDetail",
+                "FirstTerminalSetup",
+                "Vouchers",
+                "Printer",
+                "Kassenmeldung",
+                "DataExport",
+                "Documents",
+                "DocumentDetail",
+                "Suppliers",
+                "BankAccounts",
+                "SupplierDetail",
+                "InvoiceCapture",
+                "InvoiceEdit",
+                "Invoices",
+                "SalesInvoices",
+                "SalesInvoiceEditor",
+                "SalesInvoiceEdit",
+                "Debtors",
+                "DebtorDetail",
+                "DebtorCreate",
+                "Allocations",
+                "Contracts",
+                "ContractDetail",
+                "CustomExport",
                 "ScannerDev",
             )
         for (name in names) {

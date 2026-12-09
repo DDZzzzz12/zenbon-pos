@@ -106,6 +106,7 @@ constraint employee_permission_group.employee_permission_group_pkey type=p def=P
 constraint employee_permission_group.fk_employee_permission_group_employee_id__employee_id type=f def=FOREIGN KEY (employee_id) REFERENCES employees(employee_id) ON UPDATE RESTRICT ON DELETE CASCADE
 constraint employee_permission_group.fk_employee_permission_group_group_id__id type=f def=FOREIGN KEY (group_id) REFERENCES permission_group(id) ON UPDATE RESTRICT ON DELETE RESTRICT
 constraint employee_tip_payout.employee_tip_payout_kassenbuch_header_id_unique type=u def=UNIQUE (kassenbuch_header_id)
+constraint employee_tip_payout.employee_tip_payout_method_entry type=c def=CHECK ((((method)::text = 'CASH'::text) = (kassenbuch_header_id IS NOT NULL)))
 constraint employee_tip_payout.employee_tip_payout_pkey type=p def=PRIMARY KEY (id)
 constraint employee_tip_payout.employee_tip_payout_reverses_payout_id_unique type=u def=UNIQUE (reverses_payout_id)
 constraint employee_tip_payout.fk_employee_tip_payout_created_by_employee_id__employee_id type=f def=FOREIGN KEY (created_by_employee_id) REFERENCES employees(employee_id) ON UPDATE RESTRICT ON DELETE RESTRICT
@@ -148,6 +149,8 @@ constraint invoice_line.invoice_line_pkey type=p def=PRIMARY KEY (id)
 constraint invoice_vat_breakdown.fk_invoice_vat_breakdown_invoice_id__id type=f def=FOREIGN KEY (invoice_id) REFERENCES invoice(id) ON UPDATE RESTRICT ON DELETE CASCADE
 constraint invoice_vat_breakdown.invoice_vat_breakdown_pkey type=p def=PRIMARY KEY (id)
 constraint issue_report_settings.issue_report_settings_pkey type=p def=PRIMARY KEY (id)
+constraint issue_report_settings.issue_report_settings_singleton_chk type=c def=CHECK ((id = 1))
+constraint issue_report_settings.issue_report_settings_token_pair_chk type=c def=CHECK ((((token_ciphertext IS NULL) AND (token_nonce IS NULL) AND (token_set_at IS NULL)) OR ((token_ciphertext IS NOT NULL) AND (token_nonce IS NOT NULL) AND (token_set_at IS NOT NULL))))
 constraint item_extras.fk_item_extras_group_id__id type=f def=FOREIGN KEY (group_id) REFERENCES choice_group(id) ON UPDATE RESTRICT ON DELETE RESTRICT
 constraint item_extras.fk_item_extras_order_item_id__id type=f def=FOREIGN KEY (order_item_id) REFERENCES t_order_item(id) ON UPDATE RESTRICT ON DELETE RESTRICT
 constraint item_extras.fk_item_extras_product_extras_id__id type=f def=FOREIGN KEY (product_extras_id) REFERENCES product_extras(id) ON UPDATE RESTRICT ON DELETE RESTRICT
@@ -157,6 +160,7 @@ constraint item_transfer.fk_item_transfer_from_table_id__table_session_id type=f
 constraint item_transfer.fk_item_transfer_order_item_id__id type=f def=FOREIGN KEY (order_item_id) REFERENCES t_order_item(id) ON UPDATE RESTRICT ON DELETE RESTRICT
 constraint item_transfer.fk_item_transfer_to_table_id__table_session_id type=f def=FOREIGN KEY (to_table_id) REFERENCES table_session(table_session_id) ON UPDATE RESTRICT ON DELETE RESTRICT
 constraint item_transfer.item_transfer_pkey type=p def=PRIMARY KEY (id)
+constraint item_transfer.item_transfer_shape_chk type=c def=CHECK (((order_item_id IS NULL) <> (order_item_ids IS NULL)))
 constraint job_executions.fk_job_executions_job_id__id type=f def=FOREIGN KEY (job_id) REFERENCES scheduled_jobs(id) ON UPDATE RESTRICT ON DELETE RESTRICT
 constraint job_executions.job_executions_pkey type=p def=PRIMARY KEY (id)
 constraint kassenbuch_header.fk_kassenbuch_header_cash_book_id__id type=f def=FOREIGN KEY (cash_book_id) REFERENCES cash_book(id) ON UPDATE RESTRICT ON DELETE RESTRICT
@@ -169,6 +173,7 @@ constraint kassenbuch_header.fk_kassenbuch_header_tse_transaction_id__id type=f 
 constraint kassenbuch_header.fk_kassenbuch_header_zbon_id__zbon_id type=f def=FOREIGN KEY (zbon_id) REFERENCES zbon(zbon_id) ON UPDATE RESTRICT ON DELETE RESTRICT
 constraint kassenbuch_header.kassenbuch_header_linked_document_id_unique type=u def=UNIQUE (linked_document_id)
 constraint kassenbuch_header.kassenbuch_header_pkey type=p def=PRIMARY KEY (id)
+constraint kassenbuch_header.uq_kassenbuch_header_cash_book_beleg_nr type=u def=UNIQUE (cash_book_id, beleg_nr)
 constraint kassenbuch_line_item.fk_kassenbuch_line_item_header_id__id type=f def=FOREIGN KEY (header_id) REFERENCES kassenbuch_header(id) ON UPDATE RESTRICT ON DELETE CASCADE
 constraint kassenbuch_line_item.fk_kassenbuch_line_item_payment_type_id__id type=f def=FOREIGN KEY (payment_type_id) REFERENCES payment_type(id) ON UPDATE RESTRICT ON DELETE RESTRICT
 constraint kassenbuch_line_item.kassenbuch_line_item_header_id_line_number_unique type=u def=UNIQUE (header_id, line_number)
@@ -335,6 +340,8 @@ constraint tse_transaction.idx_tse_tx_serial_hex_tanr type=u def=UNIQUE (tse_ser
 constraint tse_transaction.tse_transaction_pkey type=p def=PRIMARY KEY (id)
 constraint tse_transaction.tse_transaction_serial_number_unique type=u def=UNIQUE (tse_serial_number, transaction_number)
 constraint update_settings.update_settings_pkey type=p def=PRIMARY KEY (id)
+constraint update_settings.update_settings_singleton_chk type=c def=CHECK ((id = 1))
+constraint update_settings.update_settings_token_pair_chk type=c def=CHECK (((token_ciphertext IS NULL) = (token_nonce IS NULL)))
 constraint vat.vat_pkey type=p def=PRIMARY KEY (id)
 constraint vat.vat_vat_class_unique type=u def=UNIQUE (vat_class)
 constraint voucher.fk_voucher_order_item_id__id type=f def=FOREIGN KEY (order_item_id) REFERENCES t_order_item(id) ON UPDATE RESTRICT ON DELETE RESTRICT
@@ -459,7 +466,7 @@ column bill_vat_detail.total_amount type=numeric size=19 digits=4 nullable=NO de
 column bill_vat_detail.vat_amount type=numeric size=19 digits=4 nullable=NO default=null autoinc=NO pos=4
 column bill_vat_detail.vat_id type=varchar size=10 digits=0 nullable=NO default=null autoinc=NO pos=3
 column business_partner.city type=varchar size=100 digits=0 nullable=YES default=null autoinc=NO pos=9
-column business_partner.country type=varchar size=10 digits=0 nullable=YES default=null autoinc=NO pos=10
+column business_partner.country type=varchar size=50 digits=0 nullable=YES default=null autoinc=NO pos=10
 column business_partner.created_at type=timestamp size=29 digits=6 nullable=NO default=null autoinc=NO pos=17
 column business_partner.email type=varchar size=255 digits=0 nullable=YES default=null autoinc=NO pos=11
 column business_partner.id type=bigserial size=19 digits=0 nullable=NO default=nextval('business_partner_id_seq'::regclass) autoinc=YES pos=1
@@ -883,7 +890,7 @@ column invoice.payment_terms_text type=varchar size=255 digits=0 nullable=YES de
 column invoice.preceding_invoice_reference type=varchar size=100 digits=0 nullable=YES default=null autoinc=NO pos=11
 column invoice.reviewed_at type=timestamp size=29 digits=6 nullable=YES default=null autoinc=NO pos=35
 column invoice.seller_city type=varchar size=100 digits=0 nullable=YES default=null autoinc=NO pos=18
-column invoice.seller_country type=varchar size=10 digits=0 nullable=YES default=null autoinc=NO pos=19
+column invoice.seller_country type=varchar size=50 digits=0 nullable=YES default=null autoinc=NO pos=19
 column invoice.seller_email type=varchar size=255 digits=0 nullable=YES default=null autoinc=NO pos=21
 column invoice.seller_name type=varchar size=255 digits=0 nullable=YES default=null autoinc=NO pos=13
 column invoice.seller_phone type=varchar size=50 digits=0 nullable=YES default=null autoinc=NO pos=20
@@ -1252,7 +1259,7 @@ column sales_invoice.allowance_total type=numeric size=19 digits=4 nullable=YES 
 column sales_invoice.amount_due type=numeric size=19 digits=4 nullable=YES default=null autoinc=NO pos=35
 column sales_invoice.bill_id type=int8 size=19 digits=0 nullable=YES default=null autoinc=NO pos=8
 column sales_invoice.buyer_city type=varchar size=100 digits=0 nullable=YES default=null autoinc=NO pos=14
-column sales_invoice.buyer_country type=varchar size=10 digits=0 nullable=YES default=null autoinc=NO pos=15
+column sales_invoice.buyer_country type=varchar size=50 digits=0 nullable=YES default=null autoinc=NO pos=15
 column sales_invoice.buyer_email type=varchar size=255 digits=0 nullable=YES default=null autoinc=NO pos=16
 column sales_invoice.buyer_name type=varchar size=255 digits=0 nullable=NO default=null autoinc=NO pos=10
 column sales_invoice.buyer_street type=varchar size=255 digits=0 nullable=YES default=null autoinc=NO pos=12
@@ -1282,9 +1289,9 @@ column sales_invoice.preceding_sales_invoice_id type=int8 size=19 digits=0 nulla
 column sales_invoice.prepaid_amount type=numeric size=19 digits=4 nullable=YES default=null autoinc=NO pos=34
 column sales_invoice.revenue_origin type=varchar size=20 digits=0 nullable=NO default=null autoinc=NO pos=5
 column sales_invoice.seller_city type=varchar size=100 digits=0 nullable=YES default=null autoinc=NO pos=22
-column sales_invoice.seller_country type=varchar size=10 digits=0 nullable=YES default=null autoinc=NO pos=23
+column sales_invoice.seller_country type=varchar size=50 digits=0 nullable=YES default=null autoinc=NO pos=23
 column sales_invoice.seller_name type=varchar size=255 digits=0 nullable=YES default=null autoinc=NO pos=17
-column sales_invoice.seller_street type=varchar size=255 digits=0 nullable=YES default=null autoinc=NO pos=20
+column sales_invoice.seller_street type=varchar size=500 digits=0 nullable=YES default=null autoinc=NO pos=20
 column sales_invoice.seller_tax_number type=varchar size=50 digits=0 nullable=YES default=null autoinc=NO pos=19
 column sales_invoice.seller_vat_id type=varchar size=50 digits=0 nullable=YES default=null autoinc=NO pos=18
 column sales_invoice.seller_zip type=varchar size=20 digits=0 nullable=YES default=null autoinc=NO pos=21
@@ -1564,6 +1571,7 @@ column tse_export_archive.tanr_to type=int8 size=19 digits=0 nullable=YES defaul
 column tse_export_archive.tse_serial_hex type=varchar size=100 digits=0 nullable=NO default=null autoinc=NO pos=4
 column tse_late_signing.abandoned_at type=timestamp size=29 digits=6 nullable=YES default=null autoinc=NO pos=9
 column tse_late_signing.entity_type type=varchar size=20 digits=0 nullable=NO default=null autoinc=NO pos=2
+column tse_late_signing.failed_at type=timestamp size=29 digits=6 nullable=YES default=null autoinc=NO pos=10
 column tse_late_signing.id type=bigserial size=19 digits=0 nullable=NO default=nextval('tse_late_signing_id_seq'::regclass) autoinc=YES pos=1
 column tse_late_signing.queued_at type=timestamp size=29 digits=6 nullable=NO default=null autoinc=NO pos=4
 column tse_late_signing.reason_code type=varchar size=50 digits=0 nullable=NO default=null autoinc=NO pos=5
@@ -1890,6 +1898,8 @@ index kassenbuch_header.kassenbuch_header_employee_id unique=false pos=1 column=
 index kassenbuch_header.kassenbuch_header_linked_document_id_unique unique=true pos=1 column=linked_document_id order=A filter=null
 index kassenbuch_header.kassenbuch_header_pkey unique=true pos=1 column=id order=A filter=null
 index kassenbuch_header.kassenbuch_header_shop_id unique=false pos=1 column=shop_id order=A filter=null
+index kassenbuch_header.uq_kassenbuch_header_cash_book_beleg_nr unique=true pos=1 column=cash_book_id order=A filter=null
+index kassenbuch_header.uq_kassenbuch_header_cash_book_beleg_nr unique=true pos=2 column=beleg_nr order=A filter=null
 index kassenbuch_line_item.kassenbuch_line_item_header_id unique=false pos=1 column=header_id order=A filter=null
 index kassenbuch_line_item.kassenbuch_line_item_header_id_line_number_unique unique=true pos=1 column=header_id order=A filter=null
 index kassenbuch_line_item.kassenbuch_line_item_header_id_line_number_unique unique=true pos=2 column=line_number order=A filter=null

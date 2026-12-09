@@ -7,22 +7,18 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.domain.models.CashBook
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.zBon.domain.models.ZBon
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.adminOrNew
+import org.example.project.testutils.seed.closing.fiscalRows
+import org.example.project.testutils.seed.fiscal.count
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
+import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
@@ -39,10 +35,11 @@ import kotlin.test.assertTrue
  * mismatch must still be refused.
  */
 @DisplayName("Z-Bon createReport — the balance gate reads the fiscal book only (T9-1)")
+@Tag("testdb")
 class ZBonBalanceGateFiscalBookTest {
     @Test
     fun `a Z-Bon is not refused after a Tresor Kassensturz locked a later Tresor entry`() =
-        testAppWithBooks(fiscalLockedBalance = CLOSING_BALANCE) { client ->
+        testAppWithBooks(fiscalLockedBalance = CLOSING_BALANCE) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response = client.post("/api/z-bon") { bearerAuth(token) }
 
@@ -52,14 +49,12 @@ class ZBonBalanceGateFiscalBookTest {
                 "a Tresor's locked entry ($TRESOR_BALANCE) must not be compared with the Ladenkasse " +
                     "closing ($CLOSING_BALANCE): ${response.bodyAsText()}",
             )
-            transaction {
-                assertEquals(2, ZBon.all().count().toInt(), "the new closing must be persisted")
-            }
+            assertEquals(2, db.count("zbon").toInt(), "the new closing must be persisted")
         }
 
     @Test
     fun `a real Ladenkasse mismatch is still refused`() =
-        testAppWithBooks(fiscalLockedBalance = BigDecimal("12.34")) { client ->
+        testAppWithBooks(fiscalLockedBalance = BigDecimal("12.34")) { client, _ ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response = client.post("/api/z-bon") { bearerAuth(token) }
 
@@ -75,10 +70,6 @@ class ZBonBalanceGateFiscalBookTest {
         }
 
     private companion object {
-        const val ADVISORY_LOCK_ALIAS =
-            "CREATE ALIAS IF NOT EXISTS PG_ADVISORY_XACT_LOCK AS " +
-                "'long pgAdvisoryXactLock(long key) { return key; }'"
-
         val CLOSING_BALANCE: BigDecimal = BigDecimal("3.50")
         val TRESOR_BALANCE: BigDecimal = BigDecimal("49.50")
         val Z1_END = LocalDateTime(2026, 9, 25, 21, 0)
@@ -92,78 +83,67 @@ class ZBonBalanceGateFiscalBookTest {
      */
     private fun testAppWithBooks(
         fiscalLockedBalance: BigDecimal,
-        block: suspend (HttpClient) -> Unit,
-    ) = org.example.project.testutils.testApp(
-        setupData = {
-            transaction {
-                exec(ADVISORY_LOCK_ALIAS)
-                val now = currentTimeStamp()
-                Terminal.new {
-                    deviceId = "unknown"
-                    clientId = "TERM-TEST"
-                    registeredAt = now
-                    lastSeenAt = now
-                }
-                val admin =
-                    Employee.find { EmployeeTable.username eq "admin" }.firstOrNull()
-                        ?: TestData.createAdmin()
-                val shop = TestData.createShopInfo()
-                val books = CashBookRepositoryImpl()
-                val ladenkasse = books.fiscalBookFor(shop)
-                val tresor = books.create(shop, "Tresor", isFiscal = false, datevAccount = "1010")
+        block: suspend (HttpClient, TestDbScope) -> Unit,
+    ) = testDbApp(
+        setupData = { db ->
+            val seed = db.seed
+            val now = currentTimeStamp()
+            db.fiscalRows.terminal(clientId = "TERM-TEST", deviceId = "unknown", registeredAt = now)
+            val admin = seed.adminOrNew().id
+            val shop = seed.shop().shopId
+            val ladenkasse = seed.fiscalBook(shop).id
+            val tresor = seed.cashBook(shop, "Tresor", isFiscal = false, datevAccount = "1010").id
 
-                val swept = entry(shop, ladenkasse, admin, "2026-09-0001", BigDecimal("3.50"), fiscalLockedBalance, true)
-                entry(shop, tresor, admin, "2026-09-0001", BigDecimal("49.50"), TRESOR_BALANCE, true)
-                entry(shop, ladenkasse, admin, "2026-09-0002", BigDecimal("5.00"), fiscalLockedBalance + BigDecimal("5.00"), false)
-
-                val z1 =
-                    ZBon.new {
-                        this.shopInfo = shop
-                        this.employee = admin
-                        this.startTime = LocalDateTime(2026, 9, 25, 8, 0)
-                        this.endTime = Z1_END
-                        this.cancelledAmount = BigDecimal.ZERO
-                        this.totalDiscounts = BigDecimal.ZERO
-                        this.totalPosRevenue = BigDecimal.ZERO
-                        this.adminTip = BigDecimal.ZERO
-                        this.openingBalance = BigDecimal.ZERO
-                        this.expenses = BigDecimal.ZERO
-                        this.cashRevenue = CLOSING_BALANCE
-                        this.closingBalance = CLOSING_BALANCE
-                        this.createdAt = Z1_END
-                        this.trainingRevenue = BigDecimal.ZERO
-                        this.trainingBillCount = 0
-                        this.refundAmount = BigDecimal.ZERO
-                        this.stornoBillCount = 0
-                        this.zbonNummer = 1
-                    }
-                swept.zBon = z1
-            }
+            // The H2 test assigned the swept entry to Z1 after writing it; Z1 is written first here so the entry
+            // carries it from the start — the same rows, the entries still in the same id order.
+            val z1 =
+                db.fiscalRows.zBon(
+                    shopId = shop,
+                    employeeId = admin,
+                    startTime = LocalDateTime(2026, 9, 25, 8, 0),
+                    endTime = Z1_END,
+                    createdAt = Z1_END,
+                    zbonNummer = 1,
+                    totalDiscounts = BigDecimal.ZERO,
+                    adminTip = BigDecimal.ZERO,
+                    cashRevenue = CLOSING_BALANCE,
+                    closingBalance = CLOSING_BALANCE,
+                    trainingRevenue = BigDecimal.ZERO,
+                    trainingBillCount = 0,
+                    refundAmount = BigDecimal.ZERO,
+                    stornoBillCount = 0,
+                )
+            entry(db, shop, ladenkasse, admin, "2026-09-0001", BigDecimal("3.50"), fiscalLockedBalance, true, zBonId = z1)
+            entry(db, shop, tresor, admin, "2026-09-0001", BigDecimal("49.50"), TRESOR_BALANCE, true)
+            entry(db, shop, ladenkasse, admin, "2026-09-0002", BigDecimal("5.00"), fiscalLockedBalance + BigDecimal("5.00"), false)
         },
-    ) { client -> block(client) }
+    ) { client, db -> block(client, db) }
 
     @Suppress("LongParameterList")
     private fun entry(
-        shop: ShopInfo,
-        book: CashBook,
-        admin: Employee,
+        db: TestDbScope,
+        shop: Long,
+        book: Long,
+        admin: UUID,
         belegNr: String,
         amount: BigDecimal,
         balance: BigDecimal,
         locked: Boolean,
-    ): KassenbuchHeader =
-        KassenbuchHeader.new {
-            this.shop = shop
-            this.cashBook = book
-            this.employee = admin
-            this.entryType = KassenbuchEntryType.CASH_DEPOSIT
-            this.belegNr = belegNr
-            this.belegDatum = "25.09.2026"
-            this.belegtext = "Einlage"
-            this.waehrung = "EUR"
-            this.totalAmount = amount
-            this.currentBalance = balance
-            this.createdAt = LocalDateTime(2026, 9, 25, 12, 0)
-            this.isLocked = locked
-        }
+        zBonId: Long? = null,
+    ): Long =
+        db.fiscalRows.kassenbuchHeader(
+            shopId = shop,
+            cashBookId = book,
+            employeeId = admin,
+            entryType = KassenbuchEntryType.CASH_DEPOSIT,
+            belegNr = belegNr,
+            belegDatum = "25.09.2026",
+            belegtext = "Einlage",
+            waehrung = "EUR",
+            totalAmount = amount,
+            currentBalance = balance,
+            createdAt = LocalDateTime(2026, 9, 25, 12, 0),
+            isLocked = locked,
+            zBonId = zBonId,
+        )
 }

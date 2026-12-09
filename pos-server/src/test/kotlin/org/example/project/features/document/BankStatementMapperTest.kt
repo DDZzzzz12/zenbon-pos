@@ -2,14 +2,17 @@ package org.example.project.features.document
 
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.document.DocumentDto
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
-import org.example.project.features.document.domain.repository.DocumentRepository
+import org.example.project.features.document.domain.repository.BankTransactionRow
 import org.example.project.features.document.domain.service.DocumentManagementService
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.documents.bankStatement
+import org.example.project.testutils.seed.documents.bankStatementMetadata
+import org.example.project.testutils.seed.documents.createDocument
+import org.example.project.testutils.seed.documents.replaceTransactions
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
@@ -35,14 +38,15 @@ import kotlin.test.assertNotNull
  *    fields that differ between the two rows, so per-field coalescing fails this test;
  * 4. the list path shows the normalized statement too, not just the detail panel.
  */
+@Tag("testdb")
 @DisplayName("Document DTOs — bank statement metadata reads the normalized model")
 class BankStatementMapperTest {
     private lateinit var adminId: UUID
-    private val repo = DocumentRepositoryImpl()
+    private lateinit var repo: TestSeed
 
     private fun document(filename: String): Long =
         repo
-            .create(
+            .createDocument(
                 filename = filename,
                 fileType = "BANK_STATEMENT",
                 filePath = "/nonexistent/$filename",
@@ -51,14 +55,14 @@ class BankStatementMapperTest {
                 uploadedBy = adminId,
                 contentHash = "hash-${System.nanoTime()}",
                 mediaType = "application/xml",
-            ).id.value
+            ).id
 
     private fun documentService(): DocumentManagementService = GlobalContext.get().get()
 
     /** A normalized statement with one credit entry carrying full counterparty detail. */
     private fun createNormalizedStatement(documentId: Long) {
         val statement =
-            repo.createBankStatement(
+            repo.bankStatement(
                 sourceDocumentId = documentId,
                 format = "camt053",
                 accountIban = "DE02120300000000202051",
@@ -74,9 +78,9 @@ class BankStatementMapperTest {
                 currency = "EUR",
             )
         repo.replaceTransactions(
-            statement.id.value,
+            statement.id,
             listOf(
-                DocumentRepository.BankTransactionRow(
+                BankTransactionRow(
                     bookingDate = LocalDateTime.parse("2026-03-15T00:00:00"),
                     valueDate = LocalDateTime.parse("2026-03-16T00:00:00"),
                     amount = BigDecimal("50.00"),
@@ -93,7 +97,7 @@ class BankStatementMapperTest {
 
     /** A legacy blob row, deliberately disagreeing with [createNormalizedStatement] on every field. */
     private fun createLegacyMetadata(documentId: Long) {
-        repo.createBankStatementMetadata(
+        repo.bankStatementMetadata(
             documentId = documentId,
             bankName = "Alt Legacy Bank",
             bic = "GENODEF1M01",
@@ -111,16 +115,15 @@ class BankStatementMapperTest {
     @Test
     fun `a statement that exists only on the new model populates the detail metadata`() {
         var documentId = 0L
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                adminId = TestData.createAdmin().id.value
-                transaction {
-                    documentId = document("nur-neues-modell-auszug.xml")
-                    createNormalizedStatement(documentId)
-                }
+        testDbApp(
+            setupData = { db ->
+                repo = db.seed
+                db.seed.shop()
+                adminId = db.seed.admin().id
+                documentId = document("nur-neues-modell-auszug.xml")
+                createNormalizedStatement(documentId)
             },
-        ) { _ ->
+        ) { _, db ->
             val metadata = documentService().getDocumentById(documentId).bankStatementMetadata
             assertNotNull(metadata, "a statement on the new model must produce bank statement metadata")
 
@@ -153,16 +156,15 @@ class BankStatementMapperTest {
     @Test
     fun `a document with no normalized statement still falls back to its legacy row`() {
         var documentId = 0L
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                adminId = TestData.createAdmin().id.value
-                transaction {
-                    documentId = document("nur-legacy-auszug.pdf")
-                    createLegacyMetadata(documentId)
-                }
+        testDbApp(
+            setupData = { db ->
+                repo = db.seed
+                db.seed.shop()
+                adminId = db.seed.admin().id
+                documentId = document("nur-legacy-auszug.pdf")
+                createLegacyMetadata(documentId)
             },
-        ) { _ ->
+        ) { _, db ->
             val metadata = documentService().getDocumentMetadata(documentId).bankStatementMetadata
             assertNotNull(metadata)
             assertEquals(
@@ -185,17 +187,16 @@ class BankStatementMapperTest {
     @Test
     fun `the normalized statement wins over a legacy metadata row for the same document`() {
         var documentId = 0L
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                adminId = TestData.createAdmin().id.value
-                transaction {
-                    documentId = document("beides-vorhanden-auszug.xml")
-                    createLegacyMetadata(documentId)
-                    createNormalizedStatement(documentId)
-                }
+        testDbApp(
+            setupData = { db ->
+                repo = db.seed
+                db.seed.shop()
+                adminId = db.seed.admin().id
+                documentId = document("beides-vorhanden-auszug.xml")
+                createLegacyMetadata(documentId)
+                createNormalizedStatement(documentId)
             },
-        ) { _ ->
+        ) { _, db ->
             val metadata = documentService().getDocumentById(documentId).bankStatementMetadata
             assertNotNull(metadata)
 
@@ -219,17 +220,16 @@ class BankStatementMapperTest {
     @Test
     fun `the document list shows the normalized statement`() {
         var documentId = 0L
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                adminId = TestData.createAdmin().id.value
-                transaction {
-                    documentId = document("liste-auszug.xml")
-                    createLegacyMetadata(documentId)
-                    createNormalizedStatement(documentId)
-                }
+        testDbApp(
+            setupData = { db ->
+                repo = db.seed
+                db.seed.shop()
+                adminId = db.seed.admin().id
+                documentId = document("liste-auszug.xml")
+                createLegacyMetadata(documentId)
+                createNormalizedStatement(documentId)
             },
-        ) { _ ->
+        ) { _, db ->
             val row =
                 documentService()
                     .searchDocuments(DocumentDto.DocumentSearchFilterDto(fileType = "BANK_STATEMENT"))

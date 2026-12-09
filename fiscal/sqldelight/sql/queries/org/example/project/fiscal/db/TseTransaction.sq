@@ -1,0 +1,156 @@
+-- tse_transaction: the TSE signatures fiscal records, one row per device transaction. tse_mode and "state" are
+-- bare TEXT holding the TseMode / TseTransactionState name. "state" is the one quoted column (FiscalSchema.sq).
+
+-- Every column, in TseTransactionRecord's order.
+selectById:
+SELECT tse_transaction.id, tse_transaction.tse_serial_number, tse_transaction.tse_serial_hex,
+       tse_transaction.transaction_number, tse_transaction.process_type, tse_transaction.process_data_hash,
+       tse_transaction.signature, tse_transaction.start_time, tse_transaction.end_time, tse_transaction.client_id,
+       tse_transaction.tse_mode, tse_transaction.reference_id, tse_transaction.entity_type,
+       tse_transaction.exported_file_reference, tse_transaction.tse_timestamp, tse_transaction.tse_start_timestamp,
+       tse_transaction.signature_counter, tse_transaction.signature_algorithm, tse_transaction.log_time_format,
+       tse_transaction.public_key, tse_transaction.certificate, tse_transaction."state",
+       tse_transaction.superseded_by_id
+FROM tse_transaction
+WHERE tse_transaction.id = :id;
+
+-- The rows among :ids (at most 500 per call: the repository chunks).
+selectByIds:
+SELECT tse_transaction.id, tse_transaction.tse_serial_number, tse_transaction.tse_serial_hex,
+       tse_transaction.transaction_number, tse_transaction.process_type, tse_transaction.process_data_hash,
+       tse_transaction.signature, tse_transaction.start_time, tse_transaction.end_time, tse_transaction.client_id,
+       tse_transaction.tse_mode, tse_transaction.reference_id, tse_transaction.entity_type,
+       tse_transaction.exported_file_reference, tse_transaction.tse_timestamp, tse_transaction.tse_start_timestamp,
+       tse_transaction.signature_counter, tse_transaction.signature_algorithm, tse_transaction.log_time_format,
+       tse_transaction.public_key, tse_transaction.certificate, tse_transaction."state",
+       tse_transaction.superseded_by_id
+FROM tse_transaction
+WHERE tse_transaction.id IN :ids
+ORDER BY tse_transaction.id;
+
+-- A Vorgang's current transaction: the newest row of (reference_id, entity_type) that is not SUPERSEDED. Upgraded
+-- installs may carry a non-unique tse_transaction_one_live_per_vorgang, so two live rows are possible; the newest wins.
+selectCurrentByReference:
+SELECT tse_transaction.id, tse_transaction.tse_serial_number, tse_transaction.tse_serial_hex,
+       tse_transaction.transaction_number, tse_transaction.process_type, tse_transaction.process_data_hash,
+       tse_transaction.signature, tse_transaction.start_time, tse_transaction.end_time, tse_transaction.client_id,
+       tse_transaction.tse_mode, tse_transaction.reference_id, tse_transaction.entity_type,
+       tse_transaction.exported_file_reference, tse_transaction.tse_timestamp, tse_transaction.tse_start_timestamp,
+       tse_transaction.signature_counter, tse_transaction.signature_algorithm, tse_transaction.log_time_format,
+       tse_transaction.public_key, tse_transaction.certificate, tse_transaction."state",
+       tse_transaction.superseded_by_id
+FROM tse_transaction
+WHERE tse_transaction.reference_id = :referenceId AND tse_transaction.entity_type = :entityType
+  AND tse_transaction."state" <> 'SUPERSEDED'
+ORDER BY tse_transaction.id DESC
+LIMIT 1;
+
+-- A signed row written before entity_type existed: same reference, process type and exact process data; oldest first.
+selectLegacySigned:
+SELECT tse_transaction.id, tse_transaction.tse_serial_number, tse_transaction.tse_serial_hex,
+       tse_transaction.transaction_number, tse_transaction.process_type, tse_transaction.process_data_hash,
+       tse_transaction.signature, tse_transaction.start_time, tse_transaction.end_time, tse_transaction.client_id,
+       tse_transaction.tse_mode, tse_transaction.reference_id, tse_transaction.entity_type,
+       tse_transaction.exported_file_reference, tse_transaction.tse_timestamp, tse_transaction.tse_start_timestamp,
+       tse_transaction.signature_counter, tse_transaction.signature_algorithm, tse_transaction.log_time_format,
+       tse_transaction.public_key, tse_transaction.certificate, tse_transaction."state",
+       tse_transaction.superseded_by_id
+FROM tse_transaction
+WHERE tse_transaction.reference_id = :referenceId AND tse_transaction.entity_type IS NULL
+  AND tse_transaction.signature IS NOT NULL AND tse_transaction.process_type = :processType
+  AND tse_transaction.process_data_hash = :processData
+ORDER BY tse_transaction.id
+LIMIT 1;
+
+-- Completed rows (an end time is set), paged in id order.
+selectCompleted:
+SELECT tse_transaction.id, tse_transaction.tse_serial_number, tse_transaction.tse_serial_hex,
+       tse_transaction.transaction_number, tse_transaction.process_type, tse_transaction.process_data_hash,
+       tse_transaction.signature, tse_transaction.start_time, tse_transaction.end_time, tse_transaction.client_id,
+       tse_transaction.tse_mode, tse_transaction.reference_id, tse_transaction.entity_type,
+       tse_transaction.exported_file_reference, tse_transaction.tse_timestamp, tse_transaction.tse_start_timestamp,
+       tse_transaction.signature_counter, tse_transaction.signature_algorithm, tse_transaction.log_time_format,
+       tse_transaction.public_key, tse_transaction.certificate, tse_transaction."state",
+       tse_transaction.superseded_by_id
+FROM tse_transaction
+WHERE tse_transaction.end_time IS NOT NULL
+ORDER BY tse_transaction.id
+LIMIT :limit OFFSET :offset;
+
+-- The SUPERSEDED rows replaced by one of :ids (at most 500 per call: the repository chunks), in id order.
+selectSupersededLinkedTo:
+SELECT tse_transaction.id, tse_transaction.tse_serial_number, tse_transaction.tse_serial_hex,
+       tse_transaction.transaction_number, tse_transaction.process_type, tse_transaction.process_data_hash,
+       tse_transaction.signature, tse_transaction.start_time, tse_transaction.end_time, tse_transaction.client_id,
+       tse_transaction.tse_mode, tse_transaction.reference_id, tse_transaction.entity_type,
+       tse_transaction.exported_file_reference, tse_transaction.tse_timestamp, tse_transaction.tse_start_timestamp,
+       tse_transaction.signature_counter, tse_transaction.signature_algorithm, tse_transaction.log_time_format,
+       tse_transaction.public_key, tse_transaction.certificate, tse_transaction."state",
+       tse_transaction.superseded_by_id
+FROM tse_transaction
+WHERE tse_transaction."state" = 'SUPERSEDED'
+  AND tse_transaction.superseded_by_id IN :ids
+ORDER BY tse_transaction.id;
+
+-- The SUPERSEDED rows of the Vorgänge :referenceIds (at most 500 per call: the repository chunks) of the given entity
+-- types, by transaction_number (a row without one first, on every engine) then id.
+selectSupersededByReference:
+SELECT tse_transaction.id, tse_transaction.tse_serial_number, tse_transaction.tse_serial_hex,
+       tse_transaction.transaction_number, tse_transaction.process_type, tse_transaction.process_data_hash,
+       tse_transaction.signature, tse_transaction.start_time, tse_transaction.end_time, tse_transaction.client_id,
+       tse_transaction.tse_mode, tse_transaction.reference_id, tse_transaction.entity_type,
+       tse_transaction.exported_file_reference, tse_transaction.tse_timestamp, tse_transaction.tse_start_timestamp,
+       tse_transaction.signature_counter, tse_transaction.signature_algorithm, tse_transaction.log_time_format,
+       tse_transaction.public_key, tse_transaction.certificate, tse_transaction."state",
+       tse_transaction.superseded_by_id
+FROM tse_transaction
+WHERE tse_transaction."state" = 'SUPERSEDED'
+  AND tse_transaction.entity_type IN :entityTypes
+  AND tse_transaction.reference_id IN :referenceIds
+ORDER BY CASE WHEN tse_transaction.transaction_number IS NULL THEN 0 ELSE 1 END, tse_transaction.transaction_number,
+         tse_transaction.id;
+
+-- The NORMAL-mode STARTED rows of the Vorgänge :referenceIds (at most 500 per call: the repository chunks) of the given
+-- entity types: a TANR opened on the device for the Vorgang and never finished (follow-up 6(b)). Same order as above.
+selectStartedByReference:
+SELECT tse_transaction.id, tse_transaction.tse_serial_number, tse_transaction.tse_serial_hex,
+       tse_transaction.transaction_number, tse_transaction.process_type, tse_transaction.process_data_hash,
+       tse_transaction.signature, tse_transaction.start_time, tse_transaction.end_time, tse_transaction.client_id,
+       tse_transaction.tse_mode, tse_transaction.reference_id, tse_transaction.entity_type,
+       tse_transaction.exported_file_reference, tse_transaction.tse_timestamp, tse_transaction.tse_start_timestamp,
+       tse_transaction.signature_counter, tse_transaction.signature_algorithm, tse_transaction.log_time_format,
+       tse_transaction.public_key, tse_transaction.certificate, tse_transaction."state",
+       tse_transaction.superseded_by_id
+FROM tse_transaction
+WHERE tse_transaction."state" = 'STARTED'
+  AND tse_transaction.tse_mode = 'NORMAL'
+  AND tse_transaction.entity_type IN :entityTypes
+  AND tse_transaction.reference_id IN :referenceIds
+ORDER BY CASE WHEN tse_transaction.transaction_number IS NULL THEN 0 ELSE 1 END, tse_transaction.transaction_number,
+         tse_transaction.id;
+
+insert:
+INSERT INTO tse_transaction (tse_serial_number, tse_serial_hex, transaction_number, process_type, process_data_hash,
+    signature, start_time, client_id, tse_mode, tse_start_timestamp, reference_id, entity_type, "state",
+    log_time_format)
+VALUES (:tseSerialNumber, :tseSerialHex, :transactionNumber, :processType, :processDataHash, :signature, :startTime,
+    :clientId, :tseMode, :tseStartTimestamp, :referenceId, :entityType, :state, :logTimeFormat);
+
+markSuperseded:
+UPDATE tse_transaction
+SET "state" = 'SUPERSEDED'
+WHERE tse_transaction.id = :id;
+
+linkReplacement:
+UPDATE tse_transaction
+SET superseded_by_id = :replacementId
+WHERE tse_transaction.id = :id;
+
+-- The device's answer, every column written in full: the repository merges what a result leaves null in Kotlin.
+updateResult:
+UPDATE tse_transaction
+SET process_data_hash = :processDataHash, signature = :signature, end_time = :endTime,
+    exported_file_reference = :exportedFileReference, tse_timestamp = :tseTimestamp,
+    signature_counter = :signatureCounter, signature_algorithm = :signatureAlgorithm, public_key = :publicKey,
+    certificate = :certificate, "state" = :state
+WHERE tse_transaction.id = :id;

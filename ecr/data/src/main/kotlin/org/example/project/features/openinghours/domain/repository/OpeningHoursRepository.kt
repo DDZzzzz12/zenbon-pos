@@ -1,51 +1,52 @@
 package org.example.project.features.openinghours.domain.repository
 
 import kotlinx.datetime.LocalDate
-import kotlinx.datetime.LocalTime
-import org.example.project.features.openinghours.domain.models.OpeningHours
-import org.example.project.features.openinghours.domain.models.OpeningHoursOverride
+import org.example.project.features.openinghours.domain.models.NewOpeningHoursOverride
+import org.example.project.features.openinghours.domain.models.NewOpeningHoursSlot
+import org.example.project.features.openinghours.domain.models.OpeningHoursOverrideChange
+import org.example.project.features.openinghours.domain.models.OpeningHoursOverrideRecord
+import org.example.project.features.openinghours.domain.models.OpeningHoursRecord
 
+/**
+ * Opening-hours data access. Never opens a transaction; callers run it inside their own. Weekly slots come
+ * ordered by day and then insertion order (id); overrides by date.
+ */
 interface OpeningHoursRepository {
-    fun getAll(shopId: Long): List<OpeningHours>
+    fun getAll(shopId: Long): List<OpeningHoursRecord>
 
+    /** One day's slots in insertion order. */
     fun getByDayOfWeek(
         dayOfWeek: Int,
         shopId: Long,
-    ): List<OpeningHours>
+    ): List<OpeningHoursRecord>
 
-    fun createSlot(
-        dayOfWeek: Int,
-        openTime: LocalTime,
-        closeTime: LocalTime,
-        isClosed: Boolean,
-        shopId: Long,
-    ): OpeningHours
+    fun createSlot(slot: NewOpeningHoursSlot): OpeningHoursRecord
 
     fun deleteAll(shopId: Long)
 
-    fun getOverrideById(id: Long): OpeningHoursOverride?
+    fun getOverrideById(id: Long): OpeningHoursOverrideRecord?
 
     fun getOverrideByDate(
         date: LocalDate,
         shopId: Long,
-    ): OpeningHoursOverride?
+    ): OpeningHoursOverrideRecord?
 
+    /** Overrides from [startDate] to [endDate], both inclusive, ordered by date. */
     fun getOverridesByDateRange(
         startDate: LocalDate,
         endDate: LocalDate,
         shopId: Long,
-    ): List<OpeningHoursOverride>
+    ): List<OpeningHoursOverrideRecord>
 
-    fun createOverride(
-        date: LocalDate,
-        openTime: LocalTime?,
-        closeTime: LocalTime?,
-        isClosed: Boolean,
-        reason: String?,
-        shopId: Long,
-    ): OpeningHoursOverride
+    /** A second override for the same date and shop is a unique violation. */
+    fun createOverride(override: NewOpeningHoursOverride): OpeningHoursOverrideRecord
 
-    fun updateOverride(override: OpeningHoursOverride): OpeningHoursOverride
+    /** Writes [change] whole; null when [id] is unknown. */
+    fun updateOverride(
+        id: Long,
+        change: OpeningHoursOverrideChange,
+    ): OpeningHoursOverrideRecord?
 
-    fun deleteOverride(id: Long)
+    /** True when a row went, false when [id] is unknown. */
+    fun deleteOverride(id: Long): Boolean
 }

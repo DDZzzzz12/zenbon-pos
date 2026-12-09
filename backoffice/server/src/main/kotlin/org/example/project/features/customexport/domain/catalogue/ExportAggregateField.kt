@@ -1,7 +1,6 @@
 package org.example.project.features.customexport.domain.catalogue
 
 import org.example.project.core.domain.enums.auth.Capability
-import org.jetbrains.exposed.v1.core.Table
 
 /**
  * One aggregate column an operator may tick, attached to the to-many path it is reached through.
@@ -22,7 +21,7 @@ import org.jetbrains.exposed.v1.core.Table
  *   exactly as its columns carry it. The path-level union is applied by the same machinery that
  *   applies it to column fields.
  * @property group the picker's section heading: the owning table's label, as for a column field.
- * @property table the table the aggregate's rows come from. Non-null, and the denylist check's hook.
+ * @property table the SQL name of the table the aggregate's rows come from. Non-null, and the denylist check's hook.
  * @property path the to-many path the related rows are correlated through. Aggregates attach only to
  *   [Cardinality.MANY] paths: over a to-one path the row is already joinable, so a count of it is
  *   always 0 or 1 and a sum of it is the value itself.
@@ -35,7 +34,7 @@ data class ExportAggregateField(
     override val type: ExportFieldType,
     override val capability: Capability,
     override val group: String?,
-    val table: Table,
+    val table: String,
     val aggregate: ExportAggregate,
     val path: ExportRelationPath,
     val periodScoped: Boolean,

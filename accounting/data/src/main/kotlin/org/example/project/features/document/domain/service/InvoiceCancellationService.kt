@@ -9,14 +9,18 @@ import org.example.project.core.domain.dto.document.DocumentDto
  * invoice row — the correction, the original's totals negated — neutralises it, so it no longer
  * counts as open in the supplier totals, the Rechnungen buckets, the Zuordnung suggestions or the
  * DATEV AP export. Throws `PosException`.
+ *
+ * The correction, its negated VAT rows and booking, and the settlement of both halves (residual zero,
+ * review stamp) are written in **one** transaction: they commit together or not at all.
  */
 interface InvoiceCancellationService {
     /**
      * Writes the correction for [invoiceId] and returns it.
      *
-     * Refused with `INVOICE_NOT_CANCELLABLE` / 409 when the invoice is already cancelled, is itself a
-     * correction, has no source document, or is allocated or marked paid. Audited as
-     * `CANCEL_INCOMING_INVOICE` on success and on refusal alike.
+     * Refused with `INVOICE_NOT_CANCELLABLE` / 409 when the invoice is itself a
+     * correction, is already cancelled, has no source document, shares its Beleg and invoice number with
+     * another live invoice, or is allocated or marked paid (checked in that order). Audited as `CANCEL_INCOMING_INVOICE` on success
+     * and on refusal alike.
      */
     suspend fun cancel(
         invoiceId: Long,

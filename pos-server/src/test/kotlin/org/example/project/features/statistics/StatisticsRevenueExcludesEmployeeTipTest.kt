@@ -11,20 +11,17 @@ import org.example.project.core.domain.dto.statistics.StatisticsDto
 import org.example.project.core.domain.enums.bill.TipRecipient
 import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.data.service.MapperBillSummaries
-import org.example.project.features.bill.domain.models.Bill
 import org.example.project.features.bill.domain.service.BillService
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
 import org.example.project.features.statistics.data.repository.StatisticsRepositoryImpl
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.row
+import org.example.project.testutils.seed.platform.statisticsRepository
+import org.example.project.testutils.seed.platform.tableWithSessionRef
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
@@ -84,10 +81,13 @@ import kotlin.test.assertEquals
  * subtract the tip once per payment. The split-payment test below is the gate on exactly that — it
  * is red before the fix (26.90) AND red under the naive fan-out version of it (11.70).
  */
+@Tag("testdb")
 @DisplayName("Revenue figures exclude employee tips (E2E-2026-09-15 N1)")
 class StatisticsRevenueExcludesEmployeeTipTest {
+    private lateinit var db: TestDbScope
+
     private val deviceId = "stat-emptip-device"
-    private val repo = StatisticsRepositoryImpl(MapperBillSummaries(SalesInvoiceBillInvoiceLink()))
+    private val repo by lazy { db.statisticsRepository() }
 
     private val today = currentTimeStamp().date
     private val rangeStart = today.minus(1, DateTimeUnit.DAY).atTime(0, 0, 0)
@@ -254,21 +254,25 @@ class StatisticsRevenueExcludesEmployeeTipTest {
 
         lateinit var surfaces: Surfaces
         var tableId = 0L
-        testApp(
-            setupData = { tableId = closeTippedBillThroughTheService(item, tip, closerIsAdmin, paymentSplits) },
-        ) { _ ->
-            transaction {
-                val bill = Bill.all().single()
+        testDbApp(
+            setupData = { scope ->
+                db = scope
+                tableId = closeTippedBillThroughTheService(item, tip, closerIsAdmin, paymentSplits)
+            },
+        ) { _, _ ->
+            db.seed.read {
+                val bill = db.sql.rows("SELECT tip_recipient, paid_amount FROM bill").single()
+                val paidAmount = bill["paid_amount"] as BigDecimal
                 assertEquals(
-                    if (closerIsAdmin) TipRecipient.OWNER else TipRecipient.EMPLOYEE,
-                    bill.tipRecipient,
+                    (if (closerIsAdmin) TipRecipient.OWNER else TipRecipient.EMPLOYEE).name,
+                    bill["tip_recipient"],
                     "fixture sanity: BillRepositoryImpl derives the recipient from the closer's role",
                 )
                 assertEquals(
                     0,
-                    bill.paidAmount.compareTo(item + tip),
+                    paidAmount.compareTo(item + tip),
                     "fixture sanity: paidAmount is the TENDERED total, so the tip is inside it exactly once " +
-                        "— got ${bill.paidAmount} for ${item.toPlainString()} + ${tip.toPlainString()}",
+                        "— got $paidAmount for ${item.toPlainString()} + ${tip.toPlainString()}",
                 )
 
                 surfaces =
@@ -297,48 +301,50 @@ class StatisticsRevenueExcludesEmployeeTipTest {
         closerIsAdmin: Boolean,
         paymentSplits: List<String>? = null,
     ): Long {
-        val vat19 = TestData.createDefaultVatRates().first()
-        TestData.createShopInfo()
+        val vat19 = db.seed.defaultVatRates().first()
+        db.seed.shop()
         val closer =
             if (closerIsAdmin) {
-                TestData.createAdmin(employeeNumber = "STE_ADM", username = "ste_adm")
+                db.seed.admin(employeeNumber = "STE_ADM", username = "ste_adm")
             } else {
-                TestData.createManager(employeeNumber = "STE_MGR", username = "ste_mgr")
+                db.seed.manager(employeeNumber = "STE_MGR", username = "ste_mgr")
             }
-        val cash = TestData.createPaymentType("Cash_STE", isCash = true)
-        val tws = TestData.createTableWithSession("STE1")
-        val category = TestData.createCategory("Stat Emp Tip Cat")
-        val product = TestData.createProduct(category.id.value, "Stat Emp Tip Product", "STE", item)
+        val cash = db.seed.paymentType("Cash_STE", isCash = true)
+        val tws = db.seed.tableWithSessionRef("STE1")
+        val category = db.seed.category("Stat Emp Tip Cat")
+        val product = db.seed.product(category.id, "Stat Emp Tip Product", "STE", item.toPlainString())
 
-        transaction {
+        run {
             val now = currentTimeStamp()
-            Terminal.new {
-                this.deviceId = this@StatisticsRevenueExcludesEmployeeTipTest.deviceId
-                this.clientId = "TERM-STE"
-                this.registeredAt = now
-                this.lastSeenAt = now
-            }
+            db.seed.row(
+                "terminals",
+                "device_id" to this@StatisticsRevenueExcludesEmployeeTipTest.deviceId,
+                "terminal_id" to "TERM-STE",
+                "registered_at" to now,
+                "last_seen_at" to now,
+            )
         }
 
         val itemId =
-            transaction {
-                val session = TableSession.findById(tws.session.id)!!
+            run {
+                val session = tws.session
                 // Authorize the closer as the session owner.
-                session.employeeId = closer
-                OrderItem
-                    .new {
-                        this.session = session
-                        this.product = product
-                        this.unitPrice = item
-                        this.finalPrice = item
-                        this.itemStatus = ItemStatus.OPEN
-                        this.vat = vat19
-                        this.discount = BigDecimal.ONE
-                        this.customPrice = false
-                        this.takeAway = false
-                        this.transferred = false
-                        this.sideNotes = null
-                    }.id.value
+                session.employeeId = closer.id
+                db.seed
+                    .row(
+                        "t_order_item",
+                        "table_session_id" to session.id,
+                        "product_id" to product.id,
+                        "unit_price" to item,
+                        "final_price" to item,
+                        "item_status" to ItemStatus.OPEN,
+                        "vat_id" to vat19,
+                        "discount" to BigDecimal.ONE,
+                        "custom_price" to false,
+                        "take_away" to false,
+                        "transferred" to false,
+                        "side_notes" to null,
+                    ).id
             }
 
         runBlocking {
@@ -346,11 +352,11 @@ class StatisticsRevenueExcludesEmployeeTipTest {
                 .get()
                 .get<BillService>()
                 .createBill(
-                    employeeId = closer.id.value.toString(),
+                    employeeId = closer.id.toString(),
                     deviceId = deviceId,
                     request =
                         BillDto.CreateBillRequestDto(
-                            tableSessionId = tws.session.id.value,
+                            tableSessionId = tws.session.id,
                             orderItems = listOf(itemId),
                             billAmount = item.toPlainString(),
                             tips = tip.toPlainString(),
@@ -359,13 +365,13 @@ class StatisticsRevenueExcludesEmployeeTipTest {
                                     .map { split ->
                                         PaymentDto.PaymentRequest(
                                             amount = split,
-                                            paymentTypeId = cash.id.value,
+                                            paymentTypeId = cash.id,
                                         )
                                     },
                         ),
                 )
         }
 
-        return tws.table.id.value
+        return tws.table.id
     }
 }

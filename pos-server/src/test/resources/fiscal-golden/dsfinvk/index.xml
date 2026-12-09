@@ -1,0 +1,1421 @@
+﻿<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE DataSet SYSTEM "gdpdu-01-09-2004.dtd">
+<DataSet>
+  <Version>1.0</Version>
+  <DataSupplier>
+    <Name />
+    <Location />
+    <Comment>Datentraegerueberlassung nach GDPdU vom 12.11.2010</Comment>
+  </DataSupplier>
+  <Media>
+    <Name>CD Nummer 1</Name>
+    <Table>
+      <URL>cashpointclosing.csv</URL>
+      <Name>Stamm_Abschluss</Name>
+      <Description>cashpointclosing.csv</Description>
+      <UTF8 />
+      <DecimalSymbol>,</DecimalSymbol>
+      <DigitGroupingSymbol>.</DigitGroupingSymbol>
+      <Range>
+        <From>2</From>
+      </Range>
+      <VariableLength>
+        <ColumnDelimiter>;</ColumnDelimiter>
+        <RecordDelimiter>&#xD;&#xA;</RecordDelimiter>
+        <TextEncapsulator>"</TextEncapsulator>
+        <VariableColumn>
+          <Name>Z_KASSE_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_ERSTELLUNG</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_NR</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_BUCHUNGSTAG</Name>
+          <AlphaNumeric />
+          <MaxLength>25</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TAXONOMIE_VERSION</Name>
+          <AlphaNumeric />
+          <MaxLength>10</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_START_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>40</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_ENDE_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>40</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>NAME</Name>
+          <AlphaNumeric />
+          <MaxLength>60</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>STRASSE</Name>
+          <AlphaNumeric />
+          <MaxLength>60</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>PLZ</Name>
+          <AlphaNumeric />
+          <MaxLength>10</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>ORT</Name>
+          <AlphaNumeric />
+          <MaxLength>62</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>LAND</Name>
+          <AlphaNumeric />
+          <MaxLength>3</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>STNR</Name>
+          <AlphaNumeric />
+          <MaxLength>20</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>USTID</Name>
+          <AlphaNumeric />
+          <MaxLength>15</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_SE_ZAHLUNGEN</Name>
+          <Numeric>
+            <Accuracy>2</Accuracy>
+          </Numeric>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_SE_BARZAHLUNGEN</Name>
+          <Numeric>
+            <Accuracy>2</Accuracy>
+          </Numeric>
+        </VariableColumn>
+      </VariableLength>
+    </Table>
+    <Table>
+      <URL>location.csv</URL>
+      <Name>Stamm_Orte</Name>
+      <Description>location.csv</Description>
+      <UTF8 />
+      <DecimalSymbol>,</DecimalSymbol>
+      <DigitGroupingSymbol>.</DigitGroupingSymbol>
+      <Range>
+        <From>2</From>
+      </Range>
+      <VariableLength>
+        <ColumnDelimiter>;</ColumnDelimiter>
+        <RecordDelimiter>&#xD;&#xA;</RecordDelimiter>
+        <TextEncapsulator>"</TextEncapsulator>
+        <VariableColumn>
+          <Name>Z_KASSE_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_ERSTELLUNG</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_NR</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>LOC_NAME</Name>
+          <AlphaNumeric />
+          <MaxLength>60</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>LOC_STRASSE</Name>
+          <AlphaNumeric />
+          <MaxLength>60</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>LOC_PLZ</Name>
+          <AlphaNumeric />
+          <MaxLength>10</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>LOC_ORT</Name>
+          <AlphaNumeric />
+          <MaxLength>62</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>LOC_LAND</Name>
+          <AlphaNumeric />
+          <MaxLength>3</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>LOC_USTID</Name>
+          <AlphaNumeric />
+          <MaxLength>15</MaxLength>
+        </VariableColumn>
+      </VariableLength>
+    </Table>
+    <Table>
+      <URL>cashregister.csv</URL>
+      <Name>Stamm_Kassen</Name>
+      <Description>cashregister.csv</Description>
+      <UTF8 />
+      <DecimalSymbol>,</DecimalSymbol>
+      <DigitGroupingSymbol>.</DigitGroupingSymbol>
+      <Range>
+        <From>2</From>
+      </Range>
+      <VariableLength>
+        <ColumnDelimiter>;</ColumnDelimiter>
+        <RecordDelimiter>&#xD;&#xA;</RecordDelimiter>
+        <TextEncapsulator>"</TextEncapsulator>
+        <VariableColumn>
+          <Name>Z_KASSE_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_ERSTELLUNG</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_NR</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>KASSE_BRAND</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>KASSE_MODELL</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>KASSE_SERIENNR</Name>
+          <AlphaNumeric />
+          <MaxLength>70</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>KASSE_SW_BRAND</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>KASSE_SW_VERSION</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>KASSE_BASISWAEH_CODE</Name>
+          <AlphaNumeric />
+          <MaxLength>3</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>KEINE_UST_ZUORDNUNG</Name>
+          <AlphaNumeric />
+          <MaxLength>1</MaxLength>
+        </VariableColumn>
+      </VariableLength>
+    </Table>
+    <Table>
+      <URL>slaves.csv</URL>
+      <Name>Stamm_Terminals</Name>
+      <Description>slaves.csv</Description>
+      <UTF8 />
+      <DecimalSymbol>,</DecimalSymbol>
+      <DigitGroupingSymbol>.</DigitGroupingSymbol>
+      <Range>
+        <From>2</From>
+      </Range>
+      <VariableLength>
+        <ColumnDelimiter>;</ColumnDelimiter>
+        <RecordDelimiter>&#xD;&#xA;</RecordDelimiter>
+        <TextEncapsulator>"</TextEncapsulator>
+        <VariableColumn>
+          <Name>Z_KASSE_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_ERSTELLUNG</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_NR</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TERMINAL_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TERMINAL_BRAND</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TERMINAL_MODELL</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TERMINAL_SERIENNR</Name>
+          <AlphaNumeric />
+          <MaxLength>70</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TERMINAL_SW_BRAND</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TERMINAL_SW_VERSION</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+      </VariableLength>
+    </Table>
+    <Table>
+      <URL>pa.csv</URL>
+      <Name>Stamm_Agenturen</Name>
+      <Description>pa.csv</Description>
+      <UTF8 />
+      <DecimalSymbol>,</DecimalSymbol>
+      <DigitGroupingSymbol>.</DigitGroupingSymbol>
+      <Range>
+        <From>2</From>
+      </Range>
+      <VariableLength>
+        <ColumnDelimiter>;</ColumnDelimiter>
+        <RecordDelimiter>&#xD;&#xA;</RecordDelimiter>
+        <TextEncapsulator>"</TextEncapsulator>
+        <VariableColumn>
+          <Name>Z_KASSE_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_ERSTELLUNG</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_NR</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>AGENTUR_ID</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>AGENTUR_NAME</Name>
+          <AlphaNumeric />
+          <MaxLength>60</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>AGENTUR_STRASSE</Name>
+          <AlphaNumeric />
+          <MaxLength>60</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>AGENTUR_PLZ</Name>
+          <AlphaNumeric />
+          <MaxLength>10</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>AGENTUR_ORT</Name>
+          <AlphaNumeric />
+          <MaxLength>62</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>AGENTUR_LAND</Name>
+          <AlphaNumeric />
+          <MaxLength>3</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>AGENTUR_STNR</Name>
+          <AlphaNumeric />
+          <MaxLength>20</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>AGENTUR_USTID</Name>
+          <AlphaNumeric />
+          <MaxLength>15</MaxLength>
+        </VariableColumn>
+      </VariableLength>
+    </Table>
+    <Table>
+      <URL>tse.csv</URL>
+      <Name>Stamm_TSE</Name>
+      <Description>tse.csv</Description>
+      <UTF8 />
+      <DecimalSymbol>,</DecimalSymbol>
+      <DigitGroupingSymbol>.</DigitGroupingSymbol>
+      <Range>
+        <From>2</From>
+      </Range>
+      <VariableLength>
+        <ColumnDelimiter>;</ColumnDelimiter>
+        <RecordDelimiter>&#xD;&#xA;</RecordDelimiter>
+        <TextEncapsulator>"</TextEncapsulator>
+        <VariableColumn>
+          <Name>Z_KASSE_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_ERSTELLUNG</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_NR</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TSE_ID</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TSE_SERIAL</Name>
+          <AlphaNumeric />
+          <MaxLength>68</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TSE_SIG_ALGO</Name>
+          <AlphaNumeric />
+          <MaxLength>21</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TSE_ZEITFORMAT</Name>
+          <AlphaNumeric />
+          <MaxLength>31</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TSE_PD_ENCODING</Name>
+          <AlphaNumeric />
+          <MaxLength>5</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TSE_PUBLIC_KEY</Name>
+          <AlphaNumeric />
+          <MaxLength>512</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TSE_ZERTIFIKAT_I</Name>
+          <AlphaNumeric />
+          <MaxLength>1000</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TSE_ZERTIFIKAT_II</Name>
+          <AlphaNumeric />
+          <MaxLength>1000</MaxLength>
+        </VariableColumn>
+      </VariableLength>
+    </Table>
+    <Table>
+      <URL>vat.csv</URL>
+      <Name>Stamm_USt</Name>
+      <Description>vat.csv</Description>
+      <UTF8 />
+      <DecimalSymbol>,</DecimalSymbol>
+      <DigitGroupingSymbol>.</DigitGroupingSymbol>
+      <Range>
+        <From>2</From>
+      </Range>
+      <VariableLength>
+        <ColumnDelimiter>;</ColumnDelimiter>
+        <RecordDelimiter>&#xD;&#xA;</RecordDelimiter>
+        <TextEncapsulator>"</TextEncapsulator>
+        <VariableColumn>
+          <Name>Z_KASSE_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_ERSTELLUNG</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_NR</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>UST_SCHLUESSEL</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>UST_SATZ</Name>
+          <Numeric>
+            <Accuracy>2</Accuracy>
+          </Numeric>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>UST_BESCHR</Name>
+          <AlphaNumeric />
+          <MaxLength>55</MaxLength>
+        </VariableColumn>
+      </VariableLength>
+    </Table>
+    <Table>
+      <URL>businesscases.csv</URL>
+      <Name>Z_GV_Typ</Name>
+      <Description>businesscases.csv</Description>
+      <UTF8 />
+      <DecimalSymbol>,</DecimalSymbol>
+      <DigitGroupingSymbol>.</DigitGroupingSymbol>
+      <Range>
+        <From>2</From>
+      </Range>
+      <VariableLength>
+        <ColumnDelimiter>;</ColumnDelimiter>
+        <RecordDelimiter>&#xD;&#xA;</RecordDelimiter>
+        <TextEncapsulator>"</TextEncapsulator>
+        <VariableColumn>
+          <Name>Z_KASSE_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_ERSTELLUNG</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_NR</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>GV_TYP</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>GV_NAME</Name>
+          <AlphaNumeric />
+          <MaxLength>40</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>AGENTUR_ID</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>UST_SCHLUESSEL</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_UMS_BRUTTO</Name>
+          <Numeric>
+            <Accuracy>5</Accuracy>
+          </Numeric>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_UMS_NETTO</Name>
+          <Numeric>
+            <Accuracy>5</Accuracy>
+          </Numeric>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_UST</Name>
+          <Numeric>
+            <Accuracy>5</Accuracy>
+          </Numeric>
+        </VariableColumn>
+      </VariableLength>
+    </Table>
+    <Table>
+      <URL>payment.csv</URL>
+      <Name>Z_Zahlart</Name>
+      <Description>payment.csv</Description>
+      <UTF8 />
+      <DecimalSymbol>,</DecimalSymbol>
+      <DigitGroupingSymbol>.</DigitGroupingSymbol>
+      <Range>
+        <From>2</From>
+      </Range>
+      <VariableLength>
+        <ColumnDelimiter>;</ColumnDelimiter>
+        <RecordDelimiter>&#xD;&#xA;</RecordDelimiter>
+        <TextEncapsulator>"</TextEncapsulator>
+        <VariableColumn>
+          <Name>Z_KASSE_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_ERSTELLUNG</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_NR</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>ZAHLART_TYP</Name>
+          <AlphaNumeric />
+          <MaxLength>25</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>ZAHLART_NAME</Name>
+          <AlphaNumeric />
+          <MaxLength>60</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_ZAHLART_BETRAG</Name>
+          <Numeric>
+            <Accuracy>2</Accuracy>
+          </Numeric>
+        </VariableColumn>
+      </VariableLength>
+    </Table>
+    <Table>
+      <URL>cash_per_currency.csv</URL>
+      <Name>Z_Waehrungen</Name>
+      <Description>cash_per_currency.csv</Description>
+      <UTF8 />
+      <DecimalSymbol>,</DecimalSymbol>
+      <DigitGroupingSymbol>.</DigitGroupingSymbol>
+      <Range>
+        <From>2</From>
+      </Range>
+      <VariableLength>
+        <ColumnDelimiter>;</ColumnDelimiter>
+        <RecordDelimiter>&#xD;&#xA;</RecordDelimiter>
+        <TextEncapsulator>"</TextEncapsulator>
+        <VariableColumn>
+          <Name>Z_KASSE_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_ERSTELLUNG</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_NR</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>ZAHLART_WAEH</Name>
+          <AlphaNumeric />
+          <MaxLength>3</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>ZAHLART_BETRAG_WAEH</Name>
+          <Numeric>
+            <Accuracy>2</Accuracy>
+          </Numeric>
+        </VariableColumn>
+      </VariableLength>
+    </Table>
+    <Table>
+      <URL>transactions.csv</URL>
+      <Name>Bonkopf</Name>
+      <Description>transactions.csv</Description>
+      <UTF8 />
+      <DecimalSymbol>,</DecimalSymbol>
+      <DigitGroupingSymbol>.</DigitGroupingSymbol>
+      <Range>
+        <From>2</From>
+      </Range>
+      <VariableLength>
+        <ColumnDelimiter>;</ColumnDelimiter>
+        <RecordDelimiter>&#xD;&#xA;</RecordDelimiter>
+        <TextEncapsulator>"</TextEncapsulator>
+        <VariableColumn>
+          <Name>Z_KASSE_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_ERSTELLUNG</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_NR</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>BON_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>40</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>BON_NR</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>BON_TYP</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>BON_NAME</Name>
+          <AlphaNumeric />
+          <MaxLength>60</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TERMINAL_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>BON_STORNO</Name>
+          <AlphaNumeric />
+          <MaxLength>1</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>BON_START</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>BON_ENDE</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>BEDIENER_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>BEDIENER_NAME</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>UMS_BRUTTO</Name>
+          <Numeric>
+            <Accuracy>2</Accuracy>
+          </Numeric>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>KUNDE_NAME</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>KUNDE_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>KUNDE_TYP</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>KUNDE_STRASSE</Name>
+          <AlphaNumeric />
+          <MaxLength>60</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>KUNDE_PLZ</Name>
+          <AlphaNumeric />
+          <MaxLength>10</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>KUNDE_ORT</Name>
+          <AlphaNumeric />
+          <MaxLength>62</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>KUNDE_LAND</Name>
+          <AlphaNumeric />
+          <MaxLength>3</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>KUNDE_USTID</Name>
+          <AlphaNumeric />
+          <MaxLength>15</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>BON_NOTIZ</Name>
+          <AlphaNumeric />
+          <MaxLength>255</MaxLength>
+        </VariableColumn>
+      </VariableLength>
+    </Table>
+    <Table>
+      <URL>datapayment.csv</URL>
+      <Name>Bonkopf_Zahlarten</Name>
+      <Description>datapayment.csv</Description>
+      <UTF8 />
+      <DecimalSymbol>,</DecimalSymbol>
+      <DigitGroupingSymbol>.</DigitGroupingSymbol>
+      <Range>
+        <From>2</From>
+      </Range>
+      <VariableLength>
+        <ColumnDelimiter>;</ColumnDelimiter>
+        <RecordDelimiter>&#xD;&#xA;</RecordDelimiter>
+        <TextEncapsulator>"</TextEncapsulator>
+        <VariableColumn>
+          <Name>Z_KASSE_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_ERSTELLUNG</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_NR</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>BON_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>40</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>ZAHLART_TYP</Name>
+          <AlphaNumeric />
+          <MaxLength>25</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>ZAHLART_NAME</Name>
+          <AlphaNumeric />
+          <MaxLength>60</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>ZAHLWAEH_CODE</Name>
+          <AlphaNumeric />
+          <MaxLength>3</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>ZAHLWAEH_BETRAG</Name>
+          <Numeric>
+            <Accuracy>2</Accuracy>
+          </Numeric>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>BASISWAEH_BETRAG</Name>
+          <Numeric>
+            <Accuracy>2</Accuracy>
+          </Numeric>
+        </VariableColumn>
+      </VariableLength>
+    </Table>
+    <Table>
+      <URL>lines.csv</URL>
+      <Name>Bonpos</Name>
+      <Description>lines.csv</Description>
+      <UTF8 />
+      <DecimalSymbol>,</DecimalSymbol>
+      <DigitGroupingSymbol>.</DigitGroupingSymbol>
+      <Range>
+        <From>2</From>
+      </Range>
+      <VariableLength>
+        <ColumnDelimiter>;</ColumnDelimiter>
+        <RecordDelimiter>&#xD;&#xA;</RecordDelimiter>
+        <TextEncapsulator>"</TextEncapsulator>
+        <VariableColumn>
+          <Name>Z_KASSE_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_ERSTELLUNG</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_NR</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>BON_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>40</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>POS_ZEILE</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>GUTSCHEIN_NR</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>ARTIKELTEXT</Name>
+          <AlphaNumeric />
+          <MaxLength>255</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>POS_TERMINAL_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>GV_TYP</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>GV_NAME</Name>
+          <AlphaNumeric />
+          <MaxLength>40</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>INHAUS</Name>
+          <AlphaNumeric />
+          <MaxLength>1</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>P_STORNO</Name>
+          <AlphaNumeric />
+          <MaxLength>1</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>AGENTUR_ID</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>ART_NR</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>GTIN</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>WARENGR_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>40</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>WARENGR</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>MENGE</Name>
+          <Numeric>
+            <Accuracy>3</Accuracy>
+          </Numeric>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>FAKTOR</Name>
+          <Numeric>
+            <Accuracy>3</Accuracy>
+          </Numeric>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>EINHEIT</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>STK_BR</Name>
+          <Numeric>
+            <Accuracy>5</Accuracy>
+          </Numeric>
+        </VariableColumn>
+      </VariableLength>
+    </Table>
+    <Table>
+      <URL>itemamounts.csv</URL>
+      <Name>Bonpos_Preisfindung</Name>
+      <Description>itemamounts.csv</Description>
+      <UTF8 />
+      <DecimalSymbol>,</DecimalSymbol>
+      <DigitGroupingSymbol>.</DigitGroupingSymbol>
+      <Range>
+        <From>2</From>
+      </Range>
+      <VariableLength>
+        <ColumnDelimiter>;</ColumnDelimiter>
+        <RecordDelimiter>&#xD;&#xA;</RecordDelimiter>
+        <TextEncapsulator>"</TextEncapsulator>
+        <VariableColumn>
+          <Name>Z_KASSE_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_ERSTELLUNG</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_NR</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>BON_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>40</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>POS_ZEILE</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TYP</Name>
+          <AlphaNumeric />
+          <MaxLength>20</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>UST_SCHLUESSEL</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>PF_BRUTTO</Name>
+          <Numeric>
+            <Accuracy>5</Accuracy>
+          </Numeric>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>PF_NETTO</Name>
+          <Numeric>
+            <Accuracy>5</Accuracy>
+          </Numeric>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>PF_UST</Name>
+          <Numeric>
+            <Accuracy>5</Accuracy>
+          </Numeric>
+        </VariableColumn>
+      </VariableLength>
+    </Table>
+    <Table>
+      <URL>subitems.csv</URL>
+      <Name>Bonpos_Zusatzinfo</Name>
+      <Description>subitems.csv</Description>
+      <UTF8 />
+      <DecimalSymbol>,</DecimalSymbol>
+      <DigitGroupingSymbol>.</DigitGroupingSymbol>
+      <Range>
+        <From>2</From>
+      </Range>
+      <VariableLength>
+        <ColumnDelimiter>;</ColumnDelimiter>
+        <RecordDelimiter>&#xD;&#xA;</RecordDelimiter>
+        <TextEncapsulator>"</TextEncapsulator>
+        <VariableColumn>
+          <Name>Z_KASSE_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_ERSTELLUNG</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_NR</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>BON_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>40</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>POS_ZEILE</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>ZI_ART_NR</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>ZI_GTIN</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>ZI_NAME</Name>
+          <AlphaNumeric />
+          <MaxLength>60</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>ZI_WARENGR_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>40</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>ZI_WARENGR</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>ZI_MENGE</Name>
+          <Numeric>
+            <Accuracy>3</Accuracy>
+          </Numeric>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>ZI_FAKTOR</Name>
+          <Numeric>
+            <Accuracy>3</Accuracy>
+          </Numeric>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>ZI_EINHEIT</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>ZI_UST_SCHLUESSEL</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>ZI_BASISPREIS_BRUTTO</Name>
+          <Numeric>
+            <Accuracy>5</Accuracy>
+          </Numeric>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>ZI_BASISPREIS_NETTO</Name>
+          <Numeric>
+            <Accuracy>5</Accuracy>
+          </Numeric>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>ZI_BASISPREIS_UST</Name>
+          <Numeric>
+            <Accuracy>5</Accuracy>
+          </Numeric>
+        </VariableColumn>
+      </VariableLength>
+    </Table>
+    <Table>
+      <URL>transactions_tse.csv</URL>
+      <Name>TSE_Transaktionen</Name>
+      <Description>transactions_tse.csv</Description>
+      <UTF8 />
+      <DecimalSymbol>,</DecimalSymbol>
+      <DigitGroupingSymbol>.</DigitGroupingSymbol>
+      <Range>
+        <From>2</From>
+      </Range>
+      <VariableLength>
+        <ColumnDelimiter>;</ColumnDelimiter>
+        <RecordDelimiter>&#xD;&#xA;</RecordDelimiter>
+        <TextEncapsulator>"</TextEncapsulator>
+        <VariableColumn>
+          <Name>Z_KASSE_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_ERSTELLUNG</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_NR</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>BON_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>40</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TSE_ID</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TSE_TANR</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TSE_TA_START</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TSE_TA_ENDE</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TSE_TA_VORGANGSART</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TSE_TA_SIGZ</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TSE_TA_SIG</Name>
+          <AlphaNumeric />
+          <MaxLength>512</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TSE_TA_FEHLER</Name>
+          <AlphaNumeric />
+          <MaxLength>200</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>TSE_VORGANGSDATEN</Name>
+          <AlphaNumeric />
+          <MaxLength>1000</MaxLength>
+        </VariableColumn>
+      </VariableLength>
+    </Table>
+    <Table>
+      <URL>transactions_vat.csv</URL>
+      <Name>Bonkopf_USt</Name>
+      <Description>transactions_vat.csv</Description>
+      <UTF8 />
+      <DecimalSymbol>,</DecimalSymbol>
+      <DigitGroupingSymbol>.</DigitGroupingSymbol>
+      <Range>
+        <From>2</From>
+      </Range>
+      <VariableLength>
+        <ColumnDelimiter>;</ColumnDelimiter>
+        <RecordDelimiter>&#xD;&#xA;</RecordDelimiter>
+        <TextEncapsulator>"</TextEncapsulator>
+        <VariableColumn>
+          <Name>Z_KASSE_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_ERSTELLUNG</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_NR</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>BON_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>40</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>UST_SCHLUESSEL</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>BON_BRUTTO</Name>
+          <Numeric>
+            <Accuracy>5</Accuracy>
+          </Numeric>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>BON_NETTO</Name>
+          <Numeric>
+            <Accuracy>5</Accuracy>
+          </Numeric>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>BON_UST</Name>
+          <Numeric>
+            <Accuracy>5</Accuracy>
+          </Numeric>
+        </VariableColumn>
+      </VariableLength>
+    </Table>
+    <Table>
+      <URL>lines_vat.csv</URL>
+      <Name>Bonpos_USt</Name>
+      <Description>lines_vat.csv</Description>
+      <UTF8 />
+      <DecimalSymbol>,</DecimalSymbol>
+      <DigitGroupingSymbol>.</DigitGroupingSymbol>
+      <Range>
+        <From>2</From>
+      </Range>
+      <VariableLength>
+        <ColumnDelimiter>;</ColumnDelimiter>
+        <RecordDelimiter>&#xD;&#xA;</RecordDelimiter>
+        <TextEncapsulator>"</TextEncapsulator>
+        <VariableColumn>
+          <Name>Z_KASSE_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_ERSTELLUNG</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_NR</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>BON_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>40</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>POS_ZEILE</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>UST_SCHLUESSEL</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>POS_BRUTTO</Name>
+          <Numeric>
+            <Accuracy>5</Accuracy>
+          </Numeric>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>POS_NETTO</Name>
+          <Numeric>
+            <Accuracy>5</Accuracy>
+          </Numeric>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>POS_UST</Name>
+          <Numeric>
+            <Accuracy>5</Accuracy>
+          </Numeric>
+        </VariableColumn>
+      </VariableLength>
+    </Table>
+    <Table>
+      <URL>allocation_groups.csv</URL>
+      <Name>Bonkopf_AbrKreis</Name>
+      <Description>allocation_groups.csv</Description>
+      <UTF8 />
+      <DecimalSymbol>,</DecimalSymbol>
+      <DigitGroupingSymbol>.</DigitGroupingSymbol>
+      <Range>
+        <From>2</From>
+      </Range>
+      <VariableLength>
+        <ColumnDelimiter>;</ColumnDelimiter>
+        <RecordDelimiter>&#xD;&#xA;</RecordDelimiter>
+        <TextEncapsulator>"</TextEncapsulator>
+        <VariableColumn>
+          <Name>Z_KASSE_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_ERSTELLUNG</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_NR</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>BON_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>40</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>ABRECHNUNGSKREIS</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+      </VariableLength>
+    </Table>
+    <Table>
+      <URL>references.csv</URL>
+      <Name>Bon_Referenzen</Name>
+      <Description>references.csv</Description>
+      <UTF8 />
+      <DecimalSymbol>,</DecimalSymbol>
+      <DigitGroupingSymbol>.</DigitGroupingSymbol>
+      <Range>
+        <From>2</From>
+      </Range>
+      <VariableLength>
+        <ColumnDelimiter>;</ColumnDelimiter>
+        <RecordDelimiter>&#xD;&#xA;</RecordDelimiter>
+        <TextEncapsulator>"</TextEncapsulator>
+        <VariableColumn>
+          <Name>Z_KASSE_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_ERSTELLUNG</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>Z_NR</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>BON_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>40</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>POS_ZEILE</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>REF_TYP</Name>
+          <AlphaNumeric />
+          <MaxLength>20</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>REF_NAME</Name>
+          <AlphaNumeric />
+          <MaxLength>40</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>REF_DATUM</Name>
+          <AlphaNumeric />
+          <MaxLength>30</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>REF_Z_KASSE_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>50</MaxLength>
+        </VariableColumn>
+        <VariableColumn>
+          <Name>REF_Z_NR</Name>
+          <Numeric />
+        </VariableColumn>
+        <VariableColumn>
+          <Name>REF_BON_ID</Name>
+          <AlphaNumeric />
+          <MaxLength>40</MaxLength>
+        </VariableColumn>
+      </VariableLength>
+    </Table>
+  </Media>
+</DataSet>

@@ -4,63 +4,50 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.auth.CapabilityBundles
 import org.example.project.core.domain.enums.employee.EmployeeRole
 import org.example.project.features.employee.data.service.GroupCapabilityResolver
-import org.example.project.features.employee.database.tables.EmployeePermissionGroupTable
-import org.example.project.features.employee.database.tables.PermissionGroupTable
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.deleteWhere
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.features.employee.domain.repository.EmployeeRepository
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.groupCapabilityResolver
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
 import java.util.UUID
 import kotlin.test.assertEquals
 
+/** On TestDb: one database for the class, as the H2 version shared one. */
+@Tag("testdb")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @DisplayName("GroupCapabilityResolver")
 class GroupCapabilityResolverTest {
+    private lateinit var db: TestDbScope
     private lateinit var resolver: GroupCapabilityResolver
 
     @BeforeAll
     fun setUp() {
-        TestDatabase.setup()
-        resolver = GroupCapabilityResolver()
+        db = TestDbScope.open()
+        resolver = db.groupCapabilityResolver()
     }
 
     @AfterAll
     fun tearDown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
+    /** Moves the employee into [role]'s group (`EmployeeRepository.setPermissionGroupByCode`, the explicit assignment). */
     private fun reassign(
         employeeId: UUID,
         role: EmployeeRole,
-    ) = transaction {
-        val groupId =
-            PermissionGroupTable
-                .selectAll()
-                .first { it[PermissionGroupTable.code] == role.name }[PermissionGroupTable.id]
-        EmployeePermissionGroupTable.deleteWhere { EmployeePermissionGroupTable.employee eq employeeId }
-        EmployeePermissionGroupTable.insert {
-            it[EmployeePermissionGroupTable.employee] = employeeId
-            it[EmployeePermissionGroupTable.group] = groupId
-        }
-    }
+    ) = check(db.seed.write { db.seed.repository<EmployeeRepository>().setPermissionGroupByCode(employeeId, role.name) }) { "no group ${role.name}" }
 
-    private fun removeGroup(employeeId: UUID) =
-        transaction {
-            EmployeePermissionGroupTable.deleteWhere { EmployeePermissionGroupTable.employee eq employeeId }
-        }
+    /** Takes the employee out of every group, a state no repository produces (a mis-migrated row). */
+    private fun removeGroup(employeeId: UUID) = db.seed.rows.delete("employee_permission_group", mapOf("employee_id" to employeeId))
 
     @Test
     fun `resolves an employee to their group's capabilities`() =
         runBlocking {
-            val id = TestData.createManager(employeeNumber = "RES001", username = "res-mgr").id.value
+            val id = db.seed.manager(employeeNumber = "RES001", username = "res-mgr").id
             assertEquals(CapabilityBundles.forRole(EmployeeRole.MANAGER), resolver.forEmployee(id))
         }
 
@@ -69,7 +56,7 @@ class GroupCapabilityResolverTest {
         runBlocking {
             // Fails CLOSED on purpose. Falling back to a role-derived default would hand a
             // mis-migrated employee somebody else's access, which is worse than a visible 403.
-            val id = TestData.createCashier(employeeNumber = "RES002", username = "res-nogroup").id.value
+            val id = db.seed.cashier(employeeNumber = "RES002", username = "res-nogroup").id
             removeGroup(id)
             resolver.invalidate(id)
             assertEquals(emptySet(), resolver.forEmployee(id))
@@ -78,7 +65,7 @@ class GroupCapabilityResolverTest {
     @Test
     fun `invalidate makes the next resolve see a changed group`() =
         runBlocking {
-            val id = TestData.createCashier(employeeNumber = "RES003", username = "res-invalidate").id.value
+            val id = db.seed.cashier(employeeNumber = "RES003", username = "res-invalidate").id
             assertEquals(CapabilityBundles.forRole(EmployeeRole.CASHIER), resolver.forEmployee(id))
 
             reassign(id, EmployeeRole.MANAGER)
@@ -93,7 +80,7 @@ class GroupCapabilityResolverTest {
             // Pins the contract that makes invalidation MANDATORY rather than a nicety. This is
             // exactly the bug TerminalCapabilityResolver shipped once: a revoked station kept
             // resolving its stale capability until process restart.
-            val id = TestData.createCashier(employeeNumber = "RES004", username = "res-stale").id.value
+            val id = db.seed.cashier(employeeNumber = "RES004", username = "res-stale").id
             resolver.forEmployee(id)
 
             reassign(id, EmployeeRole.MANAGER)
@@ -104,7 +91,7 @@ class GroupCapabilityResolverTest {
     @Test
     fun `invalidateAll drops every entry`() =
         runBlocking {
-            val id = TestData.createCashier(employeeNumber = "RES005", username = "res-all").id.value
+            val id = db.seed.cashier(employeeNumber = "RES005", username = "res-all").id
             resolver.forEmployee(id)
 
             reassign(id, EmployeeRole.MANAGER)

@@ -1,21 +1,16 @@
 package org.example.project.features.customexport
 
-import kotlinx.coroutines.runBlocking
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.customexport.CustomExportDto
 import org.example.project.core.domain.enums.auth.Capability
-import org.example.project.features.customexport.data.service.CustomExportServiceImpl
 import org.example.project.features.customexport.domain.catalogue.ExportCatalogue
-import org.example.project.features.document.database.tables.InvoiceBookingTable
-import org.example.project.features.document.database.tables.InvoiceTable
-import org.example.project.features.supplier.data.repository.SupplierRepositoryImpl
-import org.example.project.features.supplier.domain.models.Supplier
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.insertAndGetId
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.features.supplier.domain.models.SupplierRecord
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.documents.invoiceBookingRow
+import org.example.project.testutils.seed.documents.invoiceRow
+import org.example.project.testutils.seed.documents.supplier
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -34,100 +29,90 @@ import kotlin.test.assertNull
  * - **`MONEY`**, whose rule — a negative amount reaches Excel unguarded, or the column will not sum —
  *   has until now only been asserted against the rendering function directly.
  */
+@Tag("testdb")
 @DisplayName("Incoming invoice export subject")
 class IncomingInvoiceSubjectTest {
-    private val service = CustomExportServiceImpl()
-    private val suppliers = SupplierRepositoryImpl()
-
     /** Everything the `invoice` subject's fields require. */
     private val held = setOf(Capability.CREDITOR_READ)
 
     @Test
     fun `the creditor's company name is resolved through the join, not read off the invoice`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                val metro = supplier(name = "Metro AG", vatId = "DE123456789")
-                // `seller_name` on the invoice deliberately disagrees with the party's name: that
-                // column is what the supplier asserted on this one document, and the export must
-                // carry the company we resolved it to. If the join were declared over the snapshot
-                // column instead, this test is the only thing that would notice.
-                invoice(number = "R-1001", supplier = metro, sellerName = "METRO Cash & Carry")
+        exportTest { shop ->
+            val metro = supplier(name = "Metro AG", vatId = "DE123456789")
+            // `seller_name` on the invoice deliberately disagrees with the party's name: that
+            // column is what the supplier asserted on this one document, and the export must
+            // carry the company we resolved it to. If the join were declared over the snapshot
+            // column instead, this test is the only thing that would notice.
+            invoice(number = "R-1001", supplier = metro, sellerName = "METRO Cash & Carry")
 
-                val rows = runDefinition(numberAndSellerName())
+            val rows = runDefinition(numberAndSellerName())
 
-                assertEquals(
-                    listOf("R-1001;Metro AG"),
-                    rows,
-                    "the Lieferant column comes from business_partner.name, reached through supplier",
-                )
-            }
+            assertEquals(
+                listOf("R-1001;Metro AG"),
+                rows,
+                "the Lieferant column comes from business_partner.name, reached through supplier",
+            )
         }
     }
 
     @Test
     fun `a credit note reaches the file as a negative number, unguarded, so the column still sums`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                invoice(number = "G-7", supplier = supplier(name = "Metro AG"), gross = BigDecimal("-12.50"))
+        exportTest { shop ->
+            invoice(number = "G-7", supplier = supplier(name = "Metro AG"), gross = BigDecimal("-12.50"))
 
-                val rows = runDefinition(numberAndGross())
+            val rows = runDefinition(numberAndGross())
 
-                assertEquals(
-                    listOf("G-7;-12,50"),
-                    rows,
-                    "scale 2 and a decimal comma, and — the part that matters — no leading apostrophe: " +
-                        "a formula-guarded '-12,50 imports into German Excel as text that will not sum",
-                )
-            }
+            assertEquals(
+                listOf("G-7;-12,50"),
+                rows,
+                "scale 2 and a decimal comma, and — the part that matters — no leading apostrophe: " +
+                    "a formula-guarded '-12,50 imports into German Excel as text that will not sum",
+            )
         }
     }
 
     @Test
     fun `'Nur offene' keeps what is still owed and drops what is settled or already paid`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                val metro = supplier(name = "Metro AG")
-                invoice(number = "OFFEN", supplier = metro, gross = BigDecimal("119.00"), openAmount = BigDecimal("119.00"))
-                // Settled to zero. The residual definition must stop at that stated zero rather than
-                // coalescing past it to the gross, which would resurrect the invoice as fully unpaid.
-                invoice(number = "BEZAHLT", supplier = metro, gross = BigDecimal("50.00"), openAmount = BigDecimal.ZERO)
-                // Still carries a residual, but we have booked it as paid — the second half of the
-                // definition, and the half that needs the invoice_booking join.
-                invoice(
-                    number = "GEBUCHT",
-                    supplier = metro,
-                    gross = BigDecimal("80.00"),
-                    openAmount = BigDecimal("80.00"),
-                    paidAt = LocalDateTime.parse("2026-04-01T09:00"),
-                )
+        exportTest { shop ->
+            val metro = supplier(name = "Metro AG")
+            invoice(number = "OFFEN", supplier = metro, gross = BigDecimal("119.00"), openAmount = BigDecimal("119.00"))
+            // Settled to zero. The residual definition must stop at that stated zero rather than
+            // coalescing past it to the gross, which would resurrect the invoice as fully unpaid.
+            invoice(number = "BEZAHLT", supplier = metro, gross = BigDecimal("50.00"), openAmount = BigDecimal.ZERO)
+            // Still carries a residual, but we have booked it as paid — the second half of the
+            // definition, and the half that needs the invoice_booking join.
+            invoice(
+                number = "GEBUCHT",
+                supplier = metro,
+                gross = BigDecimal("80.00"),
+                openAmount = BigDecimal("80.00"),
+                paidAt = LocalDateTime.parse("2026-04-01T09:00"),
+            )
 
-                val all = runDefinition(numberAndSellerName())
-                assertEquals(3, all.size, "without the toggle every invoice is exported")
+            val all = runDefinition(numberAndSellerName())
+            assertEquals(3, all.size, "without the toggle every invoice is exported")
 
-                val open = runDefinition(numberAndSellerName().copy(enabledToggles = listOf("invoice.unpaid_only")))
-                assertEquals(listOf("OFFEN;Metro AG"), open, "'Nur offene' is applied, not merely stored")
-            }
+            val open = runDefinition(numberAndSellerName().copy(enabledToggles = listOf("invoice.unpaid_only")))
+            assertEquals(listOf("OFFEN;Metro AG"), open, "'Nur offene' is applied, not merely stored")
         }
     }
 
     @Test
     fun `an invoice with no creditor yet is still exported, with the creditor columns blank`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                invoice(number = "R-2002", supplier = supplier(name = "Metro AG"))
-                // The join is a LEFT join precisely so this row survives: an unresolved invoice is
-                // unresolved *work*, and it is the row an operator chasing a pile of scans most wants
-                // to see. An inner join would drop it, and a shorter file looks like a shorter file.
-                invoice(number = "UNZUGEORDNET", supplier = null)
+        exportTest { shop ->
+            invoice(number = "R-2002", supplier = supplier(name = "Metro AG"))
+            // The join is a LEFT join precisely so this row survives: an unresolved invoice is
+            // unresolved *work*, and it is the row an operator chasing a pile of scans most wants
+            // to see. An inner join would drop it, and a shorter file looks like a shorter file.
+            invoice(number = "UNZUGEORDNET", supplier = null)
 
-                val rows = runDefinition(numberAndSellerName())
+            val rows = runDefinition(numberAndSellerName())
 
-                assertEquals(
-                    listOf("R-2002;Metro AG", "UNZUGEORDNET;"),
-                    rows.sorted(),
-                    "the unresolved invoice is present with an empty Lieferant, never absent",
-                )
-            }
+            assertEquals(
+                listOf("R-2002;Metro AG", "UNZUGEORDNET;"),
+                rows.sorted(),
+                "the unresolved invoice is present with an empty Lieferant, never absent",
+            )
         }
     }
 
@@ -144,7 +129,7 @@ class IncomingInvoiceSubjectTest {
         val subject = assertNotNull(ExportCatalogue.subject("invoice"))
 
         assertEquals("Eingangsrechnungen", subject.label)
-        assertEquals(InvoiceTable.issueDate.name, subject.dateColumn?.name)
+        assertEquals("issue_date", subject.dateColumn)
         assertNull(subject.shopColumn, "no table in the invoice chain carries a shop — see the subject's KDoc")
     }
 
@@ -180,7 +165,8 @@ class IncomingInvoiceSubjectTest {
         )
 
     /** Save, run, and hand back the data rows — the heading row is [CustomExportRunTest]'s business. */
-    private suspend fun runDefinition(request: CustomExportDto.SaveDefinitionRequestDto): List<String> {
+    private suspend fun TestDbScope.runDefinition(request: CustomExportDto.SaveDefinitionRequestDto): List<String> {
+        val service = customExportService()
         val saved = service.save(request, held, "admin")
         return service
             .run(saved.id, held)
@@ -189,44 +175,37 @@ class IncomingInvoiceSubjectTest {
             .drop(1)
     }
 
-    private fun supplier(
+    private fun TestDbScope.supplier(
         name: String,
         vatId: String? = null,
-    ): Supplier = transaction { suppliers.create(name = name, vatId = vatId) }
+    ): SupplierRecord = seed.supplier(name = name, vatId = vatId)
 
     /**
-     * Inserted through the table rather than a DAO: `created_at` and `issue_date` are set explicitly
+     * Inserted as a row rather than through the repository: `created_at` and `issue_date` are set explicitly
      * so no test depends on when it ran, and `supplier_id` has to be settable to null, which is the
      * case the left join exists for.
      */
-    private fun invoice(
+    private fun TestDbScope.invoice(
         number: String,
-        supplier: Supplier?,
+        supplier: SupplierRecord?,
         sellerName: String? = null,
         gross: BigDecimal? = null,
         openAmount: BigDecimal? = null,
         paidAt: LocalDateTime? = null,
     ) {
         val stamp = LocalDateTime.parse("2026-03-01T10:00")
-        transaction {
-            val invoiceId =
-                InvoiceTable.insertAndGetId {
-                    it[InvoiceTable.invoiceNumber] = number
-                    it[InvoiceTable.supplierId] = supplier?.id
-                    it[InvoiceTable.sellerName] = sellerName
-                    it[InvoiceTable.taxInclusiveTotal] = gross
-                    it[InvoiceTable.openAmount] = openAmount
-                    it[InvoiceTable.issueDate] = stamp
-                    it[InvoiceTable.createdAt] = stamp
-                }
-            // Only when we have actually booked it: an invoice with no booking row at all is unpaid,
-            // which is exactly what the left join has to render as a NULL paid_at.
-            if (paidAt != null) {
-                InvoiceBookingTable.insert {
-                    it[InvoiceBookingTable.invoiceId] = invoiceId
-                    it[InvoiceBookingTable.paidAt] = paidAt
-                }
-            }
-        }
+        val invoiceId =
+            seed.invoiceRow(
+                supplier?.id,
+                stamp,
+                gross?.toPlainString(),
+                createdAt = stamp,
+                invoiceNumber = number,
+                sellerName = sellerName,
+                openAmount = openAmount?.toPlainString(),
+            )
+        // Only when we have actually booked it: an invoice with no booking row at all is unpaid,
+        // which is exactly what the left join has to render as a NULL paid_at.
+        if (paidAt != null) seed.invoiceBookingRow(invoiceId, paidAt)
     }
 }

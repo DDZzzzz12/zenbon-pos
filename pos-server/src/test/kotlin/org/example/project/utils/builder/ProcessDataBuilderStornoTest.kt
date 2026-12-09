@@ -2,19 +2,17 @@ package org.example.project.utils.builder
 
 import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.tse.BonType
-import org.example.project.core.domain.enums.tse.ProcessType
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
+import org.example.project.features.bill.mapper.forStorno
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscal.billRow
+import org.example.project.testutils.seed.fiscal.paymentRow
+import org.example.project.testutils.seed.sales.billRepositories
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import java.math.BigDecimal
 import kotlin.test.assertEquals
 
 /**
@@ -29,61 +27,60 @@ import kotlin.test.assertEquals
  * This differs from the payment-change (Zahlartwechsel) path, where the sign is carried
  * natively by negative payment amounts and `refundedBillId` is null — see
  * [ProcessDataBuilderPaymentChangeTest].
+ *
+ * On TestDb since step 5 S4j: the two bills and the refunded payments are rows (a chosen shape), and the Beleg is
+ * built as the live Storno builds it, `buildKassenbeleg(KassenbelegInput.forStorno(records))`, instead of through the
+ * entity overload of `ProcessDataBuilder.build`; the original has no VAT rows and no tip, as before.
  */
+@Tag("testdb")
 @DisplayName("ProcessDataBuilder — storno processData")
 class ProcessDataBuilderStornoTest {
+    private lateinit var db: TestDbScope
+
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     /** Builds the storno processData for the given (isCash, currency, positiveAmount) tenders. */
-    private fun buildStornoProcessData(tenders: List<Triple<Boolean, String, String>>): String =
-        transaction {
-            val admin = TestData.createAdmin()
-            val tws = TestData.createTableWithSession("PDBS1")
-            val session = TableSession.findById(tws.session.id)!!
-            val now = currentTimeStamp()
+    private fun buildStornoProcessData(tenders: List<Triple<Boolean, String, String>>): String {
+        val seed = db.seed
+        val admin = seed.admin()
+        val tws = seed.tableWithSession("PDBS1")
+        val now = currentTimeStamp()
 
-            fun newBill(number: String): Bill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = number
-                    this.billAmount = BigDecimal.ZERO
-                    this.paidAmount = BigDecimal.ZERO
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                }
-            val reverseBill = newBill("PDBS-REV-1")
-            val originalBill = newBill("PDBS-ORIG-1")
-            var typeIdx = 0
-            val paymentRows =
-                tenders.map { (isCash, currency, amount) ->
-                    val type = TestData.createPaymentType(name = "PDBS-T${typeIdx++}", isCash = isCash)
-                    Payment.new {
-                        this.bill = originalBill
-                        this.paymentType = type
-                        this.amount = BigDecimal(amount)
-                        this.currency = currency
-                        this.paymentStatus = PaymentStatus.REFUNDED
-                        this.paymentTime = now
-                        this.refundedBillId = reverseBill
-                    }
-                }
-            ProcessDataBuilder.build(
-                processType = ProcessType.KASSENBELEG_V1,
-                bonType = BonType.BELEG,
-                vatDetail = emptyList(),
-                payments = paymentRows,
+        fun newBill(number: String): Long =
+            seed.billRow(employeeId = admin.id, sessionId = tws.sessionId, billNumber = number, billAmount = "0", startTime = now)
+        val reverseBill = newBill("PDBS-REV-1")
+        val originalBill = newBill("PDBS-ORIG-1")
+        tenders.forEachIndexed { typeIdx, (isCash, currency, amount) ->
+            val type = seed.paymentType(name = "PDBS-T$typeIdx", isCash = isCash)
+            seed.paymentRow(
+                billId = originalBill,
+                paymentTypeId = type.id,
+                amount = amount,
+                paymentTime = now,
+                status = PaymentStatus.REFUNDED.name,
+                extra = listOf("currency" to currency, "refunded_bill_id" to reverseBill),
             )
         }
+        val repositories = seed.billRepositories()
+        return seed.read {
+            ProcessDataBuilder.buildKassenbeleg(
+                KassenbelegInput.forStorno(
+                    original = repositories.bills.findRecord(originalBill)!!,
+                    originalVatTotals = emptyList(),
+                    reverseVat = emptyList(),
+                    refunded = repositories.payments.byBill(originalBill),
+                ),
+            )
+        }
+    }
 
     @Test
     fun `card (Unbar) storno signs the tender negative`() {

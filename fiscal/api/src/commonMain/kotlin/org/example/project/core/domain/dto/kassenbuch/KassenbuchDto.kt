@@ -83,7 +83,7 @@ object KassenbuchDto {
         /**
          * The cash book this header is booked in. Non-null and without a default on purpose:
          * `kassenbuch_header.cash_book_id` is `NOT NULL` (V84 backfilled it, then applied the
-         * constraint) and the Exposed column is a non-nullable reference, so a nullable field
+         * constraint) and the column is a non-nullable reference, so a nullable field
          * would model a state the database cannot hold and would push a `?:` fallback into every
          * caller. Omitting the default makes the compiler point at each construction site instead
          * of letting one silently ship a placeholder book id.

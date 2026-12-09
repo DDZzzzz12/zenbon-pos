@@ -1,243 +1,102 @@
-/**
- * Implementation of Customer repository using Exposed ORM.
- *
- * Provides data access operations for Customer entities.
- * Returns plain entities; exceptions propagate to the service layer.
- *
- * Note: Database transactions are managed by the service layer (dbQuery),
- * repositories perform raw entity operations only.
- */
 package org.example.project.features.customer.data.repository
 
-import org.example.project.core.domain.dto.customer.CustomerDto
-import org.example.project.features.customer.database.tables.CustomerTable
-import org.example.project.features.customer.domain.models.Customer
+import kotlinx.datetime.LocalDateTime
+import org.example.project.db.DatabaseEngine
+import org.example.project.ecr.db.Customers
+import org.example.project.ecr.db.EcrDatabases
+import org.example.project.features.customer.domain.models.CustomerRecord
+import org.example.project.features.customer.domain.models.NewCustomer
 import org.example.project.features.customer.domain.repository.CustomerRepository
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.core.isNotNull
-import org.jetbrains.exposed.v1.core.lowerCase
-import org.jetbrains.exposed.v1.core.or
 import java.util.UUID
+import kotlin.uuid.toJavaUuid
+import kotlin.uuid.toKotlinUuid
 
-class CustomerRepositoryImpl : CustomerRepository {
-    override fun createCustomer(request: CustomerDto.CreateCustomerRequestDto): Customer {
-        // Validate request
-        request.validate()
+/**
+ * [CustomerRepository] on any [DatabaseEngine] (SQLite or PostgreSQL): one
+ * set of queries (`Customer.sq`). Never opens a transaction; the calling service owns it.
+ *
+ * [now] supplies `created_at`/`updated_at`; the column adapter truncates it to the microsecond the column keeps.
+ */
+class CustomerRepositoryImpl(
+    engine: DatabaseEngine,
+    private val now: () -> LocalDateTime = ::currentTimeStamp,
+) : CustomerRepository {
+    private val queries = EcrDatabases.create(engine.driver).customerQueries
 
-        // Check for duplicate customer number
-        val existingByNumber =
-            Customer
-                .find {
-                    CustomerTable.customerNumber eq request.customerNumber
-                }.firstOrNull()
-
-        if (existingByNumber != null) {
-            throw IllegalArgumentException("Customer number already exists: ${request.customerNumber}")
-        }
-
-        // Check for duplicate email if provided
-        request.email?.let { email ->
-            val existingByEmail =
-                Customer
-                    .find {
-                        CustomerTable.email eq email
-                    }.firstOrNull()
-
-            if (existingByEmail != null) {
-                throw IllegalArgumentException("Email already exists: $email")
-            }
-        }
-
-        // Check for duplicate phone if provided
-        request.phone?.let { phone ->
-            val existingByPhone =
-                Customer
-                    .find {
-                        CustomerTable.phone eq phone
-                    }.firstOrNull()
-
-            if (existingByPhone != null) {
-                throw IllegalArgumentException("Phone already exists: $phone")
-            }
-        }
-
-        // Create customer
-        val now = currentTimeStamp()
-        return Customer.new {
-            customerNumber = request.customerNumber
-            firstName = request.firstName
-            lastName = request.lastName
-            email = request.email
-            phone = request.phone
-            notes = request.notes
-            marketingConsent = request.marketingConsent
-            dataProcessingConsent = request.dataProcessingConsent
-            isActive = true
-            createdAt = now
-            updatedAt = now
-        }
+    override fun create(new: NewCustomer): CustomerRecord {
+        val id = UUID.randomUUID()
+        val stamp = now()
+        queries.insert(
+            customer_id = id.toKotlinUuid(),
+            customer_number = new.customerNumber,
+            first_name = new.firstName,
+            last_name = new.lastName,
+            email = new.email,
+            phone = new.phone,
+            notes = new.notes,
+            marketing_consent = new.marketingConsent,
+            data_processing_consent = new.dataProcessingConsent,
+            is_active = true,
+            created_at = stamp,
+            updated_at = stamp,
+        )
+        return checkNotNull(findById(id)) { "Customer $id vanished after its insert" }
     }
 
-    override fun getCustomerById(customerId: UUID): Customer? = Customer.findById(customerId)
+    override fun findById(id: UUID): CustomerRecord? = queries.selectById(id.toKotlinUuid()).executeAsOneOrNull()?.toRecord()
 
-    override fun getCustomerByNumber(customerNumber: String): Customer? =
-        Customer
-            .find {
-                CustomerTable.customerNumber eq customerNumber
-            }.firstOrNull()
+    override fun findByPhone(phone: String): CustomerRecord? = queries.selectByPhone(phone).executeAsOneOrNull()?.toRecord()
 
-    override fun getCustomerByEmail(email: String): Customer? =
-        Customer
-            .find {
-                CustomerTable.email eq email
-            }.firstOrNull()
+    override fun findByIds(ids: Collection<UUID>): List<CustomerRecord> =
+        ids
+            .distinct()
+            .chunked(ID_CHUNK)
+            .flatMap { chunk -> queries.selectByIds(chunk.map { it.toKotlinUuid() }).executeAsList() }
+            .map { it.toRecord() }
+            .sortedWith(compareBy({ it.createdAt }, { it.id }))
 
-    override fun getCustomerByPhone(phone: String): Customer? =
-        Customer
-            .find {
-                CustomerTable.phone eq phone
-            }.firstOrNull()
-
-    override fun getAllCustomers(
+    override fun list(
         limit: Int,
         offset: Int,
         active: Boolean?,
-        searchQuery: String?,
-    ): List<Customer> =
-        Customer
-            .find {
-                var condition = CustomerTable.id.isNotNull()
+        search: String?,
+    ): List<CustomerRecord> =
+        queries
+            .list(
+                allStatuses = active == null,
+                active = active ?: true,
+                searchPattern = search?.let { "%${it.lowercase()}%" },
+                limit = limit.toLong(),
+                offset = offset.toLong(),
+            ).executeAsList()
+            .map { it.toRecord() }
 
-                // Filter by active status if specified
-                active?.let {
-                    condition = condition and (CustomerTable.isActive eq it)
-                }
+    override fun existsByCustomerNumber(customerNumber: String): Boolean = queries.countByCustomerNumber(customerNumber).executeAsOne() > 0
 
-                // Search filter if provided
-                searchQuery?.let { query ->
-                    val searchPattern = "%${query.lowercase()}%"
-                    condition = condition and (
-                        (CustomerTable.firstName.lowerCase() like searchPattern) or
-                            (CustomerTable.lastName.lowerCase() like searchPattern) or
-                            (CustomerTable.email.lowerCase() like searchPattern) or
-                            (CustomerTable.phone like searchPattern) or
-                            (CustomerTable.customerNumber like searchPattern)
-                    )
-                }
+    override fun existsByEmail(email: String): Boolean = queries.countByEmail(email).executeAsOne() > 0
 
-                condition
-            }.limit(limit)
-            .offset(offset.toLong())
-            .toList()
+    override fun existsByPhone(phone: String): Boolean = queries.countByPhone(phone).executeAsOne() > 0
 
-    override fun updateCustomer(
-        customerId: UUID,
-        request: CustomerDto.UpdateCustomerRequestDto,
-    ): Customer? {
-        // Validate request
-        request.validate()
+    private fun Customers.toRecord() =
+        CustomerRecord(
+            id = customer_id.toJavaUuid(),
+            customerNumber = customer_number,
+            firstName = first_name,
+            lastName = last_name,
+            email = email,
+            phone = phone,
+            notes = notes,
+            marketingConsent = marketing_consent,
+            dataProcessingConsent = data_processing_consent,
+            lastPurchaseAt = last_purchase_at,
+            isActive = is_active,
+            createdAt = created_at,
+            updatedAt = updated_at,
+        )
 
-        // Find customer
-        val customer = Customer.findById(customerId) ?: return null
-
-        // Check for duplicate email if being updated
-        request.email?.let { email ->
-            val existingByEmail =
-                Customer
-                    .find {
-                        (CustomerTable.email eq email) and (CustomerTable.id neq customerId)
-                    }.firstOrNull()
-
-            if (existingByEmail != null) {
-                throw IllegalArgumentException("Email already exists: $email")
-            }
-        }
-
-        // Check for duplicate phone if being updated
-        request.phone?.let { phone ->
-            val existingByPhone =
-                Customer
-                    .find {
-                        (CustomerTable.phone eq phone) and (CustomerTable.id neq customerId)
-                    }.firstOrNull()
-
-            if (existingByPhone != null) {
-                throw IllegalArgumentException("Phone already exists: $phone")
-            }
-        }
-
-        // Update fields
-        request.firstName?.let { customer.firstName = it }
-        request.lastName?.let { customer.lastName = it }
-        request.email?.let { customer.email = it }
-        request.phone?.let { customer.phone = it }
-        request.notes?.let { customer.notes = it }
-        request.marketingConsent?.let { customer.marketingConsent = it }
-        request.dataProcessingConsent?.let { customer.dataProcessingConsent = it }
-        request.isActive?.let { customer.isActive = it }
-
-        customer.updatedAt = currentTimeStamp()
-
-        return customer
-    }
-
-    override fun deleteCustomer(customerId: UUID) {
-        val customer =
-            Customer.findById(customerId)
-                ?: throw NoSuchElementException("Customer not found: $customerId")
-
-        // Soft delete
-        customer.isActive = false
-        customer.updatedAt = currentTimeStamp()
-    }
-
-    override fun existsByCustomerNumber(
-        customerNumber: String,
-        excludeCustomerId: UUID?,
-    ): Boolean =
-        Customer
-            .find {
-                var condition = CustomerTable.customerNumber eq customerNumber
-                excludeCustomerId?.let {
-                    condition = condition and (CustomerTable.id neq it)
-                }
-                condition
-            }.count() > 0
-
-    override fun existsByEmail(
-        email: String,
-        excludeCustomerId: UUID?,
-    ): Boolean =
-        Customer
-            .find {
-                var condition = CustomerTable.email eq email
-                excludeCustomerId?.let {
-                    condition = condition and (CustomerTable.id neq it)
-                }
-                condition
-            }.count() > 0
-
-    override fun existsByPhone(
-        phone: String,
-        excludeCustomerId: UUID?,
-    ): Boolean =
-        Customer
-            .find {
-                var condition = CustomerTable.phone eq phone
-                excludeCustomerId?.let {
-                    condition = condition and (CustomerTable.id neq it)
-                }
-                condition
-            }.count() > 0
-
-    override fun updateLastPurchase(customerId: UUID) {
-        val customer =
-            Customer.findById(customerId)
-                ?: throw NoSuchElementException("Customer not found: $customerId")
-
-        customer.lastPurchaseAt = currentTimeStamp()
-        customer.updatedAt = currentTimeStamp()
+    private companion object {
+        /** Bind parameters per `IN` list, well under SQLite's variable limit. */
+        const val ID_CHUNK = 500
     }
 }

@@ -59,6 +59,7 @@ PATH_SECTIONS: list[tuple[str, tuple[int, ...], str]] = [  # matched case-insens
     (r"product|categor|choice|extra|employee|voucher|paymentmethod|paymenttype", (15, 7), "master data"),
     (r"/features/(config|settings|setup)/|setting|openinghours", (15, 14), "settings / setup"),
     (r"install-service|provision-node|usb-mount|datadirectory|osutils|mountpointguard|backupcopy|backupconfigjson|zenbon_data_dir|logdirectory", (22, 14), "standard Linux paths / backup second copy"),
+    (r"^platform/db(-testing)?/|^(platform|ecr|fiscal|accounting|backoffice)/data/|/data/repository/|/sqldelight/|^platform/server-common/.*/database/|^pos-server/src/main/kotlin/org/example/project/Application\.kt|^pos-server/src/main/kotlin/.*/database/|sqlite|engineswitch|databaseengine|databaseutil|healthtext|/features/update/", (23,), "database engines (SQLite/Postgres, boot refusals, update)"),
     (r"backup|restore|/db/migration/v\d+__(?!release_)|flyway|reconciler", (14,), "restore / upgrade / migrations"),
     (r"/db/migration/v\d+__release_", (13,), "release-notes marker (BO-20, release_checks release-notes)"),
     (r"^platform/money/|^money/", (1, 4, 10), "money kernel (amounts everywhere)"),

@@ -20,15 +20,14 @@ import kotlinx.coroutines.launch
 import org.example.project.core.auth.ElevationScope
 import org.example.project.core.domain.dto.auth.AuthDto
 import org.example.project.core.domain.enums.auth.Capability
-import org.example.project.core.domain.enums.employee.EmployeeRole
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.websocket.AuthNotificationManager
+import org.example.project.db.Transactor
 import org.example.project.features.auth.data.TemporarySessionStore
 import org.example.project.features.auth.domain.service.TemporarySessionService
 import org.example.project.features.employee.data.service.GroupCapabilityResolver
 import org.example.project.features.employee.domain.repository.EmployeeRepository
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 import org.slf4j.LoggerFactory
 import java.util.UUID
 import kotlin.time.Clock
@@ -44,6 +43,7 @@ import kotlin.time.ExperimentalTime
 class TemporarySessionServiceImpl(
     private val employeeRepository: EmployeeRepository,
     private val groupCapabilityResolver: GroupCapabilityResolver,
+    private val tx: Transactor,
 ) : TemporarySessionService {
     private val logger = LoggerFactory.getLogger(TemporarySessionServiceImpl::class.java)
 
@@ -55,9 +55,6 @@ class TemporarySessionServiceImpl(
         requestedCapability: String?,
         onStation: Boolean,
     ): AuthDto.TemporarySessionResponseDto {
-        // managerRole captured from dbQuery for use after transaction completes
-        var managerRole: EmployeeRole? = null
-
         // Rejected up front rather than intersected away later: naming a capability nobody may lend
         // is a mistake in the request, and answering it with a session that grants nothing would look
         // like success and leave the caller blocked with no explanation.
@@ -84,14 +81,16 @@ class TemporarySessionServiceImpl(
             )
         }
 
-        // Resolved OUTSIDE dbQuery: the resolver opens its own transaction on a cache miss, and
+        // Resolved OUTSIDE the transaction: the resolver opens its own transaction on a cache miss, and
         // nesting one inside the block below would be a nested transaction.
         val approverId = approverIdFor(managerUsername)
         val approverHolds = approverId?.let { groupCapabilityResolver.forEmployee(it) } ?: emptySet()
         val granted = ElevationScope.resolve(requested, approverHolds, scope)
 
-        val response =
-            dbQuery {
+        // The transaction only checks the approver and builds the session; the store is written after it
+        // commits, so a transaction that fails at commit lends nothing.
+        val sessionInfo =
+            tx.run {
                 // Validate input
                 if (managerUsername.isBlank() || managerPin.isBlank() || deviceId.isBlank()) {
                     throw validationFailed("username, PIN, or deviceId is required")
@@ -162,65 +161,55 @@ class TemporarySessionServiceImpl(
                 val now = Clock.System.now()
                 val expiresAt = now.plus(TemporarySessionStore.SESSION_LENGTH)
 
-                // Get employee name from info relationship
-                val employeeInfo = employee.employeeInfo
+                // The personnel record's name (joined over info_id), else the username.
                 val managerName =
-                    if (employeeInfo != null) {
-                        "${employeeInfo.firstName} ${employeeInfo.lastName}"
+                    if (employee.hasEmployeeInfo) {
+                        "${employee.infoFirstName} ${employee.infoLastName}"
                     } else {
                         employee.username // Fallback to username if info not available
                     }
 
-                val sessionInfo =
-                    TemporarySessionStore.SessionInfo(
-                        sessionId = sessionId,
-                        managerId = employee.id.value.toString(),
-                        managerName = managerName,
-                        managerRole = employee.role,
-                        deviceId = deviceId,
-                        requestingEmployeeId = requestingEmployeeId,
-                        grantedCapabilities = granted,
-                        createdAt = now,
-                        expiresAt = expiresAt,
-                        onStation = onStation,
-                    )
-
-                TemporarySessionStore.addSession(sessionInfo)
-
-                // Capture before leaving dbQuery (Exposed lazy loading)
-                managerRole = employee.role
-
-                logger.info(
-                    "createSession: created temporary session for managerName={}, deviceId={}",
-                    managerName,
-                    deviceId,
+                TemporarySessionStore.SessionInfo(
+                    sessionId = sessionId,
+                    managerId = employee.id.toString(),
+                    managerName = managerName,
+                    managerRole = employee.role,
+                    deviceId = deviceId,
+                    requestingEmployeeId = requestingEmployeeId,
+                    grantedCapabilities = granted,
+                    createdAt = now,
+                    expiresAt = expiresAt,
+                    onStation = onStation,
                 )
-
-                sessionInfo.toResponseDto()
             }
 
-        // After dbQuery completes — deliver queued messages outside transaction scope
-        managerRole?.let { role ->
-            CoroutineScope(Dispatchers.IO).launch {
-                try {
-                    logger.info(
-                        "Delivering queued messages to temp session device: employeeId={}, role={}",
-                        requestingEmployeeId,
-                        role,
-                    )
+        TemporarySessionStore.addSession(sessionInfo)
+        logger.info(
+            "createSession: created temporary session for managerName={}, deviceId={}",
+            sessionInfo.managerName,
+            deviceId,
+        )
 
-                    AuthNotificationManager.deliverQueuedApprovalsToTemporarySession(requestingEmployeeId)
-                } catch (e: Exception) {
-                    logger.error(
-                        "Failed to deliver queued messages to temp session device: {}",
-                        requestingEmployeeId,
-                        e,
-                    )
-                }
+        // After the commit — deliver queued messages outside transaction scope
+        CoroutineScope(Dispatchers.IO).launch {
+            try {
+                logger.info(
+                    "Delivering queued messages to temp session device: employeeId={}, role={}",
+                    requestingEmployeeId,
+                    sessionInfo.managerRole,
+                )
+
+                AuthNotificationManager.deliverQueuedApprovalsToTemporarySession(requestingEmployeeId)
+            } catch (e: Exception) {
+                logger.error(
+                    "Failed to deliver queued messages to temp session device: {}",
+                    requestingEmployeeId,
+                    e,
+                )
             }
         }
 
-        return response
+        return sessionInfo.toResponseDto()
     }
 
     override suspend fun validateSession(
@@ -386,12 +375,12 @@ class TemporarySessionServiceImpl(
      * usernames from being answered differently than a wrong PIN.
      */
     private suspend fun approverIdFor(identifier: String): UUID? =
-        dbQuery {
+        tx.run {
             val trimmed = identifier.trim()
             val employee =
                 employeeRepository.getEmployeeByUsername(trimmed)
                     ?: employeeRepository.getEmployeeByEmployeeNumber(trimmed)
-            employee?.id?.value
+            employee?.id
         }
 
     private fun notAnApprover(username: String) =

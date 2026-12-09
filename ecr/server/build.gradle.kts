@@ -28,6 +28,12 @@ dependencies {
     api(projects.platformServerCommon)
     api(projects.ecrPrinter)
     implementation(projects.platformMoney)
+    // Framework-free catalog contract (ProductCategoryRepository), the ecr SQLDelight database with its
+    // implementation (:ecr-sqldelight) and the :platform-db framework (Transactor) the service runs it in;
+    // pos-server binds them over the database engine.
+    implementation(projects.ecrCatalogCore)
+    implementation(projects.ecrSqldelight)
+    implementation(projects.platformDb)
     implementation(projects.platformAudit)
     implementation(projects.ecrReceipt)
     implementation(projects.ecrCustomer)
@@ -58,16 +64,21 @@ dependencies {
     testImplementation(libs.kotlin.test.junit5)
     testImplementation(libs.junit.jupiter)
     testImplementation(libs.kotlinx.coroutines.test)
-    testImplementation(libs.h2)
+    testImplementation(projects.platformDbTesting)
 }
 
 tasks.test {
     useJUnitPlatform {
-        // Same as :pos-server: the default suite is H2-only; PostgreSQL-backed tests stay in :pos-server's postgresTest.
+        // Same as :pos-server: PostgreSQL-backed tests stay in :pos-server's postgresTest.
         excludeTags("postgres", "realdata")
     }
-    // Restart test JVM periodically to prevent H2 in-memory database accumulation
-    forkEvery = 5
+    // One test JVM, no forkEvery: the H2-era forkEvery = 5 was removed in S7 T10 (no measured time or memory effect).
+    // The Postgres schema of the ecr tables (scratch schema of EcrSchemaParityTest and the contract tests),
+    // as an absolute path: the test JVM's working directory is not something to rely on.
+    val ecrPgSchema = rootProject.file("ecr/pgcheck/sql/postgres-schema/org/example/project/ecr/db/EcrSchema.sq")
+    systemProperty("ecr.pgSchema", ecrPgSchema.absolutePath)
+    // A system property is not a task input: declare the file, so editing the schema re-runs the tests.
+    inputs.file(ecrPgSchema).withPathSensitivity(PathSensitivity.RELATIVE)
 }
 
 // `Snapshots` re-records only when RECORD_SNAPSHOTS=true (see :pos-server for why it is a provider).

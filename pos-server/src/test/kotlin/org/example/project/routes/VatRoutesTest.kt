@@ -4,14 +4,15 @@ import io.ktor.client.request.*
 import io.ktor.http.*
 import io.ktor.http.content.*
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
 import org.example.project.testutils.assertStatus
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 
+@Tag("testdb")
 @DisplayName("VAT Routes")
 class VatRoutesTest {
     @Nested
@@ -19,12 +20,12 @@ class VatRoutesTest {
     inner class GetAllVatRates {
         @Test
         fun `returns 200 with vat rates`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createDefaultVatRates()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.defaultVatRates()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/vat") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -32,9 +33,9 @@ class VatRoutesTest {
 
         @Test
         fun `returns 200 with empty list`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/vat") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -42,7 +43,7 @@ class VatRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/vat")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -53,7 +54,7 @@ class VatRoutesTest {
     inner class CreateVatRate {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/vat") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -63,9 +64,9 @@ class VatRoutesTest {
 
         @Test
         fun `returns 400 for invalid request`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/vat") {
@@ -81,7 +82,7 @@ class VatRoutesTest {
     inner class UpdateVatRate {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.put("/api/vat/A") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -91,9 +92,9 @@ class VatRoutesTest {
 
         @Test
         fun `returns 400 for invalid request body`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.put("/api/vat/A") {
@@ -109,19 +110,19 @@ class VatRoutesTest {
     inner class DeleteVatRate {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.delete("/api/vat/A")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 404 for non-existent vat rate`() =
-            testApp(
-                setupData = {
-                    TestData.createShopInfo()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.shop()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 assertStatus(HttpStatusCode.NotFound) {
                     client.delete("/api/vat/Z") { bearerAuth(token) }

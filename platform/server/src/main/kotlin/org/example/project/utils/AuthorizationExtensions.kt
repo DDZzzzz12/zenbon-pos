@@ -20,6 +20,7 @@ import io.ktor.server.application.*
 import io.ktor.server.response.*
 import io.ktor.server.routing.Route
 import io.ktor.server.routing.openapi.describe
+import kotlinx.coroutines.CancellationException
 import org.example.project.core.domain.dto.ApiResponseDto
 import org.example.project.core.domain.dto.audit.TransactionAuditDto
 import org.example.project.core.domain.dto.auth.AuthDto
@@ -27,9 +28,10 @@ import org.example.project.core.domain.enums.auth.Capability
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.security.TokenClaims
 import org.example.project.core.security.heldCapabilities
+import org.example.project.db.Transactor
 import org.example.project.features.auth.data.TemporarySessionStore
 import org.example.project.features.auth.domain.service.ApprovalRequestService
-import org.example.project.features.employee.domain.models.Employee
+import org.example.project.features.employee.domain.repository.EmployeeRepository
 import org.example.project.features.terminal.domain.service.TerminalService
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.infrastructure.plugins.getTokenClaims
@@ -301,11 +303,21 @@ suspend fun ApplicationCall.requirePermissionOrDefer(
  */
 private val STATION_UNREQUESTABLE: Set<Capability> = setOf(Capability.ORDER_ITEM_CANCEL, Capability.BILL_VOID)
 
-/** The employee number for [employeeId], for the log line only; null when it cannot be resolved. */
+/**
+ * The employee number for [employeeId], for the log line only; null when it cannot be resolved.
+ * A cancellation is rethrown, never turned into a null.
+ */
 private suspend fun employeeNumberOf(employeeId: String): String? =
-    runCatching {
-        dbQuery { Employee.findById(UUID.fromString(employeeId))?.employeeNumber }
-    }.getOrNull()
+    try {
+        val tx by inject<Transactor>(Transactor::class.java)
+        val employeeRepository by inject<EmployeeRepository>(EmployeeRepository::class.java)
+        val id = UUID.fromString(employeeId)
+        tx.run { employeeRepository.getEmployeeById(id)?.employeeNumber }
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        null
+    }
 
 /**
  * The step-up currently lending authority to this caller, or null.

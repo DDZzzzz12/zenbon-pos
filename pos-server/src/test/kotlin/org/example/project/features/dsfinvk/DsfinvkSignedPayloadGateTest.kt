@@ -2,40 +2,36 @@ package org.example.project.features.dsfinvk
 
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.config.ShopConfigurationManager
-import org.example.project.core.domain.dto.document.DocumentDto
 import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.dto.tse.TseConfigDto
 import org.example.project.core.domain.dto.tse.TseDto
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchLineKind
 import org.example.project.core.domain.enums.setup.TseMode
-import org.example.project.features.document.domain.models.Document
+import org.example.project.features.document.domain.models.NewDocument
 import org.example.project.features.document.domain.service.DocumentManagementService
 import org.example.project.features.document.domain.service.PdfGenerationService
-import org.example.project.features.employee.data.repository.EmployeeRepositoryImpl
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
+import org.example.project.features.employee.domain.models.EmployeeRecord
 import org.example.project.features.kassenbuch.data.service.KassenbuchServiceImpl
-import org.example.project.features.setup.data.repository.ShopInfoRepositoryImpl
-import org.example.project.features.terminal.data.repository.TerminalRepositoryImpl
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.tse.data.repository.TseTransactionRepositoryImpl
-import org.example.project.features.tse.data.service.TseVorgangSigner
+import org.example.project.features.terminal.domain.TerminalEmployee
+import org.example.project.features.terminal.domain.repository.TerminalRepository
 import org.example.project.features.tse.domain.factory.TseServiceFactory
 import org.example.project.features.tse.domain.provider.TseSignProvider
-import org.example.project.features.zBon.data.repository.ZBonRepositoryImpl
 import org.example.project.infrastructure.di.httpClientModule
-import org.example.project.infrastructure.di.reposModule
+import org.example.project.infrastructure.di.reposModuleOn
 import org.example.project.infrastructure.di.serializationModule
 import org.example.project.infrastructure.di.servicesModule
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testKassenbuchDocuments
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.firstShop
+import org.example.project.testutils.seed.kassenbuchDocuments
+import org.example.project.testutils.seed.kassenbuchService
+import org.example.project.testutils.seed.kassenbuchTseSigner
+import org.example.project.testutils.seed.tseVorgangSigner
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import org.koin.core.context.startKoin
@@ -69,12 +65,15 @@ import kotlin.test.assertEquals
  * the STANDING gate that must stay green for release, re-exercising the signed families the way the
  * CSV gate re-exercises the whole audit from one fixture.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K signed-payload gate — per-bucket Kassenbeleg-V1 (Task 10a)")
 class DsfinvkSignedPayloadGateTest {
+    private lateinit var db: FiscalTestDb
+
     private val DEV = "test-device"
 
     private lateinit var service: KassenbuchServiceImpl
-    private lateinit var employee: Employee
+    private lateinit var employee: EmployeeRecord
     private lateinit var emp: String
 
     /** Every ProcessData string handed to the TSE, in signing order. */
@@ -82,19 +81,19 @@ class DsfinvkSignedPayloadGateTest {
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
         GlobalContext.getOrNull()?.let { GlobalContext.stopKoin() }
         startKoin {
-            modules(serializationModule, httpClientModule, reposModule, servicesModule)
+            modules(serializationModule, httpClientModule, reposModuleOn { db.engine }, servicesModule)
         }
         signed.clear()
 
-        TestData.createShopInfo()
-        employee = TestData.createAdmin()
-        emp = employee.id.value.toString()
+        db.seed.shop()
+        employee = db.seed.admin()
+        emp = employee.id.toString()
         // F59: the outflow families need cash in the Ladenkasse (Kassenminus guard). Funded through
         // the repository — unsigned, so `signed` still holds only the entries under test.
-        TestData.fundCashBook("1000.00")
+        db.seed.fundCashBook(db.seed.firstShop().shopId, db.seed.employeeByUsername(TerminalEmployee.USERNAME).id, "1000.00")
 
         // TseServiceFactory reads the GLOBAL ShopConfigurationManager singleton, so the real
         // signing path is only reachable by mutating the singleton. Reset in @AfterEach.
@@ -108,38 +107,38 @@ class DsfinvkSignedPayloadGateTest {
         }
 
         service =
-            KassenbuchServiceImpl(
-                kassenbuchRepository = KassenbuchRepositoryImpl(testKassenbuchDocuments()),
-                zBonRepository = ZBonRepositoryImpl(),
-                employeeRepository = EmployeeRepositoryImpl(),
-                shopInfoRepository = ShopInfoRepositoryImpl(),
-                tseServiceFactory =
-                    TseServiceFactory(
-                        tseTransactionRepository = TseTransactionRepositoryImpl(),
-                        tseSignClient = capturingSignProvider,
-                        signer = TseVorgangSigner(capturingSignProvider, TseTransactionRepositoryImpl(), noopProxy()),
+            db.seed.kassenbuchService(
+                terminalRepository = db.seed.repository<TerminalRepository>(),
+                documents =
+                    db.seed.kassenbuchDocuments(
+                        pdfGenerationService = fakePdfGenerationService,
+                        documentManagementService = fakeDocumentManagementService,
                     ),
-                tseSigningQueueService = noopProxy(),
-                terminalRepository = TerminalRepositoryImpl(),
-                documents = testKassenbuchDocuments(pdfGenerationService = fakePdfGenerationService, documentManagementService = fakeDocumentManagementService),
                 configManager = ShopConfigurationManager,
+                signer =
+                    db.seed.kassenbuchTseSigner(
+                        ShopConfigurationManager,
+                        TseServiceFactory(
+                            tseSignClient = capturingSignProvider,
+                            signer = db.seed.tseVorgangSigner(capturingSignProvider, auditService = noopProxy()),
+                        ),
+                        noopProxy(),
+                    ),
             )
 
-        transaction {
-            Terminal.new {
-                this.deviceId = DEV
-                this.clientId = "client-1"
-                this.terminalBrand = "TestBrand"
-                this.terminalModel = "TestModel"
-                this.terminalSerialNr = "SN-1"
-                this.terminalSwBrand = "SwBrand"
-                this.terminalSwVersion = "1.0"
-                this.isActive = true
-                this.tseClientRegistered = true
-                this.registeredAt = currentTimeStamp()
-                this.lastSeenAt = currentTimeStamp()
-            }
-        }
+        db.fiscal.terminal(
+            deviceId = DEV,
+            clientId = "client-1",
+            terminalBrand = "TestBrand",
+            terminalModel = "TestModel",
+            terminalSerialNr = "SN-1",
+            terminalSwBrand = "SwBrand",
+            terminalSwVersion = "1.0",
+            isActive = true,
+            tseClientRegistered = true,
+            registeredAt = currentTimeStamp(),
+            lastSeenAt = currentTimeStamp(),
+        )
     }
 
     @AfterEach
@@ -153,7 +152,7 @@ class DsfinvkSignedPayloadGateTest {
             )
         }
         GlobalContext.getOrNull()?.let { GlobalContext.stopKoin() }
-        TestDatabase.teardown()
+        db.close()
     }
 
     // -------------------------------------------------------------------------
@@ -236,19 +235,19 @@ class DsfinvkSignedPayloadGateTest {
     private var docCounter = 0
 
     private fun newDocumentId(filename: String): Long =
-        transaction {
-            Document
-                .new {
-                    this.filename = filename
-                    this.fileType = "INVOICE"
-                    this.filePath = "/tmp/test/${++docCounter}-$filename"
-                    this.fileSize = 1024L
-                    this.uploadedAt = currentTimeStamp()
-                    this.uploadedBy = employee
-                    this.isActive = true
-                    this.contentHash = "hash-$docCounter-$filename"
-                    this.mediaType = "application/pdf"
-                }.id.value
+        run {
+            db.seed.document(
+                NewDocument(
+                    filename = filename,
+                    fileType = "INVOICE",
+                    filePath = "/tmp/test/${++docCounter}-$filename",
+                    fileSize = 1024L,
+                    uploadedAt = currentTimeStamp(),
+                    uploadedBy = employee.id,
+                    contentHash = "hash-$docCounter-$filename",
+                    mediaType = "application/pdf",
+                ),
+            )
         }
 
     private val fakePdfGenerationService: PdfGenerationService by lazy {
@@ -257,22 +256,7 @@ class DsfinvkSignedPayloadGateTest {
             PdfGenerationService::class.java.classLoader,
             arrayOf(PdfGenerationService::class.java),
         ) { _, method, _ ->
-            if (method.name == "generateEigenbelegPdf") {
-                val id = newDocumentId("storno-eigenbeleg.pdf")
-                DocumentDto.DocumentResponseDto(
-                    id = id,
-                    filename = "storno-eigenbeleg.pdf",
-                    fileType = "INVOICE",
-                    fileSize = 1024L,
-                    uploadedAt = "2026-07-18T00:00:00",
-                    uploadedBy = emp,
-                    downloadUrl = "/download/$id",
-                    formattedFileSize = "1.0 KB",
-                    monthFolder = "2026-07",
-                )
-            } else {
-                throw NotImplementedError("PdfGenerationService.${method.name} should not be called")
-            }
+            throw NotImplementedError("PdfGenerationService.${method.name} should not be called")
         } as PdfGenerationService
     }
 

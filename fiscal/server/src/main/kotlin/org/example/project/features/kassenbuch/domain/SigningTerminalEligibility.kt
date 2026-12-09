@@ -2,9 +2,8 @@ package org.example.project.features.kassenbuch.domain
 
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.domain.enums.terminal.TerminalRole
-import org.example.project.features.setup.domain.models.ShopInfo
 import org.example.project.features.terminal.domain.SigningDefect
-import org.example.project.features.terminal.domain.models.Terminal
+import org.example.project.features.terminal.domain.models.TerminalRecord
 
 /**
  * Which terminals may be designated as the Ladenkasse's signing till. One definition behind both the
@@ -14,21 +13,24 @@ import org.example.project.features.terminal.domain.models.Terminal
  * Bestellungen) but holds no drawer.
  */
 object SigningTerminalEligibility {
-    /** Null when [terminal] may be designated for [shop]; otherwise a short reason for the 409 detail. Call inside a transaction. */
+    /**
+     * Null when [terminal] may be designated for shop [shopId]; otherwise a short reason for the 409 detail. A
+     * terminal without a shop counts as [shopId]'s.
+     */
     fun reasonIneligible(
-        terminal: Terminal,
-        shop: ShopInfo,
+        terminal: TerminalRecord,
+        shopId: Long,
         mode: TseMode,
     ): String? {
-        val terminalShopId = terminal.shopInfo?.id?.value ?: shop.id.value
-        if (terminalShopId != shop.id.value) return "belongs to another shop"
+        val terminalShopId = terminal.shopInfoId ?: shopId
+        if (terminalShopId != shopId) return "belongs to another shop"
         if (terminal.role != TerminalRole.CASHIER.name) return "not a CASHIER till"
         return SigningDefect.of(terminal, mode)?.name
     }
 
     fun isEligible(
-        terminal: Terminal,
-        shop: ShopInfo,
+        terminal: TerminalRecord,
+        shopId: Long,
         mode: TseMode,
-    ): Boolean = reasonIneligible(terminal, shop, mode) == null
+    ): Boolean = reasonIneligible(terminal, shopId, mode) == null
 }

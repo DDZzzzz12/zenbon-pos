@@ -17,6 +17,7 @@ import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.domain.enums.tse.TseFailureBehavior
 import org.example.project.core.domain.enums.tse.TseSigningStatus
 import org.example.project.core.presentation.error.UiError
+import org.example.project.core.presentation.strings.StringKey
 
 /**
  * Main UI state for TSE settings tab.
@@ -242,5 +243,16 @@ sealed class OperationResult {
 
     data class Failure(
         val message: String,
+    ) : OperationResult()
+
+    /** An outcome the screen shows as the localized [key]: a success toast, or a warning when not [success]. */
+    data class Localized(
+        val key: StringKey,
+        val success: Boolean,
+    ) : OperationResult()
+
+    /** A failed call. The screen shows [UiError.displayMessage], never the raw error. */
+    data class Error(
+        val error: UiError,
     ) : OperationResult()
 }

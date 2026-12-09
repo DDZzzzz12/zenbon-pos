@@ -12,19 +12,21 @@ import org.example.project.export.datevbuchungsstapel.DatevBuchungsstapelCsvWrit
 import org.example.project.export.datevbuchungsstapel.DatevBuchungsstapelRowGenerator
 import org.example.project.export.datevbuchungsstapel.model.BuchungsstapelRowInput
 import org.example.project.export.dsfinvk.builder.KassenbuchDsfinvkMapping
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
+import org.example.project.features.employee.domain.models.EmployeeRecord
 import org.example.project.features.kassenbuch.data.service.DatevXmlExportServiceImpl
 import org.example.project.features.kassenbuch.data.service.KassenbuchBuchungsstapelRowMapper
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testKassenbuchDocuments
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.features.kassenbuch.domain.models.KassenbuchHeaderRecord
+import org.example.project.features.setup.domain.models.ShopInfoRecord
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.exportEntry
+import org.example.project.testutils.seed.closing.header
+import org.example.project.testutils.seed.closing.kassenbuchExportSource
+import org.example.project.testutils.seed.closing.linesOf
+import org.example.project.testutils.seed.closing.view
+import org.example.project.testutils.seed.kassenbuchEntry
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Proxy
 import java.math.BigDecimal
@@ -38,10 +40,11 @@ import kotlin.test.assertNotEquals
  * expense table: a Privateinlage of +20 in a Tresor exported as `1010 / 9000`, its Storno as
  * `1010 / 8100` (revenue).
  */
+@Tag("testdb")
 class DatevStornoMirrorsOriginalTest {
-    private lateinit var repository: KassenbuchRepositoryImpl
-    private lateinit var shop: ShopInfo
-    private lateinit var employee: Employee
+    private lateinit var db: TestDbScope
+    private lateinit var shop: ShopInfoRecord
+    private lateinit var employee: EmployeeRecord
     private var belegSeq = 0
 
     private val seeded = DatevAccountMappingDefaults.seed(Kontenrahmen.SKR03, emptyList())
@@ -52,15 +55,14 @@ class DatevStornoMirrorsOriginalTest {
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
-        repository = KassenbuchRepositoryImpl(testKassenbuchDocuments())
-        shop = TestData.createShopInfo()
-        employee = TestData.createAdmin()
+        db = TestDbScope.open()
+        shop = db.seed.shop()
+        employee = db.seed.admin()
         belegSeq = 0
     }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
     private data class Line(
         val amount: String,
@@ -75,54 +77,56 @@ class DatevStornoMirrorsOriginalTest {
         correctsHeaderId: Long? = null,
         correctionRole: CorrectionRole? = null,
         bu: String? = null,
-    ): KassenbuchHeader {
+    ): KassenbuchHeaderRecord {
         val total = lines.map { BigDecimal(it.amount) }.fold(BigDecimal.ZERO, BigDecimal::add)
-        return repository.createEntry(
-            shop = shop,
-            employee = employee,
-            headerData =
-                KassenbuchDto.KassenbuchData(
-                    entryType = type,
-                    belegNr = "2026-10-%04d".format(++belegSeq),
-                    vorzBetrag = total.toPlainString(),
-                    belegDatum = "06.10.2026",
-                    belegtext = type.displayName,
-                    cashBookId = bookId,
-                    correctsHeaderId = correctsHeaderId,
-                    correctionRole = correctionRole,
-                    bu = bu,
-                ),
-            lineItemsData =
-                lines.map {
-                    KassenbuchDto.LineItemData(vorzBetrag = it.amount, ustSatz = it.rate, belegtext = "x", kind = it.kind)
-                },
-        )
+        val id =
+            db.seed.kassenbuchEntry(
+                shopId = shop.shopId,
+                employeeId = employee.id,
+                headerData =
+                    KassenbuchDto.KassenbuchData(
+                        entryType = type,
+                        belegNr = "2026-10-%04d".format(++belegSeq),
+                        vorzBetrag = total.toPlainString(),
+                        belegDatum = "06.10.2026",
+                        belegtext = type.displayName,
+                        cashBookId = bookId,
+                        correctsHeaderId = correctsHeaderId,
+                        correctionRole = correctionRole,
+                        bu = bu,
+                    ),
+                lineItemsData =
+                    lines.map {
+                        KassenbuchDto.LineItemData(vorzBetrag = it.amount, ustSatz = it.rate, belegtext = "x", kind = it.kind)
+                    },
+            )
+        return db.seed.header(id)
     }
 
     /** Books [original] and its Storno exactly as `createCorrection` does: opposite CORRECTION_*, every cash-flow sign inverted. */
     private fun storno(
-        original: KassenbuchHeader,
+        original: KassenbuchHeaderRecord,
         bookId: Long? = null,
-    ): KassenbuchHeader =
+    ): KassenbuchHeaderRecord =
         entry(
             type = if (original.entryType.isIncoming) KassenbuchEntryType.CORRECTION_OUT else KassenbuchEntryType.CORRECTION_IN,
             lines =
-                original.lineItems.sortedBy { it.lineNumber }.map {
+                db.seed.linesOf(original.id).map {
                     Line(it.vorzBetrag.negate().toPlainString(), it.ustSatz, it.kind)
                 },
             bookId = bookId,
-            correctsHeaderId = original.id.value,
+            correctsHeaderId = original.id,
             correctionRole = CorrectionRole.REVERSAL,
         )
 
-    private fun rows(header: KassenbuchHeader) = KassenbuchBuchungsstapelRowMapper.mapHeader(header, mapping = mapping)
+    private fun rows(header: KassenbuchHeaderRecord) = KassenbuchBuchungsstapelRowMapper.mapHeader(db.seed.view(header.id), mapping = mapping)
 
     private fun soll(row: BuchungsstapelRowInput) = DatevBuchungsstapelRowGenerator.generate(row, sachkontenlaenge = 4)[1]
 
     /** Asserts the Storno's rows are the original's rows with the opposite sign and S/H. */
     private fun assertMirrors(
-        original: KassenbuchHeader,
-        reversal: KassenbuchHeader,
+        original: KassenbuchHeaderRecord,
+        reversal: KassenbuchHeaderRecord,
     ) {
         val o = rows(original)
         val r = rows(reversal)
@@ -139,10 +143,10 @@ class DatevStornoMirrorsOriginalTest {
 
     @Test
     fun `observed case - Storno of a Tresor Privateinlage books 1010 against the Privateinlage account, not revenue`() {
-        transaction {
-            val tresor = CashBookRepositoryImpl().create(shop, "Tresor", isFiscal = false, datevAccount = "1010")
-            val original = entry(KassenbuchEntryType.PRIVATE_DEPOSIT, listOf(Line("20.00", "0")), bookId = tresor.id.value)
-            val reversal = storno(original, bookId = tresor.id.value)
+        run {
+            val tresor = db.seed.cashBook(shop.shopId, "Tresor", isFiscal = false, datevAccount = "1010")
+            val original = entry(KassenbuchEntryType.PRIVATE_DEPOSIT, listOf(Line("20.00", "0")), bookId = tresor.id)
+            val reversal = storno(original, bookId = tresor.id)
 
             val o = rows(original).single()
             val r = rows(reversal).single()
@@ -158,7 +162,7 @@ class DatevStornoMirrorsOriginalTest {
 
     @Test
     fun `Storno of a Privateinlage and a Privatentnahme mirrors the original`() {
-        transaction {
+        run {
             entry(KassenbuchEntryType.PRIVATE_DEPOSIT, listOf(Line("200.00"))).let { assertMirrors(it, storno(it)) }
             entry(KassenbuchEntryType.PRIVATE_WITHDRAWAL, listOf(Line("-50.00"))).let { assertMirrors(it, storno(it)) }
         }
@@ -166,7 +170,7 @@ class DatevStornoMirrorsOriginalTest {
 
     @Test
     fun `Storno of an expense with VAT mirrors every split line`() {
-        transaction {
+        run {
             val original =
                 entry(KassenbuchEntryType.CASH_EXPENSE, listOf(Line("-11.90", "19"), Line("-10.70", "7")))
             assertMirrors(original, storno(original))
@@ -175,7 +179,7 @@ class DatevStornoMirrorsOriginalTest {
 
     @Test
     fun `Storno of a Barentnahme, a Bareinlage and a Rueckerstattung mirrors the original`() {
-        transaction {
+        run {
             entry(KassenbuchEntryType.CASH_WITHDRAWAL, listOf(Line("-40.00"))).let { assertMirrors(it, storno(it)) }
             entry(KassenbuchEntryType.CASH_DEPOSIT, listOf(Line("40.00"))).let { assertMirrors(it, storno(it)) }
             // A Rückerstattung is a revenue reduction; its Storno used to land on the EXPENSE table.
@@ -185,7 +189,7 @@ class DatevStornoMirrorsOriginalTest {
 
     @Test
     fun `Storno of a Kassendifferenz mirrors the original`() {
-        transaction {
+        run {
             entry(KassenbuchEntryType.CASH_SHORTAGE, listOf(Line("-3.20"))).let { assertMirrors(it, storno(it)) }
             entry(KassenbuchEntryType.CASH_SURPLUS, listOf(Line("1.80"))).let { assertMirrors(it, storno(it)) }
         }
@@ -193,7 +197,7 @@ class DatevStornoMirrorsOriginalTest {
 
     @Test
     fun `Storno of a cash employee-tip payout mirrors the payout`() {
-        transaction {
+        run {
             val payout =
                 entry(KassenbuchEntryType.CASH_WITHDRAWAL, listOf(Line("-3.00", kind = KassenbuchLineKind.EMPLOYEE_TIP)))
             assertMirrors(payout, storno(payout))
@@ -202,32 +206,32 @@ class DatevStornoMirrorsOriginalTest {
 
     @Test
     fun `Storno of a Geldtransit leg mirrors the leg`() {
-        transaction {
-            val books = CashBookRepositoryImpl()
-            val ladenkasse = books.fiscalBookFor(shop)
-            val tresor = books.create(shop, "Tresor", isFiscal = false, datevAccount = "1010")
-            val outLeg = entry(KassenbuchEntryType.CASH_TRANSFER_OUT, listOf(Line("-50.00")), bookId = ladenkasse.id.value)
+        run {
+            val ladenkasse = db.seed.fiscalBook(shop.shopId)
+            val tresor = db.seed.cashBook(shop.shopId, "Tresor", isFiscal = false, datevAccount = "1010")
+            val outLeg = entry(KassenbuchEntryType.CASH_TRANSFER_OUT, listOf(Line("-50.00")), bookId = ladenkasse.id)
             // reverseTransfer books the opposite TRANSFER type in the same book, linked as REVERSAL.
             val reversal =
                 entry(
                     KassenbuchEntryType.CASH_TRANSFER_IN,
                     listOf(Line("50.00")),
-                    bookId = ladenkasse.id.value,
-                    correctsHeaderId = outLeg.id.value,
+                    bookId = ladenkasse.id,
+                    correctsHeaderId = outLeg.id,
                     correctionRole = CorrectionRole.REVERSAL,
                 )
             assertMirrors(outLeg, reversal)
-            val inLeg = entry(KassenbuchEntryType.CASH_TRANSFER_IN, listOf(Line("50.00")), bookId = tresor.id.value)
-            assertMirrors(inLeg, storno(inLeg, bookId = tresor.id.value))
+            val inLeg = entry(KassenbuchEntryType.CASH_TRANSFER_IN, listOf(Line("50.00")), bookId = tresor.id)
+            assertMirrors(inLeg, storno(inLeg, bookId = tresor.id))
         }
     }
 
     @Test
     fun `the original's own Gegenkonto and BU override carry over to its Storno`() {
-        transaction {
-            val original = entry(KassenbuchEntryType.CASH_EXPENSE, listOf(Line("-11.90", "19")), bu = "9")
+        run {
+            val created = entry(KassenbuchEntryType.CASH_EXPENSE, listOf(Line("-11.90", "19")), bu = "9")
             // createEntry does not persist a header Gegenkonto; legacy/imported rows carry one.
-            original.gegenkonto = "4930"
+            db.seed.rows.update("kassenbuch_header", mapOf("gegenkonto" to "4930"), mapOf("id" to created.id))
+            val original = db.seed.header(created.id)
             val reversal = storno(original)
             assertEquals(4930, rows(reversal).single().gegenkonto)
             assertMirrors(original, reversal)
@@ -236,12 +240,12 @@ class DatevStornoMirrorsOriginalTest {
 
     @Test
     fun `XML ledger export books the Storno on the original's account too`() {
-        transaction {
+        run {
             val xml = xmlService()
             val original = entry(KassenbuchEntryType.PRIVATE_DEPOSIT, listOf(Line("20.00", "0")))
             val reversal = storno(original)
-            assertEquals("9000", xml.mapHeaderToEntries(original, mapping).single().accountNo)
-            assertEquals("9000", xml.mapHeaderToEntries(reversal, mapping).single().accountNo)
+            assertEquals("9000", xml.mapHeaderToEntries(db.seed.exportEntry(original.id), mapping).single().accountNo)
+            assertEquals("9000", xml.mapHeaderToEntries(db.seed.exportEntry(reversal.id), mapping).single().accountNo)
         }
     }
 
@@ -283,7 +287,7 @@ class DatevStornoMirrorsOriginalTest {
      */
     @Test
     fun `negative control - unlinked corrections and re-entries keep their own accounts`() {
-        transaction {
+        run {
             val unlinked = entry(KassenbuchEntryType.CORRECTION_OUT, listOf(Line("-20.00", "0")))
             assertEquals(8100, rows(unlinked).single().gegenkonto)
 
@@ -292,7 +296,7 @@ class DatevStornoMirrorsOriginalTest {
                 entry(
                     KassenbuchEntryType.CASH_DEPOSIT,
                     listOf(Line("25.00", "0")),
-                    correctsHeaderId = original.id.value,
+                    correctsHeaderId = original.id,
                     correctionRole = CorrectionRole.RE_ENTRY,
                 )
             assertEquals(mapping.special.getValue(KassenbuchSpecialBooking.CASH_DEPOSIT).konto, rows(reEntry).single().gegenkonto)
@@ -308,11 +312,10 @@ class DatevStornoMirrorsOriginalTest {
 
     private fun xmlService() =
         DatevXmlExportServiceImpl(
-            kassenbuchRepository = repository,
-            shopInfoRepository = noopProxy(),
+            source = db.seed.kassenbuchExportSource(),
             zBonService = noopProxy(),
             configManager = noopProxy(),
             exportLogService = noopProxy(),
-            documentRepository = noopProxy(),
+            tx = noopProxy(),
         )
 }

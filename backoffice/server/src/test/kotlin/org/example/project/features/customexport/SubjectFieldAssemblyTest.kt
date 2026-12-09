@@ -184,7 +184,7 @@ class SubjectFieldAssemblyTest {
         val invoice = assertNotNull(ExportCatalogue.subject("invoice"))
 
         assertTrue(
-            invoice.alwaysJoined.any { it.target.tableName == "invoice_booking" },
+            invoice.alwaysJoined.any { it.target == "invoice_booking" },
             "'Nur offene' reads invoice_booking.paid_at, so that path must be joined on every run",
         )
     }

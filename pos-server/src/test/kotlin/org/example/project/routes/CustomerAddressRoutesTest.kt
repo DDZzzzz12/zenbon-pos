@@ -5,13 +5,14 @@ import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.http.content.*
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 
+@Tag("testdb")
 @DisplayName("Customer Address Routes")
 class CustomerAddressRoutesTest {
     @Nested
@@ -19,9 +20,9 @@ class CustomerAddressRoutesTest {
     inner class GetAllAddresses {
         @Test
         fun `returns 200 with addresses`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/customer-addresses") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -29,9 +30,9 @@ class CustomerAddressRoutesTest {
 
         @Test
         fun `supports pagination params`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/customer-addresses?limit=10&offset=0") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -39,7 +40,7 @@ class CustomerAddressRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/customer-addresses")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -50,9 +51,9 @@ class CustomerAddressRoutesTest {
     inner class GetAddressesByCustomer {
         @Test
         fun `returns 400 for invalid customer ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/customer-addresses/customer/invalid-uuid") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -60,7 +61,7 @@ class CustomerAddressRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/customer-addresses/customer/00000000-0000-0000-0000-000000000001")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -71,7 +72,7 @@ class CustomerAddressRoutesTest {
     inner class CreateAddress {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/customer-addresses") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -81,9 +82,9 @@ class CustomerAddressRoutesTest {
 
         @Test
         fun `returns 400 for invalid request body`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/customer-addresses") {

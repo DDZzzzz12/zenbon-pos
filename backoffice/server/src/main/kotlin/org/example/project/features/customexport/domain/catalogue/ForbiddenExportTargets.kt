@@ -8,7 +8,7 @@ package org.example.project.features.customexport.domain.catalogue
  * notice. An allowlist states what we decided is safe, a denylist states what we already know is
  * dangerous, and for a system holding TSE records and payroll data both are worth having.
  *
- * Every name below is the **SQL** name as Exposed reports it (`Table.tableName`, `Column.name`), not
+ * Every name below is the **SQL** name as the database reports it (table and column names), not
  * the Kotlin property — the test compares against those, so a Kotlin-cased entry would silently never
  * match, which is worse than no denylist at all.
  *

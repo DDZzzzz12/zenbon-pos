@@ -80,6 +80,20 @@ class UpdateBootReconcilerTest {
             assertFalse(marker.exists())
         }
 
+    @Test fun `an engine-specific recovery advice replaces the restore-the-backup sentence`() =
+        runTest {
+            writeMarker("1.3.0")
+            UpdateBootReconciler(
+                installDir = installDir,
+                runningVersion = "1.2.0",
+                recordAudit = { operation, detail -> audits += operation to detail },
+                databaseRecoveryAdvice = { "use the .pre-v copy for ${it.targetVersion}" },
+            ).reconcile()
+            val detail = audits.single().second
+            assertTrue(detail.contains("use the .pre-v copy for 1.3.0"), detail)
+            assertFalse(detail.contains("/var/backups/pre-1.3.0.dump"), "the archive must not be advertised as the way back on SQLite")
+        }
+
     @Test fun `deletes an unparseable marker without throwing`() =
         runTest {
             marker.writeText("{ not json")

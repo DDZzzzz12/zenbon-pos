@@ -4,22 +4,24 @@ import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.audit.TransactionAuditDto
 import org.example.project.core.domain.dto.tse.TseDto
+import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.domain.enums.tse.TseEntityType
 import org.example.project.core.domain.enums.tse.TseLateSigningReason
 import org.example.project.core.error.PosErrorCode
 import org.example.project.features.audit.domain.service.TransactionAuditService
-import org.example.project.features.tse.data.repository.TseSigningQueueRepositoryImpl
 import org.example.project.features.tse.data.repository.TseTransactionRepositoryImpl
 import org.example.project.features.tse.data.service.TseSignRequest
 import org.example.project.features.tse.data.service.TseSigningQueueServiceImpl
-import org.example.project.features.tse.data.service.TseVorgangSigner
 import org.example.project.features.tse.domain.provider.TseSignProvider
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.infrastructure.plugins.TRACE_ID_MDC_KEY
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscal.fiscal
+import org.example.project.testutils.seed.fiscal.tseTransactionRow
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.slf4j.MDC
 import kotlin.test.assertEquals
@@ -57,37 +59,31 @@ import kotlin.test.assertNull
  * DID persist while its entity link did not is adopted rather than re-signed. That closes every
  * duplicate path except the genuinely unobservable one.
  */
+@Tag("testdb")
 @DisplayName("TSE signing records the duplicate risk it cannot rule out (M7)")
 class SigningIdempotencyTest {
+    private lateinit var db: TestDbScope
+
     @BeforeEach
-    fun setup() = TestDatabase.setup()
+    fun setup() {
+        db = TestDbScope.open()
+    }
 
     /** `MDC.remove` is load-bearing: MDC is thread-local and JUnit reuses the thread. */
     @AfterEach
     fun teardown() {
         MDC.remove(TRACE_ID_MDC_KEY)
-        TestDatabase.teardown()
+        db.close()
     }
 
-    private fun service(provider: TseSignProvider) =
-        TseSigningQueueServiceImpl(
-            TseSigningQueueRepositoryImpl(),
-            TseTransactionRepositoryImpl(),
-            provider,
-            NoOpTransactionAuditService(),
-        )
+    private fun service(provider: TseSignProvider) = db.fiscal.queueService(provider, NoOpTransactionAuditService())
 
     @Test
     fun `a lost response is retried but records the duplicate risk`() {
         val audit = RecordingAuditService()
         val provider = CountingProvider(PosErrorCode.TSE_COMMUNICATION_TIMEOUT)
         val svc =
-            TseSigningQueueServiceImpl(
-                TseSigningQueueRepositoryImpl(),
-                TseTransactionRepositoryImpl(),
-                provider,
-                audit,
-            )
+            db.fiscal.queueService(provider, audit)
 
         val entryId =
             runBlocking {
@@ -131,18 +127,13 @@ class SigningIdempotencyTest {
         // A fixture that set entity_type by hand hid that no writer ever did (E1).
         val signingDevice = ScriptedTseSignProvider()
         runBlocking {
-            TseVorgangSigner(signingDevice, TseTransactionRepositoryImpl(), audit).sign(
+            db.fiscal.vorgangSigner(signingDevice, TseTransactionRepositoryImpl(db.engine), audit).sign(
                 TseSignRequest("79", TseEntityType.BILL, "Kassenbeleg-V1", "Beleg^10.00_0.00_0.00_0.00_0.00^10.00:Bar", "TERM-IDEM"),
             )
         }
         val provider = CountingProvider(PosErrorCode.TSE_CONNECTION_FAILED)
         val svc =
-            TseSigningQueueServiceImpl(
-                TseSigningQueueRepositoryImpl(),
-                TseTransactionRepositoryImpl(),
-                provider,
-                audit,
-            )
+            db.fiscal.queueService(provider, audit)
 
         val entryId =
             runBlocking {
@@ -201,12 +192,7 @@ class SigningIdempotencyTest {
     fun `a refused connection records no duplicate risk`() {
         val audit = RecordingAuditService()
         val svc =
-            TseSigningQueueServiceImpl(
-                TseSigningQueueRepositoryImpl(),
-                TseTransactionRepositoryImpl(),
-                CountingProvider(PosErrorCode.TSE_CONNECTION_FAILED),
-                audit,
-            )
+            db.fiscal.queueService(CountingProvider(PosErrorCode.TSE_CONNECTION_FAILED), audit)
         val entryId =
             runBlocking {
                 svc
@@ -244,12 +230,9 @@ class SigningIdempotencyTest {
     fun `a manual retry records the request trace id`() {
         val audit = RecordingAuditService()
         val svc =
-            TseSigningQueueServiceImpl(
-                TseSigningQueueRepositoryImpl(),
-                TseTransactionRepositoryImpl(),
-                CountingProvider(PosErrorCode.TSE_COMMUNICATION_TIMEOUT),
-                audit,
-            )
+            // Healthy: a manual retry is refused before any attempt while no TSE answers (rt77), and this test is about
+            // the attempt that times out.
+            db.fiscal.queueService(CountingProvider(PosErrorCode.TSE_COMMUNICATION_TIMEOUT, healthy = true), audit)
 
         val entryId =
             runBlocking {
@@ -289,12 +272,7 @@ class SigningIdempotencyTest {
     fun `the sweeper records no trace id`() {
         val audit = RecordingAuditService()
         val svc =
-            TseSigningQueueServiceImpl(
-                TseSigningQueueRepositoryImpl(),
-                TseTransactionRepositoryImpl(),
-                CountingProvider(PosErrorCode.TSE_COMMUNICATION_TIMEOUT, healthy = true),
-                audit,
-            )
+            db.fiscal.queueService(CountingProvider(PosErrorCode.TSE_COMMUNICATION_TIMEOUT, healthy = true), audit)
 
         runBlocking {
             svc.enqueue(
@@ -319,7 +297,56 @@ class SigningIdempotencyTest {
         assertNull(audit.traceIds.single(), "a stale id on a pooled thread must not reach a fiscal row")
     }
 
+    /**
+     * An install upgraded before V142 may carry a NON-unique `tse_transaction_one_live_per_vorgang` (V82's), so two live
+     * rows for one Vorgang can exist there. The signer takes the newest one and, being FINISHED, adopts it.
+     *
+     * On TestDb the fresh baseline's index is unique, so this test's own database is put into that older shape first
+     * (the index re-created non-unique); the H2 version ran on a schema with no partial index at all.
+     */
+    @Test
+    fun `two live rows for one Vorgang - the newest finished one is adopted`() {
+        db.seed.write {
+            db.engine.driver.execute(null, "DROP INDEX tse_transaction_one_live_per_vorgang", 0)
+            db.engine.driver.execute(null, "CREATE INDEX tse_transaction_one_live_per_vorgang ON tse_transaction (reference_id, entity_type)", 0)
+        }
+        db.seed.tseTransactionRow(
+            serial = ScriptedTseSignProvider.SERIAL_HEX,
+            transactionNumber = 40L,
+            processType = "Kassenbeleg-V1",
+            referenceId = "81",
+            entityType = "BILL",
+            tseMode = TseMode.NORMAL,
+            state = "STARTED",
+        )
+        db.seed.tseTransactionRow(
+            serial = ScriptedTseSignProvider.SERIAL_HEX,
+            transactionNumber = 41L,
+            processType = "Kassenbeleg-V1",
+            processDataHash = PROCESS_DATA,
+            signature = "c2ln",
+            referenceId = "81",
+            entityType = "BILL",
+            tseMode = TseMode.NORMAL,
+            state = "FINISHED",
+        )
+        val newest = db.sql.long("SELECT max(id) FROM tse_transaction")
+        val device = ScriptedTseSignProvider()
+
+        val adopted =
+            runBlocking {
+                db.fiscal
+                    .vorgangSigner(device, TseTransactionRepositoryImpl(db.engine), NoOpTransactionAuditService())
+                    .sign(TseSignRequest("81", TseEntityType.BILL, "Kassenbeleg-V1", PROCESS_DATA, "TERM-IDEM"))
+            }
+
+        assertEquals(newest, adopted.id)
+        assertEquals(41L, adopted.transactionNumber)
+        assertEquals(emptyList(), device.calls, "a signed Vorgang is never handed to the device again")
+    }
+
     private companion object {
+        const val PROCESS_DATA = "Beleg^10.00_0.00_0.00_0.00_0.00^10.00:Bar"
         const val RETRY_TRACE = "7c2e91b4-0a55-4d38-8f61-3e0b9d47a112"
     }
 
@@ -411,7 +438,6 @@ class SigningIdempotencyTest {
             deviceId: String?,
             ipAddress: String?,
             reason: String?,
-            amountImpact: Double?,
             fiscalRecordId: String?,
             metadata: Map<String, Any>?,
             traceId: String?,
@@ -438,7 +464,6 @@ class SigningIdempotencyTest {
             deviceId: String?,
             ipAddress: String?,
             reason: String?,
-            amountImpact: Double?,
             fiscalRecordId: String?,
             metadata: Map<String, Any>?,
             traceId: String?,

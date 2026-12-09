@@ -56,12 +56,14 @@ private val DD_MM_YYYY = Regex("""^\d{2}\.\d{2}\.\d{4}$""")
  *
  * Every server guard is mirrored here so the operator meets it before submitting rather than as an
  * unexplainable rejection: the target picker omits the chosen source (making `SAME_BOOK`
- * unconstructible), inactive books appear in neither picker, and the amount is checked against the
- * selected source's own balance.
+ * unconstructible), inactive books appear in neither picker, and the amount is checked against what
+ * the selected source can pay out ([availableCashOf]).
  *
  * @param books Every cash book of the shop; inactive ones are filtered out here
  * @param language Current app language
  * @param isSubmitting Whether a transfer is in flight — blocks a double submit
+ * @param fiscalAvailableCash The server's `available-cash` figure for the fiscal Ladenkasse (book balance plus
+ *   unbooked cash takings), or null while it is loading or unavailable
  * @param onSubmit Receives the completed request; the caller performs the call
  * @param onDismiss Callback when the dialog is dismissed
  */
@@ -71,6 +73,7 @@ fun CashTransferForm(
     books: List<CashBookDto.ResponseDto>,
     language: Language,
     isSubmitting: Boolean,
+    fiscalAvailableCash: String?,
     onSubmit: (CashBookDto.CreateTransferRequestDto) -> Unit,
     onDismiss: () -> Unit,
 ) {
@@ -87,7 +90,7 @@ fun CashTransferForm(
     var note by remember { mutableStateOf("") }
     var belegDatum by remember { mutableStateOf(todayAsDdMmYyyy()) }
 
-    val error = validateCashTransfer(source, target, amount)
+    val error = validateCashTransfer(source, target, amount, fiscalAvailableCash)
     // AMOUNT_MISSING is the untouched initial state — do not shout at the operator before they type.
     val showAmountError = error != null && error != CashTransferError.AMOUNT_MISSING
     val dateInvalid = !DD_MM_YYYY.matches(belegDatum.trim())
@@ -138,9 +141,12 @@ fun CashTransferForm(
                 options = selectable.filter { it.id != source?.id },
                 onSelect = { target = it },
             )
-            source?.let { src ->
+            // The same figure the amount is checked against; hidden while the Ladenkasse's is still loading.
+            val src = source
+            val available = src?.let { availableCashOf(it, fiscalAvailableCash) }
+            if (src != null && available != null) {
                 Text(
-                    text = str(KassenbuchKeys.transferAvailable, formatMoneyForDisplay(src.currentBalance, src.currency)),
+                    text = str(KassenbuchKeys.transferAvailable, formatMoneyForDisplay(available.toPlainString(), src.currency)),
                     style = MaterialTheme.typography.bodySmall,
                 )
             }
@@ -150,7 +156,7 @@ fun CashTransferForm(
                 label = str(KassenbuchKeys.transferAmount),
                 keyboardType = KeyboardType.Decimal,
                 isError = showAmountError,
-                errorMessage = if (showAmountError) amountErrorText(error, source) else null,
+                errorMessage = if (showAmountError) amountErrorText(error, source, fiscalAvailableCash) else null,
             )
             PosTextField(
                 value = belegDatum,
@@ -171,20 +177,23 @@ fun CashTransferForm(
 /**
  * Maps a validation reason to its localized message.
  *
- * The over-balance message names the amount [source] actually holds, so the operator can correct
- * the figure without going to look it up.
+ * The over-balance message names the amount [source] can actually pay out, so the operator can
+ * correct the figure without going to look it up.
  */
 @Composable
 private fun amountErrorText(
     error: CashTransferError?,
     source: CashBookDto.ResponseDto?,
+    fiscalAvailableCash: String?,
 ): String =
     when (error) {
         CashTransferError.SAME_BOOK -> str(KassenbuchKeys.transferErrSameBook)
         CashTransferError.AMOUNT_EXCEEDS_SOURCE_BALANCE ->
             str(
                 KassenbuchKeys.transferErrBalance,
-                source?.let { formatMoneyForDisplay(it.currentBalance, it.currency) }.orEmpty(),
+                source
+                    ?.let { src -> availableCashOf(src, fiscalAvailableCash)?.let { formatMoneyForDisplay(it.toPlainString(), src.currency) } }
+                    .orEmpty(),
             )
         else -> str(KassenbuchKeys.transferErrAmount)
     }

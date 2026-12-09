@@ -1,0 +1,73 @@
+-- shop_info (ShopInfoTable). Shared SQL: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). Every column is
+-- named and table-qualified. restaurant_mode, kiosk_mode and logo_url are left to the column defaults on
+-- insert. update is partial: a NULL parameter keeps the stored value (COALESCE); logoUrl '' clears it.
+-- The name search is case-insensitive on both engines (SQLite's LIKE already is for ASCII, PostgreSQL's is not; lower() is Unicode-aware on both).
+
+selectAll:
+SELECT shop_info.shop_id, shop_info.shop_name, shop_info.company_name, shop_info.shop_address, shop_info.shop_city, shop_info.zip_code, shop_info.ust_id_nr, shop_info.shop_country, shop_info.shop_phone, shop_info.shop_tax_number, shop_info.shop_bank_name, shop_info.shop_bank_bic, shop_info.shop_bank_iban, shop_info.shop_email, shop_info.shop_timezone, shop_info.shop_website, shop_info.restaurant_mode, shop_info.kiosk_mode, shop_info.logo_url, shop_info.create_at
+FROM shop_info
+ORDER BY shop_info.create_at DESC, shop_info.shop_id DESC;
+
+selectFirst:
+SELECT shop_info.shop_id, shop_info.shop_name, shop_info.company_name, shop_info.shop_address, shop_info.shop_city, shop_info.zip_code, shop_info.ust_id_nr, shop_info.shop_country, shop_info.shop_phone, shop_info.shop_tax_number, shop_info.shop_bank_name, shop_info.shop_bank_bic, shop_info.shop_bank_iban, shop_info.shop_email, shop_info.shop_timezone, shop_info.shop_website, shop_info.restaurant_mode, shop_info.kiosk_mode, shop_info.logo_url, shop_info.create_at
+FROM shop_info
+ORDER BY shop_info.shop_id ASC
+LIMIT 1;
+
+selectById:
+SELECT shop_info.shop_id, shop_info.shop_name, shop_info.company_name, shop_info.shop_address, shop_info.shop_city, shop_info.zip_code, shop_info.ust_id_nr, shop_info.shop_country, shop_info.shop_phone, shop_info.shop_tax_number, shop_info.shop_bank_name, shop_info.shop_bank_bic, shop_info.shop_bank_iban, shop_info.shop_email, shop_info.shop_timezone, shop_info.shop_website, shop_info.restaurant_mode, shop_info.kiosk_mode, shop_info.logo_url, shop_info.create_at
+FROM shop_info
+WHERE shop_info.shop_id = :shopId;
+
+selectByNameContaining:
+SELECT shop_info.shop_id, shop_info.shop_name, shop_info.company_name, shop_info.shop_address, shop_info.shop_city, shop_info.zip_code, shop_info.ust_id_nr, shop_info.shop_country, shop_info.shop_phone, shop_info.shop_tax_number, shop_info.shop_bank_name, shop_info.shop_bank_bic, shop_info.shop_bank_iban, shop_info.shop_email, shop_info.shop_timezone, shop_info.shop_website, shop_info.restaurant_mode, shop_info.kiosk_mode, shop_info.logo_url, shop_info.create_at
+FROM shop_info
+WHERE lower(shop_info.shop_name) LIKE '%' || lower(CAST(:query AS TEXT)) || '%'
+ORDER BY shop_info.shop_name ASC, shop_info.shop_id ASC;
+
+selectByCity:
+SELECT shop_info.shop_id, shop_info.shop_name, shop_info.company_name, shop_info.shop_address, shop_info.shop_city, shop_info.zip_code, shop_info.ust_id_nr, shop_info.shop_country, shop_info.shop_phone, shop_info.shop_tax_number, shop_info.shop_bank_name, shop_info.shop_bank_bic, shop_info.shop_bank_iban, shop_info.shop_email, shop_info.shop_timezone, shop_info.shop_website, shop_info.restaurant_mode, shop_info.kiosk_mode, shop_info.logo_url, shop_info.create_at
+FROM shop_info
+WHERE shop_info.shop_city = :city
+ORDER BY shop_info.shop_name ASC, shop_info.shop_id ASC;
+
+selectByCountry:
+SELECT shop_info.shop_id, shop_info.shop_name, shop_info.company_name, shop_info.shop_address, shop_info.shop_city, shop_info.zip_code, shop_info.ust_id_nr, shop_info.shop_country, shop_info.shop_phone, shop_info.shop_tax_number, shop_info.shop_bank_name, shop_info.shop_bank_bic, shop_info.shop_bank_iban, shop_info.shop_email, shop_info.shop_timezone, shop_info.shop_website, shop_info.restaurant_mode, shop_info.kiosk_mode, shop_info.logo_url, shop_info.create_at
+FROM shop_info
+WHERE shop_info.shop_country = :country
+ORDER BY shop_info.shop_name ASC, shop_info.shop_id ASC;
+
+insert:
+INSERT INTO shop_info (shop_name, company_name, shop_address, shop_city, zip_code, ust_id_nr, shop_country, shop_phone, shop_tax_number, shop_bank_name, shop_bank_bic, shop_bank_iban, shop_email, shop_timezone, shop_website, create_at)
+VALUES (:shopName, :companyName, :shopAddress, :shopCity, :zipCode, :ustIdNr, :shopCountry, :shopPhone, :shopTaxNumber, :shopBankName, :shopBankBic, :shopBankIban, :shopEmail, :shopTimezone, :shopWebsite, :createAt);
+
+update:
+UPDATE shop_info
+SET shop_name = COALESCE(CAST(:shopName AS TEXT), shop_name),
+    company_name = COALESCE(CAST(:companyName AS TEXT), company_name),
+    shop_address = COALESCE(CAST(:shopAddress AS TEXT), shop_address),
+    shop_city = COALESCE(CAST(:shopCity AS TEXT), shop_city),
+    zip_code = COALESCE(CAST(:zipCode AS INTEGER), zip_code),
+    ust_id_nr = COALESCE(CAST(:ustIdNr AS TEXT), ust_id_nr),
+    shop_country = COALESCE(CAST(:shopCountry AS TEXT), shop_country),
+    shop_phone = COALESCE(CAST(:shopPhone AS TEXT), shop_phone),
+    shop_tax_number = COALESCE(CAST(:shopTaxNumber AS TEXT), shop_tax_number),
+    shop_bank_name = COALESCE(CAST(:shopBankName AS TEXT), shop_bank_name),
+    shop_bank_bic = COALESCE(CAST(:shopBankBic AS TEXT), shop_bank_bic),
+    shop_bank_iban = COALESCE(CAST(:shopBankIban AS TEXT), shop_bank_iban),
+    shop_email = COALESCE(CAST(:shopEmail AS TEXT), shop_email),
+    shop_timezone = COALESCE(CAST(:shopTimezone AS TEXT), shop_timezone),
+    shop_website = COALESCE(CAST(:shopWebsite AS TEXT), shop_website),
+    restaurant_mode = COALESCE(:restaurantMode, restaurant_mode),
+    kiosk_mode = COALESCE(:kioskMode, kiosk_mode),
+    logo_url = CASE WHEN CAST(:logoUrl AS TEXT) IS NULL THEN logo_url WHEN CAST(:logoUrl AS TEXT) = '' THEN NULL ELSE CAST(:logoUrl AS TEXT) END
+WHERE shop_info.shop_id = :shopId;
+
+deleteById:
+DELETE FROM shop_info WHERE shop_info.shop_id = :shopId;
+
+deleteAll:
+DELETE FROM shop_info;
+
+countAll:
+SELECT COUNT(*) FROM shop_info;

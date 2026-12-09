@@ -1,0 +1,37 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- card_settlement and card_settlement_detail have no unique key, so inserts read their id back with lastInsertId.
+-- Amounts stay cents (BIGINT *_cents; kept for parity). Details are loaded for a whole list in one query, ordered by id.
+
+insert:
+INSERT INTO card_settlement(card_terminal_id, zbon_id, settlement_time, success, result_code, receipt_text,
+                            total_amount_cents, total_transaction_count, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+insertDetail:
+INSERT INTO card_settlement_detail(card_settlement_id, card_type, card_type_name, transaction_count, total_amount_cents)
+VALUES (?, ?, ?, ?, ?);
+
+selectById:
+SELECT id, card_terminal_id, zbon_id, settlement_time, success, result_code, receipt_text, total_amount_cents,
+       total_transaction_count, created_at
+FROM card_settlement
+WHERE id = ?;
+
+selectByZbon:
+SELECT id, card_terminal_id, zbon_id, settlement_time, success, result_code, receipt_text, total_amount_cents,
+       total_transaction_count, created_at
+FROM card_settlement
+WHERE zbon_id = ?
+ORDER BY id;
+
+selectDetailsBySettlements:
+SELECT id, card_settlement_id, card_type, card_type_name, transaction_count, total_amount_cents
+FROM card_settlement_detail
+WHERE card_settlement_id IN ?
+ORDER BY id;
+
+-- A timestamp, not money: the latest successful settlement of the terminal, null when there is none.
+lastSuccessfulSettlementTime:
+SELECT MAX(settlement_time) FROM card_settlement WHERE card_terminal_id = ? AND success = TRUE;

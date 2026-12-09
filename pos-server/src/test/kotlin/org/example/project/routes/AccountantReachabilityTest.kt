@@ -8,14 +8,11 @@ import io.ktor.client.request.setBody
 import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -37,6 +34,7 @@ import kotlin.test.assertTrue
  * and, worse, make someone "fix" it by loosening a gate.
  */
 @DisplayName("Accountant reachability")
+@Tag("testdb")
 class AccountantReachabilityTest {
     /** The endpoint behind each sidebar item an accountant can see, from `RoutePermissions`. */
     private val reachable =
@@ -67,18 +65,20 @@ class AccountantReachabilityTest {
             "SCHEDULED_JOBS" to "/api/scheduled-jobs",
         )
 
-    private fun idOf(username: String) =
-        transaction {
-            Employee
-                .find { EmployeeTable.username eq username }
-                .first()
-                .id.value
-                .toString()
-        }
+    private fun idOf(
+        db: TestDbScope,
+        username: String,
+    ) = db.seed
+        .employeeByUsername(username)
+        .id
+        .toString()
 
-    private suspend fun HttpClient.asAccountant(block: suspend (String) -> Unit) {
+    private suspend fun HttpClient.asAccountant(
+        db: TestDbScope,
+        block: suspend (String) -> Unit,
+    ) {
         val adminToken = TestAuthHelper.loginAsAdmin(this)
-        val target = idOf("bookkeeper")
+        val target = idOf(db, "bookkeeper")
         put("/api/employees/$target/permission-group") {
             bearerAuth(adminToken)
             setBody(TextContent("""{"groupCode":"ACCOUNTANT"}""", ContentType.Application.Json))
@@ -88,17 +88,17 @@ class AccountantReachabilityTest {
         block(TestAuthHelper.loginAs(this, "bookkeeper"))
     }
 
-    private fun staff() {
-        TestData.createAdmin()
+    private fun staff(db: TestDbScope) {
+        db.seed.admin()
         // Role MANAGER, group ACCOUNTANT — the two disagree on purpose. That is the case a
         // role-gated client gets wrong, and the reason this test exists.
-        TestData.createManager(employeeNumber = "ACC800", username = "bookkeeper")
+        db.seed.manager(employeeNumber = "ACC800", username = "bookkeeper")
     }
 
     @Test
     fun `every screen the accountant sidebar offers is reachable`() =
-        testApp(setupData = { staff() }) { client ->
-            client.asAccountant { token ->
+        testDbApp(setupData = { db -> staff(db) }) { client, db ->
+            client.asAccountant(db) { token ->
                 val refused =
                     reachable
                         .filter { (_, path) ->
@@ -116,8 +116,8 @@ class AccountantReachabilityTest {
 
     @Test
     fun `every screen it withholds is genuinely refused`() =
-        testApp(setupData = { staff() }) { client ->
-            client.asAccountant { token ->
+        testDbApp(setupData = { db -> staff(db) }) { client, db ->
+            client.asAccountant(db) { token ->
                 withheld.forEach { (item, path) ->
                     assertEquals(
                         HttpStatusCode.Forbidden,
@@ -131,7 +131,7 @@ class AccountantReachabilityTest {
 
     @Test
     fun `the same person as a plain manager reaches what the accountant cannot`() =
-        testApp(setupData = { staff() }) { client ->
+        testDbApp(setupData = { db -> staff(db) }) { client, db ->
             // The control, and the SAME PERSON — logged in without the group assignment, so they
             // are still in the role-derived MANAGER group. Without this, the test above would pass
             // just as well if these endpoints were broken for everyone, or if the assignment had
@@ -149,8 +149,8 @@ class AccountantReachabilityTest {
 
     @Test
     fun `the accountant is still role MANAGER, so a role-gated client would get this wrong`() =
-        testApp(setupData = { staff() }) { client ->
-            client.asAccountant { token ->
+        testDbApp(setupData = { db -> staff(db) }) { client, db ->
+            client.asAccountant(db) { token ->
                 // Stated as an assertion because it is the premise of the whole client track: the
                 // assignment endpoint does not touch the role, so role and capabilities disagree and
                 // only the capability answer is correct.

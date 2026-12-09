@@ -1,7 +1,7 @@
 package org.example.project.features.document.data.service
 
-import org.example.project.features.document.domain.models.DocumentInvoiceMetadata
-import org.example.project.features.document.domain.repository.DocumentRepository
+import org.example.project.features.document.domain.repository.DocumentRecordRepository
+import org.example.project.features.document.domain.repository.InvoiceRecordRepository
 import org.slf4j.LoggerFactory
 
 /**
@@ -12,33 +12,30 @@ import org.slf4j.LoggerFactory
  * The mapping itself lives in [LegacyInvoiceSync] and is shared with the live write path — this
  * class only owns the sweep and the skip-if-exists decision. Skipping is deliberate and specific
  * to startup: it keeps a boot cheap and stops the backfill rewriting rows it wrote on a previous
- * boot. The live path instead uses [LegacyInvoiceSync.syncFromLegacy], which overwrites, because
- * there a correction has to reach the export.
+ * boot.
  *
- * Requires an ambient transaction — it reads and writes entities directly, like the repository it
- * calls. A failure is contained to that transaction, so server startup still proceeds, but it is
- * **all-or-nothing**: no partial progress is retained. The per-row catch below records ids in
- * [BackfillReport.failed] on a best-effort basis only — Exposed flushes a pending `Invoice.new` at
- * the next query, so a failing row usually surfaces inside the *next* row's `try` and is attributed
- * to the wrong document id.
+ * Runs inside the caller's transaction (the boot sweep opens its own) and opens none, so a failure is
+ * contained to it and server startup still proceeds. It is **all-or-nothing** on PostgreSQL: a failed
+ * statement aborts that transaction and no partial progress is retained. The per-row catch records the
+ * failing row's own document id in [BackfillReport.failed], because every repository statement runs
+ * immediately and a failure surfaces in the row that caused it.
  */
 class InvoiceBackfill(
-    private val repository: DocumentRepository,
+    private val invoices: InvoiceRecordRepository,
+    private val documents: DocumentRecordRepository,
 ) {
     private val logger = LoggerFactory.getLogger(InvoiceBackfill::class.java)
-    private val sync = LegacyInvoiceSync(repository)
+    private val sync = LegacyInvoiceSync(invoices)
 
     fun run(): BackfillReport {
         var migrated = 0
         var skippedExisting = 0
         val failed = mutableListOf<Long>()
 
-        // Materialized up front: creating invoices below flushes the entity cache, which must not
-        // happen while a lazy SizedIterable over the same table is still being consumed.
-        DocumentInvoiceMetadata.all().toList().forEach { legacy ->
-            val documentId = legacy.document.id.value
+        documents.allLegacyInvoiceMetadata().forEach { legacy ->
+            val documentId = legacy.documentId
             try {
-                if (repository.getInvoiceBySourceDocument(documentId) != null) {
+                if (invoices.firstBySourceDocument(documentId) != null) {
                     skippedExisting++
                 } else {
                     sync.createFromLegacy(legacy)
@@ -61,9 +58,9 @@ class InvoiceBackfill(
             // ERROR, not INFO: the sweep is all-or-nothing in one transaction and document search
             // now reads the normalized model, so a non-empty `failed` means every pre-existing
             // document is missing from the vendor/invoice-number/amount filters, not just from the
-            // DATEV export. Ids are best-effort — see the class KDoc on misattribution.
+            // DATEV export.
             logger.error(
-                "Invoice backfill finished with {} unmapped legacy row(s) (document ids, best-effort: {}) — " +
+                "Invoice backfill finished with {} unmapped legacy row(s) (document ids, {}) — " +
                     "the DATEV Eingangsrechnungen export is stale and document search by vendor name, invoice " +
                     "number or amount will not find pre-existing documents until this succeeds. " +
                     "migrated={}, skippedExisting={}",

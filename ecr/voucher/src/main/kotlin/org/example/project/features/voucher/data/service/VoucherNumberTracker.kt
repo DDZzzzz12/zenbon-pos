@@ -34,7 +34,7 @@
 package org.example.project.features.voucher.data.service
 
 import org.example.project.core.data.service.NumberTrackerCleanupService
-import org.jetbrains.exposed.v1.core.exposedLogger
+import org.slf4j.LoggerFactory
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -49,6 +49,9 @@ import java.util.concurrent.ConcurrentHashMap
 object VoucherNumberTracker : NumberTrackerCleanupService.CleanupTask {
     override val trackerName: String = "VoucherNumberTracker"
 
+    // Declared before `init`, which logs.
+    private val logger = LoggerFactory.getLogger(VoucherNumberTracker::class.java)
+
     /**
      * Thread-safe map of voucher numbers with their reservation timestamps.
      *
@@ -60,7 +63,7 @@ object VoucherNumberTracker : NumberTrackerCleanupService.CleanupTask {
     init {
         // Register with shared cleanup service (accessed via DI singleton)
         NumberTrackerCleanupService.getInstance().registerCleanupTask(this)
-        exposedLogger.info("VoucherNumberTracker initialized with ${NumberTrackerCleanupService.RESERVATION_TIMEOUT_MS}ms timeout")
+        logger.info("VoucherNumberTracker initialized with ${NumberTrackerCleanupService.RESERVATION_TIMEOUT_MS}ms timeout")
     }
 
     /**
@@ -83,9 +86,9 @@ object VoucherNumberTracker : NumberTrackerCleanupService.CleanupTask {
 
         val wasAdded = previousValue == null
         if (wasAdded) {
-            exposedLogger.debug("Reserved voucher number: $voucherNumber (Pending: ${pendingNumbers.size})")
+            logger.debug("Reserved voucher number: $voucherNumber (Pending: ${pendingNumbers.size})")
         } else {
-            exposedLogger.warn("Voucher number already reserved: $voucherNumber")
+            logger.warn("Voucher number already reserved: $voucherNumber")
         }
         return wasAdded
     }
@@ -105,9 +108,9 @@ object VoucherNumberTracker : NumberTrackerCleanupService.CleanupTask {
     fun release(voucherNumber: String) {
         val wasRemoved = pendingNumbers.remove(voucherNumber) != null
         if (wasRemoved) {
-            exposedLogger.debug("Released voucher number: $voucherNumber (Pending: ${pendingNumbers.size})")
+            logger.debug("Released voucher number: $voucherNumber (Pending: ${pendingNumbers.size})")
         } else {
-            exposedLogger.warn("Attempted to release non-reserved voucher number: $voucherNumber")
+            logger.warn("Attempted to release non-reserved voucher number: $voucherNumber")
         }
     }
 
@@ -154,7 +157,7 @@ object VoucherNumberTracker : NumberTrackerCleanupService.CleanupTask {
     fun clearAll() {
         val count = pendingNumbers.size
         pendingNumbers.clear()
-        exposedLogger.warn("Cleared all pending voucher numbers (count: $count)")
+        logger.warn("Cleared all pending voucher numbers (count: $count)")
     }
 
     /**
@@ -191,7 +194,7 @@ object VoucherNumberTracker : NumberTrackerCleanupService.CleanupTask {
         }
 
         if (expiredNumbers.isNotEmpty()) {
-            exposedLogger.debug("Expired vouchers: ${expiredNumbers.joinToString(", ")} (Remaining: ${pendingNumbers.size})")
+            logger.debug("Expired vouchers: ${expiredNumbers.joinToString(", ")} (Remaining: ${pendingNumbers.size})")
         }
 
         return expiredNumbers.size

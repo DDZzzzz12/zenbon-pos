@@ -5,23 +5,15 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.enums.salesinvoice.RevenueOrigin
 import org.example.project.core.domain.enums.salesinvoice.SalesInvoiceStatus
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.salesinvoice.data.repository.ArNumberSequenceRepositoryImpl
-import org.example.project.features.salesinvoice.data.repository.SalesInvoiceRepositoryImpl
-import org.example.project.features.salesinvoice.data.service.BillInvoiceFactsGatherer
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceServiceImpl
-import org.example.project.features.salesinvoice.database.tables.ArNumberSequenceTable
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
-import org.example.project.features.salesinvoice.domain.models.SalesInvoiceLine
-import org.example.project.features.salesinvoice.domain.models.SalesInvoiceVatBreakdown
-import org.example.project.features.setup.domain.models.ShopInfo
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.invoicing.appSalesInvoiceService
+import org.example.project.testutils.seed.invoicing.completeDraftSalesInvoice
+import org.example.project.testutils.seed.invoicing.invoicingTestApp
+import org.example.project.testutils.seed.invoicing.salesInvoices
+import org.example.project.testutils.seed.invoicing.updateSalesInvoice
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -30,27 +22,16 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 /**
- * The service opens its own transaction through `dbQuery`, so these tests never call it from
- * inside a `transaction { }` — fixtures are built in one transaction, the service is called
- * outside, and assertions read the row back in another.
+ * The service opens its own transaction, so these tests never call it from inside one — fixtures are written first
+ * (each its own transaction), the service is called outside, and assertions read the rows back with plain SQL.
+ * On TestDb since step 5 S4j; the archive goes to a temp storage directory ([invoicingTestApp]).
  */
+@Tag("testdb")
 class SalesInvoiceServiceTest {
-    /**
-     * Built per test, not as a field: `testApp` starts Koin inside the test body, and the PDF
-     * service is resolved from it.
-     */
-    private fun service() =
-        SalesInvoiceServiceImpl(
-            repository = SalesInvoiceRepositoryImpl(),
-            numbers = ArNumberSequenceRepositoryImpl(),
-            facts = BillInvoiceFactsGatherer(),
-            pdf = GlobalContext.get().get(),
-            billRepository = GlobalContext.get().get(),
-            terminalRepository = GlobalContext.get().get(),
-            saleSigning = GlobalContext.get().get(),
-            configManager = GlobalContext.get().get(),
-            allocationWriter = GlobalContext.get().get(),
-        )
+    private lateinit var db: TestDbScope
+
+    /** Built per test, not as a field: the app starts Koin inside the test body, and the PDF service is resolved from it. */
+    private fun service() = appSalesInvoiceService()
 
     /** Issuing archives a document, and a document names the employee who issued it. */
     private var cachedIssuer: java.util.UUID? = null
@@ -60,55 +41,29 @@ class SalesInvoiceServiceTest {
      * the cache resets — and creating a second admin inside one test collides on the unique username.
      */
     private fun issuer(): java.util.UUID =
-        cachedIssuer ?: transaction {
-            TestData.createAdmin(employeeNumber = "ISS001", username = "issuer").id.value
-        }.also { cachedIssuer = it }
+        cachedIssuer ?: db.seed
+            .admin(employeeNumber = "ISS001", username = "issuer")
+            .id
+            .also { cachedIssuer = it }
 
     /** A draft with one consistent line and matching totals — the shape `issue()` accepts. */
-    private fun createCompleteDraft(origin: RevenueOrigin = RevenueOrigin.STANDALONE): Long =
-        transaction {
-            val invoice =
-                SalesInvoice.new {
-                    this.shop = ShopInfo.all().first()
-                    this.revenueOrigin = origin
-                    this.buyerName = "Musterfirma GmbH"
-                    this.issueDate = currentTimeStamp()
-                    this.serviceDate = currentTimeStamp()
-                    this.taxInclusiveTotal = BigDecimal("37.8900")
-                    this.taxTotal = BigDecimal("6.0500")
-                }
-            SalesInvoiceLine.new {
-                this.salesInvoice = invoice
-                this.lineNo = 1
-                this.itemName = "Wiener Schnitzel"
-                this.quantity = BigDecimal("2.0000")
-                this.unitCode = "C62"
-                this.netUnitPrice = BigDecimal("15.9200")
-                this.lineNetAmount = BigDecimal("31.8400")
-                this.vatRate = BigDecimal("19.00")
-                this.vatCategoryCode = "S"
-                this.vatAmount = BigDecimal("6.0500")
-                this.lineGrossAmount = BigDecimal("37.8900")
-            }
-            SalesInvoiceVatBreakdown.new {
-                this.salesInvoice = invoice
-                this.vatCategoryCode = "S"
-                this.vatRate = BigDecimal("19.00")
-                this.taxableAmount = BigDecimal("31.8400")
-                this.vatAmount = BigDecimal("6.0500")
-            }
-            invoice.id.value
+    private fun createCompleteDraft(origin: RevenueOrigin = RevenueOrigin.STANDALONE): Long = db.seed.completeDraftSalesInvoice(origin)
+
+    private fun scenario(block: () -> Unit) =
+        invoicingTestApp(setupData = { it.seed.shop() }) { _, scope ->
+            db = scope
+            block()
         }
 
     @Test
     fun `issue stamps a number from the configured range`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        scenario {
             val id = createCompleteDraft()
 
             runBlocking { service().issue(id, issuer()) }
 
-            transaction {
-                val issued = SalesInvoice.findById(id)!!
+            run {
+                val issued = db.salesInvoices.findById(id)!!
                 assertEquals(SalesInvoiceStatus.ISSUED, issued.status)
                 assertTrue(
                     issued.invoiceNumber?.startsWith("RG-") == true,
@@ -120,21 +75,19 @@ class SalesInvoiceServiceTest {
 
     @Test
     fun `a draft that fails validation consumes no number`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        scenario {
             val id = createCompleteDraft()
-            transaction {
-                // The lines no longer sum to the stated total.
-                SalesInvoice.findById(id)!!.taxInclusiveTotal = BigDecimal("999.0000")
-            }
+            // The lines no longer sum to the stated total.
+            db.seed.updateSalesInvoice(id, "tax_inclusive_total" to BigDecimal("999.0000"))
 
             val error = assertFailsWith<PosException> { runBlocking { service().issue(id, issuer()) } }
             assertEquals(PosErrorCode.SALES_INVOICE_NOT_ISSUABLE, error.code)
 
-            transaction {
-                assertNull(SalesInvoice.findById(id)!!.invoiceNumber, "no number may be stamped on a rejected invoice")
+            run {
+                assertNull(db.salesInvoices.findById(id)!!.invoiceNumber, "no number may be stamped on a rejected invoice")
                 assertEquals(
                     0L,
-                    ArNumberSequenceTable.selectAll().count(),
+                    db.sql.long("SELECT count(*) FROM ar_number_sequence"),
                     "the counter row must not even exist — validation runs before the sequence is touched",
                 )
             }
@@ -143,18 +96,18 @@ class SalesInvoiceServiceTest {
 
     @Test
     fun `cancel issues a 381 that points back at the original`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        scenario {
             val id = createCompleteDraft()
             runBlocking { service().issue(id, issuer()) }
 
-            val stornoId = runBlocking { service().cancel(id, cancelledBy = issuer(), reason = "Tippfehler") }.id.value
+            val stornoId = runBlocking { service().cancel(id, cancelledBy = issuer(), reason = "Tippfehler") }.id
 
-            transaction {
-                val original = SalesInvoice.findById(id)!!
-                val storno = SalesInvoice.findById(stornoId)!!
+            run {
+                val original = db.salesInvoices.findById(id)!!
+                val storno = db.salesInvoices.findById(stornoId)!!
 
                 assertEquals("381", storno.invoiceTypeCode)
-                assertEquals(original.id, storno.precedingSalesInvoice?.id)
+                assertEquals(original.id, storno.precedingSalesInvoiceId)
                 assertEquals(SalesInvoiceStatus.CANCELLED, original.status)
                 assertEquals(SalesInvoiceStatus.ISSUED, storno.status, "the Gutschrift is itself an issued document")
                 assertNotNull(storno.invoiceNumber, "the Gutschrift carries its own number")
@@ -174,26 +127,30 @@ class SalesInvoiceServiceTest {
 
     @Test
     fun `the Gutschrift names the original's issuer, not today's shop data`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        scenario {
             val id = createCompleteDraft()
-            transaction {
-                val draft = SalesInvoice.findById(id)!!
-                draft.sellerName = "Zum Goldenen Hirschen GmbH"
-                draft.sellerVatId = "DE123456789"
-                draft.sellerTaxNumber = "12/345/67890"
-                draft.sellerStreet = "Hauptstr. 1"
-                draft.sellerZip = "10115"
-                draft.sellerCity = "Berlin"
-                draft.sellerCountry = "DE"
-            }
+            db.seed.updateSalesInvoice(
+                id,
+                "seller_name" to "Zum Goldenen Hirschen GmbH",
+                "seller_vat_id" to "DE123456789",
+                "seller_tax_number" to "12/345/67890",
+                "seller_street" to "Hauptstr. 1",
+                "seller_zip" to "10115",
+                "seller_city" to "Berlin",
+                "seller_country" to "DE",
+            )
             runBlocking { service().issue(id, issuer()) }
             // The shop is renamed after issue: the credit note reverses the ORIGINAL document.
-            transaction { ShopInfo.all().first().companyName = "Neuer Name GmbH" }
+            db.seed.rows.update(
+                "shop_info",
+                mapOf("company_name" to "Neuer Name GmbH"),
+                mapOf("shop_id" to db.sql.long("SELECT min(shop_id) FROM shop_info")),
+            )
 
-            val stornoId = runBlocking { service().cancel(id, cancelledBy = issuer(), reason = "Kunde hat storniert") }.id.value
+            val stornoId = runBlocking { service().cancel(id, cancelledBy = issuer(), reason = "Kunde hat storniert") }.id
 
-            transaction {
-                val storno = SalesInvoice.findById(stornoId)!!
+            run {
+                val storno = db.salesInvoices.findById(stornoId)!!
                 assertEquals("Zum Goldenen Hirschen GmbH", storno.sellerName)
                 assertEquals("DE123456789", storno.sellerVatId)
                 assertEquals("12/345/67890", storno.sellerTaxNumber)
@@ -226,32 +183,32 @@ class SalesInvoiceServiceTest {
 
     @Test
     fun `a Gutschrift of a signed till invoice prints the original's TSE block, never an Ausfall`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        scenario {
             val id = createCompleteDraft(origin = RevenueOrigin.POS_SETTLED)
-            transaction {
-                val draft = SalesInvoice.findById(id)!!
-                draft.tseSerialNumber = "TSE-SN-4711"
-                draft.tseTransactionNumber = 42L
-                draft.tseSignatureCounter = 99L
-                draft.tseSignature = "c2lnbmF0dXJl"
-                draft.tseStartTimestamp = 1_777_942_923L
-                draft.tseTimestamp = 1_777_942_924L
+            db.seed.updateSalesInvoice(
+                id,
+                "tse_serial_number" to "TSE-SN-4711",
+                "tse_transaction_number" to 42L,
+                "tse_signature_counter" to 99L,
+                "tse_signature" to "c2lnbmF0dXJl",
+                "tse_start_timestamp" to 1_777_942_923L,
+                "tse_timestamp" to 1_777_942_924L,
                 // The frozen Anhang I payload — the only source of the till's ClientID.
-                draft.tseQrCodePayload =
+                "tse_qr_code_payload" to
                     "V0;TERM-GS;Kassenbeleg-V1;Beleg^10.00_0.00_0.00_0.00_0.00^10.00:Bar;42;99;" +
-                    "2026-05-05T01:02:03.000Z;2026-05-05T01:02:04.000Z;ecdsa-plain-SHA384;unixTime;c2lnbmF0dXJl;cHVi"
-            }
+                    "2026-05-05T01:02:03.000Z;2026-05-05T01:02:04.000Z;ecdsa-plain-SHA384;unixTime;c2lnbmF0dXJl;cHVi",
+            )
             runBlocking { service().issue(id, issuer()) }
 
-            val stornoId = runBlocking { service().cancel(id, cancelledBy = issuer(), reason = "Storno") }.id.value
+            val stornoId = runBlocking { service().cancel(id, cancelledBy = issuer(), reason = "Storno") }.id
 
-            transaction {
-                val storno = SalesInvoice.findById(stornoId)!!
+            run {
+                val storno = db.salesInvoices.findById(stornoId)!!
                 assertEquals("TSE-SN-4711", storno.tseSerialNumber)
                 assertEquals(42L, storno.tseTransactionNumber)
                 assertEquals(99L, storno.tseSignatureCounter)
                 assertEquals("c2lnbmF0dXJl", storno.tseSignature)
-                assertEquals(SalesInvoice.findById(id)!!.tseQrCodePayload, storno.tseQrCodePayload)
+                assertEquals(db.salesInvoices.findById(id)!!.tseQrCodePayload, storno.tseQrCodePayload)
             }
             val original = pdfText(id)
             val storno = pdfText(stornoId)
@@ -274,11 +231,11 @@ class SalesInvoiceServiceTest {
 
     @Test
     fun `a Gutschrift of a STANDALONE invoice prints no TSE block, like its original`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        scenario {
             val id = createCompleteDraft(origin = RevenueOrigin.STANDALONE)
             runBlocking { service().issue(id, issuer()) }
 
-            val stornoId = runBlocking { service().cancel(id, cancelledBy = issuer(), reason = "Storno") }.id.value
+            val stornoId = runBlocking { service().cancel(id, cancelledBy = issuer(), reason = "Storno") }.id
 
             val storno = pdfText(stornoId)
             assertTrue(!storno.contains("TSE"), "a standalone invoice never touched the till:\n$storno")
@@ -288,7 +245,7 @@ class SalesInvoiceServiceTest {
 
     @Test
     fun `cancelling a draft is refused`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        scenario {
             val id = createCompleteDraft()
 
             val error = assertFailsWith<PosException> { runBlocking { service().cancel(id, issuer(), "Tippfehler") } }
@@ -300,7 +257,7 @@ class SalesInvoiceServiceTest {
     // (the incoming-invoice cancellation's bound). A refusal leaves the invoice ISSUED.
     @Test
     fun `cancelling without a usable reason is refused and leaves the invoice issued`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        scenario {
             val id = createCompleteDraft()
             runBlocking { service().issue(id, issuer()) }
 
@@ -309,32 +266,32 @@ class SalesInvoiceServiceTest {
                 assertEquals(PosErrorCode.VALIDATION_FAILED, error.code, "reason=$bad")
                 assertEquals(HttpStatusCode.BadRequest, error.httpStatus, "reason=$bad")
             }
-            transaction { assertEquals(SalesInvoiceStatus.ISSUED, SalesInvoice.findById(id)!!.status) }
+            run { assertEquals(SalesInvoiceStatus.ISSUED, db.salesInvoices.findById(id)!!.status) }
         }
     }
 
     @Test
     fun `a 60 character reason is accepted and stored trimmed`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        scenario {
             val id = createCompleteDraft()
             runBlocking { service().issue(id, issuer()) }
             val reason = "y".repeat(60)
 
-            val stornoId = runBlocking { service().cancel(id, issuer(), "  $reason  ") }.id.value
+            val stornoId = runBlocking { service().cancel(id, issuer(), "  $reason  ") }.id
 
-            transaction { assertEquals(reason, SalesInvoice.findById(stornoId)!!.notes) }
+            run { assertEquals(reason, db.salesInvoices.findById(stornoId)!!.notes) }
         }
     }
 
     @Test
     fun `a POS_SETTLED invoice is issued already paid and never open`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        scenario {
             val id = createCompleteDraft(origin = RevenueOrigin.POS_SETTLED)
 
             runBlocking { service().issue(id, issuer()) }
 
-            transaction {
-                val issued = SalesInvoice.findById(id)!!
+            run {
+                val issued = db.salesInvoices.findById(id)!!
                 assertEquals(0, BigDecimal("37.8900").compareTo(issued.prepaidAmount))
                 assertEquals(0, BigDecimal.ZERO.compareTo(issued.amountDue))
                 assertEquals(0, BigDecimal.ZERO.compareTo(issued.openAmount))
@@ -344,13 +301,13 @@ class SalesInvoiceServiceTest {
 
     @Test
     fun `a STANDALONE invoice is issued fully open`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        scenario {
             val id = createCompleteDraft()
 
             runBlocking { service().issue(id, issuer()) }
 
-            transaction {
-                val issued = SalesInvoice.findById(id)!!
+            run {
+                val issued = db.salesInvoices.findById(id)!!
                 assertEquals(0, BigDecimal("37.8900").compareTo(issued.openAmount))
                 assertEquals(0, BigDecimal("37.8900").compareTo(issued.amountDue))
             }

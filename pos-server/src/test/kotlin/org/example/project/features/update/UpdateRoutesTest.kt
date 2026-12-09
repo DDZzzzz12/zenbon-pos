@@ -11,19 +11,14 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
 import org.example.project.features.update.data.crypto.TokenCipher
-import org.example.project.features.update.database.tables.UpdateSettingsTable
+import org.example.project.features.update.data.repository.UpdateSettingsRepositoryImpl
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
-import org.jetbrains.exposed.v1.jdbc.update
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import java.time.OffsetDateTime
-import java.time.ZoneOffset
+import java.time.Instant
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -34,8 +29,9 @@ import kotlin.test.assertTrue
  *
  * The route registry denies by default, so every case here is also a check that the rule module is
  * registered at all — an unregistered route answers 403 to an ADMIN, indistinguishably from a
- * deliberate refusal.
+ * deliberate refusal. On TestDb.
  */
+@Tag("testdb")
 @DisplayName("UpdateRoutes")
 class UpdateRoutesTest {
     /**
@@ -46,21 +42,12 @@ class UpdateRoutesTest {
      * question being asked: the row genuinely holds a sealed credential, and the response must
      * contain neither the plaintext nor the ciphertext.
      */
-    private fun seedSealedToken(plaintext: String): String {
+    private fun TestDbScope.seedSealedToken(plaintext: String): String {
         val sealed = TokenCipher(TokenCipher.generateKeyBase64()).encrypt(plaintext)
-        transaction {
-            val exists =
-                UpdateSettingsTable
-                    .selectAll()
-                    .where { UpdateSettingsTable.id eq UpdateSettingsTable.SINGLETON_ID }
-                    .empty()
-                    .not()
-            if (!exists) UpdateSettingsTable.insert { it[id] = UpdateSettingsTable.SINGLETON_ID }
-            UpdateSettingsTable.update({ UpdateSettingsTable.id eq UpdateSettingsTable.SINGLETON_ID }) {
-                it[tokenCiphertext] = sealed.ciphertextBase64
-                it[tokenNonce] = sealed.nonceBase64
-                it[tokenSetAt] = OffsetDateTime.now(ZoneOffset.UTC)
-            }
+        val settings = UpdateSettingsRepositoryImpl(engine) { Instant.now() }
+        seed.write {
+            settings.insertDefaultsIfAbsent()
+            settings.storeToken(ciphertext = sealed.ciphertextBase64, nonce = sealed.nonceBase64)
         }
         return sealed.ciphertextBase64
     }
@@ -82,8 +69,8 @@ class UpdateRoutesTest {
     @Test
     @DisplayName("GET /settings never returns the stored token")
     fun `the settings read carries no token`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
-            val ciphertext = seedSealedToken("github_pat_11ABCDEFG_supersecretvalue")
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
+            val ciphertext = db.seedSealedToken("github_pat_11ABCDEFG_supersecretvalue")
             val token = TestAuthHelper.loginAsAdmin(client)
 
             val response = client.get("/api/update/settings") { bearerAuth(token) }
@@ -100,7 +87,7 @@ class UpdateRoutesTest {
     @Test
     @DisplayName("PUT /token with only UPDATE_READ is 403")
     fun `a manager cannot store the token`() =
-        testApp(setupData = { TestData.createManager() }) { client ->
+        testDbApp(setupData = { it.seed.manager() }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val response =
                 client.put("/api/update/token") {
@@ -113,7 +100,7 @@ class UpdateRoutesTest {
     @Test
     @DisplayName("DELETE /token with only UPDATE_READ is 403")
     fun `a manager cannot clear the token`() =
-        testApp(setupData = { TestData.createManager() }) { client ->
+        testDbApp(setupData = { it.seed.manager() }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val response = client.delete("/api/update/token") { bearerAuth(token) }
             assertEquals(HttpStatusCode.Forbidden, response.status, "body: ${response.bodyAsText()}")
@@ -122,7 +109,7 @@ class UpdateRoutesTest {
     @Test
     @DisplayName("POST /apply with only UPDATE_READ is 403")
     fun `a manager cannot install an update`() =
-        testApp(setupData = { TestData.createManager() }) { client ->
+        testDbApp(setupData = { it.seed.manager() }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val response = client.post("/api/update/apply") { bearerAuth(token) }
             assertEquals(HttpStatusCode.Forbidden, response.status, "body: ${response.bodyAsText()}")
@@ -131,7 +118,7 @@ class UpdateRoutesTest {
     @Test
     @DisplayName("GET /status with UPDATE_READ is 200")
     fun `a manager may read the update status`() =
-        testApp(setupData = { TestData.createManager() }) { client ->
+        testDbApp(setupData = { it.seed.manager() }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val response = client.get("/api/update/status") { bearerAuth(token) }
             assertEquals(HttpStatusCode.OK, response.status, "body: ${response.bodyAsText()}")
@@ -141,10 +128,10 @@ class UpdateRoutesTest {
     @Test
     @DisplayName("POST /apply while the preflight is blocking is 409 naming the reason")
     fun `a blocked preflight is a 409 that says why`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
             // An open table session is a blocker a route test can produce honestly: the shop is demonstrably
             // trading, and the preflight must say so rather than restart the server under the till.
-            TestData.createTableWithSession()
+            db.seed.tableWithSession("T1")
             val token = TestAuthHelper.loginAsAdmin(client)
             val response = client.post("/api/update/apply") { bearerAuth(token) }
             assertEquals(HttpStatusCode.Conflict, response.status, "body: ${response.bodyAsText()}")
@@ -155,7 +142,7 @@ class UpdateRoutesTest {
     @Test
     @DisplayName("PUT /settings with an http base url is 400")
     fun `a plaintext base url is refused`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response =
                 client.put("/api/update/settings") {
@@ -168,7 +155,7 @@ class UpdateRoutesTest {
     @Test
     @DisplayName("PUT /settings with a raw IPv4 host is 400")
     fun `a raw ipv4 base url is refused`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response =
                 client.put("/api/update/settings") {
@@ -181,7 +168,7 @@ class UpdateRoutesTest {
     @Test
     @DisplayName("PUT /settings with a raw IPv6 host is 400")
     fun `a raw ipv6 base url is refused`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response =
                 client.put("/api/update/settings") {
@@ -194,7 +181,7 @@ class UpdateRoutesTest {
     @Test
     @DisplayName("PUT /settings with a loopback name is 400")
     fun `a localhost base url is refused`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response =
                 client.put("/api/update/settings") {
@@ -207,7 +194,7 @@ class UpdateRoutesTest {
     @Test
     @DisplayName("PUT /settings with embedded credentials is 400")
     fun `a base url carrying userinfo is refused`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response =
                 client.put("/api/update/settings") {
@@ -220,7 +207,7 @@ class UpdateRoutesTest {
     @Test
     @DisplayName("PUT /settings cannot smuggle a repository past the channel")
     fun `a repo sent by the client is ignored`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
             // This replaces a test that expected 400 for a path traversal in repoName. There is no
             // repository field any more -- it follows the channel -- so the stronger statement is
             // that sending one changes nothing at all. A traversal, someone else's repository and a
@@ -251,7 +238,7 @@ class UpdateRoutesTest {
     @Test
     @DisplayName("PUT /settings with a valid https host is 200 and persisted")
     fun `a valid update source is stored`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response =
                 client.put("/api/update/settings") {
@@ -278,7 +265,7 @@ class UpdateRoutesTest {
     @Test
     @DisplayName("an unauthenticated request is 401")
     fun `no bearer token is rejected`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
             assertEquals(HttpStatusCode.Unauthorized, client.get("/api/update/status").status)
         }
 }

@@ -4,32 +4,26 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.datetime.toLocalDateTime
 import org.example.project.core.domain.dto.audit.TransactionAuditDto
 import org.example.project.core.domain.dto.tse.TseDto
-import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.tse.TseEntityType
 import org.example.project.core.domain.enums.tse.TseSigningStatus
 import org.example.project.features.audit.domain.service.TransactionAuditService
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.tse.data.repository.TseSigningQueueRepositoryImpl
-import org.example.project.features.tse.data.repository.TseTransactionRepositoryImpl
-import org.example.project.features.tse.data.service.TsePendingSweeper
-import org.example.project.features.tse.data.service.TseSigningQueueServiceImpl
-import org.example.project.features.tse.domain.models.TseSigningQueue
+import org.example.project.features.bill.mapper.forSale
+import org.example.project.features.tse.domain.models.NewTseSigningQueueEntry
 import org.example.project.features.tse.domain.provider.TseSignProvider
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscal.billRow
+import org.example.project.testutils.seed.fiscal.fiscal
+import org.example.project.testutils.seed.fiscal.paymentRow
+import org.example.project.utils.builder.KassenbelegInput
 import org.example.project.utils.builder.ProcessDataBuilder
 import org.example.project.utils.formatter.currentInstant
 import org.example.project.utils.formatter.currentTimeStamp
 import org.example.project.utils.formatter.getTimeZone
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import java.math.BigDecimal
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -44,33 +38,31 @@ import kotlin.time.ExperimentalTime
  * bill stays unsigned forever while the DSFinV-K export promises a "Nachsignierung ausstehend".
  *
  * These tests pin the sweeper that reconciles PENDING bills against the queue: it enqueues the
- * orphans (rebuilding byte-identical processData via the shared ProcessDataBuilder.buildForBill),
+ * orphans (rebuilding byte-identical processData via the shared KassenbelegInput.forSale and
+ * ProcessDataBuilder.buildKassenbeleg, the live sale's own build),
  * never double-enqueues a bill that already has a queue row, and never touches a bill still inside
  * the grace period (which the normal signing path is expected to enqueue itself).
  */
+@Tag("testdb")
 @DisplayName("TsePendingSweeper — enqueues PENDING bills stranded without a queue row (TSER-9)")
 @OptIn(ExperimentalTime::class)
 class TsePendingSweeperTest {
+    private lateinit var db: TestDbScope
+
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
-    private fun sweeper() =
-        TsePendingSweeper(
-            TseSigningQueueRepositoryImpl(),
-            TseSigningQueueServiceImpl(
-                TseSigningQueueRepositoryImpl(),
-                TseTransactionRepositoryImpl(),
-                HealthyFakeTseSignProvider(),
-                NoOpTransactionAuditService(),
-            ),
-        )
+    /** Every queue row, of every entity type. Requires an ambient transaction. */
+    private fun allQueueRows() = TseEntityType.entries.flatMap { db.fiscal.queueRepository().findByEntityType(it, limit = 1_000) }
+
+    private fun sweeper() = db.fiscal.pendingSweeper(db.fiscal.queueService(HealthyFakeTseSignProvider(), NoOpTransactionAuditService()))
 
     /**
      * Seeds a forward-sale bill that is PENDING, unsigned, has a terminal (clientId) and a cash
@@ -84,50 +76,46 @@ class TsePendingSweeperTest {
     ): Pair<Long, String> {
         var billId = 0L
         var expectedProcessData = ""
-        transaction {
-            val admin = TestData.createAdmin(employeeNumber = "SWP_$tag", username = "swp_$tag")
-            val cash = TestData.createPaymentType("Cash_$tag", isCash = true)
-            val tws = TestData.createTableWithSession("T$tag") // table_number column max length 10
-            val session = TableSession.findById(tws.session.id)!!
-            val ts = currentInstant().minus(ageMinutes.minutes).toLocalDateTime(getTimeZone())
+        val admin = db.seed.admin(employeeNumber = "SWP_$tag", username = "swp_$tag")
+        val cash = db.seed.paymentType("Cash_$tag", isCash = true)
+        val tws = db.seed.tableWithSession("T$tag") // table_number column max length 10
+        val ts = currentInstant().minus(ageMinutes.minutes).toLocalDateTime(getTimeZone())
 
-            val terminal =
-                Terminal.new {
-                    this.deviceId = "dev_$tag"
-                    this.clientId = clientId
-                    this.registeredAt = currentTimeStamp()
-                    this.lastSeenAt = currentTimeStamp()
-                    // A3 Task 4: the sweeper now refuses to re-sign under a non-fiscal/unregistered
-                    // terminal; this fixture models a properly-provisioned fiscal + TSE-registered one
-                    // so these tests keep exercising grace-period/dedup/processData behavior, not the guard.
-                    this.tseClientRegistered = true
-                }
+        val terminal =
+            db.seed.rows.insert(
+                "terminals",
+                "device_id" to "dev_$tag",
+                "terminal_id" to clientId,
+                "registered_at" to currentTimeStamp(),
+                "last_seen_at" to currentTimeStamp(),
+                // A3 Task 4: the sweeper now refuses to re-sign under a non-fiscal/unregistered
+                // terminal; this fixture models a properly-provisioned fiscal + TSE-registered one
+                // so these tests keep exercising grace-period/dedup/processData behavior, not the guard.
+                "tse_client_registered" to true,
+            )
 
-            val bill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = billNumber
-                    this.billAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = ts
-                    this.endTime = ts
-                    this.tseTransaction = null
-                    this.tseSigningStatus = TseSigningStatus.PENDING
-                    this.terminal = terminal
-                }
-            Payment.new {
-                this.bill = bill
-                this.paymentType = cash
-                this.amount = BigDecimal("10.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = ts
-            }
-            billId = bill.id.value
+        billId =
+            db.seed.billRow(
+                employeeId = admin.id,
+                sessionId = tws.sessionId,
+                billNumber = billNumber,
+                billAmount = "10.00",
+                startTime = ts,
+                status = TseSigningStatus.PENDING,
+                terminalId = terminal,
+            )
+        db.seed.paymentRow(billId, cash.id, "10.00", ts)
+        db.seed.read {
             // The processData the live signing path would have produced — the sweeper must match it.
-            expectedProcessData = ProcessDataBuilder.buildForBill(bill)
+            val records = db.fiscal.billRepositories()
+            expectedProcessData =
+                ProcessDataBuilder.buildKassenbeleg(
+                    KassenbelegInput.forSale(
+                        records.bills.findRecord(billId)!!,
+                        records.vatDetails.byBill(billId),
+                        records.payments.byBill(billId),
+                    ),
+                )
         }
         return billId to expectedProcessData
     }
@@ -147,8 +135,8 @@ class TsePendingSweeperTest {
         assertEquals(1, count, "the single stranded PENDING bill must be enqueued")
 
         val entry =
-            transaction {
-                TseSigningQueue.all().toList().firstOrNull {
+            db.seed.write {
+                allQueueRows().firstOrNull {
                     it.referenceId == billId.toString() && it.entityType == TseEntityType.BILL
                 }
             }
@@ -159,7 +147,7 @@ class TsePendingSweeperTest {
         assertEquals(
             expectedProcessData,
             entry.processData,
-            "the sweeper must rebuild BYTE-IDENTICAL processData via the shared buildForBill helper",
+            "the sweeper must rebuild BYTE-IDENTICAL processData via the shared forSale build",
         )
     }
 
@@ -174,27 +162,28 @@ class TsePendingSweeperTest {
             )
 
         // Pre-existing queue row: the worker path already owns this Vorgang.
-        transaction {
-            TseSigningQueue.new {
-                this.referenceId = billId.toString()
-                this.entityType = TseEntityType.BILL
-                this.processType = "Kassenbeleg-V1"
-                this.processData = "PRE-EXISTING"
-                this.clientId = "POS-SWEEP-2"
-                this.signingStatus = TseSigningStatus.QUEUED
-                this.retryCount = 0
-                this.maxRetries = 10
-                this.createdAt = currentTimeStamp()
-                this.priority = 1
-            }
+        db.seed.write {
+            val repository = db.fiscal.queueRepository()
+            val row =
+                repository.create(
+                    NewTseSigningQueueEntry(
+                        referenceId = billId.toString(),
+                        entityType = TseEntityType.BILL,
+                        processType = "Kassenbeleg-V1",
+                        processData = "PRE-EXISTING",
+                        clientId = "POS-SWEEP-2",
+                        priority = 1,
+                    ),
+                )
+            repository.updateStatus(row.id, TseSigningStatus.QUEUED)
         }
 
         val count = runBlocking { sweeper().sweep() }
 
         assertEquals(0, count, "an already-queued bill must not be swept")
         val rows =
-            transaction {
-                TseSigningQueue.all().toList().filter { it.referenceId == billId.toString() }
+            db.seed.write {
+                allQueueRows().filter { it.referenceId == billId.toString() }
             }
         assertEquals(1, rows.size, "no duplicate queue row may be created")
         assertEquals("PRE-EXISTING", rows.single().processData, "the existing row must be untouched")
@@ -214,10 +203,49 @@ class TsePendingSweeperTest {
 
         assertEquals(0, count, "a bill inside the grace period must not be swept (the signing path owns it)")
         val entry =
-            transaction {
-                TseSigningQueue.all().toList().firstOrNull { it.referenceId == billId.toString() }
+            db.seed.write {
+                allQueueRows().firstOrNull { it.referenceId == billId.toString() }
             }
         assertNull(entry, "no queue row may be created for a bill still inside the grace period")
+    }
+
+    @Test
+    fun `stranded bills are enqueued in id order`() {
+        val ids =
+            listOf("D", "E", "F").mapIndexed { index, tag ->
+                seedPendingBill(tag = tag, billNumber = "SWEEP-$tag", clientId = "POS-SWEEP-$tag", ageMinutes = 30L + index).first
+            }
+
+        val count = runBlocking { sweeper().sweep() }
+
+        assertEquals(3, count, "all three stranded PENDING bills must be enqueued")
+        val referencesInQueueOrder =
+            db.seed.write {
+                allQueueRows().filter { it.entityType == TseEntityType.BILL }.sortedBy { it.id }.map { it.referenceId }
+            }
+        assertEquals(ids.sorted().map { it.toString() }, referencesInQueueOrder, "the sweep enqueues in ascending bill id")
+    }
+
+    @Test
+    fun `a bill signed between the scan and its transaction is left alone`() {
+        val (billId, _) =
+            seedPendingBill(
+                tag = "G",
+                billNumber = "SWEEP-G",
+                clientId = "POS-SWEEP-G",
+                ageMinutes = 30,
+            )
+        val sweeper = sweeper()
+
+        val scanned = runBlocking { sweeper.strandedBillIds() }
+        assertEquals(listOf(billId), scanned, "the scan must find the stranded bill")
+        // The live path signs it after the scan, before the sweeper's per-bill transaction.
+        db.seed.rows.update("bill", set = mapOf("tse_signing_status" to TseSigningStatus.SIGNED), where = mapOf("id" to billId))
+        val enqueued = runBlocking { sweeper.sweepBill(billId) }
+
+        assertEquals(false, enqueued, "a bill signed since the scan must not be enqueued")
+        val entry = db.seed.write { allQueueRows().firstOrNull { it.referenceId == billId.toString() } }
+        assertNull(entry, "no queue row may be created for a bill signed since the scan")
     }
 
     private open class HealthyFakeTseSignProvider : TseSignProvider {
@@ -282,7 +310,6 @@ class TsePendingSweeperTest {
             deviceId: String?,
             ipAddress: String?,
             reason: String?,
-            amountImpact: Double?,
             fiscalRecordId: String?,
             metadata: Map<String, Any>?,
             traceId: String?,

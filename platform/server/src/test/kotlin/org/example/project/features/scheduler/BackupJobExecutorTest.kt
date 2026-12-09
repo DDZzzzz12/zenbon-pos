@@ -76,6 +76,21 @@ class BackupJobExecutorTest {
             request: ShopConfigurationDto.UpdateDatevXmlConfigRequestDto,
         ): ShopConfigurationDto.DatevXmlConfigResponseDto = error("not used")
 
+        override suspend fun getBrowserStations(shopId: Long): kotlinx.serialization.json.JsonElement? = error("not used")
+
+        override suspend fun updateBrowserStations(
+            shopId: Long,
+            employeeId: String,
+            roles: Set<org.example.project.core.domain.enums.terminal.TerminalRole>,
+        ) = error("not used")
+
+        override suspend fun updateWebAccess(
+            shopId: Long,
+            employeeId: String,
+            apiDocsEnabled: Boolean,
+            startPageDefault: org.example.project.core.domain.enums.setup.StartPageTarget,
+        ) = error("not used")
+
         override suspend fun getBackupConfig(shopId: Long): BackupRestoreDto.BackupConfigDto = backup
 
         override suspend fun touchLastBackupAt(

@@ -2,8 +2,6 @@ package org.example.project.features.contract.domain.repository
 
 import kotlinx.datetime.LocalDateTime
 import org.example.project.features.contract.domain.models.ContractInterval
-import org.example.project.features.document.domain.models.Document
-import org.example.project.features.supplier.domain.models.Supplier
 import java.math.BigDecimal
 
 /**
@@ -21,7 +19,7 @@ data class ContractValues(
     val dueWeekday: Int? = null,
     val startDate: LocalDateTime,
     val description: String? = null,
-    val supplier: Supplier? = null,
+    val supplierId: Long? = null,
     val expectedAmount: BigDecimal? = null,
     val tolerancePct: BigDecimal? = null,
     val toleranceAbs: BigDecimal? = null,
@@ -33,6 +31,6 @@ data class ContractValues(
     val defaultAccountNo: String? = null,
     val defaultBuCode: String? = null,
     val defaultCostCenter: String? = null,
-    val document: Document? = null,
+    val documentId: Long? = null,
     val isActive: Boolean = true,
 )

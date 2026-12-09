@@ -1,54 +1,39 @@
 package org.example.project.features.table.domain.repository
 
 import kotlinx.datetime.LocalDateTime
-import org.example.project.core.domain.dto.table.RoomElementDto
-import org.example.project.core.domain.enums.room.RoomElementType
-import org.example.project.features.table.domain.models.RoomElement
+import org.example.project.features.table.domain.models.RoomElementFilter
+import org.example.project.features.table.domain.models.RoomElementRecord
+import org.example.project.features.table.domain.models.RoomElementValues
 
 /**
- * Repository interface for RoomElement entity operations.
- *
- * Provides data access layer for floor plan element management including
- * CRUD operations, type filtering, and location-based queries.
- * Returns plain entities or nullable types; exceptions propagate to the service layer.
+ * Floor-plan elements. Returns records; never opens a transaction (the calling service owns it).
+ * A foreign key violation on an unknown location type surfaces as the engine's `FOREIGN_KEY_VIOLATION`.
  */
 interface RoomElementRepository {
-    fun getAllElements(
-        limit: Int? = null,
-        offset: Int? = null,
-        elementType: RoomElementType? = null,
-        locationTypeId: Long? = null,
-    ): List<RoomElement>
-
-    fun getElementById(id: Long): RoomElement?
-
-    fun createElement(request: RoomElementDto.CreateRoomElementRequestDto): RoomElement
-
-    fun updateElement(
-        id: Long,
-        request: RoomElementDto.UpdateRoomElementRequestDto,
-    ): RoomElement?
-
-    fun updateElementPosition(
-        id: Long,
-        request: RoomElementDto.UpdateRoomElementPositionRequestDto,
-    ): RoomElement?
-
-    fun updateElementDimensions(
-        id: Long,
-        request: RoomElementDto.UpdateRoomElementDimensionsRequestDto,
-    ): RoomElement?
-
     /**
-     * Delete a room element (hard delete).
-     *
-     * @throws NoSuchElementException if element not found
+     * Elements matching [filter], ordered by id. [limit] applies only when [offset] is null or positive:
+     * an `offset` of 0 or below returns every element (the historical page behaviour). A negative [limit] is no limit.
      */
-    fun deleteElement(id: Long)
+    fun list(
+        filter: RoomElementFilter,
+        limit: Int?,
+        offset: Int?,
+    ): List<RoomElementRecord>
 
-    fun getElementsByType(elementType: RoomElementType): List<RoomElement>
+    fun findById(id: Long): RoomElementRecord?
 
-    fun getElementsByLocationTypeId(locationTypeId: Long): List<RoomElement>
+    /** Stamps `created_at` and `updated_at` with the current time. */
+    fun create(values: RoomElementValues): RoomElementRecord
 
-    fun getElementsUpdatedAfter(lastSyncTime: LocalDateTime): List<RoomElement>
+    /** Writes [values] whole and stamps `updated_at`; null when the element does not exist. */
+    fun update(
+        id: Long,
+        values: RoomElementValues,
+    ): RoomElementRecord?
+
+    /** True when a row was deleted. */
+    fun delete(id: Long): Boolean
+
+    /** Elements with `updated_at` strictly after [since], ordered by id. */
+    fun updatedAfter(since: LocalDateTime): List<RoomElementRecord>
 }

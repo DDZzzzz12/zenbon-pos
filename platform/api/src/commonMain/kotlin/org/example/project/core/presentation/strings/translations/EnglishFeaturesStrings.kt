@@ -306,6 +306,7 @@ object EnglishFeaturesStrings {
             KassenbuchKeys.showLinkedPdf to "Show PDF",
             KassenbuchKeys.unlinkDocument to "Unlink",
             KassenbuchKeys.linkedDocumentCount to "{0} Documents",
+            KassenbuchKeys.linkedDocumentCountOne to "1 Document",
             KassenbuchKeys.linkedDocument to "Receipt",
             KassenbuchKeys.loadingDetails to "Loading details...",
             KassenbuchKeys.subBalance to "Sub-Balance",
@@ -1593,6 +1594,7 @@ object EnglishFeaturesStrings {
             TseDetailKeys.lateSigningPending to "TSE signature pending – will be signed later",
             TseDetailKeys.lateSigningDone to "Signed late on {0}",
             TseDetailKeys.lateSigningAbandoned to "Late signing cancelled",
+            TseDetailKeys.lateSigningFailed to "Late signing failed",
             TseDetailKeys.lateSigningReason to "Reason",
             TseDetailKeys.lateSigningQueuedAt to "Queued since",
             // CapabilityKeys — permission-group screens (admin19 NOTE-c)

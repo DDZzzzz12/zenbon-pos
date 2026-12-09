@@ -7,26 +7,15 @@ import org.example.project.core.domain.enums.bill.TipRecipient
 import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.promotion.DiscountType
 import org.example.project.core.domain.enums.promotion.PromotionScope
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.bill.domain.models.BillVatDetail
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.promotion.domain.models.BillPromotion
-import org.example.project.features.promotion.domain.models.Promotion
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -51,157 +40,158 @@ import kotlin.test.assertNotNull
  * 10 − 5 + 0.50 = 5.50 vs transactions_vat 5.33 (FAIL). The fix makes the export reproduce the
  * post-promotion weights so both surfaces agree per key.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K export — owner-tip apportionment uses post-promotion weights (INV-F2)")
 class DsfinvkOwnerTipPromotionWeightsTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
     fun `owner tip over a promo + two VAT rates - lines_vat matches transactions_vat per key`() {
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            val vats = TestData.createDefaultVatRates()
-            val cash = TestData.createPaymentType("Cash", isCash = true)
-            val tws = TestData.createTableWithSession("OTPW1")
-            val category = TestData.createCategory("Owner Tip Promo Cat")
-            val product = TestData.createProduct(category.id.value, "Owner Tip Promo Product", "OTP001")
-            val now = currentTimeStamp()
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val vats = db.seed.defaultVatRates()
+        val cash = db.seed.paymentType("Cash", isCash = true)
+        val tws = db.seed.tableSession("OTPW1")
+        val category = db.seed.category("Owner Tip Promo Cat")
+        val product = db.seed.createProduct(category.id, "Owner Tip Promo Product", "OTP001")
+        val now = currentTimeStamp()
 
-            Terminal.new {
-                deviceId = "unknown"
-                clientId = "TERM-OTPW-TEST"
-                registeredAt = now
-                lastSeenAt = now
-            }
+        db.fiscal.terminal(
+            deviceId = "unknown",
+            clientId = "TERM-OTPW-TEST",
+            registeredAt = now,
+            lastSeenAt = now,
+        )
 
-            val zBon =
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = 1L
-                }
+        val zBon =
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = now,
+                endTime = now,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = now,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = 1L,
+            )
 
-            val session = TableSession.findById(tws.session.id)!!
-            val vat19 = vats[0]
-            val vat7 = vats[1]
+        val session = tws.sessionId
+        val vat19 = vats[0]
+        val vat7 = vats[1]
 
-            // Sale: 10.00 @19% and 10.00 @7% items, ITEM_SPECIFIC promo −5.00 on the 19% item,
-            // 1.00 OWNER tip. paidAmount = Σ finalPrice(20.00) − promo(5.00) + tips(1.00) = 16.00.
-            val bill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "OTPW-A"
-                    this.billAmount = BigDecimal("20.00")
-                    this.promotionAmount = BigDecimal("5.00")
-                    this.paidAmount = BigDecimal("16.00")
-                    this.tips = BigDecimal("1.00")
-                    this.tipRecipient = TipRecipient.OWNER
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
+        // Sale: 10.00 @19% and 10.00 @7% items, ITEM_SPECIFIC promo −5.00 on the 19% item,
+        // 1.00 OWNER tip. paidAmount = Σ finalPrice(20.00) − promo(5.00) + tips(1.00) = 16.00.
+        val bill =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "OTPW-A",
+                billAmount = BigDecimal("20.00"),
+                promotionAmount = BigDecimal("5.00"),
+                paidAmount = BigDecimal("16.00"),
+                tips = BigDecimal("1.00"),
+                tipRecipient = TipRecipient.OWNER,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
 
-            val item19 =
-                OrderItem.new {
-                    this.session = session
-                    this.product = product
-                    this.bill = bill
-                    this.unitPrice = BigDecimal("10.00")
-                    this.finalPrice = BigDecimal("10.00")
-                    this.itemStatus = ItemStatus.PAID
-                    this.vat = vat19
-                    this.takeAway = false
-                }
+        val item19 =
+            db.fiscal.orderItem(
+                sessionId = session,
+                productId = product.id,
+                billId = bill,
+                unitPrice = BigDecimal("10.00"),
+                finalPrice = BigDecimal("10.00"),
+                itemStatus = ItemStatus.PAID,
+                vatId = vat19,
+                takeAway = false,
+            )
 
-            OrderItem.new {
-                this.session = session
-                this.product = product
-                this.bill = bill
-                this.unitPrice = BigDecimal("10.00")
-                this.finalPrice = BigDecimal("10.00")
-                this.itemStatus = ItemStatus.PAID
-                this.vat = vat7
-                this.takeAway = false
-            }
+        db.fiscal.orderItem(
+            sessionId = session,
+            productId = product.id,
+            billId = bill,
+            unitPrice = BigDecimal("10.00"),
+            finalPrice = BigDecimal("10.00"),
+            itemStatus = ItemStatus.PAID,
+            vatId = vat7,
+            takeAway = false,
+        )
 
-            val promotion =
-                Promotion.new {
-                    this.name = "5 EUR off the 19% item"
-                    this.description = null
-                    this.discountType = DiscountType.FIXED_AMOUNT
-                    this.discountValue = BigDecimal("5.00")
-                    this.scope = PromotionScope.ITEM_SPECIFIC
-                    this.targetProduct = product
-                    this.isMultiUse = false
-                    this.validFrom = now
-                    this.validUntil = null
-                    this.isActive = true
-                    this.createdBy = admin
-                    this.createdAt = now
-                }
-            BillPromotion.new {
-                this.bill = bill
-                this.promotion = promotion
-                this.orderItem = item19
-                this.deductedAmount = BigDecimal("5.00")
-                this.appliedBy = admin
-                this.appliedAt = now
-            }
+        val promotion =
+            db.fiscal.promotion(
+                name = "5 EUR off the 19% item",
+                description = null,
+                discountType = DiscountType.FIXED_AMOUNT,
+                discountValue = BigDecimal("5.00"),
+                scope = PromotionScope.ITEM_SPECIFIC,
+                targetProductId = product.id,
+                isMultiUse = false,
+                validFrom = now,
+                validUntil = null,
+                isActive = true,
+                createdBy = admin.id,
+                createdAt = now,
+            )
+        db.fiscal.billPromotion(
+            billId = bill,
+            promotionId = promotion,
+            orderItemId = item19,
+            deductedAmount = BigDecimal("5.00"),
+            appliedBy = admin.id,
+            appliedAt = now,
+        )
 
-            // Authoritative transactions_vat side: seed BillVatDetail EXACTLY as BillServiceImpl
-            // produces it — post-promotion per-rate totals {19%: 5.00, 7%: 10.00} with the 1.00 tip
-            // apportioned by largest-remainder {19%: 0.33, 7%: 0.67} → brutto {19%: 5.33, 7%: 10.67}.
-            // net = total / (1 + rate) at scale 2 HALF_UP; vat = total − net (mirrors createBillVat).
-            BillVatDetail.new {
-                this.bill = bill
-                this.vat = vat19
-                this.totalAmount = BigDecimal("5.33")
-                this.netAmount = BigDecimal("4.48") // 5.33 / 1.19
-                this.vatAmount = BigDecimal("0.85")
-            }
-            BillVatDetail.new {
-                this.bill = bill
-                this.vat = vat7
-                this.totalAmount = BigDecimal("10.67")
-                this.netAmount = BigDecimal("9.97") // 10.67 / 1.07
-                this.vatAmount = BigDecimal("0.70")
-            }
+        // Authoritative transactions_vat side: seed BillVatDetail EXACTLY as BillServiceImpl
+        // produces it — post-promotion per-rate totals {19%: 5.00, 7%: 10.00} with the 1.00 tip
+        // apportioned by largest-remainder {19%: 0.33, 7%: 0.67} → brutto {19%: 5.33, 7%: 10.67}.
+        // net = total / (1 + rate) at scale 2 HALF_UP; vat = total − net (mirrors createBillVat).
+        db.fiscal.billVatDetail(
+            billId = bill,
+            vatId = vat19,
+            totalAmount = BigDecimal("5.33"),
+            netAmount = BigDecimal("4.48"), // 5.33 / 1.19
+            vatAmount = BigDecimal("0.85"),
+        )
+        db.fiscal.billVatDetail(
+            billId = bill,
+            vatId = vat7,
+            totalAmount = BigDecimal("10.67"),
+            netAmount = BigDecimal("9.97"), // 10.67 / 1.07
+            vatAmount = BigDecimal("0.70"),
+        )
 
-            Payment.new {
-                this.bill = bill
-                this.paymentType = cash
-                this.amount = BigDecimal("16.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
-        }
+        db.fiscal.payment(
+            billId = bill,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("16.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
         val zip =
             runBlocking {
@@ -262,111 +252,109 @@ class DsfinvkOwnerTipPromotionWeightsTest {
      */
     @Test
     fun `owner tip on a fully discounted bill - carried at the item rate on every surface, never key 5`() {
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            val vats = TestData.createDefaultVatRates()
-            val cash = TestData.createPaymentType("Cash", isCash = true)
-            val tws = TestData.createTableWithSession("OTFD1")
-            val category = TestData.createCategory("Owner Tip Full Discount Cat")
-            val product = TestData.createProduct(category.id.value, "Owner Tip Full Discount Product", "OTFD001")
-            val now = currentTimeStamp()
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val vats = db.seed.defaultVatRates()
+        val cash = db.seed.paymentType("Cash", isCash = true)
+        val tws = db.seed.tableSession("OTFD1")
+        val category = db.seed.category("Owner Tip Full Discount Cat")
+        val product = db.seed.createProduct(category.id, "Owner Tip Full Discount Product", "OTFD001")
+        val now = currentTimeStamp()
 
-            Terminal.new {
-                deviceId = "unknown"
-                clientId = "TERM-OTFD-TEST"
-                registeredAt = now
-                lastSeenAt = now
-            }
+        db.fiscal.terminal(
+            deviceId = "unknown",
+            clientId = "TERM-OTFD-TEST",
+            registeredAt = now,
+            lastSeenAt = now,
+        )
 
-            val zBon =
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = 1L
-                }
+        val zBon =
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = now,
+                endTime = now,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = now,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = 1L,
+            )
 
-            val session = TableSession.findById(tws.session.id)!!
-            val vat19 = vats[0]
+        val session = tws.sessionId
+        val vat19 = vats[0]
 
-            val bill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "OTFD-A"
-                    this.billAmount = BigDecimal("20.00")
-                    this.promotionAmount = BigDecimal("20.00")
-                    this.paidAmount = BigDecimal("3.00")
-                    this.tips = BigDecimal("3.00")
-                    this.tipRecipient = TipRecipient.OWNER
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
-            OrderItem.new {
-                this.session = session
-                this.product = product
-                this.bill = bill
-                this.unitPrice = BigDecimal("20.00")
-                this.finalPrice = BigDecimal("20.00")
-                this.itemStatus = ItemStatus.PAID
-                this.vat = vat19
-                this.takeAway = false
-            }
-            val promotion =
-                Promotion.new {
-                    this.name = "20.00 off bill"
-                    this.description = null
-                    this.discountType = DiscountType.FIXED_AMOUNT
-                    this.discountValue = BigDecimal("20.00")
-                    this.scope = PromotionScope.BILL_WIDE
-                    this.targetProduct = null
-                    this.isMultiUse = false
-                    this.validFrom = now
-                    this.validUntil = null
-                    this.isActive = true
-                    this.createdBy = admin
-                    this.createdAt = now
-                }
-            BillPromotion.new {
-                this.bill = bill
-                this.promotion = promotion
-                this.orderItem = null
-                this.deductedAmount = BigDecimal("20.00")
-                this.appliedBy = admin
-                this.appliedAt = now
-            }
-            BillVatDetail.new {
-                this.bill = bill
-                this.vat = vat19
-                this.totalAmount = BigDecimal("3.00")
-                this.netAmount = BigDecimal("2.52") // 3.00 / 1.19
-                this.vatAmount = BigDecimal("0.48")
-            }
-            Payment.new {
-                this.bill = bill
-                this.paymentType = cash
-                this.amount = BigDecimal("3.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
-        }
+        val bill =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "OTFD-A",
+                billAmount = BigDecimal("20.00"),
+                promotionAmount = BigDecimal("20.00"),
+                paidAmount = BigDecimal("3.00"),
+                tips = BigDecimal("3.00"),
+                tipRecipient = TipRecipient.OWNER,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
+        db.fiscal.orderItem(
+            sessionId = session,
+            productId = product.id,
+            billId = bill,
+            unitPrice = BigDecimal("20.00"),
+            finalPrice = BigDecimal("20.00"),
+            itemStatus = ItemStatus.PAID,
+            vatId = vat19,
+            takeAway = false,
+        )
+        val promotion =
+            db.fiscal.promotion(
+                name = "20.00 off bill",
+                description = null,
+                discountType = DiscountType.FIXED_AMOUNT,
+                discountValue = BigDecimal("20.00"),
+                scope = PromotionScope.BILL_WIDE,
+                targetProductId = null,
+                isMultiUse = false,
+                validFrom = now,
+                validUntil = null,
+                isActive = true,
+                createdBy = admin.id,
+                createdAt = now,
+            )
+        db.fiscal.billPromotion(
+            billId = bill,
+            promotionId = promotion,
+            orderItemId = null,
+            deductedAmount = BigDecimal("20.00"),
+            appliedBy = admin.id,
+            appliedAt = now,
+        )
+        db.fiscal.billVatDetail(
+            billId = bill,
+            vatId = vat19,
+            totalAmount = BigDecimal("3.00"),
+            netAmount = BigDecimal("2.52"), // 3.00 / 1.19
+            vatAmount = BigDecimal("0.48"),
+        )
+        db.fiscal.payment(
+            billId = bill,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("3.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
         val zip =
             runBlocking {

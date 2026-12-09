@@ -1,9 +1,11 @@
 #!/usr/bin/env bash
 # One command per rig state change for a QA pass (docs/testing/qa-rig.md sections 1-4, 8, 11).
 #
-#   rig.sh up <pass> [<ref>] [--tse v1|v2|none] [--http <port>] [--print] [--cp virtual|run]
+#   rig.sh up <pass> [<ref>] [--tse v1|v2|none] [--http <port>] [--print] [--cp virtual|run] [--engine postgres|sqlite]
 #   rig.sh upgrade <pass> <newref>        stop, swap in the build of <newref>, start on the SAME data dir
-#   rig.sh reset <pass>                   fresh EMPTY database, same worktree/snapshot/ports (then seed again)
+#                                         (also back to an older ref; a startup refusal exits 1 and names itself)
+#   rig.sh reset <pass>                   fresh EMPTY database, same worktree/snapshot/ports (then seed again);
+#                                         on sqlite: deletes the file and its -wal/-shm
 #   rig.sh restart <pass>                 same data dir and ports (the virtual TSE is wiped by this)
 #   rig.sh status <pass>
 #   rig.sh down <pass> [--purge]          stop everything; --purge also deletes the worktree and scratch dir
@@ -20,6 +22,11 @@
 #   - waits for it, then proves isolation: isInitialized:false and "First run detected ... <data dir>"
 #   - --print also starts the ESC/POS capture listener (rig/print_listener.py) on a free port
 #   - writes $QA_DIR/rig.env with everything later steps need (source it)
+#
+# --engine sqlite (default postgres): the server runs with DATABASE_ENGINE=sqlite on ONE file,
+# $QA_DIR/sqlite-<pass>/zenbon.db (SQLITE_PATH, always inside the pass's scratch dir, never under ~/Zenbon POS);
+# no Postgres port is claimed. rig.env gets QA_ENGINE and QA_SQLITE_PATH (and an empty QA_PG_PORT), so
+# api_smoke.py / seed_fixture.py / release_checks.py run unchanged; the Postgres-only SQL checks report SKIP (sqlite).
 #
 # --cp run: the plain `run` classpath without the virtual TSE (`printRunCp`), for an OLD release tag that
 # predates runVirtual - the starting point of an upgrade rehearsal (`up <pass> <old tag> --cp run`,
@@ -51,7 +58,9 @@ APP_KT=pos-server/src/main/kotlin/org/example/project/Application.kt
 PORT_ANCHOR='ShopConfigurationManager.getServerPort()'
 PORT_PATCH='System.getenv("QA_SERVER_PORT")?.toInt() ?: ShopConfigurationManager.getServerPort()'
 
-busy() { lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1; }
+ENGINE=postgres
+busy() { [[ -n ${1:-} ]] && lsof -nP -iTCP:"$1" -sTCP:LISTEN >/dev/null 2>&1; }
+sqlite_file() { echo "$QA_DIR/sqlite-$PASS/zenbon.db"; }
 
 # Ports are CLAIMED, not just found free: two rigs started together both saw 5450 free, and the second
 # server ran against the first one's Postgres (2026-10-09, "duplicate key ... rolname=pos"). mkdir is
@@ -142,18 +151,24 @@ start_server() {  # uses PG HTTP TSE; waits; prints the setup status
   local log=$QA_DIR/server-$PASS.log
   LOG_MARK_CONSOLE=0   # qa-server.sh truncates the console log on every start
   LOG_MARK_APP=$(fsize "$QA_DIR/home-$PASS/$APP_LOG_REL")
-  QA_CP_FILE=${CP_FILE:-$QA_DIR/cp.snap.txt} nohup "$RIG/qa-server.sh" "$PASS" "$PG" "$HTTP" "$TSE" \
+  QA_ENGINE=$ENGINE QA_SQLITE_PATH=$([[ $ENGINE == sqlite ]] && sqlite_file || true) \
+    QA_CP_FILE=${CP_FILE:-$QA_DIR/cp.snap.txt} nohup "$RIG/qa-server.sh" "$PASS" "${PG:--}" "$HTTP" "$TSE" \
     >"$QA_DIR/launcher-$PASS.log" 2>&1 &
   echo "rig: server starting (log $log)"
   if ! wait_up "http://localhost:$HTTP" 240; then
+    if logs_match 'Der Server wurde nicht gestartet'; then
+      # grep -m1 closes the pipe early; under pipefail the SIGPIPE (141) would end the script before die
+      { server_logs | grep -m1 -E 'Der Server wurde nicht gestartet' | cut -c1-600 >&2; } || true
+      die "the server REFUSED to start (startup refusal above); the data is the build's to judge, not a harness fault"
+    fi
     cat "$QA_DIR/launcher-$PASS.log" >&2; tail -30 "$log" >&2 2>/dev/null
-    if logs_match "could not create any TCP/IP sockets|pg_authid_rolname_index"; then
+    if [[ $ENGINE == postgres ]] && logs_match "could not create any TCP/IP sockets|pg_authid_rolname_index"; then
       pkill -f "home-$PASS" || true
       die "Postgres port $PG COLLIDED with another cluster (another rig or session). Nothing of yours ran against it; 'down --purge' and retry once"
     fi
     die "server did not come up - see $QA_DIR/launcher-$PASS.log and $log"
   fi
-  if logs_match "could not create any TCP/IP sockets"; then
+  if [[ $ENGINE == postgres ]] && logs_match "could not create any TCP/IP sockets"; then
     pkill -f "home-$PASS" || true
     die "Postgres port $PG collided with another postmaster - STOPPED; nothing else may run against it"
   fi
@@ -162,6 +177,8 @@ start_server() {  # uses PG HTTP TSE; waits; prints the setup status
 write_env() {
   local jar
   jar=$(find "$HOME/.gradle/caches" -name 'postgresql-42.*.jar' ! -name '*-sources.jar' ! -name '*-javadoc.jar' 2>/dev/null | sort | tail -1)
+  local sqlite_path=""
+  [[ $ENGINE == sqlite ]] && sqlite_path=$(sqlite_file)
   cat >"$ENVF" <<EOF
 # written by rig.sh up $PASS - source this file; it holds no credential of a real shop
 export QA_PASS=$PASS
@@ -170,7 +187,9 @@ export QA_WT=$WT
 export QA_SHA=$SHA
 export QA_BASE=http://localhost:$HTTP
 export QA_HTTP_PORT=$HTTP
-export QA_PG_PORT=$PG
+export QA_ENGINE=$ENGINE
+export QA_SQLITE_PATH=$sqlite_path
+export QA_PG_PORT=${PG:-}
 export QA_PG_USER=pos
 export QA_PG_PASSWORD=pos
 export QA_PG_DB=pos_db
@@ -186,13 +205,14 @@ EOF
 
 cmd_up() {
   local ref="" PRINT=0 CPKIND=virtual
-  TSE=v1 HTTP=8080
+  TSE=v1 HTTP=8080 ENGINE=postgres
   while [[ $# -gt 0 ]]; do
     case $1 in
       --tse) TSE=$2; shift 2 ;;
       --http) HTTP=$2; shift 2 ;;
       --print) PRINT=1; shift ;;
       --cp) CPKIND=$2; shift 2 ;;
+      --engine) ENGINE=$2; shift 2 ;;
       -*) die "unknown option $1" ;;
       *) ref=$1; shift ;;
     esac
@@ -201,6 +221,8 @@ cmd_up() {
   git -C "$REPO" rev-parse --verify -q "$ref^{commit}" >/dev/null || die "unknown ref $ref"
   [[ -f $ENVF ]] && die "$ENVF exists - this pass is already up (rig.sh status $PASS / down $PASS)"
   busy "$HTTP" && die "HTTP port $HTTP is busy ($(lsof -nP -iTCP:"$HTTP" -sTCP:LISTEN | awk 'NR==2{print $1" pid "$2}')). Do not kill it unless it is yours; use --http <other> for an API-only pass"
+  [[ $ENGINE == postgres || $ENGINE == sqlite ]] || die "--engine must be postgres or sqlite, not $ENGINE"
+  [[ -e $QA_DIR/sqlite-$PASS ]] && die "$QA_DIR/sqlite-$PASS exists from an earlier run - 'rig.sh down $PASS --purge' first"
   [[ -e $QA_DIR/data-$PASS ]] && die "$QA_DIR/data-$PASS exists from an earlier run - 'rig.sh restart $PASS' to reuse it, or 'rig.sh down $PASS --purge' first"
   mkdir -p "$QA_DIR"
   trap 'up_failed' ERR EXIT
@@ -222,7 +244,8 @@ cmd_up() {
   snapshot_classpath "$(server_worktree "$WT" "$ref")" "$CPKIND" "$QA_DIR/cp" "$QA_DIR/cpsnap"
 
   # 4. ports + server
-  PG=$(claim_port 5450 5499) || die "no free Postgres port in 5450-5499"
+  PG=""
+  [[ $ENGINE == postgres ]] && { PG=$(claim_port 5450 5499) || die "no free Postgres port in 5450-5499"; }
   if [[ $PRINT == 1 ]]; then
     PRINT_PORT=$(claim_port 9107 9199) || die "no free print-capture port"
     mkdir -p "$QA_DIR/prn"
@@ -235,7 +258,7 @@ cmd_up() {
   # 5. isolation proof
   prove_fresh
   trap - ERR EXIT
-  echo "rig: UP  pass=$PASS sha=$SHA base=http://localhost:$HTTP pg=$PG tse=$TSE"
+  echo "rig: UP  pass=$PASS sha=$SHA base=http://localhost:$HTTP engine=$ENGINE pg=${PG:-none} tse=$TSE"
   echo "rig: next: source $ENVF"
 }
 
@@ -259,7 +282,10 @@ snapshot_classpath() {  # $1 worktree, $2 virtual|run, $3 output prefix, $4 snap
   local task=printRvCp
   [[ $2 == run ]] && task=printRunCp
   echo "rig: building the $2 classpath of $(git -C "$1" rev-parse --short HEAD) (minutes on a cold worktree)"
-  (cd "$1" && ./gradlew -q --no-configuration-cache -I "$RIG/printcp.gradle" \
+  # Linux workstation rule (CLAUDE.md "Build resource discipline"): one heavy Gradle build at a time.
+  local lock=()
+  command -v flock >/dev/null && lock=(flock /tmp/gradle-build.lock)
+  (cd "$1" && ${lock[@]+"${lock[@]}"} ./gradlew -q --no-configuration-cache -I "$RIG/printcp.gradle" \
       -Dqa.cpout="$3.raw.txt" ":pos-server:$task") >"$3-build.log" 2>&1 \
     || { tail -30 "$3-build.log" >&2; die "classpath build failed - see $3-build.log"; }
   "$RIG/snapcp.sh" "$3.raw.txt" "$4" "$3.snap.txt" "$1" >/dev/null
@@ -268,6 +294,12 @@ snapshot_classpath() {  # $1 worktree, $2 virtual|run, $3 output prefix, $4 snap
 prove_fresh() {
   local st
   st=$(curl -fsS "http://localhost:$HTTP/api/setup/status")
+  if [[ $ENGINE == sqlite ]]; then
+    wait_log "SQLite database opened: $(sqlite_file)" 60 \
+      || { echo "$st"; die "no 'SQLite database opened: $(sqlite_file)' in the logs - NOT this pass's fresh file; stop and investigate"; }
+    echo "$st" | grep -q '"isInitialized":false' || die "setup status is not isInitialized:false - NOT an isolated fresh server: $st"
+    return 0
+  fi
   wait_log "initdb will create a new data directory at: $QA_DIR/data-$PASS" 60 \
     || { echo "$st"; die "no 'First run detected ... $QA_DIR/data-$PASS' in the logs - NOT this pass's fresh database; stop and investigate"; }
   echo "$st" | grep -q '"isInitialized":false' || die "setup status is not isInitialized:false - NOT an isolated fresh server: $st"
@@ -276,7 +308,7 @@ prove_fresh() {
 stop_server() {
   pkill -f "home-$PASS" || true
   for _ in $(seq 1 40); do busy "$HTTP" || busy "$PG" || break; sleep 1; done
-  busy "$PG" && die "Postgres port $PG still busy after stop"
+  [[ -n $PG ]] && busy "$PG" && die "Postgres port $PG still busy after stop"
   return 0
 }
 
@@ -284,8 +316,10 @@ cmd_reset() {  # fresh empty database, same worktree, snapshot and ports
   [[ -f $ENVF ]] || die "no $ENVF - run rig.sh up first"
   # shellcheck disable=SC1090
   source "$ENVF"
-  PG=$QA_PG_PORT HTTP=$QA_HTTP_PORT TSE=$QA_TSE CP_FILE=$QA_CP_FILE
+  PG=$QA_PG_PORT HTTP=$QA_HTTP_PORT TSE=$QA_TSE CP_FILE=$QA_CP_FILE ENGINE=${QA_ENGINE:-postgres}
   stop_server
+  # sqlite: the file and its -wal/-shm sidecars only
+  [[ $ENGINE == sqlite ]] && rm -f "$(sqlite_file)" "$(sqlite_file)-wal" "$(sqlite_file)-shm" "$(sqlite_file)-journal"
   rm -rf "$QA_DIR/data-$PASS" "$QA_DIR/home-$PASS" "$QA_DIR/creds.env" "$QA_DIR/fixture.json" "$QA_DIR/pairing.txt"
   mv "$QA_DIR/server-$PASS.log" "$QA_DIR/server-$PASS.$(date +%H%M%S).log" 2>/dev/null || true
   start_server
@@ -297,11 +331,15 @@ cmd_restart() {
   [[ -f $ENVF ]] || die "no $ENVF - run rig.sh up first"
   # shellcheck disable=SC1090
   source "$ENVF"
-  PG=$QA_PG_PORT HTTP=$QA_HTTP_PORT TSE=$QA_TSE CP_FILE=$QA_CP_FILE
+  PG=$QA_PG_PORT HTTP=$QA_HTTP_PORT TSE=$QA_TSE CP_FILE=$QA_CP_FILE ENGINE=${QA_ENGINE:-postgres}
   stop_server
   start_server
-  wait_log "Reusing existing PostgreSQL data directory: $QA_DIR/data-$PASS" 60 \
-    || die "restart did not reuse $QA_DIR/data-$PASS"
+  if [[ $ENGINE == sqlite ]]; then
+    wait_log "SQLite database opened: $(sqlite_file)" 60 || die "restart did not reopen $(sqlite_file)"
+  else
+    wait_log "Reusing existing PostgreSQL data directory: $QA_DIR/data-$PASS" 60 \
+      || die "restart did not reuse $QA_DIR/data-$PASS"
+  fi
   echo "rig: restarted. The virtual TSE is UNINITIALIZED now; re-commissioning reuses its serial and restarts TANR at 1."
 }
 
@@ -311,27 +349,48 @@ cmd_upgrade() {  # the in-place upgrade of qa-rig.md section 5.1, on whatever da
   [[ -f $ENVF ]] || die "no $ENVF - run rig.sh up first"
   # shellcheck disable=SC1090
   source "$ENVF"
-  PG=$QA_PG_PORT HTTP=$QA_HTTP_PORT
+  PG=$QA_PG_PORT HTTP=$QA_HTTP_PORT ENGINE=${QA_ENGINE:-postgres}
   local nwt=$REPO/.claude/worktrees/qa-$PASS-new
   [[ -d $nwt ]] || git -C "$REPO" worktree add --detach "$nwt" "$newref" >/dev/null
   cp "$REPO/local.properties" "$nwt/" 2>/dev/null || true
-  [[ $(git -C "$nwt" rev-parse HEAD) == $(git -C "$REPO" rev-parse "$newref^{commit}") ]] || die "$nwt is not at $newref"
   [[ -z $(git -C "$nwt" status --porcelain --untracked-files=no) ]] || die "worktree $nwt is not clean"
+  # A second upgrade on the same pass (e.g. back to the old build, DB-05's way back) moves the clean worktree.
+  if [[ $(git -C "$nwt" rev-parse HEAD) != $(git -C "$REPO" rev-parse "$newref^{commit}") ]]; then
+    git -C "$nwt" checkout -q --detach "$newref"
+    echo "rig: $nwt moved to $(git -C "$nwt" rev-parse --short HEAD)"
+  fi
   snapshot_classpath "$(server_worktree "$nwt" "$newref")" virtual "$QA_DIR/cp-new" "$QA_DIR/cpsnap-new"
   stop_server
   rm -rf "$QA_DIR/data-$PASS-before-upgrade"
-  cp -R "$QA_DIR/data-$PASS" "$QA_DIR/data-$PASS-before-upgrade"   # kept for re-runs of the upgrade
-  echo "rig: data dir copied to data-$PASS-before-upgrade"
+  if [[ $ENGINE == sqlite ]]; then
+    rm -rf "$QA_DIR/sqlite-$PASS-before-upgrade"
+    cp -R "$QA_DIR/sqlite-$PASS" "$QA_DIR/sqlite-$PASS-before-upgrade"
+    echo "rig: sqlite dir copied to sqlite-$PASS-before-upgrade"
+  else
+    cp -R "$QA_DIR/data-$PASS" "$QA_DIR/data-$PASS-before-upgrade"   # kept for re-runs of the upgrade
+    echo "rig: data dir copied to data-$PASS-before-upgrade"
+  fi
   : >"$QA_DIR/server-$PASS.log"
   TSE=v1 CP_FILE=$QA_DIR/cp-new.snap.txt SHA=$(git -C "$nwt" rev-parse --short HEAD) WT=$nwt
   PRINT_PORT=${QA_PRINT_PORT:-}
+  write_env   # before the start: a build that refuses the data still owns the pass, so `restart` re-runs it
   start_server
-  wait_log "Reusing existing PostgreSQL data directory: $QA_DIR/data-$PASS" 60 \
-    || die "the new build did not reuse $QA_DIR/data-$PASS - this is not an in-place upgrade"
-  write_env
-  echo "rig: Flyway on the new build:"
-  server_logs | grep -oE 'Current version of schema [^,]{0,40}: [0-9]+|Migrating schema [^,]{0,80}|Successfully applied [0-9]+ migrations?[^,]{0,60}|up to date\. No migration necessary|FlywayException[^,]{0,120}' \
-    | sed 's/\\"/"/g' | sort -u
+  if [[ $ENGINE == sqlite ]]; then
+    wait_log "SQLite database opened: $(sqlite_file)" 60 || die "the new build did not open $(sqlite_file) - this is not an in-place upgrade"
+  else
+    wait_log "Reusing existing PostgreSQL data directory: $QA_DIR/data-$PASS" 60 \
+      || die "the new build did not reuse $QA_DIR/data-$PASS - this is not an in-place upgrade"
+  fi
+  if [[ $ENGINE == sqlite ]]; then
+    echo "rig: SQLite upgrade on the new build:"
+    # grep exits 1 on no match; under pipefail that would end the script after a good boot
+    server_logs | grep -oE 'SQLite database [^ ]+ upgraded from version [0-9]+ to [0-9]+[^"]{0,200}' | sort -u \
+      || echo "  (no upgrade line: the file was already at the build's schema version)"
+  else
+    echo "rig: Flyway on the new build:"
+    server_logs | grep -oE 'Current version of schema [^,]{0,40}: [0-9]+|Migrating schema [^,]{0,80}|Successfully applied [0-9]+ migrations?[^,]{0,60}|up to date\. No migration necessary|FlywayException[^,]{0,120}' \
+      | sed 's/\\"/"/g' | sort -u || true
+  fi
   echo "rig: UPGRADED $PASS to $SHA (virtual TSE uninitialised after the restart - commission again if the cases sign)"
 }
 
@@ -339,9 +398,13 @@ cmd_status() {
   [[ -f $ENVF ]] || { echo "rig: $PASS is not up"; return; }
   # shellcheck disable=SC1090
   source "$ENVF"
-  echo "pass=$PASS sha=$QA_SHA base=$QA_BASE pg=$QA_PG_PORT tse=$QA_TSE print=${QA_PRINT_PORT:-off}"
+  echo "pass=$PASS sha=$QA_SHA base=$QA_BASE engine=${QA_ENGINE:-postgres} pg=${QA_PG_PORT:-none} tse=$QA_TSE print=${QA_PRINT_PORT:-off}"
   busy "$QA_HTTP_PORT" && echo "http: listening" || echo "http: DOWN"
-  busy "$QA_PG_PORT" && echo "postgres: listening" || echo "postgres: DOWN"
+  if [[ ${QA_ENGINE:-postgres} == sqlite ]]; then
+    if [[ -f $QA_SQLITE_PATH ]]; then echo "sqlite: $QA_SQLITE_PATH ($(wc -c <"$QA_SQLITE_PATH" | tr -d ' ') bytes)"; else echo "sqlite: file missing"; fi
+  else
+    busy "$QA_PG_PORT" && echo "postgres: listening" || echo "postgres: DOWN"
+  fi
   curl -fsS -m 5 "$QA_BASE/api/setup/status" 2>/dev/null || echo "setup/status: no answer"
   echo
 }
@@ -354,9 +417,9 @@ cmd_down() {
     # shellcheck disable=SC1090
     source "$ENVF"
     [[ -n ${QA_PRINT_PORT:-} ]] && pkill -f "print_listener.py --port $QA_PRINT_PORT" || true
-    release_port "$QA_PG_PORT"; release_port "${QA_PRINT_PORT:-}"
-    for _ in $(seq 1 40); do busy "$QA_HTTP_PORT" || busy "$QA_PG_PORT" || break; sleep 1; done
-    busy "$QA_PG_PORT" && echo "rig: WARNING Postgres port $QA_PG_PORT still listening"
+    release_port "${QA_PG_PORT:-}"; release_port "${QA_PRINT_PORT:-}"
+    for _ in $(seq 1 40); do busy "$QA_HTTP_PORT" || busy "${QA_PG_PORT:-}" || break; sleep 1; done
+    busy "${QA_PG_PORT:-}" && echo "rig: WARNING Postgres port $QA_PG_PORT still listening"
     rm -f "$ENVF"
   fi
   if [[ -d $WT ]]; then

@@ -1,6 +1,5 @@
 package org.example.project.features.allocation.domain.models
 
-import org.example.project.features.allocation.database.tables.PaymentAllocationTable
 import java.math.BigDecimal
 
 /**
@@ -38,7 +37,7 @@ data class NewAllocation(
     val bookingText: String? = null,
     /**
      * The `MatchSignal` name behind an accepted suggestion; null for a manual allocation. Kept apart
-     * from [ruleId] on purpose — see [PaymentAllocationTable.matchedSignal].
+     * from [ruleId] on purpose — see the `payment_allocation.matched_signal` column.
      */
     val matchedSignal: String? = null,
     val ruleId: Long? = null,

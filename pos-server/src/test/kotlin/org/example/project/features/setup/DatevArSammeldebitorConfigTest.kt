@@ -3,19 +3,19 @@ package org.example.project.features.setup
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.dto.setup.ShopInfoDto
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.data.repository.ShopInfoRepositoryImpl
 import org.example.project.features.setup.database.tables.ConfigKey
-import org.example.project.infrastructure.di.reposModule
+import org.example.project.features.setup.domain.repository.ShopInfoRepository
+import org.example.project.infrastructure.di.reposModuleOn
 import org.example.project.infrastructure.di.serializationModule
-import org.example.project.testutils.TestDatabase
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import org.koin.core.context.startKoin
+import org.koin.core.context.stopKoin
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -27,29 +27,30 @@ import kotlin.test.assertNull
  * goes through `ShopConfigurationManager.getDatevArSammeldebitor()` directly against the stored
  * key, not through `getJsonObject(ConfigKey.DATEV_XML_CONFIG)`.
  */
+@Tag("testdb")
 @DisplayName("ShopConfigurationManager — DATEV_AR_SAMMELDEBITOR round-trips")
 class DatevArSammeldebitorConfigTest {
-    private val shopInfoRepository = ShopInfoRepositoryImpl()
-    private val configRepository = ConfigurationRepository()
+    private lateinit var db: TestDbScope
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
-        // ShopConfigurationManager is a KoinComponent — it resolves ConfigurationRepository via
-        // `by inject()`. TestDatabase.setup() stops Koin, so without this every read throws and is
-        // swallowed, which would make this test green against a broken implementation.
         GlobalContext.getOrNull()?.let { GlobalContext.stopKoin() }
-        startKoin { modules(serializationModule, reposModule) }
+        db = TestDbScope.open()
+        // ShopConfigurationManager is a KoinComponent — it resolves ConfigurationRepository via
+        // `by inject()`. With no Koin running every read throws and is
+        // swallowed, which would make this test green against a broken implementation.
+        startKoin { modules(serializationModule, reposModuleOn { db.engine }) }
         clearShopConfigurationCache()
     }
 
     @AfterEach
     fun teardown() {
         // Process-global state: the manager caches for 30 minutes, so a config loaded from this
-        // test's throwaway H2 database would otherwise stay visible to every later test class in
+        // test's throwaway database would otherwise stay visible to every later test class in
         // the same JVM.
         clearShopConfigurationCache()
-        TestDatabase.teardown()
+        stopKoin()
+        db.close()
     }
 
     /** Nulls the manager's private 30-minute cache; it exposes no public invalidation. */
@@ -61,8 +62,9 @@ class DatevArSammeldebitorConfigTest {
     }
 
     private fun createShop(): Long =
-        transaction {
-            shopInfoRepository
+        db.seed.write {
+            db.seed
+                .repository<ShopInfoRepository>()
                 .create(
                     ShopInfoDto.CreateShopInfoRequestDto(
                         shopName = "Testshop",
@@ -73,7 +75,7 @@ class DatevArSammeldebitorConfigTest {
                         shopPhone = "030-1",
                         shopTimezone = "Europe/Berlin",
                     ),
-                ).id.value
+                ).shopId
         }
 
     @Test
@@ -92,15 +94,7 @@ class DatevArSammeldebitorConfigTest {
         runBlocking {
             val shopId = createShop()
 
-            transaction {
-                runBlocking {
-                    configRepository.setSetting(
-                        shopId = shopId,
-                        configKey = ConfigKey.DATEV_AR_SAMMELDEBITOR,
-                        value = "10000",
-                    )
-                }
-            }
+            db.seed.setting(shopId, ConfigKey.DATEV_AR_SAMMELDEBITOR, "10000")
             clearShopConfigurationCache()
 
             assertEquals(
@@ -115,15 +109,7 @@ class DatevArSammeldebitorConfigTest {
         runBlocking {
             val shopId = createShop()
 
-            transaction {
-                runBlocking {
-                    configRepository.setSetting(
-                        shopId = shopId,
-                        configKey = ConfigKey.DATEV_AR_SAMMELDEBITOR,
-                        value = "",
-                    )
-                }
-            }
+            db.seed.setting(shopId, ConfigKey.DATEV_AR_SAMMELDEBITOR, "")
             clearShopConfigurationCache()
 
             assertNull(

@@ -77,6 +77,11 @@ dependencies {
     api(projects.platformData)
     api(projects.platformServerCommon)
 
+    // Platform SQLDelight stores (changelog, ...) on the :platform-db framework; brings :platform-db as api.
+    implementation(projects.platformSqldelight)
+    // ConnectionDriver: a SQLDelight JDBC driver over the restore's own connection (backup step 3).
+    implementation(libs.sqldelightDriverJdbc)
+
     // Audit trail (TransactionAuditLog writers)
     implementation(projects.platformAudit)
 
@@ -91,7 +96,7 @@ dependencies {
     implementation(libs.ktor.clientCore)
     implementation(libs.ktor.clientOkHttp)
 
-    // Database: Exposed (via :platform-data), HikariCP, PostgreSQL driver (COPY, PGSimpleDataSource), Flyway
+    // Database: HikariCP, PostgreSQL driver (COPY, PGSimpleDataSource), Flyway
     implementation(libs.hikaricp)
     implementation(libs.postgresql)
     implementation(libs.flyway.core)
@@ -118,15 +123,21 @@ dependencies {
     testImplementation(libs.kotlin.test.junit5)
     testImplementation(libs.junit.jupiter)
     testImplementation(libs.kotlinx.coroutines.test)
-    testImplementation(libs.h2)
+    // Two-engine schema parity and contract tests of the platform SQLDelight stores.
+    testImplementation(projects.platformDbTesting)
 }
 
 tasks.test {
     useJUnitPlatform {
-        // Same as :pos-server: the default suite is H2-only. PostgreSQL-backed tests are opt-in via
+        // Same as :pos-server: PostgreSQL-backed tests are opt-in via
         // :pos-server's postgresTest/realdataTest tasks, and must not move here (plan Review Focus).
         excludeTags("postgres", "realdata")
     }
-    // Restart test JVM periodically to prevent H2 in-memory database accumulation
-    forkEvery = 5
+    // One test JVM, no forkEvery: the H2-era forkEvery = 5 was removed in S7 T10 (no measured time or memory effect).
+    // The Postgres schema of the platform SQLDelight stores (scratch schema of the parity and contract
+    // tests), as an absolute path: the test JVM's working directory is not something to rely on.
+    val platformPgSchema = rootProject.file("platform/pgcheck/sql/postgres-schema/org/example/project/platform/db/PlatformSchema.sq")
+    systemProperty("platform.pgSchema", platformPgSchema.absolutePath)
+    // A system property is not a task input: declare the file, so editing the schema re-runs the tests.
+    inputs.file(platformPgSchema).withPathSensitivity(PathSensitivity.RELATIVE)
 }

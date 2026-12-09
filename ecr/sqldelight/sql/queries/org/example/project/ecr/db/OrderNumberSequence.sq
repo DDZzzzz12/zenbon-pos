@@ -1,0 +1,28 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- The order-number counter (one row per prefix; today only 'ORD'). next_value is what the NEXT issuance hands
+-- out. An issuance increments first: the UPDATE takes the row lock a SELECT ... FOR UPDATE used to take, and
+-- the value is read back after it (OrderNumberAllocator).
+
+find:
+SELECT order_number_sequence.next_value
+FROM order_number_sequence
+WHERE order_number_sequence.prefix = ?;
+
+insert:
+INSERT INTO order_number_sequence(prefix, next_value) VALUES (?, ?);
+
+increment:
+UPDATE order_number_sequence SET next_value = next_value + 1 WHERE prefix = ?;
+
+-- The order numbers matching :pattern (`<prefix>-%`); the repository parses the suffix after the last '-'.
+maxIssuedNumbers:
+SELECT t_order.order_number
+FROM t_order
+WHERE t_order.order_number LIKE :pattern;
+
+-- An integer MAX of the id, not money.
+maxOrderId:
+SELECT COALESCE(MAX(t_order.id), 0) AS max_id
+FROM t_order;

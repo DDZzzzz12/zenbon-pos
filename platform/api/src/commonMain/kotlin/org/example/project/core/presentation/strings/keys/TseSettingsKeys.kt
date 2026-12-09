@@ -191,5 +191,8 @@ object TseSettingsKeys {
     val cancelEntryReasonLabel = StringKey("tse_settings.cancel_entry_reason_label")
     val cancelEntryReasonRequired = StringKey("tse_settings.cancel_entry_reason_required")
     val cancelEntryConfirm = StringKey("tse_settings.cancel_entry_confirm")
+    val retryEntrySigned = StringKey("tse_settings.retry_entry_signed")
+    val retryEntryNotSigned = StringKey("tse_settings.retry_entry_not_signed")
+    val entryCancelled = StringKey("tse_settings.entry_cancelled")
     val bytesUnit = StringKey("tse_settings.bytes_unit")
 }

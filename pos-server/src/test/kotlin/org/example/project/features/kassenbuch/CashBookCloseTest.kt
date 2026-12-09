@@ -3,36 +3,39 @@ package org.example.project.features.kassenbuch
 import kotlinx.coroutines.runBlocking
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.LocalDateTime
-import org.example.project.core.domain.dto.document.DocumentDto
 import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.enums.kassenbuch.CashBookCloseInterval
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.domain.enums.tse.TseSigningStatus
-import org.example.project.features.document.domain.models.Document
+import org.example.project.features.document.domain.models.GeneratedPdfFile
 import org.example.project.features.document.domain.service.PdfGenerationService
-import org.example.project.features.employee.data.repository.EmployeeRepositoryImpl
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
+import org.example.project.features.kassenbuch.data.repository.CashBookCloseRepositoryImpl
+import org.example.project.features.kassenbuch.data.repository.CashBookRecordRepositoryImpl
+import org.example.project.features.kassenbuch.data.repository.KassenbuchRecordRepositoryImpl
 import org.example.project.features.kassenbuch.data.service.CashBookCloseServiceImpl
-import org.example.project.features.kassenbuch.database.tables.KassenbuchHeaderTable
-import org.example.project.features.kassenbuch.domain.models.CashBookClose
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
+import org.example.project.features.kassenbuch.data.service.KassenbuchDocumentLinks
 import org.example.project.features.kassenbuch.domain.service.CashBookCloseService
-import org.example.project.features.setup.domain.models.ShopInfo
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testKassenbuchDocuments
+import org.example.project.testutils.seed.EngineEigenbelegPdf
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.backdateHeader
+import org.example.project.testutils.seed.closing.cashBookWithInterval
+import org.example.project.testutils.seed.closing.documentRow
+import org.example.project.testutils.seed.closing.header
+import org.example.project.testutils.seed.closing.headerCount
+import org.example.project.testutils.seed.closing.kassensturz
+import org.example.project.testutils.seed.currentBalance
+import org.example.project.testutils.seed.kassenbuchDocuments
+import org.example.project.testutils.seed.kassenbuchEntry
+import org.example.project.testutils.seed.nextBelegNr
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Proxy
 import java.math.BigDecimal
+import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotNull
@@ -43,31 +46,38 @@ import kotlin.test.assertTrue
  * Task 20 covers the Kassensturz **preview** (read-only). Task 21 covers **close**: counting,
  * booking the difference, and locking the period.
  */
+@Tag("testdb")
 class CashBookCloseTest {
-    private lateinit var repo: KassenbuchRepositoryImpl
-    private lateinit var books: CashBookRepositoryImpl
+    private lateinit var db: TestDbScope
     private lateinit var closeService: CashBookCloseServiceImpl
-    private lateinit var shop: ShopInfo
-    private lateinit var employee: Employee
+    private var shopId = 0L
+    private lateinit var employeeId: UUID
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
-        repo = KassenbuchRepositoryImpl(testKassenbuchDocuments())
-        books = CashBookRepositoryImpl()
+        db = TestDbScope.open()
         closeService =
-            CashBookCloseServiceImpl(
-                cashBookRepository = books,
-                kassenbuchRepository = repo,
-                employeeRepository = EmployeeRepositoryImpl(),
-                documents = testKassenbuchDocuments(pdfGenerationService = fakePdfGenerationService),
-            )
-        shop = TestData.createShopInfo()
-        employee = TestData.createAdmin()
+            db.engine.let { engine ->
+                val records = KassenbuchRecordRepositoryImpl(engine)
+                val documents = db.seed.kassenbuchDocuments(pdfGenerationService = fakePdfGenerationService)
+                CashBookCloseServiceImpl(
+                    books = CashBookRecordRepositoryImpl(engine, ::currentTimeStamp),
+                    closes = CashBookCloseRepositoryImpl(engine),
+                    kassenbuch = records,
+                    writer = db.seed.repository(),
+                    links = KassenbuchDocumentLinks(records, documents),
+                    employees = db.seed.repository(),
+                    documents = documents,
+                    engine = engine,
+                    tx = engine.transactor,
+                )
+            }
+        shopId = db.seed.shop().shopId
+        employeeId = db.seed.admin().id
     }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
     // -------------------------------------------------------------------------
     // Fakes — modeled on CashBookTransferTest's fixture
@@ -76,47 +86,22 @@ class CashBookCloseTest {
     private var docCounter = 0
 
     private fun newDocumentId(filename: String): Long =
-        transaction {
-            Document
-                .new {
-                    this.filename = filename
-                    this.fileType = "INVOICE"
-                    this.filePath = "/tmp/test/${++docCounter}-$filename"
-                    this.fileSize = 1024L
-                    this.uploadedAt = currentTimeStamp()
-                    this.uploadedBy = employee
-                    this.isActive = true
-                    this.contentHash = "hash-$docCounter-$filename"
-                    this.mediaType = "application/pdf"
-                }.id.value
-        }
+        db.seed.documentRow(filename, "/tmp/test/${++docCounter}-$filename", "hash-$docCounter-$filename", employeeId)
 
-    /** PdfGenerationService fake: generateEigenbelegPdf creates a real Document, returns its summary. */
+    /**
+     * PdfGenerationService fake. The close renders its difference Eigenbeleg outside any transaction and records its
+     * row (a real `documents` row) in the close's locked transaction (fiscal slice 4, lead ruling 1).
+     */
     private val fakePdfGenerationService: PdfGenerationService by lazy {
         @Suppress("UNCHECKED_CAST")
         Proxy.newProxyInstance(
             PdfGenerationService::class.java.classLoader,
             arrayOf(PdfGenerationService::class.java),
-        ) { _, method, _ ->
-            if (method.name == "generateEigenbelegPdf") {
-                // Mirror the real impl: it persists a Document + maps the entity, so it MUST run
-                // within a transaction. This guards against the caller forgetting dbQuery.
-                TransactionManager.currentOrNull()
-                    ?: error("generateEigenbelegPdf must be called within a transaction")
-                val id = newDocumentId("kassensturz-eigenbeleg.pdf")
-                DocumentDto.DocumentResponseDto(
-                    id = id,
-                    filename = "kassensturz-eigenbeleg.pdf",
-                    fileType = "INVOICE",
-                    fileSize = 1024L,
-                    uploadedAt = "2026-08-08T00:00:00",
-                    uploadedBy = employee.id.value.toString(),
-                    downloadUrl = "/download/$id",
-                    formattedFileSize = "1.0 KB",
-                    monthFolder = "2026-08",
-                )
-            } else {
-                throw NotImplementedError("PdfGenerationService.${method.name} should not be called")
+        ) { _, method, args ->
+            when (method.name) {
+                "renderEigenbelegPdf" -> EngineEigenbelegPdf(db.engine).render("kassensturz-eigenbeleg.pdf")
+                "recordGeneratedPdf" -> EngineEigenbelegPdf(db.engine).record(args!![0] as GeneratedPdfFile, args[2] as UUID, ::newDocumentId)
+                else -> throw NotImplementedError("PdfGenerationService.${method.name} should not be called")
             }
         } as PdfGenerationService
     }
@@ -130,34 +115,30 @@ class CashBookCloseTest {
         amount: String,
         belegDatum: String = "01.08.2026",
     ): Long =
-        transaction {
-            repo
-                .createEntry(
-                    shop = shop,
-                    employee = employee,
-                    headerData =
-                        KassenbuchDto.KassenbuchData(
-                            entryType = KassenbuchEntryType.CASH_DEPOSIT,
-                            belegNr = repo.nextBelegNrBlocking(bookId),
-                            vorzBetrag = amount,
-                            belegDatum = belegDatum,
-                            belegtext = "Test",
-                            cashBookId = bookId,
-                        ),
-                    lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = amount, ustSatz = null)),
-                    tseTransaction = null,
-                ).id.value
-        }
+        db.seed.kassenbuchEntry(
+            shopId = shopId,
+            employeeId = employeeId,
+            headerData =
+                KassenbuchDto.KassenbuchData(
+                    entryType = KassenbuchEntryType.CASH_DEPOSIT,
+                    belegNr = db.seed.nextBelegNr(shopId, bookId),
+                    vorzBetrag = amount,
+                    belegDatum = belegDatum,
+                    belegtext = "Test",
+                    cashBookId = bookId,
+                ),
+            lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = amount, ustSatz = null)),
+        )
 
     /** Backdates a header's createdAt so a period can be built that genuinely ended in the past. */
     private fun backdate(
         headerId: Long,
         at: LocalDateTime,
-    ) {
-        transaction {
-            KassenbuchHeader.findById(headerId)!!.createdAt = at
-        }
-    }
+    ) = db.seed.backdateHeader(headerId, at)
+
+    private fun header(id: Long) = db.seed.header(id)
+
+    private fun closeCount() = db.sql.long("SELECT count(*) FROM cash_book_close")
 
     private fun close(
         bookId: Long,
@@ -165,7 +146,7 @@ class CashBookCloseTest {
         notes: String? = null,
     ) = runBlocking {
         closeService.close(
-            employeeId = employee.id.value.toString(),
+            employeeId = employeeId.toString(),
             cashBookId = bookId,
             countedBalance = BigDecimal(countedBalance),
             notes = notes,
@@ -178,7 +159,7 @@ class CashBookCloseTest {
 
     @Test
     fun `preview derives periodStart from the book's first entry when never closed`() {
-        val tresor = transaction { books.create(shop, "Tresor", false, "1010").id.value }
+        val tresor = db.seed.cashBook(shopId, "Tresor", false, "1010").id
 
         deposit(tresor, "100.00")
         deposit(tresor, "50.00")
@@ -196,21 +177,11 @@ class CashBookCloseTest {
 
     @Test
     fun `preview derives periodStart from the previous close`() {
-        val tresor = transaction { books.create(shop, "Tresor", false, "1010").id.value }
+        val tresor = db.seed.cashBook(shopId, "Tresor", false, "1010").id
         deposit(tresor, "20.00")
 
         val previousPeriodEnd = LocalDate(2026, 7, 15)
-        transaction {
-            CashBookClose.new {
-                this.cashBook = books.findById(tresor)!!
-                this.periodStart = LocalDate(2026, 7, 1)
-                this.periodEnd = previousPeriodEnd
-                this.bookBalance = BigDecimal("20.00")
-                this.countedBalance = BigDecimal("20.00")
-                this.difference = BigDecimal.ZERO
-                this.closedBy = employee
-            }
-        }
+        db.seed.kassensturz(tresor, previousPeriodEnd, employeeId, bookBalance = "20.00", countedBalance = "20.00")
 
         val preview = runBlocking { closeService.preview(tresor) }
 
@@ -223,7 +194,7 @@ class CashBookCloseTest {
 
     @Test
     fun `preview refuses the fiscal book`() {
-        val kasse = transaction { books.fiscalBookFor(shop).id.value }
+        val kasse = db.seed.fiscalBook(shopId).id
 
         assertFailsWith<PosException> {
             runBlocking { closeService.preview(kasse) }
@@ -237,49 +208,49 @@ class CashBookCloseTest {
 
     @Test
     fun `a shortage books CASH_SHORTAGE and the book then matches the count`() {
-        val tresor = transaction { books.create(shop, "Tresor", false, "1010").id.value }
+        val tresor = db.seed.cashBook(shopId, "Tresor", false, "1010").id
         deposit(tresor, "5000.00")
 
         val result = close(tresor, "4950.00")
 
         assertNotNull(result.differenceHeaderId, "a non-zero difference must book an entry")
-        transaction {
-            val header = KassenbuchHeader.findById(result.differenceHeaderId!!)!!
+        run {
+            val header = header(result.differenceHeaderId!!)
             assertEquals(KassenbuchEntryType.CASH_SHORTAGE, header.entryType)
             assertEquals(0, BigDecimal("-50.00").compareTo(header.totalAmount))
             assertNotNull(header.linkedDocumentId, "the difference entry must carry a mandatory Eigenbeleg")
-            assertEquals(0, BigDecimal("4950.00").compareTo(repo.getCurrentBalance(shop, tresor)))
+            assertEquals(0, BigDecimal("4950.00").compareTo(db.seed.currentBalance(shopId, tresor)))
         }
     }
 
     @Test
     fun `a surplus books CASH_SURPLUS`() {
-        val tresor = transaction { books.create(shop, "Tresor", false, "1010").id.value }
+        val tresor = db.seed.cashBook(shopId, "Tresor", false, "1010").id
         deposit(tresor, "5000.00")
 
         val result = close(tresor, "5050.00")
 
         assertNotNull(result.differenceHeaderId, "a non-zero difference must book an entry")
-        transaction {
-            val header = KassenbuchHeader.findById(result.differenceHeaderId!!)!!
+        run {
+            val header = header(result.differenceHeaderId!!)
             assertEquals(KassenbuchEntryType.CASH_SURPLUS, header.entryType)
             assertEquals(0, BigDecimal("50.00").compareTo(header.totalAmount))
             assertNotNull(header.linkedDocumentId, "the difference entry must carry a mandatory Eigenbeleg")
-            assertEquals(0, BigDecimal("5050.00").compareTo(repo.getCurrentBalance(shop, tresor)))
+            assertEquals(0, BigDecimal("5050.00").compareTo(db.seed.currentBalance(shopId, tresor)))
         }
     }
 
     @Test
     fun `a matching count books no difference entry`() {
-        val tresor = transaction { books.create(shop, "Tresor", false, "1010").id.value }
+        val tresor = db.seed.cashBook(shopId, "Tresor", false, "1010").id
         deposit(tresor, "5000.00")
-        val countBefore = transaction { KassenbuchHeader.find { KassenbuchHeaderTable.cashBookId eq tresor }.count() }
+        val countBefore = db.headerCount(tresor)
 
         val result = close(tresor, "5000.00")
 
         assertNull(result.differenceHeaderId, "a matching count must not book a difference entry")
-        transaction {
-            val countAfter = KassenbuchHeader.find { KassenbuchHeaderTable.cashBookId eq tresor }.count()
+        run {
+            val countAfter = db.headerCount(tresor)
             assertEquals(countBefore, countAfter, "a matching count must create no new header")
         }
     }
@@ -291,9 +262,7 @@ class CashBookCloseTest {
         // predicate scoped to `createdAt <= periodEnd` would silently skip the very row it just
         // created, stranding it isLocked=false forever (no repair path).
         val tresor =
-            transaction {
-                books.create(shop, "Tresor", false, "1010", CashBookCloseInterval.MONTHLY).id.value
-            }
+            db.seed.cashBookWithInterval(shopId, "Tresor", false, "1010", CashBookCloseInterval.MONTHLY).id
         val headerId = deposit(tresor, "5000.00", "15.07.2026")
         backdate(headerId, LocalDateTime(2026, 7, 15, 10, 0))
 
@@ -304,8 +273,8 @@ class CashBookCloseTest {
         val result = close(tresor, "4950.00")
 
         assertNotNull(result.differenceHeaderId, "a non-zero difference must book an entry")
-        transaction {
-            val diffHeader = KassenbuchHeader.findById(result.differenceHeaderId!!)!!
+        run {
+            val diffHeader = header(result.differenceHeaderId!!)
             assertTrue(
                 diffHeader.isLocked,
                 "the difference entry must be locked even though its createdAt is after periodEnd",
@@ -316,9 +285,7 @@ class CashBookCloseTest {
     @Test
     fun `entries after periodEnd stay unlocked`() {
         val tresor =
-            transaction {
-                books.create(shop, "Tresor", false, "1010", CashBookCloseInterval.MONTHLY).id.value
-            }
+            db.seed.cashBookWithInterval(shopId, "Tresor", false, "1010", CashBookCloseInterval.MONTHLY).id
         val withinPeriod = deposit(tresor, "5000.00", "15.07.2026")
         backdate(withinPeriod, LocalDateTime(2026, 7, 15, 10, 0))
         val afterPeriod = deposit(tresor, "10.00", "01.08.2026")
@@ -326,13 +293,13 @@ class CashBookCloseTest {
 
         close(tresor, "5000.00")
 
-        transaction {
+        run {
             assertTrue(
-                KassenbuchHeader.findById(withinPeriod)!!.isLocked,
+                header(withinPeriod).isLocked,
                 "the entry inside the closed period must be locked",
             )
             assertTrue(
-                !KassenbuchHeader.findById(afterPeriod)!!.isLocked,
+                !header(afterPeriod).isLocked,
                 "an entry dated after periodEnd must stay unlocked",
             )
         }
@@ -340,16 +307,16 @@ class CashBookCloseTest {
 
     @Test
     fun `the difference entry is never TSE-signed`() {
-        val tresor = transaction { books.create(shop, "Tresor", false, "1010").id.value }
+        val tresor = db.seed.cashBook(shopId, "Tresor", false, "1010").id
         deposit(tresor, "5000.00")
 
         val result = close(tresor, "4990.00")
 
         assertNotNull(result.differenceHeaderId, "a non-zero difference must book an entry")
-        transaction {
-            val header = KassenbuchHeader.findById(result.differenceHeaderId!!)!!
+        run {
+            val header = header(result.differenceHeaderId!!)
             assertEquals(TseSigningStatus.NOT_APPLICABLE, header.tseSigningStatus)
-            assertNull(header.tseTransaction)
+            assertNull(header.tseTransactionId)
         }
     }
 
@@ -359,13 +326,9 @@ class CashBookCloseTest {
         // be scoped to the ONE book being closed, structurally incapable of touching another
         // book's rows even when both are due for the exact same period.
         val tresor1 =
-            transaction {
-                books.create(shop, "Tresor 1", false, "1010", CashBookCloseInterval.MONTHLY).id.value
-            }
+            db.seed.cashBookWithInterval(shopId, "Tresor 1", false, "1010", CashBookCloseInterval.MONTHLY).id
         val tresor2 =
-            transaction {
-                books.create(shop, "Tresor 2", false, "1020", CashBookCloseInterval.MONTHLY).id.value
-            }
+            db.seed.cashBookWithInterval(shopId, "Tresor 2", false, "1020", CashBookCloseInterval.MONTHLY).id
         val header1 = deposit(tresor1, "5000.00", "15.07.2026")
         backdate(header1, LocalDateTime(2026, 7, 15, 10, 0))
         val header2 = deposit(tresor2, "3000.00", "15.07.2026")
@@ -373,10 +336,10 @@ class CashBookCloseTest {
 
         close(tresor1, "5000.00")
 
-        transaction {
-            assertTrue(KassenbuchHeader.findById(header1)!!.isLocked, "tresor1's entry must be locked")
+        run {
+            assertTrue(header(header1).isLocked, "tresor1's entry must be locked")
             assertTrue(
-                !KassenbuchHeader.findById(header2)!!.isLocked,
+                !header(header2).isLocked,
                 "tresor2's entry must stay untouched by tresor1's close",
             )
         }
@@ -384,14 +347,14 @@ class CashBookCloseTest {
 
     @Test
     fun `closing again with no day elapsed is refused, not booked as a second Kassensturz`() {
-        val tresor = transaction { books.create(shop, "Tresor", false, "1010").id.value }
+        val tresor = db.seed.cashBook(shopId, "Tresor", false, "1010").id
         deposit(tresor, "5000.00")
 
         // First close settles everything through today and books the -50 shortage.
         close(tresor, "4950.00")
         val headersAfterFirst =
-            transaction { KassenbuchHeader.find { KassenbuchHeaderTable.cashBookId eq tresor }.count() }
-        val closesAfterFirst = transaction { CashBookClose.all().count() }
+            db.headerCount(tresor)
+        val closesAfterFirst = closeCount()
 
         // Second close on the same day derives periodStart = tomorrow against periodEnd = today.
         // Unguarded this wrote an inverted-period row AND booked another difference — letting an
@@ -402,16 +365,16 @@ class CashBookCloseTest {
             "the refusal must name the cause, got: ${error.message}",
         )
 
-        transaction {
+        run {
             assertEquals(
                 headersAfterFirst,
-                KassenbuchHeader.find { KassenbuchHeaderTable.cashBookId eq tresor }.count(),
+                db.headerCount(tresor),
                 "a refused close must book no second difference entry",
             )
-            assertEquals(closesAfterFirst, CashBookClose.all().count(), "and must write no close row")
+            assertEquals(closesAfterFirst, closeCount(), "and must write no close row")
             assertEquals(
                 0,
-                java.math.BigDecimal("4950.00").compareTo(repo.getCurrentBalance(shop, tresor)),
+                java.math.BigDecimal("4950.00").compareTo(db.seed.currentBalance(shopId, tresor)),
                 "the balance must still be the first close's counted figure",
             )
         }
@@ -422,7 +385,7 @@ class CashBookCloseTest {
         // The refusal above must not become a lockout: entries booked after today's close are
         // unlocked, block every Stammdaten edit, and only a Kassensturz of this book can lock them.
         // Before T9-11 that close was refused until tomorrow ("nothing new to close").
-        val tresor = transaction { books.create(shop, "Tresor", false, "1010").id.value }
+        val tresor = db.seed.cashBook(shopId, "Tresor", false, "1010").id
         deposit(tresor, "5000.00")
         close(tresor, "5000.00")
         val later = deposit(tresor, "-20.00")
@@ -436,13 +399,13 @@ class CashBookCloseTest {
         val second = close(tresor, "4970.00")
 
         assertNotNull(second.differenceHeaderId, "the second count's shortage is booked")
-        transaction {
-            assertTrue(KassenbuchHeader.findById(later)!!.isLocked, "the entry booked after the first close is locked")
+        run {
+            assertTrue(header(later).isLocked, "the entry booked after the first close is locked")
             assertTrue(
-                KassenbuchHeader.find { KassenbuchHeaderTable.cashBookId eq tresor }.all { it.isLocked },
+                db.sql.longs("SELECT id FROM kassenbuch_header WHERE cash_book_id = ?", tresor).all { header(it).isLocked },
                 "nothing of the Tresor stays open",
             )
-            assertEquals(2, CashBookClose.all().count().toInt())
+            assertEquals(2, closeCount().toInt())
         }
         // And with nothing new since, a third close is refused again.
         val error = assertFailsWith<PosException> { close(tresor, "4970.00") }

@@ -1,0 +1,18 @@
+run 1|voided 3 allocations of returned debits
+run 2|voided 0 allocations of returned debits
+payment_allocation|P4|source=D3|target=INVOICE|amount=17.0000
+invoice|I1|open_amount=60.0000
+invoice|I2|open_amount=30.0000
+invoice|I3|open_amount=0.0000
+contract_instalment|K1|open_amount=50.0000|status=OPEN
+bank_statement_transaction|D1|open_amount=110.0000|reversal_processed_at=null
+bank_statement_transaction|R1|open_amount=null|reversal_processed_at=set
+bank_statement_transaction|D2|open_amount=30.0000|reversal_processed_at=null
+bank_statement_transaction|R2|open_amount=null|reversal_processed_at=set
+bank_statement_transaction|D3|open_amount=0.0000|reversal_processed_at=null
+bank_statement_transaction|R3|open_amount=null|reversal_processed_at=set
+bank_statement_transaction|R4|open_amount=null|reversal_processed_at=null
+distinct reversal stamps=1
+audit|entity=payment_allocation P1|entityName=INVOICE I1|employee=SYSTEM/SYSTEM|authorization=AUTOMATIC/SYSTEM|before={"amount":"60.0000","bankTransactionId":"D1","targetId":"I1","targetKind":"INVOICE"}|reason=Returned direct debit (Ruecklastschrift): bank transaction R1 reverses D1
+audit|entity=payment_allocation P2|entityName=CONTRACT_INSTALMENT K1|employee=SYSTEM/SYSTEM|authorization=AUTOMATIC/SYSTEM|before={"amount":"50.0000","bankTransactionId":"D1","targetId":"K1","targetKind":"CONTRACT_INSTALMENT"}|reason=Returned direct debit (Ruecklastschrift): bank transaction R1 reverses D1
+audit|entity=payment_allocation P3|entityName=INVOICE I2|employee=SYSTEM/SYSTEM|authorization=AUTOMATIC/SYSTEM|before={"amount":"30.0000","bankTransactionId":"D2","targetId":"I2","targetKind":"INVOICE"}|reason=Returned direct debit (Ruecklastschrift): bank transaction R2 reverses D2

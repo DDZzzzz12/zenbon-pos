@@ -6,12 +6,12 @@ import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.LocalTime
 import org.example.project.core.domain.dto.finance.BookkeepingStartDto
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
 import org.example.project.features.finance.domain.service.BookkeepingStartService
 import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.features.setup.database.tables.ConfigKey
-import org.example.project.features.setup.domain.models.ShopInfo
+import org.example.project.features.setup.domain.repository.ShopInfoRepository
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 import org.example.project.utils.formatter.currentTimeStamp
 
 /**
@@ -24,9 +24,10 @@ import org.example.project.utils.formatter.currentTimeStamp
  * because [ConfigurationRepository] is a `pos-server` class; `accounting-document` cannot see it. The
  * interface is in `core-data`, so the routes and the two list services depend on that alone.
  *
- * [ConfigurationRepository]'s methods are `suspend` and expect an **ambient transaction**, hence the
- * `dbQuery` wrappers. [cutoff] therefore opens its own transaction — call it *before* entering a
- * caller's own `dbQuery`, never inside one.
+ * [ConfigurationRepository]'s methods are plain calls that run inside the caller's transaction. Every
+ * public method here runs its own `tx.run`; a call inside a caller's `tx.run` joins it.
+ * [cutoff] reads in a read transaction and opens a write transaction only when the start date must be
+ * created; a malformed date is rejected before any transaction is opened.
  *
  * [cutoff] creates the default just as [get] does, through the one [startDateCreatingDefault]
  * helper. It used to be a pure read returning null — "filter nothing" — while only [get], reachable
@@ -35,9 +36,11 @@ import org.example.project.utils.formatter.currentTimeStamp
  */
 class BookkeepingStartServiceImpl(
     private val configRepository: ConfigurationRepository,
+    private val shops: ShopInfoRepository,
+    private val tx: Transactor,
 ) : BookkeepingStartService {
     override suspend fun get(): BookkeepingStartDto.ResponseDto =
-        dbQuery {
+        tx.run(write = true) {
             val shopId = requireShopId()
             BookkeepingStartDto.ResponseDto(
                 startDate = startDateCreatingDefault(shopId),
@@ -45,29 +48,33 @@ class BookkeepingStartServiceImpl(
             )
         }
 
-    override suspend fun update(startDate: String): BookkeepingStartDto.ResponseDto =
-        dbQuery {
-            val parsed = parseOrReject(startDate)
+    override suspend fun update(startDate: String): BookkeepingStartDto.ResponseDto {
+        val parsed = parseOrReject(startDate)
+        return tx.run(write = true) {
             val shopId = requireShopId()
             configRepository.setSetting(shopId, ConfigKey.BOOKKEEPING_START, parsed.toString())
             // Choosing a date means the operator has seen it; there is nothing left to announce.
             markAcknowledged(shopId)
             BookkeepingStartDto.ResponseDto(startDate = parsed.toString(), needsAcknowledgement = false)
         }
+    }
 
     override suspend fun acknowledge(): BookkeepingStartDto.ResponseDto =
-        dbQuery {
+        tx.run(write = true) {
             val shopId = requireShopId()
             val startDate = startDateCreatingDefault(shopId)
             markAcknowledged(shopId)
             BookkeepingStartDto.ResponseDto(startDate = startDate, needsAcknowledgement = false)
         }
 
-    override suspend fun cutoff(): LocalDateTime? =
-        dbQuery {
-            val shopId = shopIdOrNull() ?: return@dbQuery null
-            LocalDateTime(LocalDate.parse(startDateCreatingDefault(shopId)), LocalTime(0, 0))
-        }
+    override suspend fun cutoff(): LocalDateTime? {
+        val (shopId, stored) =
+            tx.run {
+                shops.first()?.let { it.shopId to configRepository.getSettingAsString(it.shopId, ConfigKey.BOOKKEEPING_START.key) }
+            } ?: return null
+        val date = stored?.takeUnless { it.isBlank() } ?: tx.run(write = true) { startDateCreatingDefault(shopId) }
+        return LocalDateTime(LocalDate.parse(date), LocalTime(0, 0))
+    }
 
     /**
      * The stored Buchungsbeginn, writing the first day of the current month if there is none.
@@ -76,7 +83,7 @@ class BookkeepingStartServiceImpl(
      * one. The write is deliberate: the alternative is a date constant baked into
      * `ConfigKey.defaultValue`, which is stale before the release ships.
      */
-    private suspend fun startDateCreatingDefault(shopId: Long): String {
+    private fun startDateCreatingDefault(shopId: Long): String {
         val stored = configRepository.getSettingAsString(shopId, ConfigKey.BOOKKEEPING_START.key)
         if (!stored.isNullOrBlank()) return stored
 
@@ -86,13 +93,13 @@ class BookkeepingStartServiceImpl(
         return default
     }
 
-    private suspend fun isAcknowledged(shopId: Long): Boolean =
+    private fun isAcknowledged(shopId: Long): Boolean =
         configRepository
             .getSettingAsString(shopId, ConfigKey.BOOKKEEPING_START_ACKNOWLEDGED.key)
             ?.trim()
             .equals("true", ignoreCase = true)
 
-    private suspend fun markAcknowledged(shopId: Long) {
+    private fun markAcknowledged(shopId: Long) {
         configRepository.setSetting(shopId, ConfigKey.BOOKKEEPING_START_ACKNOWLEDGED, true)
     }
 
@@ -109,12 +116,7 @@ class BookkeepingStartServiceImpl(
             )
 
     /** The single shop, or null on a system that has not been set up yet. */
-    private fun shopIdOrNull(): Long? =
-        ShopInfo
-            .all()
-            .firstOrNull()
-            ?.id
-            ?.value
+    private fun shopIdOrNull(): Long? = shops.first()?.shopId
 
     private fun requireShopId(): Long =
         shopIdOrNull()

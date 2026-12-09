@@ -5,15 +5,12 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.*
 import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
-import org.example.project.features.setup.domain.models.ShopInfo
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.testutils.testKassenbuchDocuments
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscal.kassenbuchEntry
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -34,42 +31,42 @@ import kotlin.test.assertTrue
  * [org.example.project.features.kassenbuch.KassenbuchSearchTest].
  */
 @DisplayName("Kassenbuch Search Route")
+@Tag("testdb")
 class KassenbuchSearchRoutesTest {
-    private fun seedMetroEntry(shop: ShopInfo) {
-        val employee = TestData.createAdmin()
-        transaction {
-            val books = CashBookRepositoryImpl()
-            val kassenbuch = KassenbuchRepositoryImpl(testKassenbuchDocuments())
-            val fiscal = books.fiscalBookFor(shop)
-            kassenbuch.createEntry(
-                shop = shop,
-                employee = employee,
-                headerData =
-                    KassenbuchDto.KassenbuchData(
-                        entryType = KassenbuchEntryType.CASH_EXPENSE,
-                        belegNr = "2026-03-0042",
-                        vorzBetrag = "-50.00",
-                        belegDatum = "15.03.2026",
-                        belegtext = "Metro Wareneinkauf",
-                        cashBookId = fiscal.id.value,
-                    ),
-                lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = "-50.00", ustSatz = "19")),
-            )
-        }
+    private fun seedMetroEntry(
+        db: TestDbScope,
+        shopId: Long,
+    ) {
+        val employee = db.seed.admin()
+        val fiscal = db.seed.fiscalBook(shopId)
+        db.seed.kassenbuchEntry(
+            shopId = shopId,
+            employeeId = employee.id,
+            headerData =
+                KassenbuchDto.KassenbuchData(
+                    entryType = KassenbuchEntryType.CASH_EXPENSE,
+                    belegNr = "2026-03-0042",
+                    vorzBetrag = "-50.00",
+                    belegDatum = "15.03.2026",
+                    belegtext = "Metro Wareneinkauf",
+                    cashBookId = fiscal.id,
+                ),
+            lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = "-50.00", ustSatz = "19")),
+        )
     }
 
     @Test
     fun `returns 401 without auth`() =
-        testApp { client ->
+        testDbApp { client, _ ->
             val response = client.get("/api/v1/kassenbuch/entries/search?q=metro")
             assertEquals(HttpStatusCode.Unauthorized, response.status)
         }
 
     @Test
     fun `returns 403 for cashier role`() =
-        testApp(
-            setupData = { TestData.createCashier() },
-        ) { client ->
+        testDbApp(
+            setupData = { db -> db.seed.cashier() },
+        ) { client, db ->
             val token = TestAuthHelper.loginAsCashier(client)
             val response = client.get("/api/v1/kassenbuch/entries/search?q=metro") { bearerAuth(token) }
             assertEquals(HttpStatusCode.Forbidden, response.status)
@@ -77,9 +74,9 @@ class KassenbuchSearchRoutesTest {
 
     @Test
     fun `returns 400 when q is missing`() =
-        testApp(
-            setupData = { TestData.createAdmin() },
-        ) { client ->
+        testDbApp(
+            setupData = { db -> db.seed.admin() },
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response = client.get("/api/v1/kassenbuch/entries/search") { bearerAuth(token) }
             assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -87,9 +84,9 @@ class KassenbuchSearchRoutesTest {
 
     @Test
     fun `returns 400 when q is blank`() =
-        testApp(
-            setupData = { TestData.createAdmin() },
-        ) { client ->
+        testDbApp(
+            setupData = { db -> db.seed.admin() },
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response = client.get("/api/v1/kassenbuch/entries/search?q=%20") { bearerAuth(token) }
             assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -97,9 +94,9 @@ class KassenbuchSearchRoutesTest {
 
     @Test
     fun `finds an entry outside any date window, proving search beats the entryId route`() =
-        testApp(
-            setupData = { seedMetroEntry(TestData.createShopInfo()) },
-        ) { client ->
+        testDbApp(
+            setupData = { db -> seedMetroEntry(db, db.seed.shop().shopId) },
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response = client.get("/api/v1/kassenbuch/entries/search?q=metro") { bearerAuth(token) }
 
@@ -111,9 +108,9 @@ class KassenbuchSearchRoutesTest {
 
     @Test
     fun `cashBookIds narrows the search to the given books`() =
-        testApp(
-            setupData = { seedMetroEntry(TestData.createShopInfo()) },
-        ) { client ->
+        testDbApp(
+            setupData = { db -> seedMetroEntry(db, db.seed.shop().shopId) },
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             // 999999 is no book of this shop, so a correctly applied filter yields nothing. If the
             // parameter were ignored the seeded entry would come back.

@@ -13,21 +13,19 @@
 package org.example.project.printer.core.domain.factory
 
 import org.example.project.core.domain.enums.setup.PrinterType
-import org.example.project.printer.core.data.service.NetworkPrintServiceImpl
-import org.example.project.printer.core.data.service.UsbPrintServiceImpl
 import org.example.project.printer.core.domain.service.PrintServiceInterface
-import org.example.project.printer.ipp.data.service.IppPrinterServiceImpl
 
 /**
  * Factory for printer service selection.
  *
  * Returns the appropriate printer implementation (USB, Network, or IPP)
- * based on the printer configuration type.
+ * based on the printer configuration type. The parameters are the transport interface, so a test can
+ * stand a transport double in for the hardware.
  */
 class PrinterServiceFactory(
-    private val usbPrintService: UsbPrintServiceImpl,
-    private val networkPrintService: NetworkPrintServiceImpl,
-    private val ippPrintService: IppPrinterServiceImpl,
+    private val usbPrintService: PrintServiceInterface,
+    private val networkPrintService: PrintServiceInterface,
+    private val ippPrintService: PrintServiceInterface,
 ) {
     /**
      * Get the appropriate printer service implementation.

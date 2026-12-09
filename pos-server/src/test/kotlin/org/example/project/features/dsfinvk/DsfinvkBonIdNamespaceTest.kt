@@ -6,27 +6,16 @@ import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.order.OrderStatus
 import org.example.project.core.domain.enums.tse.TseSigningStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.bill.domain.models.BillVatDetail
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.order.domain.models.Cancellation
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.order.domain.models.Orders
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShopOrNull
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -51,18 +40,21 @@ import kotlin.test.assertTrue
  * (a) every transactions.csv `BON_ID` is globally unique and (b) a child row (a bill line in
  * lines.csv) still joins to exactly one transactions.csv header.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K export — BON_ID namespace")
 class DsfinvkBonIdNamespaceTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
@@ -71,125 +63,123 @@ class DsfinvkBonIdNamespaceTest {
         var orderId = 0L
         var cancellationId = 0L
 
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
-            val cash = TestData.createPaymentType("Cash", isCash = true)
-            val vats = TestData.createDefaultVatRates() // [0]=19% Normal
-            val vat19 = vats[0]
-            val category = TestData.createCategory("NS Cat")
-            val product = TestData.createProduct(category.id.value, "Cola", "COLA")
-            val tws = TestData.createTableWithSession("NS1")
-            val now = currentTimeStamp()
+        val admin = db.seed.admin()
+        val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
+        val cash = db.seed.paymentType("Cash", isCash = true)
+        val vats = db.seed.defaultVatRates() // [0]=19% Normal
+        val vat19 = vats[0]
+        val category = db.seed.category("NS Cat")
+        val product = db.seed.createProduct(category.id, "Cola", "COLA")
+        val tws = db.seed.tableSession("NS1")
+        val now = currentTimeStamp()
 
-            Terminal.new {
-                deviceId = "unknown"
-                clientId = "TERM-NS-TEST"
-                registeredAt = now
-                lastSeenAt = now
-            }
+        db.fiscal.terminal(
+            deviceId = "unknown",
+            clientId = "TERM-NS-TEST",
+            registeredAt = now,
+            lastSeenAt = now,
+        )
 
-            val zBon =
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = 1L
-                }
-            val session = TableSession.findById(tws.session.id)!!
+        val zBon =
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = now,
+                endTime = now,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = now,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = 1L,
+            )
+        val session = tws.sessionId
 
-            // (1) A bill (Beleg) with one line item so lines.csv carries a child row for it.
-            val sale =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "NS-A"
-                    this.billAmount = BigDecimal("12.00")
-                    this.paidAmount = BigDecimal("12.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
-            BillVatDetail.new {
-                this.bill = sale
-                this.vat = vat19
-                this.netAmount = BigDecimal("10.08")
-                this.vatAmount = BigDecimal("1.92")
-                this.totalAmount = BigDecimal("12.00")
-            }
-            OrderItem.new {
-                this.session = session
-                this.bill = sale
-                this.product = product
-                this.unitPrice = BigDecimal("12.00")
-                this.finalPrice = BigDecimal("12.00")
-                this.vat = vat19
-                this.itemStatus = ItemStatus.PAID
-                this.takeAway = false
-            }
-            Payment.new {
-                this.bill = sale
-                this.paymentType = cash
-                this.amount = BigDecimal("12.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
+        // (1) A bill (Beleg) with one line item so lines.csv carries a child row for it.
+        val sale =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "NS-A",
+                billAmount = BigDecimal("12.00"),
+                paidAmount = BigDecimal("12.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
+        db.fiscal.billVatDetail(
+            billId = sale,
+            vatId = vat19,
+            netAmount = BigDecimal("10.08"),
+            vatAmount = BigDecimal("1.92"),
+            totalAmount = BigDecimal("12.00"),
+        )
+        db.fiscal.orderItem(
+            sessionId = session,
+            billId = sale,
+            productId = product.id,
+            unitPrice = BigDecimal("12.00"),
+            finalPrice = BigDecimal("12.00"),
+            vatId = vat19,
+            itemStatus = ItemStatus.PAID,
+            takeAway = false,
+        )
+        db.fiscal.payment(
+            billId = sale,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("12.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
-            // (2) An order (AVBestellung) — picked up by orderTime being in range.
-            val order =
-                Orders.new {
-                    this.orderNumber = "NS-ORD-1"
-                    this.employee = admin
-                    this.tableSession = session
-                    this.orderStatus = OrderStatus.CONFIRMED
-                    this.orderTime = now
-                    this.orderTotal = BigDecimal("5.00")
-                    this.tseSigningStatus = TseSigningStatus.PENDING
-                    this.isTraining = false
-                }
+        // (2) An order (AVBestellung) — picked up by orderTime being in range.
+        val order =
+            db.fiscal.order(
+                orderNumber = "NS-ORD-1",
+                employeeId = admin.id,
+                tableSessionId = session,
+                orderStatus = OrderStatus.CONFIRMED,
+                orderTime = now,
+                orderTotal = BigDecimal("5.00"),
+                tseSigningStatus = TseSigningStatus.PENDING,
+                isTraining = false,
+            )
 
-            // (3) A cancellation (Storno) — references a standalone order item; kept in this ZBon.
-            val cancelledItem =
-                OrderItem.new {
-                    this.session = session
-                    this.product = product
-                    this.unitPrice = BigDecimal("3.00")
-                    this.finalPrice = BigDecimal("3.00")
-                    this.vat = vat19
-                    this.itemStatus = ItemStatus.CANCELLED
-                    this.takeAway = false
-                }
-            val cancellation =
-                Cancellation.new {
-                    this.orderItem = cancelledItem
-                    this.reason = "test storno"
-                    this.employeeId = admin
-                    this.createdAt = now
-                    this.zBon = zBon
-                    this.tseSigningStatus = TseSigningStatus.PENDING
-                    this.isTraining = false
-                }
+        // (3) A cancellation (Storno) — references a standalone order item; kept in this ZBon.
+        val cancelledItem =
+            db.fiscal.orderItem(
+                sessionId = session,
+                productId = product.id,
+                unitPrice = BigDecimal("3.00"),
+                finalPrice = BigDecimal("3.00"),
+                vatId = vat19,
+                itemStatus = ItemStatus.CANCELLED,
+                takeAway = false,
+            )
+        val cancellation =
+            db.fiscal.cancellation(
+                orderItemId = cancelledItem,
+                reason = "test storno",
+                employeeId = admin.id,
+                createdAt = now,
+                zBonId = zBon,
+                tseSigningStatus = TseSigningStatus.PENDING,
+                isTraining = false,
+            )
 
-            billId = sale.id.value
-            orderId = order.id.value
-            cancellationId = cancellation.id.value
-        }
+        billId = sale
+        orderId = order
+        cancellationId = cancellation
 
         // The collision precondition: all three live in separate tables, so each is the first
         // row of its table → id 1. Pre-fix, all three would emit BON_ID="1".

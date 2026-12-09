@@ -5,28 +5,27 @@ import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.http.content.*
-import org.example.project.features.product.database.tables.ProductTable
-import org.example.project.features.product.domain.models.Product
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.long
+import org.example.project.testutils.seed.longOrNull
+import org.example.project.testutils.seed.testDbApp
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
+@Tag("testdb")
 class ProductPfandLinkTest {
     @Test
     fun `product create with pfandTypeId echoes link in response`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createShopInfo()
-                TestData.createDefaultVatRates()
-                TestData.createCategory("Drinks")
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.shop()
+                db.seed.defaultVatRates()
+                db.seed.category("Drinks")
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val catBody = client.get("/api/product-categories") { bearerAuth(token) }.bodyAsText()
             val catId =
@@ -67,13 +66,13 @@ class ProductPfandLinkTest {
 
     @Test
     fun `product create with unknown pfandTypeId is 400`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createShopInfo()
-                TestData.createCategory("Drinks")
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.shop()
+                db.seed.category("Drinks")
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val catId =
                 Regex("\"id\":\\s*(\\d+)")
@@ -128,23 +127,19 @@ class ProductPfandLinkTest {
      */
     @Test
     fun `backing deposit product cannot be unlinked from its Pfand type`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createShopInfo()
-                TestData.createDefaultVatRates()
-                TestData.createCategory("Drinks")
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.shop()
+                db.seed.defaultVatRates()
+                db.seed.category("Drinks")
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val typeId = createPfandType(client, token, "Mehrweg")
-            val (backingId, backingCat) =
-                transaction {
-                    Product
-                        .find { ProductTable.isDeposit eq true }
-                        .first()
-                        .let { it.id.value to it.category.id.value }
-                }
+            val backing = db.sql.rows("SELECT id, category_id FROM product WHERE is_deposit ORDER BY id LIMIT 1").single()
+            val backingId = backing.long("id")
+            val backingCat = backing.long("category_id").toInt()
 
             val unlinked =
                 client.put("/api/products/$backingId") {
@@ -152,7 +147,11 @@ class ProductPfandLinkTest {
                     setBody(TextContent(productBody("PFAND-$typeId", backingCat, null, "OTHERS"), ContentType.Application.Json))
                 }
             assertEquals(HttpStatusCode.BadRequest, unlinked.status, unlinked.bodyAsText())
-            val linkAfter = transaction { Product.findById(backingId)?.pfandType }?.id?.value
+            val linkAfter =
+                db.sql
+                    .rows("SELECT pfand_type_id FROM product WHERE id = ?", backingId)
+                    .single()
+                    .longOrNull("pfand_type_id")
             assertEquals(typeId, linkAfter, "the link must survive")
 
             val kept =
@@ -169,14 +168,14 @@ class ProductPfandLinkTest {
      */
     @Test
     fun `unchanged link to a deactivated Pfand type is kept, a new one is refused`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createShopInfo()
-                TestData.createDefaultVatRates()
-                TestData.createCategory("Drinks")
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.shop()
+                db.seed.defaultVatRates()
+                db.seed.category("Drinks")
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val catId = idIn(client.get("/api/product-categories") { bearerAuth(token) }.bodyAsText()).toInt()
             val typeId = createPfandType(client, token, "Einweg")

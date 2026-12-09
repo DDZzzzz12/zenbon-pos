@@ -1,0 +1,3 @@
+name=Eigenbeleg_Nr2026-03-0013_<rundate>_<pdfhash4>.pdf
+pages=1
+text-sha256=730cf3cefcc0d6cddb668fa57bd0db55dcb61fe8b400ad15b61809792e48aaf0

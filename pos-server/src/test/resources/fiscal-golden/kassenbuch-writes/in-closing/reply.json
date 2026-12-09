@@ -1,0 +1,309 @@
+{
+    "id": 1,
+    "zbonNummer": 1,
+    "shopInfoId": 1,
+    "shopName": "Test Shop",
+    "shopAddress": "123 Test Street",
+    "shopCity": "Test City",
+    "shopZipCode": "12345",
+    "shopCountry": "DE",
+    "shopTaxNumber": "12345/67890",
+    "employeeNumber": "INC_ADM",
+    "startTime": "2026-03-02T00:00",
+    "endTime": "2026-03-02T22:00",
+    "cancelledAmount": "0.00",
+    "refundAmount": "0.00",
+    "stornoBillCount": 0,
+    "rebookStornoCount": 0,
+    "rebookStornoAmount": "0.00",
+    "totalDiscounts": "0.00",
+    "totalPromotions": "0.00",
+    "promotionBreakdown": [],
+    "adminTip": "0.00",
+    "totalRevenue": "40.00",
+    "totalReceivableCleared": "0.00",
+    "openingBalance": "0.00",
+    "expenses": "-5.00",
+    "closingBalance": "0.00",
+    "createdAt": "2026-03-02T22:00",
+    "vatGroups": [
+        {
+            "vatRate": "19.00",
+            "vatClass": "Normal",
+            "netAmount": "33.62",
+            "vatAmount": "6.38",
+            "grossAmount": "40.00"
+        }
+    ],
+    "paymentSummary": [
+        {
+            "paymentName": "Card_INC",
+            "currency": "EUR",
+            "amount": "25.00"
+        },
+        {
+            "paymentName": "Cash_INC",
+            "currency": "EUR",
+            "amount": "22.00"
+        }
+    ],
+    "employeeSummaries": [
+        {
+            "id": 1,
+            "employeeNumber": "INC_W0",
+            "employeeName": "inc_anna",
+            "role": "MANAGER",
+            "amount": "5.00",
+            "totalRevenue": "20.00",
+            "paymentBreakdown": [
+                {
+                    "paymentName": "Card_INC",
+                    "currency": "EUR",
+                    "amount": "25.00"
+                }
+            ],
+            "ownerTip": false
+        },
+        {
+            "id": 2,
+            "employeeNumber": "INC_W1",
+            "employeeName": "inc_ben",
+            "role": "MANAGER",
+            "amount": "2.00",
+            "totalRevenue": "20.00",
+            "paymentBreakdown": [
+                {
+                    "paymentName": "Cash_INC",
+                    "currency": "EUR",
+                    "amount": "22.00"
+                }
+            ],
+            "ownerTip": false
+        }
+    ],
+    "vouchers": [],
+    "voucherRedeems": [],
+    "totalEmployeeTips": "7.00",
+    "trainingRevenue": "0.00",
+    "trainingBillCount": 0,
+    "kassenbuchSummaryDto": [
+        {
+            "headerId": 1,
+            "cashBookId": 1,
+            "belegNr": "2026-03-0001",
+            "entryType": "CASH_DEPOSIT",
+            "belegtext": "Einlage (Testfixture)",
+            "belegDatum": "02.03.2026",
+            "waehrung": "EUR",
+            "totalAmount": "2.0000",
+            "lineItems": [
+                {
+                    "id": 1,
+                    "vorzBetrag": "2.00",
+                    "ustSatz": null,
+                    "belegtext": "Einlage (Testfixture)",
+                    "kind": "STANDARD",
+                    "paymentTypeName": null
+                }
+            ],
+            "currentBalance": "2.0000",
+            "employeeNumber": "TERMINAL-DEVICE",
+            "isLocked": true,
+            "createdAt": "2026-03-02T11:00",
+            "hasLinkedDocuments": false,
+            "linkedDocumentCount": 0,
+            "currency": "EUR"
+        },
+        {
+            "headerId": 3,
+            "cashBookId": 1,
+            "belegNr": "2026-03-0002",
+            "entryType": "CASH_SALE",
+            "belegtext": "ZBon Nr. 1",
+            "belegDatum": "02.03.2026",
+            "waehrung": "EUR",
+            "totalAmount": "22.0000",
+            "lineItems": [
+                {
+                    "id": 3,
+                    "vorzBetrag": "40.00",
+                    "ustSatz": "19",
+                    "belegtext": "ZBon Nr. 1 - TE19%",
+                    "kind": "STANDARD",
+                    "paymentTypeName": null
+                },
+                {
+                    "id": 4,
+                    "vorzBetrag": "7.00",
+                    "ustSatz": "0",
+                    "belegtext": "ZBon Nr. 1 - TE:Trinkgeld (AN)",
+                    "kind": "EMPLOYEE_TIP",
+                    "paymentTypeName": null
+                },
+                {
+                    "id": 5,
+                    "vorzBetrag": "-25.00",
+                    "ustSatz": null,
+                    "belegtext": "ZBon Nr. 1 - TE:Unbare Zahlung: Card_INC",
+                    "kind": "NON_CASH_PAYMENT",
+                    "paymentTypeName": "Card_INC"
+                }
+            ],
+            "currentBalance": "24.0000",
+            "employeeNumber": "INC_ADM",
+            "isLocked": true,
+            "createdAt": "2026-03-02T22:00",
+            "hasLinkedDocuments": false,
+            "linkedDocumentCount": 0,
+            "currency": "EUR"
+        },
+        {
+            "headerId": 5,
+            "cashBookId": 1,
+            "belegNr": "2026-03-0003",
+            "entryType": "CASH_TRANSFER_IN",
+            "belegtext": "Geldtransit von Tresor",
+            "belegDatum": "02.03.2026",
+            "waehrung": "EUR",
+            "totalAmount": "3.0000",
+            "lineItems": [
+                {
+                    "id": 7,
+                    "vorzBetrag": "3.00",
+                    "ustSatz": null,
+                    "belegtext": "Geldtransit von Tresor",
+                    "kind": "STANDARD",
+                    "paymentTypeName": null
+                }
+            ],
+            "currentBalance": "27.0000",
+            "employeeNumber": "INC_ADM",
+            "isLocked": true,
+            "createdAt": "2026-03-02T22:00",
+            "hasLinkedDocuments": true,
+            "linkedDocumentCount": 1,
+            "currency": "EUR"
+        },
+        {
+            "headerId": 6,
+            "cashBookId": 1,
+            "belegNr": "2026-03-0004",
+            "entryType": "CASH_WITHDRAWAL",
+            "belegtext": "TA:Trinkgeld-Auszahlung inc_anna",
+            "belegDatum": "02.03.2026",
+            "waehrung": "EUR",
+            "totalAmount": "-5.0000",
+            "lineItems": [
+                {
+                    "id": 8,
+                    "vorzBetrag": "-5.00",
+                    "ustSatz": null,
+                    "belegtext": "TA:Trinkgeld-Auszahlung inc_anna",
+                    "kind": "EMPLOYEE_TIP",
+                    "paymentTypeName": null
+                }
+            ],
+            "currentBalance": "22.0000",
+            "employeeNumber": "INC_ADM",
+            "isLocked": true,
+            "createdAt": "2026-03-02T22:00",
+            "hasLinkedDocuments": true,
+            "linkedDocumentCount": 1,
+            "currency": "EUR"
+        },
+        {
+            "headerId": 7,
+            "cashBookId": 1,
+            "belegNr": "2026-03-0005",
+            "entryType": "CASH_SURPLUS",
+            "belegtext": "Kassenzählung: Kassendifferenz Plus",
+            "belegDatum": "02.03.2026",
+            "waehrung": "EUR",
+            "totalAmount": "1.9000",
+            "lineItems": [
+                {
+                    "id": 9,
+                    "vorzBetrag": "1.90",
+                    "ustSatz": "0",
+                    "belegtext": "Kassenzählung: Kassendifferenz Plus",
+                    "kind": "STANDARD",
+                    "paymentTypeName": null
+                }
+            ],
+            "currentBalance": "23.9000",
+            "employeeNumber": "INC_ADM",
+            "isLocked": true,
+            "createdAt": "2026-03-02T22:00",
+            "hasLinkedDocuments": true,
+            "linkedDocumentCount": 1,
+            "currency": "EUR"
+        },
+        {
+            "headerId": 8,
+            "cashBookId": 1,
+            "belegNr": "2026-03-0006",
+            "entryType": "CASH_TRANSFER_OUT",
+            "belegtext": "Geldtransit an Tresor",
+            "belegDatum": "02.03.2026",
+            "waehrung": "EUR",
+            "totalAmount": "-23.9000",
+            "lineItems": [
+                {
+                    "id": 10,
+                    "vorzBetrag": "-23.90",
+                    "ustSatz": null,
+                    "belegtext": "Geldtransit an Tresor",
+                    "kind": "STANDARD",
+                    "paymentTypeName": null
+                }
+            ],
+            "currentBalance": "0.0000",
+            "employeeNumber": "INC_ADM",
+            "isLocked": true,
+            "createdAt": "2026-03-02T22:00",
+            "hasLinkedDocuments": true,
+            "linkedDocumentCount": 1,
+            "currency": "EUR"
+        }
+    ],
+    "tipPayouts": [
+        {
+            "employeeId": "<uuid#1>",
+            "employeeNumber": "INC_W0",
+            "employeeName": "inc_anna",
+            "tipTotal": "5.00",
+            "paidOut": "5.00",
+            "remaining": "0.00",
+            "payouts": [
+                {
+                    "kassenbuchHeaderId": 6,
+                    "belegNr": "2026-03-0004",
+                    "amount": "5.00",
+                    "createdAt": "2026-03-02T22:00",
+                    "reversed": false,
+                    "payoutId": 1,
+                    "method": "CASH"
+                }
+            ]
+        },
+        {
+            "employeeId": "<uuid#2>",
+            "employeeNumber": "INC_W1",
+            "employeeName": "inc_ben",
+            "tipTotal": "2.00",
+            "paidOut": "2.00",
+            "remaining": "0.00",
+            "payouts": [
+                {
+                    "kassenbuchHeaderId": null,
+                    "belegNr": null,
+                    "amount": "2.00",
+                    "createdAt": "2026-03-02T22:00",
+                    "reversed": false,
+                    "payoutId": 2,
+                    "method": "BANK_PAYROLL"
+                }
+            ]
+        }
+    ]
+}

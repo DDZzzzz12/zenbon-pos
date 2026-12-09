@@ -36,6 +36,11 @@ class TseSigningNoteLinesTest {
     }
 
     @Test
+    fun `a failed Nachsignierung is stated`() {
+        assertEquals("Nachsignierung fehlgeschlagen", tseSigningNoteLines(pending.copy(pending = false, failed = true)).first())
+    }
+
+    @Test
     fun `the raw server error never reaches the Beleg, an unknown code prints a neutral label`() {
         val lines = tseSigningNoteLines(pending.copy(reasonCode = "SOMETHING_NEW"))
 

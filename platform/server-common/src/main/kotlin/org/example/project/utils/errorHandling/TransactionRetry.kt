@@ -14,8 +14,10 @@
 package org.example.project.utils.errorHandling
 
 import kotlinx.coroutines.delay
-import org.jetbrains.exposed.v1.exceptions.ExposedSQLException
-import org.postgresql.util.PSQLException
+import org.example.project.db.DbErrorKind
+import org.example.project.db.DbErrors
+import org.example.project.db.postgres.PostgresErrors
+import org.example.project.infrastructure.errors.PosException
 import org.slf4j.LoggerFactory
 import java.sql.SQLException
 import kotlin.math.pow
@@ -52,8 +54,10 @@ data class RetryConfig(
  * Retry handler for database transactions.
  *
  * Automatically retries operations that fail due to serialization conflicts
- * or deadlocks (PostgreSQL SQLSTATE 40001, 40P01), with exponential backoff.
- * Does not retry unique-constraint, foreign-key, or check-constraint violations.
+ * or deadlocks, with exponential backoff. The engine's [DbErrors] decides: a failure is retried
+ * exactly when it is [DbErrorKind.SERIALIZATION_FAILURE] (PostgreSQL SQLSTATE 40001, 40P01; H2's
+ * 90131 too). Unique-constraint, foreign-key and check-constraint violations, a
+ * lock timeout ([DbErrorKind.BUSY]) and every non-database exception propagate at once.
  */
 object TransactionRetry {
     private val logger = LoggerFactory.getLogger(TransactionRetry::class.java)
@@ -66,6 +70,7 @@ object TransactionRetry {
     suspend fun <T> executeThrowing(
         config: RetryConfig = RetryConfig.DEFAULT,
         operationName: String = "database operation",
+        errors: DbErrors = PostgresErrors,
         block: suspend () -> T,
     ): T {
         var attempt = 0
@@ -80,7 +85,7 @@ object TransactionRetry {
                 }
                 return value
             } catch (e: Exception) {
-                if (!isRetryableException(e)) {
+                if (!isRetryable(e, errors)) {
                     throw e
                 }
                 // INFO, not WARN: a conflict that the next attempt resolves is ordinary contention
@@ -102,47 +107,25 @@ object TransactionRetry {
         throw lastException ?: RuntimeException("$operationName failed after retries")
     }
 
-    /**
-     * Retryable exceptions:
-     * - PostgreSQL serialization failures (SQLSTATE 40001)
-     * - Deadlock detection (SQLSTATE 40P01)
-     */
-    private fun isRetryableException(exception: Throwable): Boolean {
-        val cause =
-            when (exception) {
-                is ExposedSQLException -> exception.cause
-                else -> exception
-            }
-
-        if (cause is PSQLException) {
-            val sqlState = cause.sqlState
-            return when (sqlState) {
-                "40001" -> true // Serialization failure
-                "40P01" -> true // Deadlock detected
-                "23505" -> {
-                    logger.error("Unique constraint violation detected - THIS INDICATES A BUG: ${cause.message}")
-                    false
+    /** A serialization failure or deadlock along [exception]'s cause chain, as [errors] classifies it. */
+    private fun isRetryable(
+        exception: Throwable,
+        errors: DbErrors,
+    ): Boolean {
+        // A PosException is a decision already made, even when it carries a database cause.
+        if (exception is PosException) return false
+        return when (errors.kindOf(exception)) {
+            DbErrorKind.SERIALIZATION_FAILURE -> true
+            DbErrorKind.UNIQUE_VIOLATION -> {
+                // Only for a violation the block threw itself (raw or one wrapper deep, as before): a caller that
+                // translates a deeper one (BillWriteConflict, ArNumberConflict) expects it.
+                if (exception is SQLException || exception.cause is SQLException) {
+                    logger.error("Unique constraint violation detected - THIS INDICATES A BUG: ${exception.message}")
                 }
-                "23503" -> false // Foreign key violation
-                "23514" -> false // Check constraint violation
-                else -> false
+                false
             }
+            else -> false
         }
-
-        if (cause is SQLException) {
-            val message = cause.message?.lowercase() ?: ""
-            return when {
-                "could not serialize" in message -> true
-                "deadlock" in message -> true
-                // H2's serialization failure (used by the test engine) surfaces as
-                // "Concurrent update in table ...": a lost write-write race that is safe
-                // to retry, same as Postgres SQLSTATE 40001.
-                "concurrent update" in message -> true
-                else -> false
-            }
-        }
-
-        return false
     }
 
     /**
@@ -159,12 +142,14 @@ object TransactionRetry {
 }
 
 /**
- * Retries on retryable database exceptions (PostgreSQL serialization failures,
- * deadlocks). Non-retryable exceptions (including [org.example.project.
- * infrastructure.errors.PosException]) propagate immediately.
+ * Retries on retryable database exceptions (serialization failures and
+ * deadlocks, as [errors] classifies them). Non-retryable exceptions (including
+ * [org.example.project.infrastructure.errors.PosException]) propagate immediately.
+ * [errors] defaults to [PostgresErrors], the server's engine; a caller that can run on SQLite passes its engine's errors.
  */
 suspend fun <T> withRetryThrows(
     operationName: String,
     config: RetryConfig = RetryConfig.DEFAULT,
+    errors: DbErrors = PostgresErrors,
     block: suspend () -> T,
-): T = TransactionRetry.executeThrowing(config, operationName, block)
+): T = TransactionRetry.executeThrowing(config, operationName, errors, block)

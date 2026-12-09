@@ -1,0 +1,90 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- The created_at window is inclusive on both ends; :includeTraining = TRUE keeps training rows (a flag, as
+-- Customer.sq's allStatuses). Rows come by created_at, then id.
+
+selectCreatedBetween:
+SELECT cancellation.id, cancellation.order_item_id, cancellation.reason, cancellation.user_mapping_id,
+       cancellation.created_at, cancellation.tse_signing_status, cancellation.is_training, cancellation.batch_id,
+       cancellation.zbon_id, cancellation.tse_transaction_id
+FROM cancellation
+WHERE cancellation.created_at >= :start
+  AND cancellation.created_at <= :end
+  AND (:includeTraining OR cancellation.is_training = FALSE)
+ORDER BY cancellation.created_at, cancellation.id;
+
+-- A new row is PENDING and linked to no TSE transaction; the rows of one cancel call share :batchId.
+insert:
+INSERT INTO cancellation(order_item_id, reason, user_mapping_id, created_at, tse_signing_status, is_training, batch_id)
+VALUES (:orderItemId, :reason, :employeeId, :createdAt, 'PENDING', :isTraining, :batchId);
+
+-- The signing outcome of a batch: recordSigning links the TSE transaction and stamps the status;
+-- setSigningStatus stamps the status and leaves the transaction as it is.
+recordSigning:
+UPDATE cancellation
+SET tse_transaction_id = :tseTransactionId,
+    tse_signing_status = :status
+WHERE cancellation.batch_id = :batchId;
+
+setSigningStatus:
+UPDATE cancellation
+SET tse_signing_status = :status
+WHERE cancellation.batch_id = :batchId;
+
+-- The FAIL-mode revert of a batch that went unsigned.
+deleteBatch:
+DELETE FROM cancellation
+WHERE cancellation.batch_id = :batchId;
+
+-- The signing outcome of a queue row written before the batch id, whose reference lists order item ids
+-- (`id;id;…`): each item's cancellation with the lowest id. recordSigningOfLegacyItemsLinked links the TSE
+-- transaction and stamps the status; recordSigningOfLegacyItemsStatus stamps the status and leaves the link.
+recordSigningOfLegacyItemsLinked:
+UPDATE cancellation
+SET tse_transaction_id = :tseTransactionId,
+    tse_signing_status = :status
+WHERE cancellation.id IN (
+    SELECT MIN(c.id) FROM cancellation c WHERE c.order_item_id IN :orderItemIds GROUP BY c.order_item_id
+);
+
+recordSigningOfLegacyItemsStatus:
+UPDATE cancellation
+SET tse_signing_status = :status
+WHERE cancellation.id IN (
+    SELECT MIN(c.id) FROM cancellation c WHERE c.order_item_id IN :orderItemIds GROUP BY c.order_item_id
+);
+
+-- The Z-Bon closing's cancellations: in no closing yet, training included, created strictly after :start; by id.
+selectUnclosedCreatedAfter:
+SELECT cancellation.id, cancellation.order_item_id, cancellation.reason, cancellation.user_mapping_id,
+       cancellation.created_at, cancellation.tse_signing_status, cancellation.is_training, cancellation.batch_id,
+       cancellation.zbon_id, cancellation.tse_transaction_id
+FROM cancellation
+WHERE cancellation.zbon_id IS NULL
+  AND cancellation.created_at > :start
+ORDER BY cancellation.id;
+
+-- The closing's stamp: writes zbon_id of exactly the given cancellations and nothing else.
+stampZBon:
+UPDATE cancellation
+SET zbon_id = :zBonId
+WHERE cancellation.id IN :ids;
+
+-- The DSFinV-K export's cancellations: those the given closings took in, by id.
+selectByZBons:
+SELECT cancellation.id, cancellation.order_item_id, cancellation.reason, cancellation.user_mapping_id,
+       cancellation.created_at, cancellation.tse_signing_status, cancellation.is_training, cancellation.batch_id,
+       cancellation.zbon_id, cancellation.tse_transaction_id
+FROM cancellation
+WHERE cancellation.zbon_id IN ?
+ORDER BY cancellation.id;
+
+-- Every cancellation of the given order items, by id (the repository keeps an item's only one).
+selectByOrderItemIds:
+SELECT cancellation.id, cancellation.order_item_id, cancellation.reason, cancellation.user_mapping_id,
+       cancellation.created_at, cancellation.tse_signing_status, cancellation.is_training, cancellation.batch_id,
+       cancellation.zbon_id, cancellation.tse_transaction_id
+FROM cancellation
+WHERE cancellation.order_item_id IN ?
+ORDER BY cancellation.id;

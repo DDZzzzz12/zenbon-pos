@@ -4,21 +4,16 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.domain.enums.tse.TseSigningStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.tse.domain.models.TseTransaction
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.adminOrNew
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShopOrNull
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -32,79 +27,75 @@ import kotlin.test.assertTrue
  * TSE_TA_FEHLER; tse.csv master data comes from the device that actually signed the
  * exported closing — never from an arbitrary first-ever row.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K TSE rows: honest unsigned/simulation handling (H8, STAM-4/5)")
 class DsfinvkTseRowHonestyTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     private fun seedBill(
         number: String,
-        tse: TseTransaction?,
+        tse: Long?,
         status: TseSigningStatus,
     ): Long =
-        transaction {
+        run {
             val admin =
-                org.example.project.features.employee.domain.models.Employee
-                    .find { org.example.project.features.employee.database.tables.EmployeeTable.username eq "admin" }
-                    .firstOrNull() ?: TestData.createAdmin()
+                db.seed.adminOrNew()
             val shop =
-                org.example.project.features.setup.domain.models.ShopInfo
-                    .all()
-                    .firstOrNull() ?: TestData.createShopInfo()
+                db.seed.firstShopOrNull() ?: db.seed.shop()
             val zBon =
-                org.example.project.features.zBon.domain.models.ZBon
-                    .all()
-                    .firstOrNull()
-                    ?: TestData.createZBonFullDay(shop, admin, nummer = 1L)
-            val tws = TestData.createTableWithSession("HON-$number")
-            val session = TableSession.findById(tws.session.id)!!
+                db.sql.longs("SELECT zbon_id FROM zbon ORDER BY zbon_id LIMIT 1").firstOrNull()
+                    ?: db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
+            val tws = db.seed.tableSession("HON-$number")
+            val session = tws.sessionId
             val now = currentTimeStamp()
-            Bill
-                .new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = number
-                    this.billAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                    this.tseTransaction = tse
-                    this.tseSigningStatus = status
-                }.id.value
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = number,
+                billAmount = BigDecimal("10.00"),
+                paidAmount = BigDecimal("10.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+                tseTransactionId = tse,
+                tseSigningStatus = status,
+            )
         }
 
     private fun seedTse(
         mode: TseMode,
         serialHex: String,
         payload: String = "hash",
-    ): TseTransaction =
-        transaction {
-            TseTransaction.new {
-                this.transactionNumber = 42L
-                this.signatureCounter = 7L
-                this.signature = "c2ln"
-                this.signatureAlgorithm = "ecdsa-plain-SHA256"
-                this.publicKey = "cHVibGljLWtleQ=="
-                this.tseSerialNumber = serialHex
-                this.clientId = "POS-1"
-                this.processType = "Kassenbeleg-V1"
-                this.processDataHash = payload
-                this.startTime = currentTimeStamp()
-                this.endTime = currentTimeStamp()
-                this.tseTimestamp = 1751234570L
-                this.tseMode = mode
-            }
+    ): Long =
+        run {
+            db.fiscal.tseTransaction(
+                transactionNumber = 42L,
+                signatureCounter = 7L,
+                signature = "c2ln",
+                signatureAlgorithm = "ecdsa-plain-SHA256",
+                publicKey = "cHVibGljLWtleQ==",
+                tseSerialNumber = serialHex,
+                clientId = "POS-1",
+                processType = "Kassenbeleg-V1",
+                processDataHash = payload,
+                startTime = currentTimeStamp(),
+                endTime = currentTimeStamp(),
+                tseTimestamp = 1751234570L,
+                tseMode = mode,
+            )
         }
 
     private fun export(): ByteArray =
@@ -127,7 +118,7 @@ class DsfinvkTseRowHonestyTest {
         // NOT hardcoded — a live device read cannot answer for a row a since-swapped TSE signed.
         val real =
             seedTse(TseMode.NORMAL, "M3-UTC").also { tx ->
-                transaction { TseTransaction.findById(tx.id)!!.logTimeFormat = "utcTimeWithSeconds" }
+                db.fiscal.updateTseTransaction(tx, "log_time_format" to "utcTimeWithSeconds")
             }
         seedBill("7101", tse = real, status = TseSigningStatus.SIGNED)
         assertEquals(

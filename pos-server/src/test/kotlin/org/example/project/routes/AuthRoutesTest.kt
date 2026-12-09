@@ -12,18 +12,21 @@ import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.dto.employee.EmployeeInfoDto
 import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.features.setup.database.tables.ConfigKey
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.platform.firstShopId
+import org.example.project.testutils.seed.platform.inactiveEmployee
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
-import org.example.project.utils.dbQuery
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
+@Tag("testdb")
 @DisplayName("Auth Routes")
 class AuthRoutesTest {
     private suspend fun login(
@@ -46,10 +49,10 @@ class AuthRoutesTest {
     inner class Login {
         @Test
         fun `valid credentials return 200 with tokens`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
-                val (status, body) = login(client, "admin", TestData.DEFAULT_PASSWORD)
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
+                val (status, body) = login(client, "admin", TestSeed.DEFAULT_PASSWORD)
 
                 assertEquals(HttpStatusCode.OK, status)
 
@@ -62,9 +65,9 @@ class AuthRoutesTest {
 
         @Test
         fun `invalid password returns 401`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val (status, _) = login(client, "admin", "wrongpassword")
 
                 assertEquals(HttpStatusCode.Unauthorized, status)
@@ -72,7 +75,7 @@ class AuthRoutesTest {
 
         @Test
         fun `non-existent employee returns 401`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val (status, _) = login(client, "nonexistent", "somepassword")
 
                 assertEquals(HttpStatusCode.Unauthorized, status)
@@ -80,15 +83,15 @@ class AuthRoutesTest {
 
         @Test
         fun `blank username returns 400`() =
-            testApp { client ->
-                val (status, _) = login(client, "", TestData.DEFAULT_PASSWORD)
+            testDbApp { client, db ->
+                val (status, _) = login(client, "", TestSeed.DEFAULT_PASSWORD)
 
                 assertEquals(HttpStatusCode.BadRequest, status)
             }
 
         @Test
         fun `blank password returns 400`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val (status, _) = login(client, "admin", "")
 
                 assertEquals(HttpStatusCode.BadRequest, status)
@@ -96,10 +99,10 @@ class AuthRoutesTest {
 
         @Test
         fun `inactive employee returns 401`() =
-            testApp(
-                setupData = { TestData.createInactiveEmployee() },
-            ) { client ->
-                val (status, _) = login(client, "inactive", TestData.DEFAULT_PASSWORD)
+            testDbApp(
+                setupData = { db -> db.seed.inactiveEmployee() },
+            ) { client, db ->
+                val (status, _) = login(client, "inactive", TestSeed.DEFAULT_PASSWORD)
 
                 assertEquals(HttpStatusCode.Unauthorized, status)
             }
@@ -110,10 +113,10 @@ class AuthRoutesTest {
     inner class TokenRefresh {
         @Test
         fun `valid refresh token returns new tokens`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
-                val (_, loginBody) = login(client, "admin", TestData.DEFAULT_PASSWORD)
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
+                val (_, loginBody) = login(client, "admin", TestSeed.DEFAULT_PASSWORD)
                 val loginResponse = parseLoginResponse(loginBody)
 
                 val response =
@@ -132,7 +135,7 @@ class AuthRoutesTest {
 
         @Test
         fun `invalid refresh token returns 401`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/auth/refresh") {
                         contentType(ContentType.Application.Json)
@@ -144,7 +147,7 @@ class AuthRoutesTest {
 
         @Test
         fun `blank refresh token returns 400`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/auth/refresh") {
                         contentType(ContentType.Application.Json)
@@ -160,10 +163,10 @@ class AuthRoutesTest {
     inner class Validate {
         @Test
         fun `valid token returns 200 with valid true`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
-                val (_, loginBody) = login(client, "admin", TestData.DEFAULT_PASSWORD)
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
+                val (_, loginBody) = login(client, "admin", TestSeed.DEFAULT_PASSWORD)
                 val loginResponse = parseLoginResponse(loginBody)
 
                 val response =
@@ -179,7 +182,7 @@ class AuthRoutesTest {
 
         @Test
         fun `no token returns 401`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/auth/validate")
 
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
@@ -191,10 +194,10 @@ class AuthRoutesTest {
     inner class Logout {
         @Test
         fun `logout with valid token returns 200`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
-                val (_, loginBody) = login(client, "admin", TestData.DEFAULT_PASSWORD)
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
+                val (_, loginBody) = login(client, "admin", TestSeed.DEFAULT_PASSWORD)
                 val loginResponse = parseLoginResponse(loginBody)
 
                 val response =
@@ -207,7 +210,7 @@ class AuthRoutesTest {
 
         @Test
         fun `logout without token returns 401`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.post("/api/auth/logout")
 
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
@@ -219,10 +222,10 @@ class AuthRoutesTest {
     inner class Me {
         @Test
         fun `authenticated user gets their info`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
-                val (_, loginBody) = login(client, "admin", TestData.DEFAULT_PASSWORD)
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
+                val (_, loginBody) = login(client, "admin", TestSeed.DEFAULT_PASSWORD)
                 val loginResponse = parseLoginResponse(loginBody)
 
                 val response =
@@ -240,7 +243,7 @@ class AuthRoutesTest {
 
         @Test
         fun `unauthenticated request returns 401`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/auth/me")
 
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
@@ -252,11 +255,11 @@ class AuthRoutesTest {
     inner class IntegrationFlow {
         @Test
         fun `full auth lifecycle`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 // Step 1: Login
-                val (loginStatus, loginBody) = login(client, "admin", TestData.DEFAULT_PASSWORD)
+                val (loginStatus, loginBody) = login(client, "admin", TestSeed.DEFAULT_PASSWORD)
                 assertEquals(HttpStatusCode.OK, loginStatus)
                 val loginResponse = parseLoginResponse(loginBody)
 
@@ -294,27 +297,27 @@ class AuthRoutesTest {
 
         @Test
         fun `different roles can all login`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createManager()
-                    TestData.createCashier()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.manager()
+                    db.seed.cashier()
                 },
-            ) { client ->
+            ) { client, db ->
                 // Admin login
-                val (adminStatus, adminBody) = login(client, "admin", TestData.DEFAULT_PASSWORD)
+                val (adminStatus, adminBody) = login(client, "admin", TestSeed.DEFAULT_PASSWORD)
                 assertEquals(HttpStatusCode.OK, adminStatus)
                 val adminResponse = parseLoginResponse(adminBody)
                 assertEquals("ADMIN", adminResponse.employee.role)
 
                 // Manager login
-                val (managerStatus, managerBody) = login(client, "manager", TestData.DEFAULT_PASSWORD)
+                val (managerStatus, managerBody) = login(client, "manager", TestSeed.DEFAULT_PASSWORD)
                 assertEquals(HttpStatusCode.OK, managerStatus)
                 val managerResponse = parseLoginResponse(managerBody)
                 assertEquals("MANAGER", managerResponse.employee.role)
 
                 // Cashier login
-                val (cashierStatus, cashierBody) = login(client, "cashier", TestData.DEFAULT_PASSWORD)
+                val (cashierStatus, cashierBody) = login(client, "cashier", TestSeed.DEFAULT_PASSWORD)
                 assertEquals(HttpStatusCode.OK, cashierStatus)
                 val cashierResponse = parseLoginResponse(cashierBody)
                 assertEquals("CASHIER", cashierResponse.employee.role)
@@ -326,10 +329,10 @@ class AuthRoutesTest {
     inner class Revocation {
         @Test
         fun `after logout the refresh token no longer works`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
-                val (_, loginBody) = login(client, "admin", TestData.DEFAULT_PASSWORD)
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
+                val (_, loginBody) = login(client, "admin", TestSeed.DEFAULT_PASSWORD)
                 val tokens = parseLoginResponse(loginBody).token
 
                 val logout = client.post("/api/auth/logout") { bearerAuth(tokens.accessToken) }
@@ -345,10 +348,10 @@ class AuthRoutesTest {
 
         @Test
         fun `reusing a rotated refresh token from another device is rejected`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
-                val (_, loginBody) = login(client, "admin", TestData.DEFAULT_PASSWORD)
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
+                val (_, loginBody) = login(client, "admin", TestSeed.DEFAULT_PASSWORD)
                 val original = parseLoginResponse(loginBody).token.refreshToken
 
                 val first =
@@ -389,9 +392,9 @@ class AuthRoutesTest {
             // A real server always has a shop; without one this test only passed because the write
             // was silently skipped, and it broke as soon as a class-mate left a shop id in the
             // process-wide ShopConfigurationManager cache.
-            testApp(setupData = { seedShopWithFreshConfig() }) { client ->
+            testDbApp(setupData = { db -> seedShopWithFreshConfig(db) }) { client, db ->
                 try {
-                    val (_, body) = login(client, "admin", TestData.DEFAULT_PASSWORD)
+                    val (_, body) = login(client, "admin", TestSeed.DEFAULT_PASSWORD)
                     val token = parseLoginResponse(body).token.accessToken
                     val resp =
                         client.put("/api/auth/sessions/policy") {
@@ -404,7 +407,7 @@ class AuthRoutesTest {
                         }
                     assertEquals(HttpStatusCode.OK, resp.status)
                 } finally {
-                    restoreDefaultSessionPolicy()
+                    restoreDefaultSessionPolicy(db)
                 }
             }
 
@@ -415,9 +418,9 @@ class AuthRoutesTest {
          */
         @Test
         fun `admin policy update is persisted when a shop exists`() =
-            testApp(setupData = { seedShopWithFreshConfig() }) { client ->
+            testDbApp(setupData = { db -> seedShopWithFreshConfig(db) }) { client, db ->
                 try {
-                    val (_, body) = login(client, "admin", TestData.DEFAULT_PASSWORD)
+                    val (_, body) = login(client, "admin", TestSeed.DEFAULT_PASSWORD)
                     val token = parseLoginResponse(body).token.accessToken
                     val resp =
                         client.put("/api/auth/sessions/policy") {
@@ -430,10 +433,9 @@ class AuthRoutesTest {
                         }
                     assertEquals(HttpStatusCode.OK, resp.status, resp.bodyAsText())
 
-                    val stored =
-                        dbQuery {
-                            ConfigurationRepository().getSettingAsString(firstShopId(), ConfigKey.TOKEN_SESSION_POLICY.key)
-                        }
+                    val shopId = db.seed.firstShopId()
+                    val configuration = db.seed.repository<ConfigurationRepository>()
+                    val stored = db.seed.read { configuration.getSettingAsString(shopId, ConfigKey.TOKEN_SESSION_POLICY.key) }
                     assertNotNull(stored)
                     assertTrue(stored.contains("\"dailyResetTime\":\"05:30\""), stored)
                     assertTrue(stored.contains("\"dailyResetEnabled\":false"), stored)
@@ -442,16 +444,16 @@ class AuthRoutesTest {
                     assertEquals(HttpStatusCode.OK, read.status)
                     assertTrue(read.bodyAsText().contains("05:30"), read.bodyAsText())
                 } finally {
-                    restoreDefaultSessionPolicy()
+                    restoreDefaultSessionPolicy(db)
                 }
             }
 
         /** T9-2: "log everyone out" answers 200 and actually rejects a token issued before it. */
         @Test
         fun `admin revoke all succeeds and invalidates earlier tokens`() =
-            testApp(setupData = { seedShopWithFreshConfig() }) { client ->
+            testDbApp(setupData = { db -> seedShopWithFreshConfig(db) }) { client, db ->
                 try {
-                    val (_, body) = login(client, "admin", TestData.DEFAULT_PASSWORD)
+                    val (_, body) = login(client, "admin", TestSeed.DEFAULT_PASSWORD)
                     val token = parseLoginResponse(body).token.accessToken
                     assertEquals(HttpStatusCode.OK, client.get("/api/auth/me") { bearerAuth(token) }.status)
 
@@ -463,18 +465,18 @@ class AuthRoutesTest {
                     assertEquals(HttpStatusCode.Unauthorized, client.get("/api/auth/me") { bearerAuth(token) }.status)
 
                     Thread.sleep(1_100)
-                    val (_, freshBody) = login(client, "admin", TestData.DEFAULT_PASSWORD)
+                    val (_, freshBody) = login(client, "admin", TestSeed.DEFAULT_PASSWORD)
                     val fresh = parseLoginResponse(freshBody).token.accessToken
                     assertEquals(HttpStatusCode.OK, client.get("/api/auth/me") { bearerAuth(fresh) }.status)
                 } finally {
-                    restoreDefaultSessionPolicy()
+                    restoreDefaultSessionPolicy(db)
                 }
             }
 
         @Test
         fun `cashier cannot revoke all`() =
-            testApp(setupData = { TestData.createCashier() }) { client ->
-                val (_, body) = login(client, "cashier", TestData.DEFAULT_PASSWORD)
+            testDbApp(setupData = { db -> db.seed.cashier() }) { client, db ->
+                val (_, body) = login(client, "cashier", TestSeed.DEFAULT_PASSWORD)
                 val token = parseLoginResponse(body).token.accessToken
                 val resp = client.post("/api/auth/sessions/revoke-all") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.Forbidden, resp.status)
@@ -482,8 +484,8 @@ class AuthRoutesTest {
 
         @Test
         fun `admin policy update with bad time is rejected`() =
-            testApp(setupData = { TestData.createAdmin() }) { client ->
-                val (_, body) = login(client, "admin", TestData.DEFAULT_PASSWORD)
+            testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
+                val (_, body) = login(client, "admin", TestSeed.DEFAULT_PASSWORD)
                 val token = parseLoginResponse(body).token.accessToken
                 val resp =
                     client.put("/api/auth/sessions/policy") {
@@ -498,30 +500,16 @@ class AuthRoutesTest {
             }
     }
 
-    private fun seedShopWithFreshConfig() {
-        TestData.createAdmin()
-        TestData.createShopInfo()
+    private fun seedShopWithFreshConfig(db: TestDbScope) {
+        db.seed.admin()
+        db.seed.shop()
         // ShopConfigurationManager caches process-wide; state this test's own precondition.
-        runBlocking { restoreDefaultSessionPolicy() }
+        restoreDefaultSessionPolicy(db)
     }
 
-    private suspend fun firstShopId(): Long =
-        dbQuery {
-            ShopInfo
-                .all()
-                .first()
-                .id.value
-        }
-
-    private suspend fun restoreDefaultSessionPolicy() {
-        val shopId = firstShopId()
-        dbQuery {
-            ConfigurationRepository().setSetting(
-                shopId,
-                ConfigKey.TOKEN_SESSION_POLICY,
-                ConfigKey.TOKEN_SESSION_POLICY.defaultValue,
-            )
-        }
-        ShopConfigurationManager.refreshConfiguration()
+    /** ShopConfigurationManager caches process-wide: put the default session policy back, in the DB and the cache. */
+    private fun restoreDefaultSessionPolicy(db: TestDbScope) {
+        db.seed.setting(db.seed.firstShopId(), ConfigKey.TOKEN_SESSION_POLICY, ConfigKey.TOKEN_SESSION_POLICY.defaultValue)
+        runBlocking { ShopConfigurationManager.refreshConfiguration() }
     }
 }

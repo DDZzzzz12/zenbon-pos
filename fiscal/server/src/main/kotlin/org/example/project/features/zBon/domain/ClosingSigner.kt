@@ -5,7 +5,7 @@ import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.domain.enums.zBon.ClosingSignerProblem
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.utils.DeviceIdentifiers
-import org.example.project.features.kassenbuch.domain.models.CashBook
+import org.example.project.features.kassenbuch.domain.models.CashBookRecord
 import org.example.project.features.terminal.domain.SigningDefect
 import org.example.project.features.terminal.domain.TSE_DISABLED_CLIENT_ID
 import org.example.project.features.terminal.domain.repository.TerminalRepository
@@ -18,7 +18,7 @@ import org.example.project.utils.TestOnlyApi
  * top-up and the daily Geldtransit. The `CASH_SALE` aggregate is not signed at all (spec
  * 2026-10-09, AEAO zu § 146a Nr. 1.11.2).
  *
- * 1. The till designated on the fiscal book ([CashBook.signingTerminal]) signs, whichever device
+ * 1. The till designated on the fiscal book ([CashBookRecord.signingTerminalId]) signs, whichever device
  *    triggered the closing. An unfit designated till is a refusal, never a silent fallback.
  * 2. With none designated, the calling till signs — the behaviour before the designation existed, so
  *    an upgraded install keeps closing at its tills untouched.
@@ -31,7 +31,7 @@ import org.example.project.utils.TestOnlyApi
  * *deactivated* one is still refused, because [SigningDefect] checks `isActive` in every mode; the
  * other defects cannot occur when disabled.
  *
- * Call inside a transaction. DSFinV-K needs nothing extra: `DsfinvkTerminalAttribution` derives each
+ * Call inside a transaction; it reads terminal records only. DSFinV-K needs nothing extra: `DsfinvkTerminalAttribution` derives each
  * Kassenbuch Vorgang's TERMINAL_ID from the signing ClientID.
  */
 object ClosingSigner {
@@ -75,15 +75,15 @@ object ClosingSigner {
     )
 
     fun resolve(
-        terminalRepository: TerminalRepository,
+        terminals: TerminalRepository,
         callerDeviceId: String,
         mode: TseMode,
-        fiscalBook: CashBook,
+        fiscalBook: CashBookRecord,
     ): Resolution {
-        val designated = fiscalBook.signingTerminal
+        val designated = fiscalBook.signingTerminalId?.let { terminals.findById(it) }
         val signer =
             designated
-                ?: callerTill(terminalRepository, callerDeviceId)
+                ?: callerTill(terminals, callerDeviceId)
                 // With the TSE disabled nothing is signed, so "no signer" is not a problem: the
                 // placeholder id is never sent anywhere (see TSE_DISABLED_CLIENT_ID).
                 ?: return if (mode == TseMode.DISABLED) {
@@ -106,15 +106,15 @@ object ClosingSigner {
      * keeps the refusal `requireSigningTerminal` has always given it, so existing tills see no change.
      */
     fun require(
-        terminalRepository: TerminalRepository,
+        terminals: TerminalRepository,
         callerDeviceId: String,
         mode: TseMode,
-        fiscalBook: CashBook,
+        fiscalBook: CashBookRecord,
     ): Signer {
-        if (fiscalBook.signingTerminal == null && callerTill(terminalRepository, callerDeviceId) != null) {
-            return Signer(requireSigningTerminal(terminalRepository, callerDeviceId, mode).clientId, Source.CALLING_TILL)
+        if (fiscalBook.signingTerminalId == null && callerTill(terminals, callerDeviceId) != null) {
+            return Signer(requireSigningTerminal(terminals, callerDeviceId, mode).clientId, Source.CALLING_TILL)
         }
-        return when (val r = resolve(terminalRepository, callerDeviceId, mode, fiscalBook)) {
+        return when (val r = resolve(terminals, callerDeviceId, mode, fiscalBook)) {
             is Resolution.Resolved -> Signer(r.clientId, r.source)
             is Resolution.Unavailable -> throw refusal(r)
         }
@@ -148,7 +148,7 @@ object ClosingSigner {
         }
 
     private fun callerTill(
-        terminalRepository: TerminalRepository,
+        terminals: TerminalRepository,
         callerDeviceId: String,
-    ) = if (DeviceIdentifiers.isAdminWebDevice(callerDeviceId)) null else terminalRepository.findByDeviceId(callerDeviceId)
+    ) = if (DeviceIdentifiers.isAdminWebDevice(callerDeviceId)) null else terminals.findByDeviceId(callerDeviceId)
 }

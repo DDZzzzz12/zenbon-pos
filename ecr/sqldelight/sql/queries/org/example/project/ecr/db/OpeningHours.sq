@@ -1,0 +1,30 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- open_time/close_time are TIME: the adapter writes fixed-width text, Postgres and H2 return `08:00:00`.
+-- Slots have no natural key, so the generated id is read back with EngineSql.lastInsertId() in the same
+-- transaction. id order is insertion order, which is the order a client saw from heap order.
+
+selectAll:
+SELECT id, day_of_week, open_time, close_time, is_closed, shop_id, created_at
+FROM opening_hours
+WHERE shop_id = ?
+ORDER BY day_of_week, id;
+
+selectByDayOfWeek:
+SELECT id, day_of_week, open_time, close_time, is_closed, shop_id, created_at
+FROM opening_hours
+WHERE day_of_week = ? AND shop_id = ?
+ORDER BY id;
+
+selectById:
+SELECT id, day_of_week, open_time, close_time, is_closed, shop_id, created_at
+FROM opening_hours
+WHERE id = ?;
+
+insert:
+INSERT INTO opening_hours(day_of_week, open_time, close_time, is_closed, shop_id, created_at)
+VALUES (?, ?, ?, ?, ?, ?);
+
+deleteAll:
+DELETE FROM opening_hours WHERE shop_id = ?;

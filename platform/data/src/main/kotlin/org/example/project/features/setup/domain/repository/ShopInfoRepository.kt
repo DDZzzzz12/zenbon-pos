@@ -1,97 +1,55 @@
 package org.example.project.features.setup.domain.repository
 
 import org.example.project.core.domain.dto.setup.ShopInfoDto
-import org.example.project.features.setup.domain.models.ShopInfo
+import org.example.project.features.setup.domain.models.ShopInfoRecord
 
 /**
- * Repository interface for shop information data access operations.
- *
- * Defines the contract for shop information database operations
- * to enable testing and provide abstraction over implementation details.
- *
- * Returns plain entities or nullable types; exceptions propagate naturally
- * to the service layer.
+ * Shop information data access. Returns plain [ShopInfoRecord]s; never opens a transaction, so callers
+ * run it inside their own. Exceptions propagate to the service layer.
  */
 interface ShopInfoRepository {
-    /**
-     * Retrieves all shop information records from the database.
-     *
-     * @return List of all ShopInfo entities, ordered by creation date
-     */
-    fun findAll(): List<ShopInfo>
+    /** All shops, newest first (`create_at DESC`). */
+    fun findAll(): List<ShopInfoRecord>
+
+    /** The first shop: the lowest shop id, or null when there is none. */
+    fun first(): ShopInfoRecord?
+
+    fun findById(shopId: Long): ShopInfoRecord?
+
+    /** Shops whose name contains [query], case-insensitively on every engine (Unicode folding on SQLite via UnicodeLowerFunction), ordered by name. */
+    fun findByNameContaining(query: String): List<ShopInfoRecord>
+
+    /** Shops in exactly [city], ordered by name. */
+    fun findByCity(city: String): List<ShopInfoRecord>
+
+    /** Shops in exactly [country], ordered by name. */
+    fun findByCountry(country: String): List<ShopInfoRecord>
 
     /**
-     * Finds a shop information record by its unique shop ID.
-     *
-     * @param shopId Unique identifier of the shop
-     * @return ShopInfo entity or null if not found
+     * Creates a shop after [ShopInfoDto.CreateShopInfoRequestDto.validate]. Restaurant mode, kiosk mode and
+     * logo take the column defaults; `currencyCode` is not stored here (it lives in the shop configuration).
      */
-    fun findById(shopId: Long): ShopInfo?
+    fun create(request: ShopInfoDto.CreateShopInfoRequestDto): ShopInfoRecord
 
     /**
-     * Searches for shops by name containing the given query string.
-     *
-     * @param query Search term to match against shop names (case-insensitive)
-     * @return List of matching ShopInfo entities
-     */
-    fun findByNameContaining(query: String): List<ShopInfo>
-
-    /**
-     * Finds shops located in a specific city.
-     *
-     * @param city City name to search for
-     * @return List of ShopInfo entities in the specified city
-     */
-    fun findByCity(city: String): List<ShopInfo>
-
-    /**
-     * Finds shops located in a specific country.
-     *
-     * @param country Country name to search for
-     * @return List of ShopInfo entities in the specified country
-     */
-    fun findByCountry(country: String): List<ShopInfo>
-
-    /**
-     * Creates a new shop information record.
-     *
-     * @param request DTO containing the data for the new record
-     * @return Created ShopInfo entity
-     */
-    fun create(request: ShopInfoDto.CreateShopInfoRequestDto): ShopInfo
-
-    /**
-     * Updates an existing shop information record.
-     *
-     * @param shopId ID of the shop to update
-     * @param request DTO containing the updated data
-     * @return Updated ShopInfo entity or null if not found
+     * Partial update: a null request field keeps the stored value; a blank `logoUrl` clears the logo.
+     * Returns the updated record, or null when [shopId] is unknown.
      */
     fun update(
         shopId: Long,
         request: ShopInfoDto.UpdateShopInfoRequestDto,
-    ): ShopInfo?
+    ): ShopInfoRecord?
 
-    /**
-     * Deletes a shop information record by shop ID.
-     *
-     * @param shopId ID of the shop to delete
-     * @throws IllegalArgumentException if shop not found
-     */
+    /** @throws IllegalArgumentException if the shop does not exist */
     fun delete(shopId: Long)
 
     /**
-     * Checks if a shop information record exists for the given shop ID.
-     *
-     * @param shopId ID of the shop to check
-     * @return true if the record exists, false otherwise
+     * Deletes every shop and returns how many rows went. A shop that still has configuration rows is a
+     * foreign key violation, exactly as for [delete].
      */
-    suspend fun exists(shopId: Long): Boolean
+    fun deleteAll(): Int
 
-    /**
-     * Counts the total number of shop information records.
-     *
-     * @return Total count of records in the database
-     */
-    suspend fun count(): Long
+    fun exists(shopId: Long): Boolean
+
+    fun count(): Long
 }

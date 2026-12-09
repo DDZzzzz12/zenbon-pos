@@ -6,8 +6,9 @@ import org.example.project.features.datevexportlog.domain.models.DatevExportLog
 import org.example.project.features.datevexportlog.domain.models.DatevExportType
 import java.util.UUID
 
+/** Plain data access: runs inside the caller's transaction, never opens one. */
 interface DatevExportLogRepository {
-    suspend fun insert(
+    fun insert(
         exportType: DatevExportType,
         periodStart: LocalDateTime,
         periodEnd: LocalDateTime,
@@ -20,7 +21,7 @@ interface DatevExportLogRepository {
         periodFolder: String,
     ): DatevExportLog
 
-    suspend fun findById(id: Long): DatevExportLog?
+    fun findById(id: Long): DatevExportLog?
 
     /**
      * Logs whose period overlaps `[periodStart, periodEnd)` for the given type (or any type if null).
@@ -30,7 +31,7 @@ interface DatevExportLogRepository {
      *                     detection automatically ignore MANUAL rows.
      *                     Pass `null` to return all sources (e.g. audit/display queries).
      */
-    suspend fun findOverlapping(
+    fun findOverlapping(
         periodStart: LocalDateTime,
         periodEnd: LocalDateTime,
         exportType: DatevExportType? = null,
@@ -44,7 +45,7 @@ interface DatevExportLogRepository {
      *                     Defaults to [DatevExportSource.AUTO] so the catchup cursor
      *                     is not advanced by MANUAL exports.
      */
-    suspend fun findLatestEnd(
+    fun findLatestEnd(
         type: DatevExportType,
         sourceFilter: DatevExportSource? = DatevExportSource.AUTO,
     ): LocalDateTime?

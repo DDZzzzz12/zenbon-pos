@@ -5,13 +5,13 @@ import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.http.content.*
 import org.example.project.core.domain.enums.setup.TseMode
-import org.example.project.features.terminal.domain.models.Terminal
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.setTseMode
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
@@ -22,37 +22,39 @@ import kotlin.test.assertNotEquals
  * `POST /api/orders` is used as the representative transactional route throughout.
  */
 @DisplayName("Terminal-Capability Ceiling (A4 Task 3)")
+@Tag("testdb")
 class TerminalCeilingTest {
     /** Seeds a terminal bound to [deviceId] directly (bypassing the pairing flow). */
     private fun seedTerminal(
+        db: TestDbScope,
         deviceId: String,
         clientId: String,
         fiscal: Boolean,
         tseClientRegistered: Boolean,
         isActive: Boolean = true,
     ) {
-        transaction {
-            Terminal.new {
-                this.deviceId = deviceId
-                this.clientId = clientId
-                this.role = "ORDER_STATION"
-                this.fiscal = fiscal
-                this.tseClientRegistered = tseClientRegistered
-                this.isActive = isActive
-                this.registeredAt = currentTimeStamp()
-                this.lastSeenAt = currentTimeStamp()
-            }
-        }
+        val now = currentTimeStamp()
+        db.seed.rows.insert(
+            "terminals",
+            "device_id" to deviceId,
+            "terminal_id" to clientId,
+            "role" to "ORDER_STATION",
+            "fiscal" to fiscal,
+            "tse_client_registered" to tseClientRegistered,
+            "is_active" to isActive,
+            "registered_at" to now,
+            "last_seen_at" to now,
+        )
     }
 
     @Test
     fun `non-fiscal terminal is blocked with 403`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                seedTerminal(deviceId = "X", clientId = "TER-CEIL-NONFISCAL", fiscal = false, tseClientRegistered = false)
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                seedTerminal(db, deviceId = "X", clientId = "TER-CEIL-NONFISCAL", fiscal = false, tseClientRegistered = false)
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAs(client, "admin", deviceId = "X")
             val res =
                 client.post("/api/orders") {
@@ -64,13 +66,13 @@ class TerminalCeilingTest {
 
     @Test
     fun `fiscal but unregistered terminal in NORMAL TSE mode is refused with 424`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.setTseMode(TseMode.NORMAL)
-                seedTerminal(deviceId = "X", clientId = "TER-CEIL-UNREG", fiscal = true, tseClientRegistered = false)
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.setTseMode(TseMode.NORMAL)
+                seedTerminal(db, deviceId = "X", clientId = "TER-CEIL-UNREG", fiscal = true, tseClientRegistered = false)
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAs(client, "admin", deviceId = "X")
             val res =
                 client.post("/api/orders") {
@@ -82,13 +84,13 @@ class TerminalCeilingTest {
 
     @Test
     fun `fiscal and registered terminal is not blocked by the ceiling`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.setTseMode(TseMode.NORMAL)
-                seedTerminal(deviceId = "X", clientId = "TER-CEIL-OK", fiscal = true, tseClientRegistered = true)
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.setTseMode(TseMode.NORMAL)
+                seedTerminal(db, deviceId = "X", clientId = "TER-CEIL-OK", fiscal = true, tseClientRegistered = true)
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAs(client, "admin", deviceId = "X")
             val res =
                 client.post("/api/orders") {
@@ -104,9 +106,9 @@ class TerminalCeilingTest {
 
     @Test
     fun `unknown device gets 409 needs-pairing`() =
-        testApp(
-            setupData = { TestData.createAdmin() },
-        ) { client ->
+        testDbApp(
+            setupData = { db -> db.seed.admin() },
+        ) { client, db ->
             val token = TestAuthHelper.loginAs(client, "admin", deviceId = "totally-unknown-device")
             val res =
                 client.post("/api/orders") {
@@ -122,13 +124,13 @@ class TerminalCeilingTest {
     // upgrading via the spoofable header.
     @Test
     fun `spoofed X-Device-ID naming a fiscal terminal does not override the trusted JWT identity`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                seedTerminal(deviceId = "X", clientId = "TER-CEIL-NONFISCAL-2", fiscal = false, tseClientRegistered = false)
-                seedTerminal(deviceId = "SPOOF-FISCAL", clientId = "TER-CEIL-SPOOF-TARGET", fiscal = true, tseClientRegistered = true)
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                seedTerminal(db, deviceId = "X", clientId = "TER-CEIL-NONFISCAL-2", fiscal = false, tseClientRegistered = false)
+                seedTerminal(db, deviceId = "SPOOF-FISCAL", clientId = "TER-CEIL-SPOOF-TARGET", fiscal = true, tseClientRegistered = true)
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAs(client, "admin", deviceId = "X")
             val res =
                 client.post("/api/orders") {
@@ -143,12 +145,12 @@ class TerminalCeilingTest {
     // this non-fiscal-bound device would incorrectly get 403 on a plain authenticated GET.
     @Test
     fun `non-transactional route is unaffected by the ceiling`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                seedTerminal(deviceId = "X", clientId = "TER-CEIL-NONTXN", fiscal = false, tseClientRegistered = false)
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                seedTerminal(db, deviceId = "X", clientId = "TER-CEIL-NONTXN", fiscal = false, tseClientRegistered = false)
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAs(client, "admin", deviceId = "X")
             val res =
                 client.get("/api/v1/terminals") {

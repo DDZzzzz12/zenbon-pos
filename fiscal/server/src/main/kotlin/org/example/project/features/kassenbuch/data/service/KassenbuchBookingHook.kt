@@ -2,7 +2,7 @@ package org.example.project.features.kassenbuch.data.service
 
 /**
  * Work a server-internal booking must do INSIDE the Kassenbuch create transaction — after
- * `pg_advisory_xact_lock(1)` is held and before it commits — so that a guard and the booking it
+ * `FiscalLocks.CASH_LEDGER` is held and before it commits — so that a guard and the booking it
  * guards cannot be separated by a concurrent writer.
  *
  * The employee-tip payout is the shape: "amount ≤ remaining" read outside the lock could let two

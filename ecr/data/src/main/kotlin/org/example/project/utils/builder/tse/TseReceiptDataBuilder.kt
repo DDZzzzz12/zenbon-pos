@@ -4,7 +4,7 @@ import org.example.project.core.domain.dto.bill.BillDto
 import org.example.project.core.domain.dto.tse.TseReceiptDataDto
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.export.dsfinvk.qrcode.DsfinvkQrCodeGenerator
-import org.example.project.features.tse.domain.models.TseTransaction
+import org.example.project.features.tse.domain.models.TseTransactionRecord
 
 /**
  * The readable TSE data of a bill's Beleg (AEAO zu § 146a AO, Nr. 2.4.4).
@@ -12,7 +12,7 @@ import org.example.project.features.tse.domain.models.TseTransaction
  * Null under exactly the conditions [toTseQrCodeContent] is null: not NORMAL mode (a SIMULATION
  * signature is fabricated and must never be printed — B2), or a field the TSE did not return.
  */
-fun TseTransaction.toTseReceiptData(): TseReceiptDataDto? {
+fun TseTransactionRecord.toTseReceiptData(): TseReceiptDataDto? {
     if (this.tseMode != TseMode.NORMAL) return null
     return this.toQrCodeDataDto()?.toTseReceiptData()
 }

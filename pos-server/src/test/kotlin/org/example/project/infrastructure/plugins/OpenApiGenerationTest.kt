@@ -7,8 +7,9 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.services.setApiDocsEnabled
+import org.example.project.testutils.seed.testDbApp
+import org.junit.jupiter.api.Tag
 import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -24,6 +25,7 @@ import kotlin.test.assertTrue
  *
  * Both read `/openapi-generated.json`; `/openapi` serves the identical document.
  */
+@Tag("testdb")
 class OpenApiGenerationTest {
     private companion object {
         /** Operation keys in a path item; everything else there is metadata, not an endpoint. */
@@ -32,8 +34,8 @@ class OpenApiGenerationTest {
 
     @Test
     fun `generated spec is served and is well-formed`() =
-        testApp { client ->
-            TestData.setApiDocsEnabled(true)
+        testDbApp { client, db ->
+            db.seed.setApiDocsEnabled(true)
             try {
                 val response = client.get("/openapi-generated.json")
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -51,7 +53,7 @@ class OpenApiGenerationTest {
                     "generator produced no /api/ paths: ${generatedPaths.take(10)}",
                 )
             } finally {
-                TestData.setApiDocsEnabled(false)
+                db.seed.setApiDocsEnabled(false)
             }
         }
 
@@ -68,13 +70,13 @@ class OpenApiGenerationTest {
      */
     @Test
     fun `every generated api endpoint carries a tag and a summary`() =
-        testApp { client ->
-            TestData.setApiDocsEnabled(true)
+        testDbApp { client, db ->
+            db.seed.setApiDocsEnabled(true)
             val doc =
                 try {
                     Json.parseToJsonElement(client.get("/openapi-generated.json").bodyAsText()).jsonObject
                 } finally {
-                    TestData.setApiDocsEnabled(false)
+                    db.seed.setApiDocsEnabled(false)
                 }
             val unannotated =
                 doc["paths"]!!

@@ -1,0 +1,3 @@
+-- SQLite step for Flyway V144 (release marker v1.3.0): no schema change.
+-- The release notes row is not written here: BootSeeds seeds every release marker at boot on both engines
+-- (on SQLite through ReleaseMarkerSql), skipping a release that is already present.

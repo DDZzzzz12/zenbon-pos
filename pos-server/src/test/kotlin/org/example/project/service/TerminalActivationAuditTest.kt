@@ -4,21 +4,19 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.domain.enums.setup.TseMode
-import org.example.project.features.audit.domain.models.TransactionAuditLog
-import org.example.project.features.terminal.data.repository.TerminalPairingCodeRepositoryImpl
-import org.example.project.features.terminal.data.repository.TerminalRepositoryImpl
-import org.example.project.features.terminal.data.service.BrowserStationPolicy
-import org.example.project.features.terminal.data.service.TerminalCapabilityResolver
 import org.example.project.features.terminal.data.service.TerminalServiceImpl
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.tse.data.service.TseTerminalFiscalGateway
 import org.example.project.features.tse.domain.provider.TseAdminProvider
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.bool
+import org.example.project.testutils.seed.fiscal.transactionAuditRows
+import org.example.project.testutils.seed.services.asLocalDateTime
+import org.example.project.testutils.seed.services.closeAudited
+import org.example.project.testutils.seed.services.openAuditedScope
+import org.example.project.testutils.seed.services.terminalService
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Proxy
 import kotlin.test.assertEquals
@@ -28,18 +26,23 @@ import kotlin.test.assertTrue
 /**
  * Real-TSE QA rt14 (d): deactivating and reactivating a terminal stamped `lastSeenAt`, so a till no
  * device had ever contacted read "seen today", and neither action wrote an audit row although each
- * decides which till may sign.
+ * decides which till may sign. On TestDb.
  */
+@Tag("testdb")
 @DisplayName("Terminal deactivate/reactivate — audited, and never mistaken for device contact")
 class TerminalActivationAuditTest {
     /** A last-seen time far from now, so any re-stamp is visible. */
     private val longAgo = LocalDateTime(2020, 1, 2, 3, 4, 5)
 
+    private lateinit var db: TestDbScope
+
     @BeforeEach
-    fun setup() = TestDatabase.setup()
+    fun setup() {
+        db = openAuditedScope()
+    }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.closeAudited()
 
     private val noDevice: TseAdminProvider =
         Proxy.newProxyInstance(
@@ -61,39 +64,31 @@ class TerminalActivationAuditTest {
             }
         } as IShopConfigurationManager
 
-    private fun service(): TerminalServiceImpl {
-        val repository = TerminalRepositoryImpl()
-        return TerminalServiceImpl(
-            repository = repository,
-            pairingCodeRepository = TerminalPairingCodeRepositoryImpl(),
-            fiscalGateway = TseTerminalFiscalGateway(noDevice),
-            configManager = disabledTse,
-            capabilityResolver = TerminalCapabilityResolver(repository),
-            browserStationPolicy = BrowserStationPolicy(disabledTse),
-        )
-    }
+    private fun service(): TerminalServiceImpl = db.terminalService(noDevice, disabledTse)
 
     private fun terminal(active: Boolean): Long =
-        transaction {
-            Terminal
-                .new {
-                    deviceId = null
-                    clientId = "TER-004"
-                    registeredAt = longAgo
-                    lastSeenAt = longAgo
-                    isActive = active
-                }.id.value
-        }
+        db.seed.rows.insert(
+            "terminals",
+            "device_id" to null,
+            "terminal_id" to "TER-004",
+            "registered_at" to longAgo,
+            "last_seen_at" to longAgo,
+            "is_active" to active,
+        )
 
     private fun actor(): String =
-        transaction {
-            TestData
-                .createAdmin()
-                .id.value
-                .toString()
-        }
+        db.seed
+            .admin()
+            .id
+            .toString()
 
-    private fun rows(operation: String) = transaction { TransactionAuditLog.all().filter { it.operation == operation }.toList() }
+    private fun rows(operation: String) = db.transactionAuditRows().filter { it.operation == operation }
+
+    /** The stored `is_active` and `last_seen_at` of terminal [id]. */
+    private fun stored(id: Long): Pair<Boolean, LocalDateTime?> =
+        db.sql.rows("SELECT is_active, last_seen_at FROM terminals WHERE id = ?", id).single().let {
+            it.bool("is_active") to it["last_seen_at"].asLocalDateTime()
+        }
 
     @Test
     fun `deactivate leaves lastSeenAt alone and writes one DEACTIVATE_TERMINAL row naming the terminal`() {
@@ -102,9 +97,9 @@ class TerminalActivationAuditTest {
 
         runBlocking { service().deactivateTerminal(actor, id) }
 
-        val stored = transaction { Terminal.findById(id)!! }
-        assertFalse(transaction { stored.isActive })
-        assertEquals(longAgo, transaction { stored.lastSeenAt }, "an operator's click is not device contact")
+        val (isActive, lastSeenAt) = stored(id)
+        assertFalse(isActive)
+        assertEquals(longAgo, lastSeenAt, "an operator's click is not device contact")
         val row = rows("DEACTIVATE_TERMINAL").single()
         assertEquals("TERMINAL", row.entityType)
         assertEquals(id.toString(), row.entityId)
@@ -120,9 +115,9 @@ class TerminalActivationAuditTest {
 
         runBlocking { service().reactivateTerminal(actor, id) }
 
-        val stored = transaction { Terminal.findById(id)!! }
-        assertTrue(transaction { stored.isActive })
-        assertEquals(longAgo, transaction { stored.lastSeenAt }, "an operator's click is not device contact")
+        val (isActive, lastSeenAt) = stored(id)
+        assertTrue(isActive)
+        assertEquals(longAgo, lastSeenAt, "an operator's click is not device contact")
         val row = rows("REACTIVATE_TERMINAL").single()
         assertEquals(id.toString(), row.entityId)
         assertEquals("TER-004", row.entityName)

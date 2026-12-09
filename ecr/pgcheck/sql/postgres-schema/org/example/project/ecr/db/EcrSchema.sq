@@ -1,0 +1,788 @@
+import kotlinx.datetime.LocalDate;
+import kotlinx.datetime.LocalDateTime;
+import kotlinx.datetime.LocalTime;
+import kotlin.uuid.Uuid;
+import org.example.project.money.Decimal;
+
+-- PostgreSQL schema of the 45 ecr tables, as Exposed creates them in production (SchemaUtils.createStatements
+-- of the table objects in ecr/data/.../features/*/database/tables/): same types, lengths, defaults and
+-- constraint/index names. Only used to validate the shared queries against PostgreSQL and as the scratch
+-- schema of the Postgres contract legs; no code runs against it. EcrSchemaParityTest is the judge.
+--
+-- Exposed creates most foreign keys with ALTER TABLE after all tables; the SQLDelight PostgreSQL dialect
+-- takes no ALTER TABLE here, so they are declared inline, the tables in FK order. Three cannot be and are
+-- left out (parity does not compare FKs): the cycle r_table.current_table_session_id -> table_session, and
+-- bill's two self-references (deleted_bill_id, rebooks_bill_id), which the dialect also reads as a cycle.
+--
+-- AS types: only on the tables a query uses so far (product_category, vat, payment_type, pfand_type, customers, customer_addresses,
+-- reservations, reservation_rules, reservation_table_assignments,
+-- location_types, opening_hours, opening_hours_override, print_job_history, card_terminal, card_transaction, card_settlement); the others get theirs with the slice that first
+-- queries them. Columns Exposed fills client-side (clientDefault timestamps, UUID primary keys) have no
+-- default.
+
+-- STUB (ShopInfoTable, platform): only the key the ecr tables reference. Production has many more columns.
+CREATE TABLE shop_info (
+    shop_id BIGSERIAL PRIMARY KEY
+);
+
+-- STUB (EmployeeTable, platform): the key, and username + employee_number for the statistics operator groups.
+CREATE TABLE employees (
+    employee_id UUID PRIMARY KEY,
+    username VARCHAR(50) NOT NULL,
+    employee_number VARCHAR(20) NOT NULL
+);
+
+-- STUB (TerminalTable, platform).
+CREATE TABLE terminals (
+    id BIGSERIAL PRIMARY KEY
+);
+
+-- STUB (TseTransactionTable, fiscal): the key, and transaction_number for the bill lookup by TSE number.
+CREATE TABLE tse_transaction (
+    id BIGSERIAL PRIMARY KEY,
+    transaction_number BIGINT NULL
+);
+
+-- STUB (ZBonTable, fiscal): the key, and end_time for the statistics Z-Bon attribution.
+CREATE TABLE zbon (
+    zbon_id BIGSERIAL PRIMARY KEY,
+    end_time TIMESTAMP AS LocalDateTime NOT NULL
+);
+
+-- vat (VatTable): a String id (VARCHAR(10), explicit ids A, B, C, ...); vat_rate is a fraction (0.19), numeric(5,4).
+CREATE TABLE vat (
+    id VARCHAR(10) PRIMARY KEY,
+    vat_class VARCHAR(50) NOT NULL,
+    vat_rate DECIMAL(5, 4) AS Decimal NOT NULL,
+    CONSTRAINT vat_vat_class_unique UNIQUE (vat_class)
+);
+
+-- STUB (VatGroupTable, fiscal): the key, and vat_id for the VAT rate's reference check (Vat.sq).
+CREATE TABLE tax_group (
+    id BIGSERIAL PRIMARY KEY,
+    vat_id VARCHAR(10) NOT NULL
+);
+
+CREATE TABLE payment_type (
+    id BIGSERIAL PRIMARY KEY,
+    "name" VARCHAR(100) NOT NULL,
+    en_name VARCHAR(100) NULL,
+    ch_name VARCHAR(100) NULL,
+    is_cash BOOLEAN DEFAULT FALSE NOT NULL,
+    is_voucher BOOLEAN DEFAULT FALSE NOT NULL,
+    creates_receivable BOOLEAN DEFAULT FALSE NOT NULL,
+    is_active BOOLEAN NOT NULL,
+    updated_at TIMESTAMP AS LocalDateTime NOT NULL,
+    CONSTRAINT payment_type_name_unique UNIQUE (name)
+);
+
+-- pfand_type (PfandTypeTable): deposit_value numeric(12,4); created_at/updated_at are client-stamped (no default).
+CREATE TABLE pfand_type (
+    id BIGSERIAL PRIMARY KEY,
+    "name" VARCHAR(60) NOT NULL,
+    deposit_value DECIMAL(12, 4) AS Decimal NOT NULL,
+    vat_class VARCHAR(2) DEFAULT 'A' NOT NULL,
+    is_active BOOLEAN DEFAULT TRUE NOT NULL,
+    created_at TIMESTAMP AS LocalDateTime NOT NULL,
+    updated_at TIMESTAMP AS LocalDateTime NOT NULL
+);
+
+CREATE TABLE location_types (
+    id BIGSERIAL PRIMARY KEY,
+    "name" VARCHAR(100) NOT NULL,
+    english_name VARCHAR(100) NOT NULL,
+    chinese_name VARCHAR(100) NOT NULL,
+    is_virtual BOOLEAN DEFAULT FALSE NOT NULL,
+    is_takeaway BOOLEAN DEFAULT FALSE NOT NULL,
+    sort_order INT DEFAULT 0 NOT NULL,
+    is_system BOOLEAN DEFAULT FALSE NOT NULL,
+    created_at TIMESTAMP AS LocalDateTime NOT NULL,
+    updated_at TIMESTAMP AS LocalDateTime NOT NULL
+);
+
+-- opening_hours (OpeningHoursTable): open_time/close_time are TIME (fixed-width text on SQLite, LocalTimeTextAdapter).
+CREATE TABLE opening_hours (
+    id BIGSERIAL PRIMARY KEY,
+    day_of_week INT NOT NULL,
+    open_time TIME AS LocalTime NOT NULL,
+    close_time TIME AS LocalTime NOT NULL,
+    is_closed BOOLEAN DEFAULT FALSE NOT NULL,
+    shop_id BIGINT NOT NULL,
+    created_at TIMESTAMP AS LocalDateTime NOT NULL,
+    CONSTRAINT fk_opening_hours_shop_id__shop_id FOREIGN KEY (shop_id) REFERENCES shop_info(shop_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE TABLE opening_hours_override (
+    id BIGSERIAL PRIMARY KEY,
+    override_date DATE AS LocalDate NOT NULL,
+    open_time TIME AS LocalTime NULL,
+    close_time TIME AS LocalTime NULL,
+    is_closed BOOLEAN DEFAULT FALSE NOT NULL,
+    reason VARCHAR(200) NULL,
+    shop_id BIGINT NOT NULL,
+    created_at TIMESTAMP AS LocalDateTime NOT NULL,
+    CONSTRAINT opening_hours_override_override_date_shop_id_unique UNIQUE (override_date, shop_id),
+    CONSTRAINT fk_opening_hours_override_shop_id__shop_id FOREIGN KEY (shop_id) REFERENCES shop_info(shop_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+-- product_category (ProductCategoryTable, an IntIdTable): sort_position numeric(8,5), written at scale 5.
+CREATE TABLE product_category (
+    id SERIAL PRIMARY KEY,
+    "name" VARCHAR(100) NOT NULL,
+    en_name VARCHAR(100) NULL,
+    ch_name VARCHAR(100) NULL,
+    description TEXT NULL,
+    is_active BOOLEAN DEFAULT TRUE NOT NULL,
+    sort_position DECIMAL(8, 5) AS Decimal NOT NULL,
+    updated_at TIMESTAMP AS LocalDateTime NOT NULL,
+    visibility VARCHAR(50) DEFAULT 'EVERYWHERE' NOT NULL,
+    CONSTRAINT product_category_name_unique UNIQUE (name)
+);
+
+CREATE TABLE product (
+    id BIGSERIAL PRIMARY KEY,
+    product_number VARCHAR(100) NOT NULL,
+    "name" VARCHAR(100) NOT NULL,
+    en_name VARCHAR(100) NULL,
+    ch_name VARCHAR(100) NULL,
+    description TEXT NULL,
+    price DECIMAL(19, 4) AS Decimal NOT NULL,
+    category_id INT NOT NULL,
+    product_type VARCHAR(50) NOT NULL,
+    product_code VARCHAR(100) NULL,
+    is_active BOOLEAN DEFAULT TRUE NOT NULL,
+    updated_at TIMESTAMP AS LocalDateTime NOT NULL,
+    is_deposit BOOLEAN DEFAULT FALSE NOT NULL,
+    is_deposit_return BOOLEAN DEFAULT FALSE NOT NULL,
+    allow_custom_price BOOLEAN DEFAULT FALSE NOT NULL,
+    image_url VARCHAR(500) NULL,
+    pfand_type_id BIGINT NULL,
+    CONSTRAINT product_product_number_unique UNIQUE (product_number),
+    CONSTRAINT product_product_code_unique UNIQUE (product_code),
+    CONSTRAINT fk_product_category_id__id FOREIGN KEY (category_id) REFERENCES product_category(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_product_pfand_type_id__id FOREIGN KEY (pfand_type_id) REFERENCES pfand_type(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+CREATE INDEX idx_product_category_active ON product (category_id, is_active);
+
+CREATE TABLE product_extras (
+    id SERIAL PRIMARY KEY,
+    "name" VARCHAR(255) NOT NULL,
+    en_name VARCHAR(255) NULL,
+    ch_name VARCHAR(255) NULL,
+    price DECIMAL(19, 4) AS Decimal NOT NULL,
+    is_active BOOLEAN DEFAULT TRUE NOT NULL,
+    updated_at TIMESTAMP AS LocalDateTime NOT NULL,
+    linked_product_id BIGINT NULL,
+    CONSTRAINT fk_product_extras_linked_product_id__id FOREIGN KEY (linked_product_id) REFERENCES product(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE TABLE choice_group (
+    id SERIAL PRIMARY KEY,
+    "name" VARCHAR(255) NOT NULL,
+    en_name VARCHAR(255) NULL,
+    ch_name VARCHAR(255) NULL,
+    min_selections INT DEFAULT 0 NOT NULL,
+    max_selections INT DEFAULT 1 NOT NULL,
+    is_active BOOLEAN DEFAULT TRUE NOT NULL,
+    updated_at TIMESTAMP AS LocalDateTime NOT NULL
+);
+
+-- Composite primary keys (no id column): choice_group_option, product_choice_group, product_extras_assignment,
+-- product_category_printer_location, combinable_tables. Their names are Exposed's.
+CREATE TABLE choice_group_option (
+    group_id INT NOT NULL,
+    option_id INT NOT NULL,
+    price_delta DECIMAL(19, 4) AS Decimal NOT NULL,
+    sort_position INT DEFAULT 0 NOT NULL,
+    is_default BOOLEAN DEFAULT FALSE NOT NULL,
+    updated_at TIMESTAMP AS LocalDateTime NOT NULL,
+    CONSTRAINT choice_group_option_pkey PRIMARY KEY (group_id, option_id),
+    CONSTRAINT fk_choice_group_option_group_id__id FOREIGN KEY (group_id) REFERENCES choice_group(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_choice_group_option_option_id__id FOREIGN KEY (option_id) REFERENCES product_extras(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+CREATE INDEX idx_cgo_group ON choice_group_option (group_id);
+CREATE INDEX idx_cgo_option ON choice_group_option (option_id);
+
+CREATE TABLE product_choice_group (
+    product_id BIGINT NOT NULL,
+    group_id INT NOT NULL,
+    sort_position INT DEFAULT 0 NOT NULL,
+    updated_at TIMESTAMP AS LocalDateTime NOT NULL,
+    CONSTRAINT product_choice_group_pkey PRIMARY KEY (product_id, group_id),
+    CONSTRAINT fk_product_choice_group_product_id__id FOREIGN KEY (product_id) REFERENCES product(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_product_choice_group_group_id__id FOREIGN KEY (group_id) REFERENCES choice_group(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+CREATE INDEX idx_pcg_product ON product_choice_group (product_id);
+CREATE INDEX idx_pcg_group ON product_choice_group (group_id);
+
+CREATE TABLE product_extras_assignment (
+    product_id BIGINT NOT NULL,
+    extras_id INT NOT NULL,
+    updated_at TIMESTAMP AS LocalDateTime NOT NULL,
+    CONSTRAINT pk_product_extras_assignment PRIMARY KEY (product_id, extras_id),
+    CONSTRAINT fk_product_extras_assignment_product_id__id FOREIGN KEY (product_id) REFERENCES product(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_product_extras_assignment_extras_id__id FOREIGN KEY (extras_id) REFERENCES product_extras(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE TABLE favourite_product (
+    id BIGSERIAL PRIMARY KEY,
+    product_id BIGINT NOT NULL,
+    sorting_position INT NOT NULL,
+    order_count BIGINT DEFAULT 0 NOT NULL,
+    total_revenue DECIMAL(19, 4) AS Decimal DEFAULT 0 NOT NULL,
+    last_period_count BIGINT DEFAULT 0 NOT NULL,
+    last_period_revenue DECIMAL(19, 4) AS Decimal DEFAULT 0 NOT NULL,
+    calculated_at VARCHAR(50) NULL,
+    period_days INT DEFAULT 30 NOT NULL,
+    CONSTRAINT fk_favourite_product_product_id__id FOREIGN KEY (product_id) REFERENCES product(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE TABLE printer_setup (
+    id BIGSERIAL PRIMARY KEY,
+    printer_type VARCHAR(50) NOT NULL,
+    printer_name VARCHAR(255) NULL,
+    printer_ip VARCHAR(500) NULL,
+    printer_port INT NULL,
+    default_printer BOOLEAN NULL,
+    ipp_document_format VARCHAR(20) NULL
+);
+
+CREATE TABLE printer_location (
+    id BIGSERIAL PRIMARY KEY,
+    printer_location VARCHAR(255) NOT NULL,
+    print_bill BOOLEAN NOT NULL,
+    is_active BOOLEAN DEFAULT TRUE NOT NULL,
+    "language" VARCHAR(20) DEFAULT 'GERMAN' NOT NULL,
+    beep_mode VARCHAR(20) DEFAULT 'DISABLED' NOT NULL,
+    printer_setup_id BIGINT NOT NULL,
+    CONSTRAINT printer_location_printer_location_unique UNIQUE (printer_location),
+    CONSTRAINT printer_location_printer_setup_id_unique UNIQUE (printer_setup_id),
+    CONSTRAINT fk_printer_location_printer_setup_id__id FOREIGN KEY (printer_setup_id) REFERENCES printer_setup(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE TABLE print_job_history (
+    id BIGSERIAL PRIMARY KEY,
+    print_type VARCHAR(20) NOT NULL,
+    printer_type VARCHAR(20) NOT NULL,
+    document_id VARCHAR(100) NOT NULL,
+    status VARCHAR(20) NOT NULL,
+    error_message TEXT NULL,
+    printed_at TIMESTAMP AS LocalDateTime NOT NULL,
+    printed_by VARCHAR(100) NOT NULL,
+    printer_location_id BIGINT NULL,
+    CONSTRAINT fk_print_job_history_printer_location_id__id FOREIGN KEY (printer_location_id) REFERENCES printer_location(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+CREATE INDEX print_job_history_document_id ON print_job_history (document_id);
+CREATE INDEX print_job_history_printed_at ON print_job_history (printed_at);
+CREATE INDEX print_job_history_status ON print_job_history (status);
+CREATE INDEX print_job_history_printer_location_id ON print_job_history (printer_location_id);
+
+CREATE TABLE product_category_printer_location (
+    product_category_id INT NOT NULL,
+    printer_location_id BIGINT NOT NULL,
+    CONSTRAINT pk_product_category_printer_location PRIMARY KEY (product_category_id, printer_location_id),
+    CONSTRAINT fk_product_category_printer_location_product_category_id__id FOREIGN KEY (product_category_id) REFERENCES product_category(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_product_category_printer_location_printer_location_id__id FOREIGN KEY (printer_location_id) REFERENCES printer_location(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE TABLE customers (
+    customer_id uuid AS Uuid PRIMARY KEY,
+    customer_number VARCHAR(20) NOT NULL,
+    first_name VARCHAR(100) NOT NULL,
+    last_name VARCHAR(100) NOT NULL,
+    email VARCHAR(255) NULL,
+    phone VARCHAR(20) NULL,
+    notes TEXT NULL,
+    marketing_consent BOOLEAN DEFAULT FALSE NOT NULL,
+    data_processing_consent BOOLEAN DEFAULT TRUE NOT NULL,
+    last_purchase_at TIMESTAMP AS LocalDateTime NULL,
+    is_active BOOLEAN DEFAULT TRUE NOT NULL,
+    created_at TIMESTAMP AS LocalDateTime NOT NULL,
+    updated_at TIMESTAMP AS LocalDateTime NOT NULL,
+    CONSTRAINT customers_customer_number_unique UNIQUE (customer_number),
+    CONSTRAINT customers_email_unique UNIQUE (email),
+    CONSTRAINT customers_phone_unique UNIQUE (phone)
+);
+
+CREATE TABLE customer_addresses (
+    address_id uuid AS Uuid PRIMARY KEY,
+    customer_id uuid AS Uuid NOT NULL,
+    address_type VARCHAR(20) DEFAULT 'delivery' NOT NULL,
+    is_default BOOLEAN DEFAULT FALSE NOT NULL,
+    street VARCHAR(255) NOT NULL,
+    house_number VARCHAR(10) NOT NULL,
+    apartment VARCHAR(50) NULL,
+    postal_code VARCHAR(10) NOT NULL,
+    city VARCHAR(100) NOT NULL,
+    "state" VARCHAR(100) NULL,
+    country VARCHAR(100) DEFAULT 'Germany' NOT NULL,
+    additional_info TEXT NULL,
+    latitude DECIMAL(10, 8) AS Decimal NULL,
+    longitude DECIMAL(11, 8) AS Decimal NULL,
+    created_at TIMESTAMP AS LocalDateTime NOT NULL,
+    updated_at TIMESTAMP AS LocalDateTime NOT NULL,
+    CONSTRAINT fk_customer_addresses_customer_id__customer_id FOREIGN KEY (customer_id) REFERENCES customers(customer_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+-- r_table (RTableTable): position_x/position_y/rotation/width/height are REAL (Exposed float).
+-- r_table.current_table_session_id -> table_session(table_session_id): FK in production (cycle); pgcheck
+-- allows no ALTER TABLE. created_at holds the entity's updatedAt.
+CREATE TABLE r_table (
+    table_id BIGSERIAL PRIMARY KEY,
+    table_number VARCHAR(10) NOT NULL,
+    seats INT NULL,
+    location_type_id BIGINT NOT NULL,
+    table_status VARCHAR(50) DEFAULT 'FREE' NOT NULL,
+    created_at TIMESTAMP AS LocalDateTime NOT NULL,
+    current_table_session_id BIGINT NULL,
+    position_x REAL NULL,
+    position_y REAL NULL,
+    rotation REAL NULL,
+    width REAL NULL,
+    height REAL NULL,
+    is_active BOOLEAN DEFAULT TRUE NOT NULL,
+    assignment_priority INT DEFAULT 0 NOT NULL,
+    is_system BOOLEAN DEFAULT FALSE NOT NULL,
+    CONSTRAINT r_table_table_number_unique UNIQUE (table_number),
+    CONSTRAINT fk_r_table_location_type_id__id FOREIGN KEY (location_type_id) REFERENCES location_types(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+-- table_session (TableSessionTable): start_time is client-stamped (no default).
+CREATE TABLE table_session (
+    table_session_id BIGSERIAL PRIMARY KEY,
+    table_id BIGINT NOT NULL,
+    employee_id uuid AS Uuid NOT NULL,
+    start_time TIMESTAMP AS LocalDateTime NOT NULL,
+    end_time TIMESTAMP AS LocalDateTime NULL,
+    completed BOOLEAN DEFAULT FALSE NOT NULL,
+    zbon_id BIGINT NULL,
+    note VARCHAR(500) NULL,
+    session_type VARCHAR(20) DEFAULT 'DINING' NOT NULL,
+    tse_transaction_id BIGINT NULL,
+    is_training BOOLEAN DEFAULT FALSE NOT NULL,
+    delivery BOOLEAN DEFAULT FALSE NOT NULL,
+    customer_id uuid AS Uuid NULL,
+    delivery_address_id uuid AS Uuid NULL,
+    delivery_phone_number VARCHAR(20) NULL,
+    CONSTRAINT fk_table_session_table_id__table_id FOREIGN KEY (table_id) REFERENCES r_table(table_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_table_session_employee_id__employee_id FOREIGN KEY (employee_id) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_table_session_zbon_id__zbon_id FOREIGN KEY (zbon_id) REFERENCES zbon(zbon_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_table_session_tse_transaction_id__id FOREIGN KEY (tse_transaction_id) REFERENCES tse_transaction(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_table_session_customer_id__customer_id FOREIGN KEY (customer_id) REFERENCES customers(customer_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_table_session_delivery_address_id__address_id FOREIGN KEY (delivery_address_id) REFERENCES customer_addresses(address_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+CREATE INDEX idx_table_session_table_completed ON table_session (table_id, completed);
+CREATE INDEX idx_table_session_employee ON table_session (employee_id);
+CREATE INDEX idx_table_session_start_time ON table_session (start_time);
+
+CREATE TABLE combinable_tables (
+    table_a_id BIGINT NOT NULL,
+    table_b_id BIGINT NOT NULL,
+    CONSTRAINT pk_combinable_tables PRIMARY KEY (table_a_id, table_b_id),
+    CONSTRAINT fk_combinable_tables_table_a_id__table_id FOREIGN KEY (table_a_id) REFERENCES r_table(table_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_combinable_tables_table_b_id__table_id FOREIGN KEY (table_b_id) REFERENCES r_table(table_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE TABLE room_element (
+    element_id BIGSERIAL PRIMARY KEY,
+    element_type VARCHAR(50) NOT NULL,
+    position_x REAL NOT NULL,
+    position_y REAL NOT NULL,
+    width REAL NOT NULL,
+    height REAL NOT NULL,
+    rotation REAL DEFAULT 0.0 NOT NULL,
+    location_type_id BIGINT NOT NULL,
+    metadata TEXT NULL,
+    created_at TIMESTAMP AS LocalDateTime NOT NULL,
+    updated_at TIMESTAMP AS LocalDateTime NOT NULL,
+    CONSTRAINT fk_room_element_location_type_id__id FOREIGN KEY (location_type_id) REFERENCES location_types(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE TABLE t_order (
+    id BIGSERIAL PRIMARY KEY,
+    order_number VARCHAR(100) NOT NULL,
+    employee_id uuid AS Uuid NOT NULL,
+    table_session_id BIGINT NOT NULL,
+    order_status VARCHAR(50) NOT NULL,
+    order_time TIMESTAMP AS LocalDateTime NOT NULL,
+    order_total DECIMAL(19, 4) AS Decimal NOT NULL,
+    tse_transaction_id BIGINT NULL,
+    zbon_id BIGINT NULL,
+    tse_signing_status VARCHAR(20) DEFAULT 'PENDING' NOT NULL,
+    is_training BOOLEAN DEFAULT FALSE NOT NULL,
+    terminal_id BIGINT NULL,
+    CONSTRAINT t_order_order_number_unique UNIQUE (order_number),
+    CONSTRAINT fk_t_order_employee_id__employee_id FOREIGN KEY (employee_id) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_t_order_table_session_id__table_session_id FOREIGN KEY (table_session_id) REFERENCES table_session(table_session_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_t_order_tse_transaction_id__id FOREIGN KEY (tse_transaction_id) REFERENCES tse_transaction(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_t_order_zbon_id__zbon_id FOREIGN KEY (zbon_id) REFERENCES zbon(zbon_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_t_order_terminal_id__id FOREIGN KEY (terminal_id) REFERENCES terminals(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+CREATE INDEX idx_order_table_session ON t_order (table_session_id);
+CREATE INDEX idx_order_employee ON t_order (employee_id);
+CREATE INDEX idx_t_order_zbon_id ON t_order (zbon_id);
+
+-- bill (BillTable): table_session is the session FK (no _id); clears_sales_invoice_id is a plain BIGINT (no FK).
+-- deleted_bill_id and rebooks_bill_id -> bill(id): FKs in production (self-references); the PostgreSQL dialect
+-- reads a self-reference as a cycle and allows no ALTER TABLE, so they are left out here.
+CREATE TABLE bill (
+    id BIGSERIAL PRIMARY KEY,
+    employee_id uuid AS Uuid NOT NULL,
+    tip_recipient VARCHAR(50) DEFAULT 'EMPLOYEE' NOT NULL,
+    table_session BIGINT NOT NULL,
+    bill_number VARCHAR(100) NOT NULL,
+    bill_amount DECIMAL(19, 4) AS Decimal NOT NULL,
+    discount_amount DECIMAL(19, 4) AS Decimal DEFAULT 0 NOT NULL,
+    promotion_amount DECIMAL(19, 4) AS Decimal DEFAULT 0 NOT NULL,
+    paid_amount DECIMAL(19, 4) AS Decimal NOT NULL,
+    tips DECIMAL(19, 4) AS Decimal DEFAULT 0 NOT NULL,
+    start_time TIMESTAMP AS LocalDateTime NOT NULL,
+    end_time TIMESTAMP AS LocalDateTime NOT NULL,
+    deleting_reason VARCHAR(10000) NULL,
+    tse_transaction_id BIGINT NULL,
+    deleted_bill_id BIGINT NULL,
+    storno_reason VARCHAR(32) NULL,
+    rebooks_bill_id BIGINT NULL,
+    zbon_id BIGINT NULL,
+    tse_signing_status VARCHAR(20) DEFAULT 'PENDING' NOT NULL,
+    is_training BOOLEAN DEFAULT FALSE NOT NULL,
+    terminal_id BIGINT NULL,
+    clears_sales_invoice_id BIGINT NULL,
+    CONSTRAINT bill_bill_number_unique UNIQUE (bill_number),
+    CONSTRAINT fk_bill_employee_id__employee_id FOREIGN KEY (employee_id) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_bill_table_session__table_session_id FOREIGN KEY (table_session) REFERENCES table_session(table_session_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_bill_tse_transaction_id__id FOREIGN KEY (tse_transaction_id) REFERENCES tse_transaction(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_bill_zbon_id__zbon_id FOREIGN KEY (zbon_id) REFERENCES zbon(zbon_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_bill_terminal_id__id FOREIGN KEY (terminal_id) REFERENCES terminals(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+CREATE INDEX idx_bill_end_time ON bill (end_time);
+CREATE INDEX idx_bill_employee_end_time ON bill (employee_id, end_time);
+CREATE INDEX idx_bill_table_session ON bill (table_session);
+CREATE INDEX idx_bill_zbon_id ON bill (zbon_id);
+CREATE INDEX idx_bill_deleted_bill_id ON bill (deleted_bill_id);
+CREATE INDEX idx_bill_clears_sales_invoice_id ON bill (clears_sales_invoice_id);
+CREATE INDEX idx_bill_rebooks_bill_id ON bill (rebooks_bill_id);
+
+CREATE TABLE bill_number_sequence (
+    id BIGSERIAL PRIMARY KEY,
+    period VARCHAR(4) NOT NULL,
+    next_value BIGINT NOT NULL,
+    CONSTRAINT bill_number_sequence_period_unique UNIQUE (period)
+);
+
+-- t_order_item (OrderItemTable): discount numeric(4,2) is a ratio, not money. "timestamp" is Exposed timestamp()
+-- (an Instant) with a DB default; its adapter is decided by the slice that first queries it.
+CREATE TABLE t_order_item (
+    id BIGSERIAL PRIMARY KEY,
+    orders_id BIGINT NULL,
+    table_session_id BIGINT NOT NULL,
+    bill_id BIGINT NULL,
+    product_id BIGINT NOT NULL,
+    unit_price DECIMAL(19, 4) AS Decimal NOT NULL,
+    final_price DECIMAL(19, 4) AS Decimal DEFAULT 0 NOT NULL,
+    item_status VARCHAR(50) NOT NULL,
+    vat_id VARCHAR(10) NOT NULL,
+    discount DECIMAL(4, 2) AS Decimal DEFAULT 1.0 NOT NULL,
+    custom_price BOOLEAN DEFAULT FALSE NOT NULL,
+    take_away BOOLEAN NOT NULL,
+    transferred BOOLEAN DEFAULT FALSE NOT NULL,
+    side_notes VARCHAR(10000) NULL,
+    duplicated_from_bill_id BIGINT NULL,
+    "timestamp" TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
+    CONSTRAINT fk_t_order_item_orders_id__id FOREIGN KEY (orders_id) REFERENCES t_order(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_t_order_item_table_session_id__table_session_id FOREIGN KEY (table_session_id) REFERENCES table_session(table_session_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_t_order_item_bill_id__id FOREIGN KEY (bill_id) REFERENCES bill(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_t_order_item_product_id__id FOREIGN KEY (product_id) REFERENCES product(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_t_order_item_vat_id__id FOREIGN KEY (vat_id) REFERENCES vat(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_t_order_item_duplicated_from_bill_id__id FOREIGN KEY (duplicated_from_bill_id) REFERENCES bill(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+CREATE INDEX idx_order_item_session_status ON t_order_item (table_session_id, item_status);
+CREATE INDEX idx_order_item_orders_id ON t_order_item (orders_id);
+CREATE INDEX idx_order_item_product_id ON t_order_item (product_id);
+CREATE INDEX idx_order_item_bill_id ON t_order_item (bill_id);
+
+CREATE TABLE bill_vat_detail (
+    id BIGSERIAL PRIMARY KEY,
+    bill_id BIGINT NOT NULL,
+    vat_id VARCHAR(10) NOT NULL,
+    vat_amount DECIMAL(19, 4) AS Decimal NOT NULL,
+    net_amount DECIMAL(19, 4) AS Decimal NOT NULL,
+    total_amount DECIMAL(19, 4) AS Decimal NOT NULL,
+    CONSTRAINT fk_bill_vat_detail_bill_id__id FOREIGN KEY (bill_id) REFERENCES bill(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_bill_vat_detail_vat_id__id FOREIGN KEY (vat_id) REFERENCES vat(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE TABLE payment (
+    id BIGSERIAL PRIMARY KEY,
+    bill_id BIGINT NOT NULL,
+    payment_type_id BIGINT NOT NULL,
+    amount DECIMAL(19, 4) AS Decimal NOT NULL,
+    payment_status VARCHAR(50) NOT NULL,
+    payment_time TIMESTAMP AS LocalDateTime NOT NULL,
+    refunded_bill_id BIGINT NULL,
+    currency VARCHAR(10) NOT NULL,
+    creates_receivable BOOLEAN DEFAULT FALSE NOT NULL,
+    refund_time TIMESTAMP AS LocalDateTime NULL,
+    transaction_id VARCHAR(255) NULL,
+    CONSTRAINT fk_payment_bill_id__id FOREIGN KEY (bill_id) REFERENCES bill(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_payment_payment_type_id__id FOREIGN KEY (payment_type_id) REFERENCES payment_type(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_payment_refunded_bill_id__id FOREIGN KEY (refunded_bill_id) REFERENCES bill(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+CREATE INDEX idx_payment_bill_id ON payment (bill_id);
+CREATE INDEX idx_payment_payment_type_id ON payment (payment_type_id);
+CREATE INDEX idx_payment_refunded_bill_id ON payment (refunded_bill_id);
+
+CREATE TABLE item_extras (
+    id BIGSERIAL PRIMARY KEY,
+    order_item_id BIGINT NOT NULL,
+    product_extras_id INT NULL,
+    option_name_snapshot VARCHAR(255) DEFAULT '' NOT NULL,
+    price_delta_snapshot DECIMAL(19, 4) AS Decimal DEFAULT 0 NOT NULL,
+    group_name_snapshot VARCHAR(255) NULL,
+    quantity INT DEFAULT 1 NOT NULL,
+    group_id INT NULL,
+    CONSTRAINT fk_item_extras_order_item_id__id FOREIGN KEY (order_item_id) REFERENCES t_order_item(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_item_extras_product_extras_id__id FOREIGN KEY (product_extras_id) REFERENCES product_extras(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_item_extras_group_id__id FOREIGN KEY (group_id) REFERENCES choice_group(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+CREATE INDEX idx_item_extras_order_item ON item_extras (order_item_id);
+CREATE INDEX idx_item_extras_group ON item_extras (group_id);
+
+-- item_transfer (ItemTransferTable): from_table_id/to_table_id reference table_session, not r_table;
+-- order_item_ids is JSONB (a List<Long>). It carries no AS type here, as PlatformSchema.sq's JSONB columns
+-- do not: ScratchDdl strips only a one-word `AS <Type>`, so a generic one would reach Postgres as DDL, and
+-- this module's generated code never runs (the SQLite schema's AS List<Long> types the reads).
+CREATE TABLE item_transfer (
+    id BIGSERIAL PRIMARY KEY,
+    order_item_id BIGINT NULL,
+    order_item_ids JSONB NULL,
+    employee_id uuid AS Uuid NOT NULL,
+    from_table_id BIGINT NOT NULL,
+    to_table_id BIGINT NOT NULL,
+    transfer_time TIMESTAMP AS LocalDateTime NOT NULL,
+    reason VARCHAR(500) NULL,
+    CONSTRAINT fk_item_transfer_order_item_id__id FOREIGN KEY (order_item_id) REFERENCES t_order_item(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_item_transfer_employee_id__employee_id FOREIGN KEY (employee_id) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_item_transfer_from_table_id__table_session_id FOREIGN KEY (from_table_id) REFERENCES table_session(table_session_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_item_transfer_to_table_id__table_session_id FOREIGN KEY (to_table_id) REFERENCES table_session(table_session_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT item_transfer_shape_chk CHECK ((order_item_id IS NULL) <> (order_item_ids IS NULL))
+);
+CREATE INDEX idx_item_transfer_transfer_time ON item_transfer (transfer_time);
+
+-- cancellation (CancellationTable): user_mapping_id references employees.
+CREATE TABLE cancellation (
+    id BIGSERIAL PRIMARY KEY,
+    order_item_id BIGINT NOT NULL,
+    reason VARCHAR(500) NULL,
+    user_mapping_id uuid AS Uuid NOT NULL,
+    created_at TIMESTAMP AS LocalDateTime NOT NULL,
+    zbon_id BIGINT NULL,
+    tse_transaction_id BIGINT NULL,
+    tse_signing_status VARCHAR(20) DEFAULT 'PENDING' NOT NULL,
+    is_training BOOLEAN DEFAULT FALSE NOT NULL,
+    batch_id VARCHAR(36) NULL,
+    CONSTRAINT fk_cancellation_order_item_id__id FOREIGN KEY (order_item_id) REFERENCES t_order_item(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_cancellation_user_mapping_id__employee_id FOREIGN KEY (user_mapping_id) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_cancellation_zbon_id__zbon_id FOREIGN KEY (zbon_id) REFERENCES zbon(zbon_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_cancellation_tse_transaction_id__id FOREIGN KEY (tse_transaction_id) REFERENCES tse_transaction(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+CREATE INDEX idx_cancellation_created_at ON cancellation (created_at);
+CREATE INDEX idx_cancellation_batch_id ON cancellation (batch_id);
+
+CREATE TABLE order_number_sequence (
+    id BIGSERIAL PRIMARY KEY,
+    prefix VARCHAR(10) NOT NULL,
+    next_value BIGINT NOT NULL,
+    CONSTRAINT order_number_sequence_prefix_unique UNIQUE (prefix)
+);
+
+CREATE TABLE promotion (
+    id BIGSERIAL PRIMARY KEY,
+    "name" VARCHAR(200) NOT NULL,
+    description VARCHAR(1000) NULL,
+    discount_type VARCHAR(20) NOT NULL,
+    discount_value DECIMAL(19, 4) AS Decimal NOT NULL,
+    scope VARCHAR(20) NOT NULL,
+    target_product_id BIGINT NULL,
+    is_multi_use BOOLEAN DEFAULT FALSE NOT NULL,
+    combinable BOOLEAN DEFAULT TRUE NOT NULL,
+    valid_from TIMESTAMP AS LocalDateTime NOT NULL,
+    valid_until TIMESTAMP AS LocalDateTime NULL,
+    is_active BOOLEAN DEFAULT TRUE NOT NULL,
+    created_by uuid AS Uuid NOT NULL,
+    created_at TIMESTAMP AS LocalDateTime NOT NULL,
+    CONSTRAINT fk_promotion_target_product_id__id FOREIGN KEY (target_product_id) REFERENCES product(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_promotion_created_by__employee_id FOREIGN KEY (created_by) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE TABLE bill_promotion (
+    id BIGSERIAL PRIMARY KEY,
+    bill_id BIGINT NOT NULL,
+    promotion_id BIGINT NOT NULL,
+    order_item_id BIGINT NULL,
+    deducted_amount DECIMAL(19, 4) AS Decimal NOT NULL,
+    applied_by uuid AS Uuid NOT NULL,
+    applied_at TIMESTAMP AS LocalDateTime NOT NULL,
+    CONSTRAINT fk_bill_promotion_bill_id__id FOREIGN KEY (bill_id) REFERENCES bill(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_bill_promotion_promotion_id__id FOREIGN KEY (promotion_id) REFERENCES promotion(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_bill_promotion_order_item_id__id FOREIGN KEY (order_item_id) REFERENCES t_order_item(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_bill_promotion_applied_by__employee_id FOREIGN KEY (applied_by) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+-- voucher (VoucherTable): original_value/remaining_value are numeric(10,2), not (19,4).
+CREATE TABLE voucher (
+    id BIGSERIAL PRIMARY KEY,
+    order_item_id BIGINT NOT NULL,
+    voucher_number VARCHAR(50) NOT NULL,
+    original_value DECIMAL(10, 2) AS Decimal NOT NULL,
+    remaining_value DECIMAL(10, 2) AS Decimal NOT NULL,
+    created_at TIMESTAMP AS LocalDateTime NOT NULL,
+    fully_redeemed_at TIMESTAMP AS LocalDateTime NULL,
+    zbon_id BIGINT NULL,
+    status VARCHAR(20) DEFAULT 'ACTIVE' NOT NULL,
+    invalidation_reason VARCHAR(1000) NULL,
+    invalidated_at TIMESTAMP AS LocalDateTime NULL,
+    invalidation_source VARCHAR(30) NULL,
+    CONSTRAINT voucher_voucher_number_unique UNIQUE (voucher_number),
+    CONSTRAINT fk_voucher_order_item_id__id FOREIGN KEY (order_item_id) REFERENCES t_order_item(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_voucher_zbon_id__zbon_id FOREIGN KEY (zbon_id) REFERENCES zbon(zbon_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+-- voucher_redeem.voucher_id is ON DELETE CASCADE (one of two in ecr).
+CREATE TABLE voucher_redeem (
+    id BIGSERIAL PRIMARY KEY,
+    voucher_id BIGINT NULL,
+    payment_id BIGINT NOT NULL,
+    redeem_amount DECIMAL(10, 2) AS Decimal NOT NULL,
+    redeemed_at TIMESTAMP AS LocalDateTime NOT NULL,
+    voucher_type VARCHAR(40) NOT NULL,
+    voucher_number VARCHAR(50) NOT NULL,
+    zbon_id BIGINT NULL,
+    reversed_by_bill_id BIGINT NULL,
+    CONSTRAINT fk_voucher_redeem_voucher_id__id FOREIGN KEY (voucher_id) REFERENCES voucher(id) ON DELETE CASCADE ON UPDATE RESTRICT,
+    CONSTRAINT fk_voucher_redeem_payment_id__id FOREIGN KEY (payment_id) REFERENCES payment(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_voucher_redeem_zbon_id__zbon_id FOREIGN KEY (zbon_id) REFERENCES zbon(zbon_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_voucher_redeem_reversed_by_bill_id__id FOREIGN KEY (reversed_by_bill_id) REFERENCES bill(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+CREATE INDEX idx_voucher_redeem_reversed_by_bill_id ON voucher_redeem (reversed_by_bill_id);
+
+-- Card tables carry money as cents (BIGINT *_cents). card_settlement_detail.card_settlement_id is ON DELETE CASCADE.
+CREATE TABLE card_terminal (
+    id BIGSERIAL PRIMARY KEY,
+    "name" VARCHAR(100) NOT NULL,
+    host VARCHAR(255) NOT NULL,
+    port INT DEFAULT 20007 NOT NULL,
+    "password" VARCHAR(20) DEFAULT '000000' NOT NULL,
+    terminal_id VARCHAR(50) NULL,
+    software_version VARCHAR(50) NULL,
+    is_active BOOLEAN DEFAULT TRUE NOT NULL,
+    is_connected BOOLEAN DEFAULT FALSE NOT NULL,
+    is_busy BOOLEAN DEFAULT FALSE NOT NULL,
+    shop_info_id BIGINT NOT NULL,
+    created_at TIMESTAMP AS LocalDateTime NOT NULL,
+    updated_at TIMESTAMP AS LocalDateTime NOT NULL,
+    CONSTRAINT fk_card_terminal_shop_info_id__shop_id FOREIGN KEY (shop_info_id) REFERENCES shop_info(shop_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE TABLE card_settlement (
+    id BIGSERIAL PRIMARY KEY,
+    card_terminal_id BIGINT NOT NULL,
+    zbon_id BIGINT NULL,
+    settlement_time TIMESTAMP AS LocalDateTime NOT NULL,
+    success BOOLEAN NOT NULL,
+    result_code INT DEFAULT 0 NOT NULL,
+    receipt_text TEXT NULL,
+    total_amount_cents BIGINT DEFAULT 0 NOT NULL,
+    total_transaction_count INT DEFAULT 0 NOT NULL,
+    created_at TIMESTAMP AS LocalDateTime NOT NULL,
+    CONSTRAINT fk_card_settlement_card_terminal_id__id FOREIGN KEY (card_terminal_id) REFERENCES card_terminal(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_card_settlement_zbon_id__zbon_id FOREIGN KEY (zbon_id) REFERENCES zbon(zbon_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+CREATE INDEX idx_card_settlement_terminal ON card_settlement (card_terminal_id);
+CREATE INDEX idx_card_settlement_zbon ON card_settlement (zbon_id);
+
+CREATE TABLE card_settlement_detail (
+    id BIGSERIAL PRIMARY KEY,
+    card_settlement_id BIGINT NOT NULL,
+    card_type INT NOT NULL,
+    card_type_name VARCHAR(100) NOT NULL,
+    transaction_count INT DEFAULT 0 NOT NULL,
+    total_amount_cents BIGINT DEFAULT 0 NOT NULL,
+    CONSTRAINT fk_card_settlement_detail_card_settlement_id__id FOREIGN KEY (card_settlement_id) REFERENCES card_settlement(id) ON DELETE CASCADE ON UPDATE RESTRICT
+);
+
+CREATE TABLE card_transaction (
+    id BIGSERIAL PRIMARY KEY,
+    payment_id BIGINT NULL,
+    card_terminal_id BIGINT NOT NULL,
+    trace_number VARCHAR(50) NOT NULL,
+    receipt_number VARCHAR(50) NULL,
+    amount_cents BIGINT NOT NULL,
+    currency VARCHAR(3) DEFAULT 'EUR' NOT NULL,
+    card_type INT NULL,
+    card_type_name VARCHAR(100) NULL,
+    pan_last4 VARCHAR(4) NULL,
+    expiry_date VARCHAR(4) NULL,
+    aid VARCHAR(50) NULL,
+    payment_type VARCHAR(20) NOT NULL,
+    result_code INT DEFAULT 0 NOT NULL,
+    receipt_text_merchant TEXT NULL,
+    receipt_text_customer TEXT NULL,
+    transaction_time TIMESTAMP AS LocalDateTime NOT NULL,
+    created_at TIMESTAMP AS LocalDateTime NOT NULL,
+    CONSTRAINT fk_card_transaction_payment_id__id FOREIGN KEY (payment_id) REFERENCES payment(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_card_transaction_card_terminal_id__id FOREIGN KEY (card_terminal_id) REFERENCES card_terminal(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+CREATE INDEX idx_card_tx_payment_id ON card_transaction (payment_id);
+CREATE INDEX idx_card_tx_terminal_time ON card_transaction (card_terminal_id, transaction_time);
+
+CREATE TABLE reservations (
+    id BIGSERIAL PRIMARY KEY,
+    customer_id uuid AS Uuid NULL,
+    guest_name VARCHAR(100) NOT NULL,
+    guest_phone VARCHAR(20) NULL,
+    party_size INT NOT NULL,
+    reservation_date DATE AS LocalDate NOT NULL,
+    reservation_time TIME AS LocalTime NOT NULL,
+    duration_minutes INT NULL,
+    status VARCHAR(20) DEFAULT 'CONFIRMED' NOT NULL,
+    notes VARCHAR(500) NULL,
+    created_by uuid AS Uuid NOT NULL,
+    updated_by uuid AS Uuid NULL,
+    created_at TIMESTAMP AS LocalDateTime NOT NULL,
+    updated_at TIMESTAMP AS LocalDateTime NOT NULL,
+    table_groups INT DEFAULT 1 NOT NULL,
+    max_tables_per_group INT NULL,
+    location_preference VARCHAR(20) NULL,
+    CONSTRAINT fk_reservations_customer_id__customer_id FOREIGN KEY (customer_id) REFERENCES customers(customer_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_reservations_created_by__employee_id FOREIGN KEY (created_by) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_reservations_updated_by__employee_id FOREIGN KEY (updated_by) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE TABLE reservation_rules (
+    id BIGSERIAL PRIMARY KEY,
+    rule_date DATE AS LocalDate NOT NULL,
+    rule_type VARCHAR(20) NOT NULL,
+    duration_minutes INT NULL,
+    time_slots TEXT NULL,
+    start_time TIME AS LocalTime NULL,
+    end_time TIME AS LocalTime NULL,
+    created_at TIMESTAMP AS LocalDateTime NOT NULL,
+    CONSTRAINT reservation_rules_rule_date_unique UNIQUE (rule_date)
+);
+
+-- The unique key on (reservation_id, table_id) is uq_reservation_table (Exposed's explicit name).
+CREATE TABLE reservation_table_assignments (
+    id BIGSERIAL PRIMARY KEY,
+    reservation_id BIGINT NOT NULL,
+    table_id BIGINT NOT NULL,
+    group_number INT NOT NULL,
+    assigned_by uuid AS Uuid NOT NULL,
+    assigned_at TIMESTAMP AS LocalDateTime NOT NULL,
+    CONSTRAINT uq_reservation_table UNIQUE (reservation_id, table_id),
+    CONSTRAINT fk_reservation_table_assignments_reservation_id__id FOREIGN KEY (reservation_id) REFERENCES reservations(id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_reservation_table_assignments_table_id__table_id FOREIGN KEY (table_id) REFERENCES r_table(table_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_reservation_table_assignments_assigned_by__employee_id FOREIGN KEY (assigned_by) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+CREATE INDEX idx_rta_reservation ON reservation_table_assignments (reservation_id);
+CREATE INDEX idx_rta_table ON reservation_table_assignments (table_id);

@@ -2,22 +2,23 @@ package org.example.project.features.allocation
 
 import kotlinx.coroutines.runBlocking
 import kotlinx.datetime.LocalDateTime
-import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.dto.allocation.AllocationDto
 import org.example.project.core.domain.dto.document.InvoiceListDto
-import org.example.project.features.allocation.data.repository.AllocationQueueRepositoryImpl
-import org.example.project.features.allocation.data.repository.AllocationRepositoryImpl
-import org.example.project.features.allocation.data.service.AllocationServiceImpl
-import org.example.project.features.allocation.data.service.AllocationWriter
-import org.example.project.features.contract.data.repository.ContractRepositoryImpl
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
+import org.example.project.db.Transactor
+import org.example.project.features.allocation.domain.repository.AllocationQueueRepository
 import org.example.project.features.document.data.service.InvoiceListServiceImpl
+import org.example.project.features.document.data.service.InvoiceStornoResolver
+import org.example.project.features.document.domain.repository.InvoiceRecordRepository
 import org.example.project.features.finance.data.service.BookkeepingStartServiceImpl
 import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.features.setup.domain.repository.ShopInfoRepository
+import org.example.project.testutils.seed.accounting.AccountingScopeTest
+import org.example.project.testutils.seed.accounting.allocation
+import org.example.project.testutils.seed.accounting.allocationService
+import org.example.project.testutils.seed.accounting.bookkeepingStart
+import org.example.project.testutils.seed.accounting.changed
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -30,82 +31,80 @@ import kotlin.test.assertEquals
  * Both sides are asserted here rather than in the two service tests, because the point is that they
  * agree — a cut-off applied to one list and not the other is worse than none at all.
  */
+@Tag("testdb")
 @DisplayName("Buchungsbeginn filter")
-class BookkeepingStartFilterTest {
-    private val bookkeepingStart = BookkeepingStartServiceImpl(ConfigurationRepository())
-    private val queueRepository = AllocationQueueRepositoryImpl()
+class BookkeepingStartFilterTest : AccountingScopeTest() {
+    private val bookkeepingStart by lazy {
+        BookkeepingStartServiceImpl(repository<ConfigurationRepository>(), repository<ShopInfoRepository>(), repository<Transactor>())
+    }
+    private val queueRepository by lazy { repository<AllocationQueueRepository>() }
 
-    private fun allocationService() =
-        AllocationServiceImpl(
-            queueRepository = queueRepository,
-            writer = AllocationWriter(AllocationRepositoryImpl()),
-            allocationRepository = AllocationRepositoryImpl(),
-            contractRepository = ContractRepositoryImpl(),
-            bookkeepingStart = bookkeepingStart,
-            configManager = ShopConfigurationManager,
+    private fun allocationService() = seed.allocationService(bookkeepingStart = bookkeepingStart)
+
+    private fun invoiceListService() =
+        InvoiceListServiceImpl(
+            repository<InvoiceRecordRepository>(),
+            InvoiceStornoResolver(repository<InvoiceRecordRepository>()),
+            queueRepository,
+            bookkeepingStart,
+            repository<Transactor>(),
         )
 
-    private fun invoiceListService() = InvoiceListServiceImpl(DocumentRepositoryImpl(), queueRepository, bookkeepingStart)
-
     private fun setup() {
-        TestData.createShopInfo()
-        TestData.createManager()
+        seed.manager()
     }
 
     @Test
     fun `an invoice issued before the cut-off is not open`() {
-        testApp(setupData = { setup() }) { _ ->
-            transaction {
-                AllocationFixtures
-                    .newInvoice(BigDecimal("500.0000"), number = "RE-ALT")
-                    .apply { issueDate = LocalDateTime(2020, 1, 1, 0, 0) }
-                AllocationFixtures
-                    .newInvoice(BigDecimal("100.0000"), number = "RE-NEU")
-                    .apply { issueDate = LocalDateTime(2099, 1, 1, 0, 0) }
-            }
-            runBlocking { bookkeepingStart.update("2026-01-01") }
-
-            val open = runBlocking { invoiceListService().list(InvoiceListDto.Bucket.OFFEN, 50, 0) }
-
-            assertEquals(listOf("RE-NEU"), open.items.map { it.invoiceNumber })
-            assertEquals(1L, open.bucketCounts["OFFEN"])
+        setup()
+        tx {
+            alloc
+                .newInvoice(BigDecimal("500.0000"), number = "RE-ALT")
+                .changed { issueDate = LocalDateTime(2020, 1, 1, 0, 0) }
+            alloc
+                .newInvoice(BigDecimal("100.0000"), number = "RE-NEU")
+                .changed { issueDate = LocalDateTime(2099, 1, 1, 0, 0) }
         }
+        runBlocking { bookkeepingStart.update("2026-01-01") }
+
+        val open = runBlocking { invoiceListService().list(InvoiceListDto.Bucket.OFFEN, 50, 0) }
+
+        assertEquals(listOf("RE-NEU"), open.items.map { it.invoiceNumber })
+        assertEquals(1L, open.bucketCounts["OFFEN"])
     }
 
     @Test
     fun `an invoice with no issue date stays open`() {
-        testApp(setupData = { setup() }) { _ ->
-            transaction { AllocationFixtures.newInvoice(BigDecimal("100.0000"), number = "RE-OHNE") }
-            runBlocking { bookkeepingStart.update("2026-01-01") }
+        setup()
+        tx { alloc.newInvoice(BigDecimal("100.0000"), number = "RE-OHNE") }
+        runBlocking { bookkeepingStart.update("2026-01-01") }
 
-            val open = runBlocking { invoiceListService().list(InvoiceListDto.Bucket.OFFEN, 50, 0) }
+        val open = runBlocking { invoiceListService().list(InvoiceListDto.Bucket.OFFEN, 50, 0) }
 
-            assertEquals(
-                listOf("RE-OHNE"),
-                open.items.map { it.invoiceNumber },
-                "an unknown issue date cannot be shown to be out of scope, so it stays listed",
-            )
-        }
+        assertEquals(
+            listOf("RE-OHNE"),
+            open.items.map { it.invoiceNumber },
+            "an unknown issue date cannot be shown to be out of scope, so it stays listed",
+        )
     }
 
     @Test
     fun `a transaction dated before the cut-off leaves the queue`() {
-        testApp(setupData = { setup() }) { _ ->
-            transaction {
-                AllocationFixtures.newResolvedBankTransaction(BigDecimal("40.0000")).apply {
-                    valueDate = LocalDateTime(2020, 5, 5, 0, 0)
-                }
+        setup()
+        tx {
+            alloc.newResolvedBankTransaction(BigDecimal("40.0000")).changed {
+                valueDate = LocalDateTime(2020, 5, 5, 0, 0)
             }
-            runBlocking { bookkeepingStart.update("2026-01-01") }
-
-            val queue =
-                runBlocking {
-                    allocationService().queue(AllocationDto.QueueFilter.NICHT_ZUGEORDNET, 50, 0)
-                }
-
-            assertEquals(0, queue.items.size)
-            assertEquals(0L, queue.total)
         }
+        runBlocking { bookkeepingStart.update("2026-01-01") }
+
+        val queue =
+            runBlocking {
+                allocationService().queue(AllocationDto.QueueFilter.NICHT_ZUGEORDNET, 50, 0)
+            }
+
+        assertEquals(0, queue.items.size)
+        assertEquals(0L, queue.total)
     }
 
     /**
@@ -114,20 +113,19 @@ class BookkeepingStartFilterTest {
      */
     @Test
     fun `the ALLE filter honours the cut-off too`() {
-        testApp(setupData = { setup() }) { _ ->
-            transaction {
-                AllocationFixtures.newResolvedBankTransaction(BigDecimal("40.0000")).apply {
-                    valueDate = LocalDateTime(2020, 5, 5, 0, 0)
-                }
+        setup()
+        tx {
+            alloc.newResolvedBankTransaction(BigDecimal("40.0000")).changed {
+                valueDate = LocalDateTime(2020, 5, 5, 0, 0)
             }
-            runBlocking { bookkeepingStart.update("2026-01-01") }
-
-            val queue =
-                runBlocking { allocationService().queue(AllocationDto.QueueFilter.ALLE, 50, 0) }
-
-            assertEquals(0, queue.items.size)
-            assertEquals(0L, queue.total)
         }
+        runBlocking { bookkeepingStart.update("2026-01-01") }
+
+        val queue =
+            runBlocking { allocationService().queue(AllocationDto.QueueFilter.ALLE, 50, 0) }
+
+        assertEquals(0, queue.items.size)
+        assertEquals(0L, queue.total)
     }
 
     /**
@@ -145,30 +143,29 @@ class BookkeepingStartFilterTest {
      */
     @Test
     fun `reading the invoice list is itself enough to establish the cut-off`() {
-        testApp(setupData = { setup() }) { _ ->
-            transaction {
-                AllocationFixtures
-                    .newInvoice(BigDecimal("500.0000"), number = "RE-ALT")
-                    .apply { issueDate = LocalDateTime(2020, 1, 1, 0, 0) }
-                AllocationFixtures.newResolvedBankTransaction(BigDecimal("40.0000")).apply {
-                    valueDate = LocalDateTime(2020, 5, 5, 0, 0)
-                }
+        setup()
+        tx {
+            alloc
+                .newInvoice(BigDecimal("500.0000"), number = "RE-ALT")
+                .changed { issueDate = LocalDateTime(2020, 1, 1, 0, 0) }
+            alloc.newResolvedBankTransaction(BigDecimal("40.0000")).changed {
+                valueDate = LocalDateTime(2020, 5, 5, 0, 0)
+            }
+        }
+
+        // No get(), no update(), no finance endpoint at all — the list read is the first call.
+        val open = runBlocking { invoiceListService().list(InvoiceListDto.Bucket.OFFEN, 50, 0) }
+        val queue =
+            runBlocking {
+                allocationService().queue(AllocationDto.QueueFilter.NICHT_ZUGEORDNET, 50, 0)
             }
 
-            // No get(), no update(), no finance endpoint at all — the list read is the first call.
-            val open = runBlocking { invoiceListService().list(InvoiceListDto.Bucket.OFFEN, 50, 0) }
-            val queue =
-                runBlocking {
-                    allocationService().queue(AllocationDto.QueueFilter.NICHT_ZUGEORDNET, 50, 0)
-                }
-
-            assertEquals(
-                emptyList(),
-                open.items.map { it.invoiceNumber },
-                "a pre-Buchungsbeginn invoice must not be reported open just because nobody opened Zuordnung",
-            )
-            assertEquals(0L, open.bucketCounts["OFFEN"])
-            assertEquals(0, queue.items.size, "the queue must see the same cut-off")
-        }
+        assertEquals(
+            emptyList(),
+            open.items.map { it.invoiceNumber },
+            "a pre-Buchungsbeginn invoice must not be reported open just because nobody opened Zuordnung",
+        )
+        assertEquals(0L, open.bucketCounts["OFFEN"])
+        assertEquals(0, queue.items.size, "the queue must see the same cut-off")
     }
 }

@@ -1,88 +1,110 @@
 package org.example.project.features.cardTerminal.data.repository
 
 import kotlinx.datetime.LocalDateTime
-import org.example.project.features.cardTerminal.database.tables.CardSettlementTable
-import org.example.project.features.cardTerminal.domain.models.CardSettlement
-import org.example.project.features.cardTerminal.domain.models.CardSettlementDetail
-import org.example.project.features.cardTerminal.domain.models.CardTerminal
+import org.example.project.db.DatabaseEngine
+import org.example.project.ecr.db.EcrDatabases
+import org.example.project.features.cardTerminal.domain.models.CardSettlementDetailRecord
+import org.example.project.features.cardTerminal.domain.models.CardSettlementRecord
+import org.example.project.features.cardTerminal.domain.models.NewCardSettlement
+import org.example.project.features.cardTerminal.domain.models.NewCardSettlementDetail
 import org.example.project.features.cardTerminal.domain.repository.CardSettlementRepository
-import org.example.project.features.zBon.domain.models.ZBon
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.jdbc.*
 
 /**
- * Implementation of CardSettlementRepository using Exposed ORM.
+ * [CardSettlementRepository] on any [DatabaseEngine] (SQLite or PostgreSQL): one set
+ * of queries (`CardSettlement.sq`). Never opens a transaction; the calling service owns it.
  *
- * Provides data access operations for CardSettlement and CardSettlementDetail entities.
- * Returns plain entities; exceptions propagate naturally to the service layer.
+ * [now] supplies `created_at`; `settlement_time` is the caller's.
  */
-class CardSettlementRepositoryImpl : CardSettlementRepository {
-    override fun getById(id: Long): CardSettlement? = CardSettlement.findById(id)
+class CardSettlementRepositoryImpl(
+    private val engine: DatabaseEngine,
+    private val now: () -> LocalDateTime = ::currentTimeStamp,
+) : CardSettlementRepository {
+    private val queries = EcrDatabases.create(engine.driver).cardSettlementQueries
 
-    override fun getByZbonId(zbonId: Long): List<CardSettlement> = CardSettlement.find { CardSettlementTable.zbonId eq zbonId }.toList()
+    override fun listByZbon(zbonId: Long): List<CardSettlementRecord> = withDetails(queries.selectByZbon(zbonId, ::toHeader).executeAsList())
 
-    override fun getByTerminalId(terminalId: Long): List<CardSettlement> =
-        CardSettlement
-            .find {
-                CardSettlementTable.cardTerminalId eq terminalId
-            }.toList()
-
-    override fun getLastSettlementTime(terminalId: Long): LocalDateTime? =
-        CardSettlement
-            .find {
-                (CardSettlementTable.cardTerminalId eq terminalId) and
-                    (CardSettlementTable.success eq true)
-            }.orderBy(CardSettlementTable.settlementTime to SortOrder.DESC)
-            .firstOrNull()
-            ?.settlementTime
+    override fun lastSuccessfulSettlementTime(terminalId: Long): LocalDateTime? = queries.lastSuccessfulSettlementTime(terminalId).executeAsOne().MAX
 
     override fun create(
+        new: NewCardSettlement,
+        details: List<NewCardSettlementDetail>,
+    ): CardSettlementRecord {
+        queries.insert(
+            card_terminal_id = new.cardTerminalId,
+            zbon_id = new.zbonId,
+            settlement_time = new.settlementTime,
+            success = new.success,
+            result_code = new.resultCode.toLong(),
+            receipt_text = new.receiptText,
+            total_amount_cents = new.totalAmountCents,
+            total_transaction_count = new.totalTransactionCount.toLong(),
+            created_at = now(),
+        )
+        val id = engine.sql.lastInsertId()
+        details.forEach { detail ->
+            queries.insertDetail(
+                card_settlement_id = id,
+                card_type = detail.cardType.toLong(),
+                card_type_name = detail.cardTypeName,
+                transaction_count = detail.transactionCount.toLong(),
+                total_amount_cents = detail.totalAmountCents,
+            )
+        }
+        val header = checkNotNull(queries.selectById(id, ::toHeader).executeAsOneOrNull()) { "Card settlement $id vanished after its insert" }
+        return withDetails(listOf(header)).single()
+    }
+
+    /** Attaches the details of all [headers] with one query, each settlement's in id order. */
+    private fun withDetails(headers: List<CardSettlementRecord>): List<CardSettlementRecord> {
+        if (headers.isEmpty()) return headers
+        val bySettlement =
+            queries
+                .selectDetailsBySettlements(headers.map { it.id }, ::toDetail)
+                .executeAsList()
+                .groupBy { it.cardSettlementId }
+        return headers.map { it.copy(details = bySettlement[it.id].orEmpty()) }
+    }
+
+    @Suppress("LongParameterList") // the column list of a card_settlement row
+    private fun toHeader(
+        id: Long,
         cardTerminalId: Long,
         zbonId: Long?,
         settlementTime: LocalDateTime,
         success: Boolean,
-        resultCode: Int,
+        resultCode: Long,
         receiptText: String?,
         totalAmountCents: Long,
-        totalTransactionCount: Int,
-    ): CardSettlement {
-        val terminal =
-            CardTerminal.findById(cardTerminalId)
-                ?: throw NoSuchElementException("CardTerminal not found: $cardTerminalId")
-        val zbon =
-            zbonId?.let {
-                ZBon.findById(it) ?: throw NoSuchElementException("ZBon not found: $it")
-            }
-        return CardSettlement.new {
-            this.cardTerminal = terminal
-            this.zbon = zbon
-            this.settlementTime = settlementTime
-            this.success = success
-            this.resultCode = resultCode
-            this.receiptText = receiptText
-            this.totalAmountCents = totalAmountCents
-            this.totalTransactionCount = totalTransactionCount
-            this.createdAt = currentTimeStamp()
-        }
-    }
+        totalTransactionCount: Long,
+        createdAt: LocalDateTime,
+    ) = CardSettlementRecord(
+        id = id,
+        cardTerminalId = cardTerminalId,
+        zbonId = zbonId,
+        settlementTime = settlementTime,
+        success = success,
+        resultCode = resultCode.toInt(),
+        receiptText = receiptText,
+        totalAmountCents = totalAmountCents,
+        totalTransactionCount = totalTransactionCount.toInt(),
+        createdAt = createdAt,
+        details = emptyList(),
+    )
 
-    override fun createDetail(
+    private fun toDetail(
+        id: Long,
         cardSettlementId: Long,
-        cardType: Int,
+        cardType: Long,
         cardTypeName: String,
-        transactionCount: Int,
+        transactionCount: Long,
         totalAmountCents: Long,
-    ) {
-        val settlement =
-            CardSettlement.findById(cardSettlementId)
-                ?: throw NoSuchElementException("CardSettlement not found: $cardSettlementId")
-        CardSettlementDetail.new {
-            this.cardSettlement = settlement
-            this.cardType = cardType
-            this.cardTypeName = cardTypeName
-            this.transactionCount = transactionCount
-            this.totalAmountCents = totalAmountCents
-        }
-    }
+    ) = CardSettlementDetailRecord(
+        id = id,
+        cardSettlementId = cardSettlementId,
+        cardType = cardType.toInt(),
+        cardTypeName = cardTypeName,
+        transactionCount = transactionCount.toInt(),
+        totalAmountCents = totalAmountCents,
+    )
 }

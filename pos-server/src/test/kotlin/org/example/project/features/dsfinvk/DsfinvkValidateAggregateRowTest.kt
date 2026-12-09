@@ -9,20 +9,16 @@ import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.domain.enums.tse.TseSigningStatus
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.zBon.domain.models.ZBon
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.adminOrNew
 import org.example.project.testutils.testApp
 import org.example.project.testutils.testJson
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -35,8 +31,19 @@ import kotlin.test.assertTrue
  * closing warned "1 transactions are missing TSE signatures (1 cash book entries)" about a signature
  * that never existed. A real Kassenbuch entry without a signature must still be counted.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K validation — the Z-Bon aggregate row is not a missing signature (NF-3)")
 class DsfinvkValidateAggregateRowTest {
+    private lateinit var db: FiscalTestDb
+
+    @BeforeEach
+    fun openDb() {
+        db = FiscalTestDb.open()
+    }
+
+    @AfterEach
+    fun closeDb() = db.close()
+
     @Test
     fun `an unsigned Z-Bon aggregate row is not reported as a missing TSE signature`() =
         testAppWithClosing(aggregate = true) { client ->
@@ -66,56 +73,55 @@ class DsfinvkValidateAggregateRowTest {
         aggregate: Boolean,
         block: suspend (HttpClient) -> Unit,
     ) = testApp(
+        engine = { db.engine },
         setupData = {
-            transaction {
-                val now = currentTimeStamp()
-                Terminal.new {
-                    deviceId = "unknown"
-                    clientId = "TERM-TEST"
-                    registeredAt = now
-                    lastSeenAt = now
-                }
-                val admin = Employee.find { EmployeeTable.username eq "admin" }.firstOrNull() ?: TestData.createAdmin()
-                val shop = TestData.createShopInfo()
-                val z1 =
-                    ZBon.new {
-                        this.shopInfo = shop
-                        this.employee = admin
-                        this.startTime = LocalDateTime(2026, 9, 25, 8, 0)
-                        this.endTime = LocalDateTime(2026, 9, 25, 21, 0)
-                        this.cancelledAmount = BigDecimal.ZERO
-                        this.totalDiscounts = BigDecimal.ZERO
-                        this.totalPosRevenue = BigDecimal.ZERO
-                        this.adminTip = BigDecimal.ZERO
-                        this.openingBalance = BigDecimal.ZERO
-                        this.expenses = BigDecimal.ZERO
-                        this.cashRevenue = BigDecimal.ZERO
-                        this.closingBalance = BigDecimal.ZERO
-                        this.createdAt = LocalDateTime(2026, 9, 25, 21, 0)
-                        this.trainingRevenue = BigDecimal.ZERO
-                        this.trainingBillCount = 0
-                        this.refundAmount = BigDecimal.ZERO
-                        this.stornoBillCount = 0
-                        this.zbonNummer = 1
-                    }
-                KassenbuchHeader.new {
-                    this.shop = shop
-                    this.cashBook = CashBookRepositoryImpl().fiscalBookFor(shop)
-                    this.employee = admin
-                    this.entryType = KassenbuchEntryType.CASH_DEPOSIT
-                    this.belegNr = "2026-09-0001"
-                    this.belegDatum = "25.09.2026"
-                    this.belegtext = if (aggregate) "ZBon Nr. 1" else "Einlage"
-                    this.waehrung = "EUR"
-                    this.totalAmount = BigDecimal("5.00")
-                    this.currentBalance = BigDecimal("5.00")
-                    this.createdAt = LocalDateTime(2026, 9, 25, 21, 0)
-                    this.isLocked = true
-                    this.zBon = z1
-                    this.isZbonAggregate = aggregate
-                    this.tseSigningStatus = if (aggregate) TseSigningStatus.NOT_APPLICABLE else TseSigningStatus.PENDING
-                }
-            }
+            val now = currentTimeStamp()
+            db.fiscal.terminal(
+                deviceId = "unknown",
+                clientId = "TERM-TEST",
+                registeredAt = now,
+                lastSeenAt = now,
+            )
+            val admin = db.seed.adminOrNew()
+            val shop = db.seed.shop()
+            val z1 =
+                db.fiscal.zBon(
+                    shopId = shop.shopId,
+                    employeeId = admin.id,
+                    startTime = LocalDateTime(2026, 9, 25, 8, 0),
+                    endTime = LocalDateTime(2026, 9, 25, 21, 0),
+                    cancelledAmount = BigDecimal.ZERO,
+                    totalDiscounts = BigDecimal.ZERO,
+                    totalPosRevenue = BigDecimal.ZERO,
+                    adminTip = BigDecimal.ZERO,
+                    openingBalance = BigDecimal.ZERO,
+                    expenses = BigDecimal.ZERO,
+                    cashRevenue = BigDecimal.ZERO,
+                    closingBalance = BigDecimal.ZERO,
+                    createdAt = LocalDateTime(2026, 9, 25, 21, 0),
+                    trainingRevenue = BigDecimal.ZERO,
+                    trainingBillCount = 0,
+                    refundAmount = BigDecimal.ZERO,
+                    stornoBillCount = 0,
+                    zbonNummer = 1,
+                )
+            db.fiscal.kassenbuchHeader(
+                shopId = shop.shopId,
+                cashBookId = db.seed.fiscalBook(shop.shopId).id,
+                employeeId = admin.id,
+                entryType = KassenbuchEntryType.CASH_DEPOSIT,
+                belegNr = "2026-09-0001",
+                belegDatum = "25.09.2026",
+                belegtext = if (aggregate) "ZBon Nr. 1" else "Einlage",
+                waehrung = "EUR",
+                totalAmount = BigDecimal("5.00"),
+                currentBalance = BigDecimal("5.00"),
+                createdAt = LocalDateTime(2026, 9, 25, 21, 0),
+                isLocked = true,
+                zBonId = z1,
+                isZbonAggregate = aggregate,
+                tseSigningStatus = if (aggregate) TseSigningStatus.NOT_APPLICABLE else TseSigningStatus.PENDING,
+            )
         },
     ) { client -> block(client) }
 }

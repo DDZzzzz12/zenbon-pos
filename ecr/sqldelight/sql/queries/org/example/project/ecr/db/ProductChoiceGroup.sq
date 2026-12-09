@@ -1,0 +1,47 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- product_choice_group has a composite key and no generated id. updated_at has no DB default (Exposed
+-- clientDefault): every insert writes it. Every caller guards an empty IN list: it is not valid on
+-- every engine.
+
+-- A product's groups in display order; the group id breaks position ties.
+selectGroupIdsForProduct:
+SELECT group_id FROM product_choice_group WHERE product_id = ? ORDER BY sort_position, group_id;
+
+selectAll:
+SELECT product_id, group_id, sort_position, updated_at
+FROM product_choice_group
+ORDER BY product_id, sort_position, group_id;
+
+selectForProduct:
+SELECT product_id, group_id, sort_position, updated_at
+FROM product_choice_group
+WHERE product_id = ?
+ORDER BY sort_position, group_id;
+
+-- Strict, in the order a client applies them.
+selectUpdatedAfter:
+SELECT product_id, group_id, sort_position, updated_at
+FROM product_choice_group
+WHERE updated_at > :since
+ORDER BY updated_at, product_id, group_id;
+
+deleteForProduct:
+DELETE FROM product_choice_group WHERE product_id = ?;
+
+insert:
+INSERT INTO product_choice_group(product_id, group_id, sort_position, updated_at)
+VALUES (?, ?, ?, ?);
+
+countOne:
+SELECT COUNT(*) FROM product_choice_group WHERE product_id = :productId AND group_id = :groupId;
+
+maxSortPosition:
+SELECT MAX(sort_position) FROM product_choice_group WHERE product_id = ?;
+
+countForProducts:
+SELECT COUNT(*) FROM product_choice_group WHERE product_id IN :productIds AND group_id = :groupId;
+
+deleteForProducts:
+DELETE FROM product_choice_group WHERE product_id IN :productIds AND group_id = :groupId;

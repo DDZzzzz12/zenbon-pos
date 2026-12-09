@@ -8,6 +8,9 @@ package org.example.project.features.product.data.service
 
 import io.ktor.http.HttpStatusCode
 import kotlinx.datetime.LocalDateTime
+import org.example.project.catalog.ProductCategoryChange
+import org.example.project.catalog.ProductCategoryDraft
+import org.example.project.catalog.ProductCategoryRepository
 import org.example.project.core.domain.dto.product.ProductCategoryDto
 import org.example.project.core.domain.dto.setup.InitialSetupDto
 import org.example.project.core.domain.enums.setup.LogOperation
@@ -16,110 +19,116 @@ import org.example.project.core.domain.enums.websocket.DataChangeOperation
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.utils.SystemRecords
 import org.example.project.core.websocket.NotificationService
-import org.example.project.features.product.domain.repository.ProductCategoryRepository
+import org.example.project.db.Transactor
 import org.example.project.features.product.domain.service.ProductCategoryService
 import org.example.project.features.product.mapper.toResponse
 import org.example.project.infrastructure.errors.PosException
+import org.example.project.money.Decimal
+import org.example.project.money.DecimalEnvelope
+import org.example.project.money.MoneyException
 import org.example.project.utils.SystemRecordGuard
 import org.example.project.utils.builder.CsvReader
-import org.example.project.utils.dbQuery
-import org.example.project.utils.errorHandling.ExceptionConverter
+import org.example.project.utils.errorHandling.AuditSpec
+import org.example.project.utils.errorHandling.OperationAuditor
 import org.example.project.utils.formatter.toBigDecimal
 import org.example.project.utils.log.EntryLogConfig
 import org.example.project.utils.log.EntryLogData
-import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
 import org.slf4j.LoggerFactory
+import java.math.BigDecimal
+import java.math.RoundingMode
 
 class ProductCategoryServiceImpl(
     private val repository: ProductCategoryRepository,
+    private val tx: Transactor,
+    private val auditor: OperationAuditor,
 ) : ProductCategoryService {
+    private companion object {
+        /** Visibility a CSV-imported category gets (the old repository's default). */
+        const val DEFAULT_VISIBILITY = "EVERYWHERE"
+
+        /** The repository's own out-of-range message for `numeric(8,5)` sort positions. */
+        const val SORT_POSITION_RANGE_MESSAGE = "sortOrder must be between -999.99999 and 999.99999"
+    }
+
     private val logger = LoggerFactory.getLogger(ProductCategoryServiceImpl::class.java)
 
     override suspend fun getAllCategories(includeInactive: Boolean): List<ProductCategoryDto.ProductCategoryResponseDto> =
-        dbQuery {
-            repository.getAllCategories(includeInactive).map { it.toResponse() }
+        tx.run {
+            repository.all(includeInactive).map { it.toResponse() }
         }
-
-    override suspend fun getCategoriesByVisibility(visibilityScopes: List<String>): List<ProductCategoryDto.ProductCategoryResponseDto> {
-        logger.info("getCategoriesByVisibility: scopes=$visibilityScopes")
-        return dbQuery {
-            repository.getCategoriesByVisibility(visibilityScopes).map { it.toResponse() }
-        }
-    }
 
     override suspend fun getCategoryById(id: Int): ProductCategoryDto.ProductCategoryResponseDto =
-        dbQuery {
+        tx.run {
             val category =
-                repository.getCategoryById(id)
+                repository.byId(id)
                     ?: throw categoryNotFound(id.toLong())
             category.toResponse()
-        }
-
-    override suspend fun getActiveCategories(): List<ProductCategoryDto.ProductCategoryResponseDto> =
-        dbQuery {
-            repository.getActiveCategories().map { it.toResponse() }
         }
 
     override suspend fun createCategory(
         employeeId: String,
         request: ProductCategoryDto.CreateProductCategoryRequestDto,
-    ): ProductCategoryDto.ProductCategoryResponseDto =
-        ExceptionConverter.catchingThrows(
-            context = "createCategory(employeeId=$employeeId)",
-            employeeId = employeeId,
-            entryLogConfig =
-                EntryLogConfig(
-                    logType = ChangeEntityType.CATEGORY,
-                    logOperation = LogOperation.CREATE,
-                    extractLogData = { dto ->
-                        EntryLogData(dto.id.toString(), dto.name, "Created category '${dto.name}'")
-                    },
-                ),
-        ) {
-            dbQuery {
+    ): ProductCategoryDto.ProductCategoryResponseDto {
+        // The category and its entry-log row commit in one transaction (mutate); the notification follows the commit.
+        val category =
+            auditor.mutate(
+                spec = AuditSpec(context = "createCategory(employeeId=$employeeId)", employeeId = employeeId),
+                entryLog =
+                    EntryLogConfig(
+                        logType = ChangeEntityType.CATEGORY,
+                        logOperation = LogOperation.CREATE,
+                        extractLogData = { dto ->
+                            EntryLogData(dto.id.toString(), dto.name, "Created category '${dto.name}'")
+                        },
+                    ),
+            ) {
                 try {
                     request.validate()
                 } catch (e: IllegalArgumentException) {
                     throw validationFailed(e.message ?: "Invalid request")
                 }
 
-                val category =
-                    repository.createCategory(
-                        name = request.name.trim(),
-                        description = request.description?.trim(),
-                        isActive = request.isActive,
-                        visibility = request.visibility,
-                    )
-
-                val response = category.toResponse()
-                NotificationService.notifyDataChange(
-                    ChangeEntityType.CATEGORY,
-                    DataChangeOperation.CREATED,
-                    category.id.value.toLong(),
-                    excludeEmployeeId = employeeId,
-                )
-                response
+                repository
+                    .create(
+                        ProductCategoryDraft(
+                            id = null,
+                            name = request.name.trim(),
+                            enName = null,
+                            chName = null,
+                            description = request.description?.trim(),
+                            isActive = request.isActive,
+                            sortPosition = null,
+                            visibility = request.visibility,
+                        ),
+                    ).toResponse()
             }
-        }
+
+        NotificationService.notifyDataChange(
+            ChangeEntityType.CATEGORY,
+            DataChangeOperation.CREATED,
+            category.id.toLong(),
+            excludeEmployeeId = employeeId,
+        )
+        return category
+    }
 
     override suspend fun updateCategory(
         employeeId: String,
         id: Int,
         request: ProductCategoryDto.UpdateProductCategoryRequestDto,
-    ): ProductCategoryDto.ProductCategoryResponseDto =
-        ExceptionConverter.catchingThrows(
-            context = "updateCategory(id=$id, employeeId=$employeeId)",
-            employeeId = employeeId,
-            entryLogConfig =
-                EntryLogConfig(
-                    logType = ChangeEntityType.CATEGORY,
-                    logOperation = LogOperation.UPDATE,
-                    extractLogData = { dto ->
-                        EntryLogData(dto.id.toString(), dto.name, "Updated category '${dto.name}'")
-                    },
-                ),
-        ) {
-            dbQuery {
+    ): ProductCategoryDto.ProductCategoryResponseDto {
+        val category =
+            auditor.mutate(
+                spec = AuditSpec(context = "updateCategory(id=$id, employeeId=$employeeId)", employeeId = employeeId),
+                entryLog =
+                    EntryLogConfig(
+                        logType = ChangeEntityType.CATEGORY,
+                        logOperation = LogOperation.UPDATE,
+                        extractLogData = { dto ->
+                            EntryLogData(dto.id.toString(), dto.name, "Updated category '${dto.name}'")
+                        },
+                    ),
+            ) {
                 try {
                     request.validate()
                 } catch (e: IllegalArgumentException) {
@@ -127,36 +136,38 @@ class ProductCategoryServiceImpl(
                 }
 
                 requireNotSystemCategory(id, "changed")
-                val category =
-                    repository.updateCategory(
-                        id = id,
-                        name = request.name.trim(),
-                        enName = request.en,
-                        chName = request.ch,
-                        description = request.description?.trim(),
-                        isActive = request.isActive,
-                        visibility = request.visibility,
+                val updated =
+                    repository.update(
+                        id,
+                        ProductCategoryChange(
+                            name = request.name.trim(),
+                            enName = request.en,
+                            chName = request.ch,
+                            description = request.description?.trim(),
+                            isActive = request.isActive,
+                            sortPosition = null,
+                            visibility = request.visibility,
+                        ),
                     ) ?: throw categoryNotFound(id.toLong())
-
-                val response = category.toResponse()
-                NotificationService.notifyDataChange(
-                    ChangeEntityType.CATEGORY,
-                    DataChangeOperation.UPDATED,
-                    id.toLong(),
-                    excludeEmployeeId = employeeId,
-                )
-                response
+                updated.toResponse()
             }
-        }
+
+        NotificationService.notifyDataChange(
+            ChangeEntityType.CATEGORY,
+            DataChangeOperation.UPDATED,
+            id.toLong(),
+            excludeEmployeeId = employeeId,
+        )
+        return category
+    }
 
     override suspend fun deleteCategory(
         employeeId: String,
         id: Int,
     ) {
-        ExceptionConverter.catchingThrows(
-            context = "deleteCategory(id=$id, employeeId=$employeeId)",
-            employeeId = employeeId,
-            entryLogConfig =
+        auditor.mutate(
+            spec = AuditSpec(context = "deleteCategory(id=$id, employeeId=$employeeId)", employeeId = employeeId),
+            entryLog =
                 EntryLogConfig(
                     logType = ChangeEntityType.CATEGORY,
                     logOperation = LogOperation.DELETE,
@@ -165,18 +176,16 @@ class ProductCategoryServiceImpl(
                     },
                 ),
         ) {
-            dbQuery {
-                requireNotSystemCategory(id, "deleted")
-                requireNoActiveProducts(id)
-                repository.deleteCategory(id)
-                NotificationService.notifyDataChange(
-                    ChangeEntityType.CATEGORY,
-                    DataChangeOperation.DELETED,
-                    id.toLong(),
-                    excludeEmployeeId = employeeId,
-                )
-            }
+            requireNotSystemCategory(id, "deleted")
+            requireNoActiveProducts(id)
+            repository.delete(id)
         }
+        NotificationService.notifyDataChange(
+            ChangeEntityType.CATEGORY,
+            DataChangeOperation.DELETED,
+            id.toLong(),
+            excludeEmployeeId = employeeId,
+        )
     }
 
     override suspend fun getCategoriesUpdatedAfter(lastSyncTime: String): List<ProductCategoryDto.ProductCategoryResponseDto> {
@@ -186,9 +195,9 @@ class ProductCategoryServiceImpl(
             } catch (e: IllegalArgumentException) {
                 throw validationFailed("lastSyncTime must be ISO datetime (e.g., 2024-12-01T10:30:00)")
             }
-        return dbQuery {
+        return tx.run {
             repository
-                .getCategoriesUpdatedAfter(parsedDateTime)
+                .updatedAfter(parsedDateTime)
                 .filter { it.name != "VOUCHER" }
                 .map { it.toResponse() }
         }
@@ -199,20 +208,21 @@ class ProductCategoryServiceImpl(
         newSortPosition: Double,
         employeeId: String,
     ) {
-        dbQuery {
+        tx.run(write = true) {
             requireNotSystemCategory(categoryId.toInt(), "moved")
-            repository.updateCategorySortPosition(categoryId, newSortPosition)
+            repository.updateSortPosition(categoryId.toInt(), dragSortPosition(newSortPosition))
                 ?: throw categoryNotFound(categoryId)
-            NotificationService.notifyDataChange(
-                ChangeEntityType.CATEGORY,
-                DataChangeOperation.UPDATED,
-                categoryId,
-                excludeEmployeeId = employeeId,
-            )
         }
+        NotificationService.notifyDataChange(
+            ChangeEntityType.CATEGORY,
+            DataChangeOperation.UPDATED,
+            categoryId,
+            excludeEmployeeId = employeeId,
+        )
     }
 
     override suspend fun importCategoriesCsv(
+        employeeId: String,
         csvContent: ByteArray,
         overwrite: Boolean,
     ): InitialSetupDto.CsvImportResultDto {
@@ -241,29 +251,22 @@ class ProductCategoryServiceImpl(
             }
         }
 
-        // Reset PostgreSQL sequence after CSV import to prevent duplicate key violations
-        try {
-            dbQuery {
-                TransactionManager.current().exec(
-                    "SELECT setval('product_category_id_seq', COALESCE((SELECT MAX(id) FROM product_category), 1), true)",
-                )
-            }
-            logger.info("importCategoriesCsv: reset sequence for CATEGORY after CSV import")
-        } catch (e: Exception) {
-            logger.warn("importCategoriesCsv: failed to reset sequence for CATEGORY: ${e.message}")
-        }
-
         val skippedCount = csvData.size - successCount - errorCount
-        return InitialSetupDto.CsvImportResultDto(
-            totalRows = csvData.size,
-            successCount = successCount,
-            errorCount = errorCount,
-            skippedCount = skippedCount,
-            errors = errors,
-            dataType = "CATEGORY",
-            success = errorCount == 0,
-            message = buildImportMessage(successCount, errorCount, skippedCount),
-        )
+        val result =
+            InitialSetupDto.CsvImportResultDto(
+                totalRows = csvData.size,
+                successCount = successCount,
+                errorCount = errorCount,
+                skippedCount = skippedCount,
+                errors = errors,
+                dataType = "CATEGORY",
+                success = errorCount == 0,
+                message = buildImportMessage(successCount, errorCount, skippedCount),
+            )
+        return auditor.mutate(
+            spec = AuditSpec(context = "importCategoriesCsv(employeeId=$employeeId)", employeeId = employeeId),
+            entryLog = CatalogImportLog.config(ChangeEntityType.CATEGORY, "categories", "categories"),
+        ) { result }
     }
 
     /** [onSystemSkip] is called when an overwrite row targets a system category, which is left untouched and counts as skipped. */
@@ -281,32 +284,39 @@ class ProductCategoryServiceImpl(
             val sortOrder = rowMap["sort_position"]?.toDoubleOrNull()
             val isActive = rowMap["is_active"]?.toBoolean() ?: true
 
-            dbQuery {
+            val sortPosition = sortOrder?.let { toRepositorySortPosition(toBigDecimal(it)) }
+            tx.run(write = true) {
                 if (overwrite) {
-                    val existing = repository.getCategoryById(id)
+                    val existing = repository.byId(id)
                     if (existing != null && SystemRecords.isSystemCategory(existing.name)) {
                         logger.info("importCategoryRow: skipping system category id=$id")
                         onSystemSkip()
-                        return@dbQuery
+                        return@run
                     }
-                    repository.updateCategory(
-                        id = id,
-                        name = name,
-                        enName = enName,
-                        chName = chName,
-                        description = description,
-                        isActive = isActive,
-                        sortOrder = sortOrder?.let { toBigDecimal(it) },
+                    repository.update(
+                        id,
+                        ProductCategoryChange(
+                            name = name,
+                            enName = enName,
+                            chName = chName,
+                            description = description,
+                            isActive = isActive,
+                            sortPosition = sortPosition,
+                            visibility = null,
+                        ),
                     )
                 } else {
-                    repository.createCategory(
-                        id = id,
-                        name = name,
-                        enName = enName,
-                        chName = chName,
-                        description = description,
-                        isActive = isActive,
-                        sortOrder = sortOrder?.let { toBigDecimal(it) },
+                    repository.create(
+                        ProductCategoryDraft(
+                            id = id,
+                            name = name,
+                            enName = enName,
+                            chName = chName,
+                            description = description,
+                            isActive = isActive,
+                            sortPosition = sortPosition,
+                            visibility = DEFAULT_VISIBILITY,
+                        ),
                     )
                 }
                 Unit
@@ -338,15 +348,15 @@ class ProductCategoryServiceImpl(
 
     /**
      * Refuses to rename, deactivate or delete the PFAND and VOUCHER categories ([SystemRecords]).
-     * Deposits and voucher sales resolve them by name; the Pfand type service and the voucher
-     * bootstrap provision them through the repository, not through this service. An unknown id still
-     * answers 404.
+     * Deposits and voucher sales resolve them by name; the Pfand type service provisions its
+     * category through the repository (bypassing this service), the voucher bootstrap writes the
+     * category row directly. An unknown id still answers 404.
      */
     private fun requireNotSystemCategory(
         id: Int,
         action: String,
     ) {
-        val existing = repository.getCategoryById(id) ?: throw categoryNotFound(id.toLong())
+        val existing = repository.byId(id) ?: throw categoryNotFound(id.toLong())
         if (SystemRecords.isSystemCategory(existing.name)) {
             throw SystemRecordGuard.protectedRecord("Category", existing.name, action)
         }
@@ -362,7 +372,7 @@ class ProductCategoryServiceImpl(
      * delete for the same condition. An unknown id still answers 404, not 409.
      */
     private fun requireNoActiveProducts(id: Int) {
-        repository.getCategoryById(id) ?: throw categoryNotFound(id.toLong())
+        repository.byId(id) ?: throw categoryNotFound(id.toLong())
         val activeProducts = repository.countActiveProducts(id)
         if (activeProducts > 0) {
             throw PosException(
@@ -370,6 +380,31 @@ class ProductCategoryServiceImpl(
                 HttpStatusCode.Conflict,
                 "Category $id still contains $activeProducts active product(s); move or deactivate them before deleting the category",
             )
+        }
+    }
+
+    /**
+     * Converts a drag-reorder position to the repository's decimal at the service boundary. Rejects a
+     * non-finite value as the old repository did; [Double.toBigDecimal] (not [Double.toString])
+     * keeps exponent forms such as `1.0E-4`, which `Decimal.parse` refuses, working as before.
+     */
+    private fun dragSortPosition(value: Double): Decimal {
+        require(value.isFinite()) { "sortOrder must be a finite number" }
+        return toRepositorySortPosition(value.toBigDecimal())
+    }
+
+    /**
+     * Narrows [value] into the [Decimal] envelope. Excess fraction digits are rounded off (the
+     * `numeric(8,5)` column rounds them anyway); a value too large for the envelope is out of the
+     * column's range and fails with the repository's range message, as the old repository's check did.
+     */
+    private fun toRepositorySortPosition(value: BigDecimal): Decimal {
+        val bounded =
+            if (value.scale() > DecimalEnvelope.MAX_SCALE) value.setScale(DecimalEnvelope.MAX_SCALE, RoundingMode.HALF_UP) else value
+        return try {
+            Decimal.parse(bounded.toPlainString())
+        } catch (e: MoneyException) {
+            throw IllegalArgumentException(SORT_POSITION_RANGE_MESSAGE, e)
         }
     }
 

@@ -6,22 +6,22 @@ import org.example.project.core.domain.enums.kassenbuch.CorrectionRole
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.error.PosErrorCode
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.document.domain.models.Document
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
 import org.example.project.features.kassenbuch.domain.service.CashBookTransferService
 import org.example.project.features.kassenbuch.domain.service.KassenbuchService
-import org.example.project.features.setup.domain.models.ShopInfo
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TippedDayFixture
-import org.example.project.testutils.TippedDayFixture.Sale
-import org.example.project.testutils.testApp
-import org.example.project.testutils.testKassenbuchDocuments
+import org.example.project.testutils.seed.SeededTippedDay.Sale
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.ClosingTippedDay
+import org.example.project.testutils.seed.closing.documentRow
+import org.example.project.testutils.seed.closing.headerIds
+import org.example.project.testutils.seed.closing.headers
+import org.example.project.testutils.seed.currentBalance
+import org.example.project.testutils.seed.firstShop
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
@@ -40,9 +40,12 @@ import kotlin.test.assertTrue
  * one cent smaller goes through.
  */
 @DisplayName("Kassenminus guard on cash-book withdrawals (F59)")
+@Tag("testdb")
 class KassenbuchKassenminusGuardTest {
+    private lateinit var db: TestDbScope
+
     private val deviceId = "kassenminus-device"
-    private val fixture = TippedDayFixture(deviceId, "KMG")
+    private val fixture by lazy { ClosingTippedDay(db.seed, deviceId, "KMG") }
     private val cashDay = listOf(Sale("anna", "3.00"))
 
     @AfterEach
@@ -54,7 +57,10 @@ class KassenbuchKassenminusGuardTest {
 
     @Test
     fun `the fiscal Ladenkasse may pay out its not-yet-closed cash takings, and not a cent more`() =
-        testApp(setupData = { fixture.seed(cashDay) }) { _ ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(cashDay)
+        }) { _, _ ->
             val available = kassenbuch().getAvailableCash(null)
             assertDecimal("0", available.bookBalance)
             assertDecimal("23.00", available.unbookedCashTakings, "the drawer holds the cash bill")
@@ -71,7 +77,10 @@ class KassenbuchKassenminusGuardTest {
 
     @Test
     fun `a Tresor holds only its own entries - takings never count there`() =
-        testApp(setupData = { fixture.seed(cashDay) }) { _ ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(cashDay)
+        }) { _, _ ->
             val tresor = fixture.createBook("Tresor")
             assertDecimal("0", kassenbuch().getAvailableCash(tresor).availableCash, "the drawer's takings are not in the Tresor")
             assertRefused { book(KassenbuchEntryType.CASH_EXPENSE, "0.01", cashBookId = tresor) }
@@ -79,7 +88,10 @@ class KassenbuchKassenminusGuardTest {
 
     @Test
     fun `every withdrawal type is guarded`() =
-        testApp(setupData = { fixture.seed(cashDay) }) { _ ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(cashDay)
+        }) { _, _ ->
             val tresor = fixture.createBook("Tresor")
             fixture.fund(tresor, "10.00")
             val withdrawals =
@@ -102,7 +114,10 @@ class KassenbuchKassenminusGuardTest {
 
     @Test
     fun `an inflow is never refused, however empty the book`() =
-        testApp(setupData = { fixture.seed(cashDay) }) { _ ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(cashDay)
+        }) { _, _ ->
             val tresor = fixture.createBook("Tresor")
             book(KassenbuchEntryType.CASH_DEPOSIT, "5.00", cashBookId = tresor)
             assertDecimal("5.00", balance(tresor))
@@ -118,7 +133,10 @@ class KassenbuchKassenminusGuardTest {
      */
     @Test
     fun `the Storno of an Einlage whose cash was spent stays possible and shows the gap`() =
-        testApp(setupData = { fixture.seed(cashDay) }) { _ ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(cashDay)
+        }) { _, _ ->
             val tresor = fixture.createBook("Tresor")
             val deposit = book(KassenbuchEntryType.CASH_DEPOSIT, "10.00", cashBookId = tresor)
             book(KassenbuchEntryType.CASH_EXPENSE, "10.00", cashBookId = tresor)
@@ -136,8 +154,8 @@ class KassenbuchKassenminusGuardTest {
             )
 
             assertDecimal("-6.00", balance(tresor), "the reversal (−10) is exempt; the books now show the 6.00 that was never there")
-            transaction {
-                val reversal = KassenbuchHeader.all().single { it.correctionRole == CorrectionRole.REVERSAL }
+            run {
+                val reversal = db.headers().single { it.correctionRole == CorrectionRole.REVERSAL }
                 assertDecimal("-10.00", reversal.totalAmount.toPlainString())
             }
             // Negative control: the same 10.00 out of that book as an ordinary booking is refused.
@@ -147,7 +165,10 @@ class KassenbuchKassenminusGuardTest {
     /** The re-entry of a correction is a new booking: refused up front, BEFORE the Storno is booked. */
     @Test
     fun `a correction whose re-entry the book cannot cover is refused before anything is booked`() =
-        testApp(setupData = { fixture.seed(cashDay) }) { _ ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(cashDay)
+        }) { _, _ ->
             val tresor = fixture.createBook("Tresor")
             fixture.fund(tresor, "30.00")
             val expense = book(KassenbuchEntryType.CASH_EXPENSE, "15.00", cashBookId = tresor)
@@ -163,7 +184,10 @@ class KassenbuchKassenminusGuardTest {
     /** A Kassendifferenz records what was counted — reality. */
     @Test
     fun `a counted shortage is booked even when it takes the book below zero`() =
-        testApp(setupData = { fixture.seed(cashDay) }) { _ ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(cashDay)
+        }) { _, _ ->
             val result =
                 kassenbuch().recordCashCount(admin(), deviceId, KassenbuchDto.CashCountRequestDto(countedAmount = "3.00"))
             assertDecimal("-20.00", result.difference, "23.00 expected, 3.00 counted")
@@ -176,19 +200,17 @@ class KassenbuchKassenminusGuardTest {
 
     @Test
     fun `a transfer out of the Ladenkasse counts the drawer's takings and refuses more`() =
-        testApp(setupData = { fixture.seed(cashDay) }) { _ ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(cashDay)
+        }) { _, _ ->
             val tresor = fixture.createBook("Tresor")
             val fiscal =
-                transaction {
-                    org.example.project.features.kassenbuch.data.repository
-                        .CashBookRepositoryImpl()
-                        .fiscalBookFor(ShopInfo.all().first())
-                        .id.value
-                }
+                db.seed.fiscalBook(db.seed.firstShop().shopId).id
 
             val refused = assertRefused { transfer(fiscal, tresor, "23.01") }
             assertTrue(refused.message!!.contains("holds 23.00"), refused.message)
-            transaction { assertTrue(KassenbuchHeader.all().none { it.transferId != null }, "neither leg booked") }
+            run { assertTrue(db.headers().none { it.transferId != null }, "neither leg booked") }
 
             transfer(fiscal, tresor, "23.00") // negative control: the takings are in the drawer
             assertDecimal("23.00", balance(tresor))
@@ -201,18 +223,14 @@ class KassenbuchKassenminusGuardTest {
     private fun kassenbuch(): KassenbuchService = GlobalContext.get().get()
 
     private fun admin(): String =
-        transaction {
-            Employee
-                .all()
-                .first { it.username == "admin" }
-                .id.value
-                .toString()
-        }
+        db.seed
+            .employeeByUsername("admin")
+            .id
+            .toString()
 
-    private fun headerCount(): Long = transaction { KassenbuchHeader.all().count() }
+    private fun headerCount(): Long = db.headerIds().size.toLong()
 
-    private fun balance(cashBookId: Long?): String =
-        transaction { KassenbuchRepositoryImpl(testKassenbuchDocuments()).getCurrentBalance(ShopInfo.all().first(), cashBookId).toPlainString() }
+    private fun balance(cashBookId: Long?): String = db.seed.currentBalance(db.seed.firstShop().shopId, cashBookId).toPlainString()
 
     private fun entry(
         type: KassenbuchEntryType,
@@ -276,20 +294,7 @@ class KassenbuchKassenminusGuardTest {
     private var docCounter = 0
 
     private fun newDocument(): Long =
-        transaction {
-            Document
-                .new {
-                    this.filename = "beleg-${++docCounter}.pdf"
-                    this.fileType = "INVOICE"
-                    this.filePath = "/tmp/test/kmg-$docCounter.pdf"
-                    this.fileSize = 1024L
-                    this.uploadedAt = currentTimeStamp()
-                    this.uploadedBy = Employee.all().first { it.username == "admin" }
-                    this.isActive = true
-                    this.contentHash = "kmg-hash-$docCounter"
-                    this.mediaType = "application/pdf"
-                }.id.value
-        }
+        db.seed.documentRow("beleg-${++docCounter}.pdf", "/tmp/test/kmg-$docCounter.pdf", "kmg-hash-$docCounter", db.seed.employeeByUsername("admin").id)
 
     private suspend fun assertRefused(block: suspend () -> Unit): PosException {
         val refused = assertFailsWith<PosException> { block() }

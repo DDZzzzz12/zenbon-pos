@@ -20,19 +20,16 @@ import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.dto.document.DocumentDto
 import org.example.project.core.domain.enums.document.ProcessingStatus
 import org.example.project.core.domain.enums.document.StatementImportNotice
-import org.example.project.features.bank.database.tables.BankAccountTable
-import org.example.project.features.bank.domain.models.BankAccount
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
-import org.example.project.features.document.database.tables.BankStatementTable
-import org.example.project.features.document.domain.models.Document
-import org.example.project.features.setup.domain.models.ShopInfo
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.documents.bankAccount
+import org.example.project.testutils.seed.documents.bankAccountByIban
+import org.example.project.testutils.seed.documents.documentRecord
+import org.example.project.testutils.seed.documents.processingStatus
+import org.example.project.testutils.seed.documents.statementOf
+import org.example.project.testutils.seed.documents.transactionsOf
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.File
 import kotlin.test.assertEquals
@@ -61,10 +58,9 @@ import kotlin.test.assertNull
  * Lange). Provenance and licensing are recorded once, in `accounting/banking/src/test/resources/corpus/
  * README.md` — do not duplicate that record here.
  */
+@Tag("testdb")
 @DisplayName("Document upload — bank statements are parsed inline")
 class BankStatementUploadIntegrationTest {
-    private val repository = DocumentRepositoryImpl()
-
     private fun fixture(name: String): ByteArray =
         checkNotNull(javaClass.getResourceAsStream("/corpus/$name")) {
             "missing test fixture /corpus/$name"
@@ -156,36 +152,31 @@ class BankStatementUploadIntegrationTest {
     fun `uploading a camt file stores the statement and its transactions and marks the document COMPLETED`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 val documentId =
                     uploadAndGetDocumentId(client, "camt053-statement.xml", fixture("camt053-statement.xml"))
-
-                // A separate transaction from the upload's: reading back inside the writing one
-                // would hit Exposed's identity map rather than the stored rows.
-                transaction {
-                    val statement =
-                        assertNotNull(
-                            repository.getBankStatementBySourceDocument(documentId),
-                            "the uploaded CAMT file must have produced a statement",
-                        )
-                    assertEquals("camt053", statement.format)
-                    assertEquals("DE87200500001234567890", statement.accountIban)
-                    assertEquals(
-                        10,
-                        repository.getTransactions(statement.id.value).size,
-                        "all ten entries of the fixture must be stored",
+                val statement =
+                    assertNotNull(
+                        db.statementOf(documentId),
+                        "the uploaded CAMT file must have produced a statement",
                     )
-                    assertEquals(
-                        "COMPLETED",
-                        Document.findById(documentId)!!.processingStatus,
-                        "a document read as a bank statement must report COMPLETED",
-                    )
-                }
+                assertEquals("camt053", statement.format)
+                assertEquals("DE87200500001234567890", statement.accountIban)
+                assertEquals(
+                    10,
+                    db.transactionsOf(statement.id).size,
+                    "all ten entries of the fixture must be stored",
+                )
+                assertEquals(
+                    "COMPLETED",
+                    db.processingStatus(documentId),
+                    "a document read as a bank statement must report COMPLETED",
+                )
             }
         } finally {
             root.deleteRecursively()
@@ -201,32 +192,23 @@ class BankStatementUploadIntegrationTest {
     fun `a statement for a registered own IBAN is assigned to that account on upload`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-                transaction {
-                    BankAccount.new {
-                        shop = ShopInfo.all().first()
-                        iban = "DE87200500001234567890"
-                        bankName = "Hausbank"
-                        createdAt = currentTimeStamp()
-                    }
-                }
-            }) { client ->
+            testDbApp(setupData = { db ->
+                val shop = db.seed.shop().shopId
+                db.seed.admin()
+                db.seed.manager()
+                db.seed.bankAccount(shop, iban = "DE87200500001234567890", bankName = "Hausbank")
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 val documentId =
                     uploadAndGetDocumentId(client, "camt053-statement.xml", fixture("camt053-statement.xml"))
 
-                transaction {
-                    val statement = assertNotNull(repository.getBankStatementBySourceDocument(documentId))
-                    val account = BankAccount.find { BankAccountTable.iban eq "DE87200500001234567890" }.single()
-                    assertEquals(
-                        account.id.value,
-                        statement.bankAccount?.id?.value,
-                        "the statement must be under the registered account right after the upload",
-                    )
-                }
+                val statement = assertNotNull(db.statementOf(documentId))
+                val account = assertNotNull(db.bankAccountByIban("DE87200500001234567890"))
+                assertEquals(
+                    account.id,
+                    statement.bankAccountId,
+                    "the statement must be under the registered account right after the upload",
+                )
             }
         } finally {
             root.deleteRecursively()
@@ -237,19 +219,17 @@ class BankStatementUploadIntegrationTest {
     fun `a statement for an unregistered IBAN stays unassigned after upload`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 val documentId =
                     uploadAndGetDocumentId(client, "camt053-statement.xml", fixture("camt053-statement.xml"))
 
-                transaction {
-                    val statement = assertNotNull(repository.getBankStatementBySourceDocument(documentId))
-                    assertNull(statement.bankAccount, "an unknown IBAN is never auto-assigned or auto-created")
-                }
+                val statement = assertNotNull(db.statementOf(documentId))
+                assertNull(statement.bankAccountId, "an unknown IBAN is never auto-assigned or auto-created")
             }
         } finally {
             root.deleteRecursively()
@@ -260,11 +240,11 @@ class BankStatementUploadIntegrationTest {
     fun `a statement whose balances do not reconcile is not stored and the document is marked FAILED`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 // Broken in the test rather than committed as a second fixture, so the two files
                 // cannot drift: one entry amount is altered, leaving the stated closing balance
@@ -285,21 +265,19 @@ class BankStatementUploadIntegrationTest {
                 )
                 assertEquals(ProcessingStatus.FAILED, response.processingStatus)
 
-                transaction {
-                    assertNotNull(
-                        Document.findById(documentId),
-                        "the document must be stored even though its statement could not be read",
-                    )
-                    assertNull(
-                        repository.getBankStatementBySourceDocument(documentId),
-                        "a statement that does not reconcile must not be stored",
-                    )
-                    assertEquals(
-                        "FAILED",
-                        Document.findById(documentId)!!.processingStatus,
-                        "a statement that does not reconcile must report FAILED, not NONE",
-                    )
-                }
+                assertNotNull(
+                    db.documentRecord(documentId),
+                    "the document must be stored even though its statement could not be read",
+                )
+                assertNull(
+                    db.statementOf(documentId),
+                    "a statement that does not reconcile must not be stored",
+                )
+                assertEquals(
+                    "FAILED",
+                    db.processingStatus(documentId),
+                    "a statement that does not reconcile must report FAILED, not NONE",
+                )
             }
         } finally {
             root.deleteRecursively()
@@ -315,11 +293,11 @@ class BankStatementUploadIntegrationTest {
     fun `an overlapping statement is flagged on the import result and on the statement itself`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 val original = String(fixture("camt053-statement.xml"), Charsets.UTF_8)
                 val first = uploadAndGetResponse(client, "camt-a.xml", original.toByteArray(Charsets.UTF_8))
@@ -335,11 +313,9 @@ class BankStatementUploadIntegrationTest {
                 )
                 assertEquals(ProcessingStatus.COMPLETED, second.processingStatus, "an overlap is a hint, not a refusal")
 
-                transaction {
-                    val earlier = assertNotNull(repository.getBankStatementBySourceDocument(first.id))
-                    val later = assertNotNull(repository.getBankStatementBySourceDocument(second.id))
-                    assertEquals(earlier.id.value, later.readValues[BankStatementTable.overlappingStatementId]?.value)
-                }
+                val earlier = assertNotNull(db.statementOf(first.id))
+                val later = assertNotNull(db.statementOf(second.id))
+                assertEquals(earlier.id, later.overlappingStatementId)
             }
         } finally {
             root.deleteRecursively()
@@ -350,11 +326,11 @@ class BankStatementUploadIntegrationTest {
     fun `a plain scanned PDF leaves the processing status untouched and stores no statement`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 val documentId =
                     uploadAndGetDocumentId(
@@ -364,17 +340,15 @@ class BankStatementUploadIntegrationTest {
                         fileType = "INVOICE",
                     )
 
-                transaction {
-                    assertNull(
-                        repository.getBankStatementBySourceDocument(documentId),
-                        "a scan carries no statement, so none may be invented for it",
-                    )
-                    assertEquals(
-                        "NONE",
-                        Document.findById(documentId)!!.processingStatus,
-                        "NoStatementFound writes nothing: NONE is the column default",
-                    )
-                }
+                assertNull(
+                    db.statementOf(documentId),
+                    "a scan carries no statement, so none may be invented for it",
+                )
+                assertEquals(
+                    "NONE",
+                    db.processingStatus(documentId),
+                    "NoStatementFound writes nothing: NONE is the column default",
+                )
             }
         } finally {
             root.deleteRecursively()
@@ -391,11 +365,11 @@ class BankStatementUploadIntegrationTest {
     fun `a file uploaded as a bank statement that carries none says so on the response`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 // A broken CII invoice: the e-invoice parser FAILS it, the bank parser finds nothing.
                 val brokenInvoice = uploadAndGetResponse(client, "malformed.xml", fixture("malformed.xml"))
@@ -422,11 +396,11 @@ class BankStatementUploadIntegrationTest {
     fun `a camt file is parsed even when the client declares the wrong document type`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 val documentId =
                     uploadAndGetDocumentId(
@@ -437,12 +411,10 @@ class BankStatementUploadIntegrationTest {
                         fileType = "CONTRACTS",
                     )
 
-                transaction {
-                    assertNotNull(
-                        repository.getBankStatementBySourceDocument(documentId),
-                        "parsing must key off the bytes, never the client-declared fileType",
-                    )
-                }
+                assertNotNull(
+                    db.statementOf(documentId),
+                    "parsing must key off the bytes, never the client-declared fileType",
+                )
             }
         } finally {
             root.deleteRecursively()

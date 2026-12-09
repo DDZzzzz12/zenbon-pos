@@ -3,27 +3,28 @@ package org.example.project.features.timetracking.data.service
 import io.ktor.http.HttpStatusCode
 import org.example.project.core.domain.dto.timetracking.WageTypeDto
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
 import org.example.project.features.timetracking.domain.repository.WageTypeRepository
 import org.example.project.features.timetracking.domain.service.WageTypeService
 import org.example.project.features.timetracking.mapper.toListResponse
 import org.example.project.features.timetracking.mapper.toResponse
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 import org.slf4j.LoggerFactory
 import java.util.UUID
 
 class WageTypeServiceImpl(
     private val wageTypeRepository: WageTypeRepository,
+    private val tx: Transactor,
 ) : WageTypeService {
     private val logger = LoggerFactory.getLogger(WageTypeServiceImpl::class.java)
 
     override suspend fun getAll(): WageTypeDto.WageTypeListResponseDto =
-        dbQuery {
+        tx.run {
             wageTypeRepository.findAll().toListResponse()
         }
 
     override suspend fun getById(id: String): WageTypeDto.WageTypeResponseDto =
-        dbQuery {
+        tx.run {
             val wageType =
                 wageTypeRepository.findById(UUID.fromString(id))
                     ?: throw notFound()
@@ -36,7 +37,7 @@ class WageTypeServiceImpl(
         } catch (e: IllegalArgumentException) {
             throw validationFailed(e.message ?: "Invalid request")
         }
-        return dbQuery {
+        return tx.run(write = true) {
             val existing = wageTypeRepository.findByCode(request.code)
             if (existing != null) {
                 throw PosException(
@@ -55,7 +56,7 @@ class WageTypeServiceImpl(
         id: String,
         request: WageTypeDto.UpdateWageTypeRequestDto,
     ): WageTypeDto.WageTypeResponseDto =
-        dbQuery {
+        tx.run(write = true) {
             val updated =
                 wageTypeRepository.update(UUID.fromString(id), request.code, request.name, request.description, request.isDefault)
                     ?: throw notFound()
@@ -63,7 +64,7 @@ class WageTypeServiceImpl(
         }
 
     override suspend fun delete(id: String) {
-        dbQuery {
+        tx.run(write = true) {
             val deleted = wageTypeRepository.delete(UUID.fromString(id))
             if (!deleted) throw notFound()
         }

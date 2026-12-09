@@ -6,13 +6,14 @@ import io.ktor.http.*
 import io.ktor.http.content.*
 import kotlinx.serialization.json.*
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 
+@Tag("testdb")
 @DisplayName("Printer Location Routes")
 class PrinterLocationRoutesTest {
     @Nested
@@ -20,7 +21,7 @@ class PrinterLocationRoutesTest {
     inner class CreatePrinterLocation {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/printer-location") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -30,9 +31,9 @@ class PrinterLocationRoutesTest {
 
         @Test
         fun `returns 400 for invalid request body`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/printer-location") {
@@ -48,9 +49,9 @@ class PrinterLocationRoutesTest {
     inner class GetAllPrinterLocations {
         @Test
         fun `returns 200 with auth`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/printer-location") {
@@ -61,7 +62,7 @@ class PrinterLocationRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/printer-location")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -72,7 +73,7 @@ class PrinterLocationRoutesTest {
     inner class UpdatePrinterLocation {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.put("/api/printer-location/1") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -82,9 +83,9 @@ class PrinterLocationRoutesTest {
 
         @Test
         fun `returns 400 for invalid id format`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.put("/api/printer-location/not-a-number") {
@@ -100,16 +101,16 @@ class PrinterLocationRoutesTest {
     inner class DeletePrinterLocation {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.delete("/api/printer-location/1")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 for invalid id format`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.delete("/api/printer-location/not-a-number") {
@@ -124,16 +125,16 @@ class PrinterLocationRoutesTest {
     inner class ActivatePrinterLocation {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.patch("/api/printer-location/1/activate")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 for invalid id format`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.patch("/api/printer-location/not-a-number/activate") {

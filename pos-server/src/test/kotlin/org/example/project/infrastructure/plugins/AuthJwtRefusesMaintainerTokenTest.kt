@@ -10,8 +10,8 @@ import io.ktor.server.response.respondText
 import io.ktor.server.routing.get
 import org.example.project.core.security.JwtConfig
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
+import org.junit.jupiter.api.Tag
 import java.time.Instant
 import java.util.Date
 import java.util.UUID
@@ -23,6 +23,7 @@ import kotlin.test.assertEquals
  * route lives outside `/api`, so RouteAuthorizationPlugin does not look at it — only the provider
  * stands between the token and the handler.
  */
+@Tag("testdb")
 class AuthJwtRefusesMaintainerTokenTest {
     private val probe: io.ktor.server.routing.Route.() -> Unit = {
         authenticate("auth-jwt") { get("/__probe/protected") { call.respondText("reached") } }
@@ -30,7 +31,7 @@ class AuthJwtRefusesMaintainerTokenTest {
 
     @Test
     fun `an employee token reaches the probe - so the 401 below is meaningful`() =
-        testApp(setupData = { TestData.createAdmin() }, extraRoutes = probe) { client ->
+        testDbApp(setupData = { it.seed.admin() }, extraRoutes = probe) { client, _ ->
             val response = client.get("/__probe/protected") { bearerAuth(TestAuthHelper.loginAsAdmin(client)) }
             assertEquals(HttpStatusCode.OK, response.status)
             assertEquals("reached", response.bodyAsText())
@@ -38,14 +39,14 @@ class AuthJwtRefusesMaintainerTokenTest {
 
     @Test
     fun `a maintainer token does not become a principal on an auth-jwt route`() =
-        testApp(extraRoutes = probe) { client ->
+        testDbApp(extraRoutes = probe) { client, _ ->
             val response = client.get("/__probe/protected") { bearerAuth(JwtConfig.generateMaintainerToken(30)) }
             assertEquals(HttpStatusCode.Unauthorized, response.status)
         }
 
     @Test
     fun `a maintainer-typed token is refused even when it also carries an employeeNumber`() =
-        testApp(extraRoutes = probe) { client ->
+        testDbApp(extraRoutes = probe) { client, _ ->
             // The real maintainer token has no employeeNumber, so the test above passes on the provider's
             // employeeNumber check alone. This one passes only if the provider refuses the tokenType itself.
             val control = client.get("/__probe/protected") { bearerAuth(signedWithEmployeeNumber(tokenType = "access")) }

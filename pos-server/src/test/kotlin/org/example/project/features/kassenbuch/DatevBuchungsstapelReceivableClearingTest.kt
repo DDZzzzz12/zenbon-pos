@@ -7,35 +7,31 @@ import io.ktor.http.HttpStatusCode
 import org.example.project.core.domain.dto.datev.DatevAccountMappingDto
 import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.datev.Kontenrahmen
-import org.example.project.core.domain.enums.rTable.TableStatus
 import org.example.project.core.domain.enums.salesinvoice.RevenueOrigin
 import org.example.project.core.domain.enums.salesinvoice.SalesInvoiceStatus
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.utils.datev.DatevAccountMappingDefaults
 import org.example.project.export.datevbuchungsstapel.model.BuchungsstapelRowInput
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.bill.domain.models.BillVatDetail
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
 import org.example.project.features.kassenbuch.data.service.DatevBuchungsstapelMappingGate
 import org.example.project.features.kassenbuch.data.service.KassenbuchBuchungsstapelRowMapper
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.payment.domain.models.PaymentType
-import org.example.project.features.payment.domain.models.Vat
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.table.domain.models.RTable
-import org.example.project.features.table.domain.models.TableSession
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.testutils.testKassenbuchDocuments
+import org.example.project.testutils.seed.SeededTippedDay
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.fiscalRows
+import org.example.project.testutils.seed.closing.kassenbuchExportViews
+import org.example.project.testutils.seed.closing.receivableTender
+import org.example.project.testutils.seed.endSession
+import org.example.project.testutils.seed.firstShop
+import org.example.project.testutils.seed.fiscalTerminal
+import org.example.project.testutils.seed.tableSession
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
+import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
@@ -54,7 +50,7 @@ import java.time.LocalDate as JavaLocalDate
  * to `VatRateNormalizer.normalize(null)` -> null -> `Resolution.Legacy`, and
  * [KassenbuchBuchungsstapelRowMapper] throws 409 `DATEV_ACCOUNT_MAPPING_REQUIRED` on `Legacy` —
  * naming a mapping cell the operator cannot create, on a shop whose mapping is fully configured.
- * `getEntriesByDateRange` applies no `isZbonAggregate` filter, so **one** affected day failed the
+ * `KassenbuchExportSource` applies no `isZbonAggregate` filter, so **one** affected day failed the
  * whole month's export, and the Belege ZIP with it.
  *
  * The contra account needed no new mapping cell: the receivable's *opening* leg already books
@@ -66,7 +62,7 @@ import java.time.LocalDate as JavaLocalDate
  * **The Z-Bon is created by the real service, not hand-seeded**, for the reason
  * [DatevBuchungsstapelEmployeeTipTest] gives: a hand-built line could carry any `paymentTypeId` the
  * author imagines, including one production never emits. The pipeline below
- * (`getEntriesByDateRange` -> `mapHeader`) is exactly what
+ * (`KassenbuchExportSource` -> `mapHeader`) is exactly what
  * `DatevBuchungsstapelExportServiceImpl.generate` runs, minus the disk write and the export log.
  *
  * The mapping is passed straight to the mapper rather than seeded into settings: the
@@ -76,7 +72,10 @@ import java.time.LocalDate as JavaLocalDate
  * null-mapping refusal — those are different 409s carrying the same error code.
  */
 @DisplayName("DATEV Buchungsstapel — a day with a cash Forderungsausgleich still exports")
+@Tag("testdb")
 class DatevBuchungsstapelReceivableClearingTest {
+    private lateinit var db: TestDbScope
+
     private val deviceId = "datev-clearing-device"
 
     /** Ids of the receivable tenders seeded by [setupDay]; `tenderBId` stays 0 in the single case. */
@@ -113,10 +112,13 @@ class DatevBuchungsstapelReceivableClearingTest {
      */
     @Test
     fun `a cash receivable clearing exports and books against the tender that opened it`() =
-        testApp(setupData = { setupDay(secondTender = false) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            setupDay(secondTender = false)
+        }) { client, _ ->
             createClosing(client)
 
-            transaction {
+            run {
                 val rows = exportPeriodRows()
 
                 val settlement =
@@ -167,10 +169,13 @@ class DatevBuchungsstapelReceivableClearingTest {
      */
     @Test
     fun `a day clearing two receivable tenders emits one row per tender`() =
-        testApp(setupData = { setupDay(secondTender = true) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            setupDay(secondTender = true)
+        }) { client, _ ->
             createClosing(client)
 
-            transaction {
+            run {
                 val rows = exportPeriodRows()
                 val settlements = settlementRows(rows)
 
@@ -227,10 +232,13 @@ class DatevBuchungsstapelReceivableClearingTest {
      */
     @Test
     fun `an unresolvable opening tender is refused with a message about the invoice, not the mapping`() =
-        testApp(setupData = { setupDay(secondTender = false, splitAcrossOneBill = true) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            setupDay(secondTender = false, splitAcrossOneBill = true)
+        }) { client, _ ->
             createClosing(client)
 
-            transaction {
+            run {
                 val ex = assertFailsWith<PosException> { mapPeriod() }
                 assertEquals(
                     PosErrorCode.DATEV_ACCOUNT_MAPPING_REQUIRED,
@@ -298,20 +306,20 @@ class DatevBuchungsstapelReceivableClearingTest {
      * Runs the production Buchungsstapel pipeline over a window around today.
      *
      * The window is relative to `LocalDate.now()` because the Z-Bon stamps the aggregate with the
-     * current instant and `getEntriesByDateRange` filters on `createdAt`, not the operator-typed
+     * current instant and `KassenbuchExportSource` filters on `createdAt`, not the operator-typed
      * `belegDatum` — a hardcoded date would rot into an empty period rather than testing the export.
      */
     private fun mapPeriod(): List<BuchungsstapelRowInput> {
-        val shop = ShopInfo.all().first()
+        val shop = db.seed.firstShop()
         val today = JavaLocalDate.now()
         val headers =
-            KassenbuchRepositoryImpl(testKassenbuchDocuments()).getEntriesByDateRange(
-                shop = shop,
+            db.seed.kassenbuchExportViews(
+                shopId = shop.shopId,
                 startDate = today.minusDays(1).toString(),
                 endDate = today.plusDays(1).toString(),
             )
         assertTrue(
-            headers.any { it.isZbonAggregate },
+            headers.any { it.header.isZbonAggregate },
             "fixture sanity: the Z-Bon aggregate must fall inside the exported period, or this " +
                 "test would pass without ever mapping a clearing line",
         )
@@ -341,44 +349,31 @@ class DatevBuchungsstapelReceivableClearingTest {
         secondTender: Boolean,
         splitAcrossOneBill: Boolean = false,
     ) {
-        val shop = TestData.createShopInfo()
-        val admin = TestData.createAdmin(employeeNumber = "DBC_ADM", username = "admin")
-        val vat19 = TestData.createDefaultVatRates().first()
-        val cash = TestData.createPaymentType("Bar_DBC", isCash = true)
-        val onAccountA = TestData.createPaymentType("Auf Rechnung A", isCash = false)
-        val onAccountB = TestData.createPaymentType("Auf Rechnung B", isCash = false)
-        val tws = TestData.createTableWithSession("DBC1")
-        TestData.createFiscalRegisteredTerminal(deviceId = deviceId, clientId = "TERM-DBC")
+        val shop = db.seed.shop()
+        val admin = db.seed.admin(employeeNumber = "DBC_ADM", username = "admin")
+        val vat19 = db.seed.defaultVatRates().first()
+        val cash = db.seed.paymentType("Bar_DBC", isCash = true)
+        // `createsReceivable` is the flag that makes a tender open a receivable rather than take money; the
+        // H2 fixture set it on the entity after creating the tender, the repository takes it at create.
+        val onAccountA = db.seed.receivableTender("Auf Rechnung A")
+        val onAccountB = db.seed.receivableTender("Auf Rechnung B")
+        val tws = db.seed.tableSession("DBC1")
+        SeededTippedDay.fiscalTerminal(db.seed, deviceId, "TERM-DBC")
 
-        tenderAId = onAccountA.id.value
+        tenderAId = onAccountA.id
         // Mapped in BOTH multi-tender shapes. The ambiguous day must fail because the opening
         // tender is unresolvable, never because tender B has no cell.
-        tenderBId = if (secondTender || splitAcrossOneBill) onAccountB.id.value else 0L
+        tenderBId = if (secondTender || splitAcrossOneBill) onAccountB.id else 0L
 
-        transaction {
-            // H2 stand-in for the Postgres advisory lock used to serialize Z-Bon creation.
-            exec("CREATE ALIAS IF NOT EXISTS PG_ADVISORY_XACT_LOCK AS 'long pgAdvisoryXactLock(long key) { return key; }'")
+        // The session completed now and its table freed, as the H2 fixture set them.
+        db.seed.endSession(tws.tableId, tws.sessionId)
 
-            // `createsReceivable` is the flag that makes a tender open a receivable rather than take
-            // money; TestData has no parameter for it, so it is set here like the sibling suites do.
-            PaymentType.findById(onAccountA.id)!!.createsReceivable = true
-            PaymentType.findById(onAccountB.id)!!.createsReceivable = true
-
-            val now = currentTimeStamp()
-            val session = TableSession.findById(tws.session.id)!!
-            val table = RTable.findById(tws.table.id)!!
-            session.completed = true
-            session.endTime = now
-            table.currentSession = null
-            table.tableStatus = TableStatus.FREE
-
-            if (splitAcrossOneBill) {
-                openSplitAndClear(shop, admin, session, vat19, onAccountA, onAccountB, cash)
-            } else {
-                openAndClear(shop, admin, session, vat19, onAccountA, cash, gross = "50.00", net = "42.02", vat = "7.98", tag = "A")
-                if (secondTender) {
-                    openAndClear(shop, admin, session, vat19, onAccountB, cash, gross = "30.00", net = "25.21", vat = "4.79", tag = "B")
-                }
+        if (splitAcrossOneBill) {
+            openSplitAndClear(shop.shopId, admin.id, tws.sessionId, vat19, onAccountA.id, onAccountB.id, cash.id)
+        } else {
+            openAndClear(shop.shopId, admin.id, tws.sessionId, vat19, onAccountA.id, cash.id, gross = "50.00", net = "42.02", vat = "7.98", tag = "A")
+            if (secondTender) {
+                openAndClear(shop.shopId, admin.id, tws.sessionId, vat19, onAccountB.id, cash.id, gross = "30.00", net = "25.21", vat = "4.79", tag = "B")
             }
         }
     }
@@ -393,12 +388,12 @@ class DatevBuchungsstapelReceivableClearingTest {
      */
     @Suppress("LongParameterList")
     private fun openAndClear(
-        shop: ShopInfo,
-        employee: Employee,
-        session: TableSession,
-        vatRate: Vat,
-        receivableTender: PaymentType,
-        cashTender: PaymentType,
+        shopId: Long,
+        employeeId: UUID,
+        sessionId: Long,
+        vatId: String,
+        receivableTenderId: Long,
+        cashTenderId: Long,
         gross: String,
         net: String,
         vat: String,
@@ -406,69 +401,29 @@ class DatevBuchungsstapelReceivableClearingTest {
     ) {
         val now = currentTimeStamp()
         val amount = BigDecimal(gross)
+        val rows = db.fiscalRows
 
         val originalBill =
-            Bill.new {
-                this.employeeId = employee
-                this.tableSession = session
-                this.billNumber = "DBC-OPEN-$tag"
-                this.billAmount = amount
-                this.paidAmount = amount
-                this.tips = BigDecimal.ZERO
-                this.startTime = now
-                this.endTime = now
-            }
-        BillVatDetail.new {
-            this.bill = originalBill
-            this.vat = vatRate
-            this.netAmount = BigDecimal(net)
-            this.vatAmount = BigDecimal(vat)
-            this.totalAmount = amount
-        }
-        Payment.new {
-            this.bill = originalBill
-            this.paymentType = receivableTender
-            this.amount = amount
-            this.currency = "EUR"
-            this.paymentStatus = PaymentStatus.COMPLETED
-            this.paymentTime = now
-            // The leg that makes this a receivable at all — what `receivableTenderOf` reads back.
-            this.createsReceivable = true
-        }
+            rows.bill(employeeId, sessionId, "DBC-OPEN-$tag", amount, amount, now, now, tips = BigDecimal.ZERO)
+        rows.billVatDetail(originalBill, vatId, vatAmount = BigDecimal(vat), netAmount = BigDecimal(net), totalAmount = amount)
+        // The leg that makes this a receivable at all — what `receivableTenderOf` reads back.
+        rows.payment(originalBill, receivableTenderId, amount, PaymentStatus.COMPLETED, now, "EUR", createsReceivable = true)
 
         val invoice =
-            SalesInvoice.new {
-                this.shop = shop
-                this.revenueOrigin = RevenueOrigin.POS_RECEIVABLE
-                this.status = SalesInvoiceStatus.ISSUED
-                this.buyerName = "Catering $tag GmbH"
-                this.issueDate = now
-                this.serviceDate = now
-                this.billId = originalBill.id
-            }
+            rows.salesInvoice(
+                shopId = shopId,
+                revenueOrigin = RevenueOrigin.POS_RECEIVABLE,
+                status = SalesInvoiceStatus.ISSUED,
+                buyerName = "Catering $tag GmbH",
+                issueDate = now,
+                serviceDate = now,
+                billId = originalBill,
+            )
 
         val clearingBill =
-            Bill.new {
-                this.employeeId = employee
-                this.tableSession = session
-                this.billNumber = "DBC-CLR-$tag"
-                this.billAmount = amount
-                this.paidAmount = amount
-                this.tips = BigDecimal.ZERO
-                this.startTime = now
-                this.endTime = now
-                this.clearsSalesInvoiceId = invoice.id.value
-            }
-        Payment.new {
-            this.bill = clearingBill
-            this.paymentType = cashTender
-            this.amount = amount
-            this.currency = "EUR"
-            this.paymentStatus = PaymentStatus.COMPLETED
-            this.paymentTime = now
-            // A clearing tender never opens a receivable — it settles one.
-            this.createsReceivable = false
-        }
+            rows.bill(employeeId, sessionId, "DBC-CLR-$tag", amount, amount, now, now, tips = BigDecimal.ZERO, clearsSalesInvoiceId = invoice)
+        // A clearing tender never opens a receivable — it settles one.
+        rows.payment(clearingBill, cashTenderId, amount, PaymentStatus.COMPLETED, now, "EUR", createsReceivable = false)
     }
 
     /**
@@ -483,83 +438,41 @@ class DatevBuchungsstapelReceivableClearingTest {
      */
     @Suppress("LongParameterList")
     private fun openSplitAndClear(
-        shop: ShopInfo,
-        employee: Employee,
-        session: TableSession,
-        vatRate: Vat,
-        receivableTenderA: PaymentType,
-        receivableTenderB: PaymentType,
-        cashTender: PaymentType,
+        shopId: Long,
+        employeeId: UUID,
+        sessionId: Long,
+        vatId: String,
+        receivableTenderA: Long,
+        receivableTenderB: Long,
+        cashTender: Long,
     ) {
         val now = currentTimeStamp()
         val gross = BigDecimal("50.00")
+        val rows = db.fiscalRows
 
-        val originalBill =
-            Bill.new {
-                this.employeeId = employee
-                this.tableSession = session
-                this.billNumber = "DBC-OPEN-SPLIT"
-                this.billAmount = gross
-                this.paidAmount = gross
-                this.tips = BigDecimal.ZERO
-                this.startTime = now
-                this.endTime = now
-            }
-        BillVatDetail.new {
-            this.bill = originalBill
-            this.vat = vatRate
-            this.netAmount = BigDecimal("42.02")
-            this.vatAmount = BigDecimal("7.98")
-            this.totalAmount = gross
-        }
-        // The two legs that make the opening tender ambiguous. Distinct loop-variable names on
-        // purpose: `Payment` has its own `amount`, and an Exposed builder's receiver shadows.
+        val originalBill = rows.bill(employeeId, sessionId, "DBC-OPEN-SPLIT", gross, gross, now, now, tips = BigDecimal.ZERO)
+        rows.billVatDetail(originalBill, vatId, vatAmount = BigDecimal("7.98"), netAmount = BigDecimal("42.02"), totalAmount = gross)
+        // The two legs that make the opening tender ambiguous.
         listOf(
             receivableTenderA to BigDecimal("30.00"),
             receivableTenderB to BigDecimal("20.00"),
         ).forEach { (tender, legAmount) ->
-            Payment.new {
-                this.bill = originalBill
-                this.paymentType = tender
-                this.amount = legAmount
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-                this.createsReceivable = true
-            }
+            rows.payment(originalBill, tender, legAmount, PaymentStatus.COMPLETED, now, "EUR", createsReceivable = true)
         }
 
         val invoice =
-            SalesInvoice.new {
-                this.shop = shop
-                this.revenueOrigin = RevenueOrigin.POS_RECEIVABLE
-                this.status = SalesInvoiceStatus.ISSUED
-                this.buyerName = "Catering Split GmbH"
-                this.issueDate = now
-                this.serviceDate = now
-                this.billId = originalBill.id
-            }
+            rows.salesInvoice(
+                shopId = shopId,
+                revenueOrigin = RevenueOrigin.POS_RECEIVABLE,
+                status = SalesInvoiceStatus.ISSUED,
+                buyerName = "Catering Split GmbH",
+                issueDate = now,
+                serviceDate = now,
+                billId = originalBill,
+            )
 
         val clearingBill =
-            Bill.new {
-                this.employeeId = employee
-                this.tableSession = session
-                this.billNumber = "DBC-CLR-SPLIT"
-                this.billAmount = gross
-                this.paidAmount = gross
-                this.tips = BigDecimal.ZERO
-                this.startTime = now
-                this.endTime = now
-                this.clearsSalesInvoiceId = invoice.id.value
-            }
-        Payment.new {
-            this.bill = clearingBill
-            this.paymentType = cashTender
-            this.amount = gross
-            this.currency = "EUR"
-            this.paymentStatus = PaymentStatus.COMPLETED
-            this.paymentTime = now
-            this.createsReceivable = false
-        }
+            rows.bill(employeeId, sessionId, "DBC-CLR-SPLIT", gross, gross, now, now, tips = BigDecimal.ZERO, clearsSalesInvoiceId = invoice)
+        rows.payment(clearingBill, cashTender, gross, PaymentStatus.COMPLETED, now, "EUR", createsReceivable = false)
     }
 }

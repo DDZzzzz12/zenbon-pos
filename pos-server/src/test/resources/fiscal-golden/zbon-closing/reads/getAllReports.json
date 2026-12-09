@@ -1,0 +1,239 @@
+[
+    {
+        "id": 1,
+        "zbonNummer": 1,
+        "shopInfoId": 1,
+        "shopName": "Test Shop",
+        "shopAddress": "123 Test Street",
+        "shopCity": "Test City",
+        "shopZipCode": "12345",
+        "shopCountry": "DE",
+        "shopTaxNumber": "12345/67890",
+        "employeeNumber": "GOLD_ADM",
+        "startTime": "2026-03-02T00:00",
+        "endTime": "2026-03-02T22:00",
+        "cancelledAmount": "2.00",
+        "refundAmount": "44.00",
+        "stornoBillCount": 2,
+        "rebookStornoCount": 1,
+        "rebookStornoAmount": "23.00",
+        "totalDiscounts": "3.44",
+        "totalPromotions": "3.44",
+        "promotionBreakdown": [
+            {
+                "promotionId": 1,
+                "promotionName": "10 % on BSC_MIX 0",
+                "discountType": "PERCENTAGE",
+                "timesApplied": 1,
+                "totalDeducted": "2.00"
+            },
+            {
+                "promotionId": 2,
+                "promotionName": "5 % off the bill",
+                "discountType": "PERCENTAGE",
+                "timesApplied": 1,
+                "totalDeducted": "1.44"
+            }
+        ],
+        "adminTip": "2.00",
+        "totalRevenue": "189.36",
+        "totalReceivableCleared": "0.00",
+        "openingBalance": "0.00",
+        "expenses": "-84.55",
+        "closingBalance": "0.00",
+        "createdAt": "2026-03-02T22:00",
+        "vatGroups": [
+            {
+                "vatRate": "19.00",
+                "vatClass": "Normal",
+                "netAmount": "124.76",
+                "vatAmount": "23.69",
+                "grossAmount": "148.45"
+            },
+            {
+                "vatRate": "7.00",
+                "vatClass": "Reduced",
+                "netAmount": "10.20",
+                "vatAmount": "0.71",
+                "grossAmount": "10.91"
+            },
+            {
+                "vatRate": "0.00",
+                "vatClass": "Zero",
+                "netAmount": "30.00",
+                "vatAmount": "0.00",
+                "grossAmount": "30.00"
+            }
+        ],
+        "paymentSummary": [
+            {
+                "paymentName": "Cash_GOLD",
+                "currency": "EUR",
+                "amount": "95.10"
+            },
+            {
+                "paymentName": "Card_GOLD",
+                "currency": "EUR",
+                "amount": "22.00"
+            },
+            {
+                "paymentName": "Gutschein VOU",
+                "currency": "EUR",
+                "amount": "10.00"
+            },
+            {
+                "paymentName": "Bar VOU",
+                "currency": "EUR",
+                "amount": "15.00"
+            },
+            {
+                "paymentName": "Bar REB",
+                "currency": "EUR",
+                "amount": "24.50"
+            },
+            {
+                "paymentName": "Bar MIX",
+                "currency": "CHF",
+                "amount": "20.00"
+            },
+            {
+                "paymentName": "EC MIX",
+                "currency": "CHF",
+                "amount": "9.26"
+            }
+        ],
+        "employeeSummaries": [
+            {
+                "id": 1,
+                "employeeNumber": "GOLD_W0",
+                "employeeName": "gold_anna",
+                "role": "MANAGER",
+                "amount": "3.00",
+                "totalRevenue": "20.00",
+                "paymentBreakdown": [
+                    {
+                        "paymentName": "Cash_GOLD",
+                        "currency": "EUR",
+                        "amount": "23.00"
+                    }
+                ],
+                "ownerTip": false
+            },
+            {
+                "id": 2,
+                "employeeNumber": "GOLD_W1",
+                "employeeName": "gold_bert",
+                "role": "MANAGER",
+                "amount": "2.00",
+                "totalRevenue": "20.00",
+                "paymentBreakdown": [
+                    {
+                        "paymentName": "Card_GOLD",
+                        "currency": "EUR",
+                        "amount": "22.00"
+                    }
+                ],
+                "ownerTip": false
+            },
+            {
+                "id": 3,
+                "employeeNumber": "BSC_AMIX",
+                "employeeName": "bsc_aMIX",
+                "role": "ADMIN",
+                "amount": "0.00",
+                "totalRevenue": "27.26",
+                "paymentBreakdown": [
+                    {
+                        "paymentName": "Bar MIX",
+                        "currency": "CHF",
+                        "amount": "20.00"
+                    },
+                    {
+                        "paymentName": "EC MIX",
+                        "currency": "CHF",
+                        "amount": "9.26"
+                    }
+                ],
+                "ownerTip": false
+            },
+            {
+                "id": 4,
+                "employeeNumber": "BSC_MVOU",
+                "employeeName": "bsc_mVOU",
+                "role": "MANAGER",
+                "amount": "0.00",
+                "totalRevenue": "25.00",
+                "paymentBreakdown": [
+                    {
+                        "paymentName": "Gutschein VOU",
+                        "currency": "EUR",
+                        "amount": "10.00"
+                    },
+                    {
+                        "paymentName": "Bar VOU",
+                        "currency": "EUR",
+                        "amount": "15.00"
+                    }
+                ],
+                "ownerTip": false
+            },
+            {
+                "id": 5,
+                "employeeNumber": "GOLD_ADM",
+                "employeeName": "admin",
+                "role": "ADMIN",
+                "amount": "0.00",
+                "totalRevenue": "72.10",
+                "paymentBreakdown": [
+                    {
+                        "paymentName": "Cash_GOLD",
+                        "currency": "EUR",
+                        "amount": "72.10"
+                    }
+                ],
+                "ownerTip": false
+            },
+            {
+                "id": 6,
+                "employeeNumber": "BSC_MREB",
+                "employeeName": "bsc_mREB",
+                "role": "MANAGER",
+                "amount": "1.50",
+                "totalRevenue": "23.00",
+                "paymentBreakdown": [
+                    {
+                        "paymentName": "Bar REB",
+                        "currency": "EUR",
+                        "amount": "24.50"
+                    }
+                ],
+                "ownerTip": false
+            }
+        ],
+        "vouchers": [
+            {
+                "id": 1,
+                "voucherNumber": "G2026-0001",
+                "originalValue": "30.00",
+                "employeeNumber": "GOLD_ADM"
+            }
+        ],
+        "voucherRedeems": [
+            {
+                "id": 1,
+                "voucherNumber": "EXT-BSC-1",
+                "voucherSource": "EXTERNAL",
+                "redeemedAmount": "10.00",
+                "remainingValue": null,
+                "redeemedAt": "2026-03-02T10:30",
+                "billId": 4,
+                "paymentId": 5
+            }
+        ],
+        "totalEmployeeTips": "6.50",
+        "trainingRevenue": "12.00",
+        "trainingBillCount": 1,
+        "kassenbuchSummaryDto": null,
+        "tipPayouts": []
+    }
+]

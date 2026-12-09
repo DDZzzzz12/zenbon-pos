@@ -7,17 +7,17 @@ import org.example.project.core.domain.dto.order.OrderDto
 import org.example.project.core.domain.dto.order.OrderItemDto
 import org.example.project.core.domain.dto.tse.TseConfigDto
 import org.example.project.core.domain.enums.setup.TseMode
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
 import org.example.project.features.order.domain.service.OrderService
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.testutils.TestData
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.tableSession
 import org.example.project.testutils.testApp
-import org.example.project.testutils.testJson
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.io.ByteArrayInputStream
@@ -48,36 +48,46 @@ import kotlin.test.assertTrue
  * level, and the same goods then appear on the Beleg as `10,00` plus a separate `Rabatt −2,00`.
  * The two Vorgänge for the same goods disagree in shape.
  */
+@Tag("testdb")
 @DisplayName("Bonpos_Preisfindung for pre-discounted order lines (M4)")
 class DsfinvkOrderDiscountPreisfindungTest {
+    private lateinit var db: FiscalTestDb
+
+    @BeforeEach
+    fun openDb() {
+        db = FiscalTestDb.open()
+    }
+
+    @AfterEach
+    fun closeDb() = db.close()
+
     private val deviceId = "preisfindung-device"
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @Test
     fun `a discounted order line records its base price and reduction`() =
         testApp(
+            engine = { db.engine },
             setupData = {
-                val manager = TestData.createManager(employeeNumber = "PF_MGR", username = "pf_mgr")
-                val shop = TestData.createShopInfo()
-                TestData.createDefaultVatRates()
-                val tws = TestData.createTableWithSession("PFIND")
-                val category = TestData.createCategory("Preisfindung Cat")
+                val manager = db.seed.manager(employeeNumber = "PF_MGR", username = "pf_mgr")
+                val shop = db.seed.shop()
+                db.seed.defaultVatRates()
+                val tws = db.seed.tableSession("PFIND")
+                val category = db.seed.category("Preisfindung Cat")
                 val product =
-                    TestData.createProduct(
-                        categoryId = category.id.value,
+                    db.seed.createProduct(
+                        categoryId = category.id,
                         productName = "Preisfindung Product",
                         productNumber = "PFIND",
                         price = BigDecimal("10.0000"),
                     )
-                transaction {
-                    val now = currentTimeStamp()
-                    Terminal.new {
-                        this.deviceId = this@DsfinvkOrderDiscountPreisfindungTest.deviceId
-                        this.clientId = "TERM-PFIND"
-                        this.registeredAt = now
-                        this.lastSeenAt = now
-                    }
-                }
+                val now = currentTimeStamp()
+                db.fiscal.terminal(
+                    deviceId = this@DsfinvkOrderDiscountPreisfindungTest.deviceId,
+                    clientId = "TERM-PFIND",
+                    registeredAt = now,
+                    lastSeenAt = now,
+                )
                 runBlocking {
                     ShopConfigurationManager.setTseConfig(
                         TseConfigDto.TseConfig(
@@ -93,23 +103,23 @@ class DsfinvkOrderDiscountPreisfindungTest {
                     GlobalContext.get().get<OrderService>().createOrder(
                         request =
                             OrderDto.CreateOrderRequestDto(
-                                tableInfoId = tws.session.id.value,
+                                tableInfoId = tws.sessionId,
                                 orderItems =
                                     listOf(
                                         OrderItemDto.CreateOrderItemRequestDto(
-                                            productId = product.id.value,
+                                            productId = product.id,
                                             unitPrice = "10.0",
                                             discount = 0.80,
                                         ),
                                     ),
                             ),
-                        employeeId = manager.id.value.toString(),
+                        employeeId = manager.id.toString(),
                         deviceId = deviceId,
                         actorCapabilities = emptySet(),
                     )
                 }
 
-                TestData.createZBonFullDay(shop, manager)
+                db.fiscal.zBonFullDay(shop.shopId, manager.id)
 
                 val zip =
                     runBlocking {
@@ -159,28 +169,27 @@ class DsfinvkOrderDiscountPreisfindungTest {
     @Test
     fun `an undiscounted order line gets no Preisfindung rows`() =
         testApp(
+            engine = { db.engine },
             setupData = {
-                val manager = TestData.createManager(employeeNumber = "PF_MG2", username = "pf_mg2")
-                val shop = TestData.createShopInfo()
-                TestData.createDefaultVatRates()
-                val tws = TestData.createTableWithSession("PFIND2")
-                val category = TestData.createCategory("Preisfindung Cat2")
+                val manager = db.seed.manager(employeeNumber = "PF_MG2", username = "pf_mg2")
+                val shop = db.seed.shop()
+                db.seed.defaultVatRates()
+                val tws = db.seed.tableSession("PFIND2")
+                val category = db.seed.category("Preisfindung Cat2")
                 val product =
-                    TestData.createProduct(
-                        categoryId = category.id.value,
+                    db.seed.createProduct(
+                        categoryId = category.id,
                         productName = "Preisfindung Product2",
                         productNumber = "PFIND2",
                         price = BigDecimal("10.0000"),
                     )
-                transaction {
-                    val now = currentTimeStamp()
-                    Terminal.new {
-                        this.deviceId = this@DsfinvkOrderDiscountPreisfindungTest.deviceId + "2"
-                        this.clientId = "TERM-PFIND2"
-                        this.registeredAt = now
-                        this.lastSeenAt = now
-                    }
-                }
+                val now = currentTimeStamp()
+                db.fiscal.terminal(
+                    deviceId = this@DsfinvkOrderDiscountPreisfindungTest.deviceId + "2",
+                    clientId = "TERM-PFIND2",
+                    registeredAt = now,
+                    lastSeenAt = now,
+                )
                 runBlocking {
                     ShopConfigurationManager.setTseConfig(
                         TseConfigDto.TseConfig(
@@ -194,22 +203,22 @@ class DsfinvkOrderDiscountPreisfindungTest {
                     GlobalContext.get().get<OrderService>().createOrder(
                         request =
                             OrderDto.CreateOrderRequestDto(
-                                tableInfoId = tws.session.id.value,
+                                tableInfoId = tws.sessionId,
                                 orderItems =
                                     listOf(
                                         OrderItemDto.CreateOrderItemRequestDto(
-                                            productId = product.id.value,
+                                            productId = product.id,
                                             unitPrice = "10.0",
                                         ),
                                     ),
                             ),
-                        employeeId = manager.id.value.toString(),
+                        employeeId = manager.id.toString(),
                         deviceId = deviceId + "2",
                         actorCapabilities = emptySet(),
                     )
                 }
 
-                TestData.createZBonFullDay(shop, manager)
+                db.fiscal.zBonFullDay(shop.shopId, manager.id)
 
                 val zip =
                     runBlocking {

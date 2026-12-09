@@ -1,36 +1,39 @@
 package org.example.project.features.promotion.mapper
 
 import org.example.project.core.domain.dto.promotion.PromotionDto
-import org.example.project.features.promotion.domain.models.BillPromotion
-import org.example.project.features.promotion.domain.models.Promotion
+import org.example.project.features.bill.mapper.BillPromotionView
+import org.example.project.features.promotion.domain.models.PromotionRecord
 import org.example.project.utils.formatter.formatDecimal
+import org.example.project.utils.toBigDecimal
 
-fun Promotion.toResponseDto(): PromotionDto.PromotionResponseDto =
+/** [createdByNumber] is the creator's employee number, which the record (holding the id) cannot know. */
+fun PromotionRecord.toResponseDto(createdByNumber: String): PromotionDto.PromotionResponseDto =
     PromotionDto.PromotionResponseDto(
-        id = this.id.value,
+        id = this.id,
         name = this.name,
         description = this.description,
         discountType = this.discountType.name,
-        discountValue = formatDecimal(this.discountValue),
+        discountValue = formatDecimal(this.discountValue.toBigDecimal()),
         scope = this.scope.name,
-        targetProductId = this.targetProduct?.id?.value,
-        targetProductName = this.targetProduct?.name,
+        targetProductId = this.targetProductId,
+        targetProductName = this.targetProductName,
         isMultiUse = this.isMultiUse,
         combinable = this.combinable,
         validFrom = this.validFrom.toString(),
         validUntil = this.validUntil?.toString(),
         isActive = this.isActive,
-        createdBy = this.createdBy.employeeNumber,
+        createdBy = createdByNumber,
         createdAt = this.createdAt.toString(),
     )
 
-fun BillPromotion.toResponseDto(): PromotionDto.BillPromotionResponseDto =
+/** A promotion applied to a bill as its DTO. */
+fun BillPromotionView.toResponseDto(): PromotionDto.BillPromotionResponseDto =
     PromotionDto.BillPromotionResponseDto(
-        id = this.id.value,
-        promotionId = this.promotion.id.value,
-        promotionName = this.promotion.name,
-        orderItemId = this.orderItem?.id?.value,
+        id = this.id,
+        promotionId = this.promotionId,
+        promotionName = this.promotionName,
+        orderItemId = this.orderItemId,
         deductedAmount = formatDecimal(this.deductedAmount),
-        appliedBy = this.appliedBy.employeeNumber,
+        appliedBy = this.appliedByNumber,
         appliedAt = this.appliedAt.toString(),
     )

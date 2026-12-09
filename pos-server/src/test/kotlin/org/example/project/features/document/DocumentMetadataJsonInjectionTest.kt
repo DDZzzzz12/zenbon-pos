@@ -9,15 +9,12 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.dto.document.DocumentDto
-import org.example.project.features.document.domain.models.Document
 import org.example.project.features.document.domain.service.DocumentManagementService
 import org.example.project.features.setup.database.tables.ConfigKey
-import org.example.project.features.setup.database.tables.ShopConfigurationTable
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
-import org.jetbrains.exposed.v1.jdbc.upsert
+import org.example.project.testutils.seed.documents.documentRecord
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.io.File
@@ -34,38 +31,35 @@ import kotlin.test.assertEquals
  * rejects blanks, over-long names and path separators, and says nothing about quotes. So a
  * document type named `Rech"nung` passes the allow-list and then breaks the template.
  */
+@Tag("testdb")
 @DisplayName("Document upload — a quoted document type cannot corrupt metadata_json")
 class DocumentMetadataJsonInjectionTest {
     private val quotedType = "Rech\"nung"
 
     @Test
     fun `a quote in an additional document type round-trips into metadata_json`() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
             },
-        ) { _ ->
+        ) { _, db ->
             val root = File(System.getProperty("java.io.tmpdir"), "posdoc-${System.nanoTime()}")
             root.mkdirs()
             try {
-                transaction {
-                    ShopConfigurationTable.upsert {
-                        it[ShopConfigurationTable.shopId] = 1L
-                        it[ShopConfigurationTable.key] = ConfigKey.DOCUMENT_STORAGE_CONFIG.key
-                        it[ShopConfigurationTable.value] =
-                            buildJsonObject {
-                                put("path", root.absolutePath)
-                                put("maxUploadSizeMb", 10)
-                                putJsonArray("additionalDocumentTypes") { add(quotedType) }
-                            }
-                        it[ShopConfigurationTable.description] = "test"
-                        it[ShopConfigurationTable.updatedAt] = null
-                    }
-                }
+                db.seed.setting(
+                    1L,
+                    ConfigKey.DOCUMENT_STORAGE_CONFIG,
+                    buildJsonObject {
+                        put("path", root.absolutePath)
+                        put("maxUploadSizeMb", 10)
+                        putJsonArray("additionalDocumentTypes") { add(quotedType) }
+                    },
+                    "test",
+                )
                 ShopConfigurationManager.refreshConfiguration()
 
-                val admin = transaction { TestData.createAdmin(employeeNumber = "ADM777", username = "uploader") }
+                val admin = db.seed.admin(employeeNumber = "ADM777", username = "uploader")
                 val source = File(root, "source.pdf").apply { writeBytes("%PDF-1.4 fixture".toByteArray()) }
 
                 val service = GlobalContext.get().get<DocumentManagementService>()
@@ -79,10 +73,10 @@ class DocumentMetadataJsonInjectionTest {
                                 // No metadata supplied — this is the fallback branch that interpolated.
                                 metadata = null,
                             ),
-                        uploadedBy = transaction { admin.id.value },
+                        uploadedBy = admin.id,
                     )
 
-                val stored = transaction { Document.findById(uploaded.id)?.metadataJson }
+                val stored = db.documentRecord(uploaded.id)?.metadataJson
                 val parsed = Json.parseToJsonElement(stored!!).jsonObject
                 assertEquals(
                     quotedType,

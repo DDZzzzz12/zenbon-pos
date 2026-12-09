@@ -1,0 +1,14 @@
+[
+    {
+        "messageType": "table_status_update",
+        "tableId": 3,
+        "tableNumber": "ZCT1",
+        "status": "FREE",
+        "sessionId": 3,
+        "sessionStartTime": "2026-03-02T12:00",
+        "employeeId": "<uuid#1>",
+        "employeeNumber": "TBL_ZCT1",
+        "isTraining": false,
+        "openAmount": null
+    }
+]

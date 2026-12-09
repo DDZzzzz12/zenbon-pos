@@ -1,54 +1,39 @@
 package org.example.project.features.customexport
 
 import kotlinx.coroutines.runBlocking
-import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.customexport.CustomExportDto
 import org.example.project.core.domain.enums.auth.Capability
-import org.example.project.database.DatabaseFactory
 import org.example.project.features.customexport.data.service.CustomExportServiceImpl
-import org.example.project.features.customexport.database.tables.ExportDefinitionTable
-import org.example.project.features.partner.database.tables.BusinessPartnerTable
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.supplier.database.tables.SupplierBankAccountTable
-import org.example.project.infrastructure.plugins.initDB
-import org.example.project.testutils.PostgresTestDatabase
-import org.example.project.testutils.TestData
-import org.jetbrains.exposed.v1.core.dao.id.EntityID
-import org.jetbrains.exposed.v1.jdbc.deleteAll
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
-import org.junit.jupiter.api.AfterAll
-import org.junit.jupiter.api.BeforeAll
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.documents.partnerRow
+import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import org.junit.jupiter.api.TestInstance
 import kotlin.test.assertEquals
 
 /**
  * The `LIST` aggregate — a partner's IBANs comma-joined into one cell — on the engine that runs it.
  *
- * This class exists on the `@Tag("postgres")` leg and nowhere else, and that is not a preference.
- * `LIST` is emitted as `string_agg(value, ', ' ORDER BY order)`; H2 has no `string_agg` at all, and
- * the `ORDER BY`-inside-the-call form is Postgres syntax even where a `string_agg` exists. A copy of
- * these tests under the default task would not differ subtly — it would fail outright. So the four
- * standard reductions are proved on H2 in `AggregateRunTest` and this one is proved here, which is
- * also the only place the ordering guarantee *can* be proved: H2 is free to return an index scan
- * that happens to be sorted and would pass an ordering assertion the SQL never asked for.
+ * This class runs on TestDb (`@Tag("testdb")`, embedded Postgres, the fresh-install schema; until step 5 S4f it ran
+ * on the `@Tag("postgres")` leg over the former Exposed-created schema).
+ * `LIST` is reduced in Kotlin on every engine, from a detail query ordered by the aggregate's order
+ * column and then the value (`ExportDetailReducer`), so it also runs in the default suite. This class keeps the
+ * real-Postgres leg: an index scan that happens to be sorted would pass an ordering assertion the SQL never
+ * asked for.
  *
  * The `partner → supplier_bank_account` path is unscoped — `SupplierBankAccountTable` declares no
  * period column, because an IBAN is not an event — so the scoped LIST path is unreachable from
  * today's catalogue and is deliberately not exercised here. No table with a `periodColumn` declares
  * a LIST yet; the first that does brings the scoped case with it.
  */
-@Tag("postgres")
-@TestInstance(TestInstance.Lifecycle.PER_CLASS)
+@Tag("testdb")
 @DisplayName("Custom export LIST aggregate — real PostgreSQL (zonky)")
 class ListAggregatePostgresTest {
-    private lateinit var pg: PostgresTestDatabase
-
-    private val service = CustomExportServiceImpl()
+    private lateinit var db: TestDbScope
+    private lateinit var service: CustomExportServiceImpl
+    private var shop: Long = 0
 
     /** What the partner subject's own fields and the bank-account aggregate both require. */
     private val held = setOf(Capability.CREDITOR_READ)
@@ -56,34 +41,17 @@ class ListAggregatePostgresTest {
     /** The to-many hop from the company to the accounts it has been seen to use. */
     private val ibanListKey = "supplier_bank_account:by:partner_id~list"
 
-    @BeforeAll
-    fun start() {
-        pg = PostgresTestDatabase.start()
-        initDB(pg.hikariConfig(), runMigrations = true)
-        transaction { TestData.createShopInfo() }
-    }
-
-    @AfterAll
-    fun stop() {
-        if (::pg.isInitialized) {
-            DatabaseFactory.close()
-            pg.close()
-        }
-    }
-
-    /**
-     * One embedded PostgreSQL serves the whole class, so each test clears what the last one seeded.
-     *
-     * The shop survives: definitions are filed under it, and re-creating it per test would leave
-     * `ShopInfo.all().first()` picking between shops.
-     */
+    /** Each test on its own database: boot defaults, one shop, the service on its engine. */
     @BeforeEach
-    fun clearSeededRows() {
-        transaction {
-            ExportDefinitionTable.deleteAll()
-            SupplierBankAccountTable.deleteAll()
-            BusinessPartnerTable.deleteAll()
-        }
+    fun open() {
+        db = TestDbScope.open()
+        shop = db.seed.shop().shopId
+        service = db.customExportService()
+    }
+
+    @AfterEach
+    fun close() {
+        if (::db.isInitialized) db.close()
     }
 
     /**
@@ -123,7 +91,7 @@ class ListAggregatePostgresTest {
      * The same definition over unchanged data produces the same cell, and a *sorted* one.
      *
      * The accounts are inserted in an order that is not their sorted order, which is what makes this
-     * test bite: without the `ORDER BY` inside `string_agg`, PostgreSQL is free to hand back whatever
+     * test bite: without the detail query's `ORDER BY`, PostgreSQL is free to hand back whatever
      * order the scan produced — in practice the insertion order — and the expected value below would
      * not match. The equality between the two runs is the weaker half; the exact sorted value is the
      * assertion that says the order is *ours* rather than whatever the plan happened to give.
@@ -173,7 +141,7 @@ class ListAggregatePostgresTest {
     /**
      * A partner with no accounts gets an empty cell.
      *
-     * `string_agg` over no rows is NULL, and the renderer writes NULL as nothing at all. The two
+     * A LIST over no rows is NULL, and the renderer writes NULL as nothing at all. The two
      * wrong answers this rules out are the literal `null` — a JDBC value stringified on its way into
      * the file — and a bare separator pair left over from joining an empty list by hand.
      */
@@ -221,28 +189,14 @@ class ListAggregatePostgresTest {
             .drop(1)
             .associate { line -> line.substringBefore(';') to line.substringAfter(';') }
 
-    /** Inserted through the table rather than a DAO, so `createdAt` is ours. */
-    private fun partner(name: String): EntityID<Long> =
-        transaction {
-            BusinessPartnerTable
-                .insert {
-                    it[BusinessPartnerTable.shopId] = ShopInfo.all().first().id
-                    it[BusinessPartnerTable.name] = name
-                    it[BusinessPartnerTable.isActive] = true
-                    it[BusinessPartnerTable.createdAt] = LocalDateTime.parse("2026-03-01T10:00")
-                }[BusinessPartnerTable.id]
-        }
+    /** Inserted as a row rather than through the repository, so `createdAt` is ours. */
+    private fun partner(name: String): Long = db.seed.partnerRow(shop, name)
 
     /** One IBAN the company has been seen to use — a row of the to-many side being aggregated. */
     private fun bankAccount(
-        partner: EntityID<Long>,
+        partner: Long,
         iban: String,
     ) {
-        transaction {
-            SupplierBankAccountTable.insert {
-                it[SupplierBankAccountTable.partnerId] = partner
-                it[SupplierBankAccountTable.iban] = iban
-            }
-        }
+        db.seed.rows.insert("supplier_bank_account", "partner_id" to partner, "iban" to iban)
     }
 }

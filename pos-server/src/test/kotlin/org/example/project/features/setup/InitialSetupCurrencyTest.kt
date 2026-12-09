@@ -4,22 +4,20 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.dto.setup.InitialSetupDto
 import org.example.project.core.domain.enums.setup.SetupSteps
-import org.example.project.features.employee.data.repository.EmployeeInfoRepositoryImpl
-import org.example.project.features.employee.data.repository.EmployeeRepositoryImpl
-import org.example.project.features.payment.data.repository.PaymentTypeRepositoryImpl
-import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.features.setup.data.repository.ShopInfoRepositoryImpl
-import org.example.project.features.setup.data.repository.VatRepositoryImpl
 import org.example.project.features.setup.data.service.InitialSetupServiceImpl
-import org.example.project.infrastructure.di.reposModule
+import org.example.project.infrastructure.di.reposModuleOn
 import org.example.project.infrastructure.di.serializationModule
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.initialSetupService
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import org.koin.core.context.startKoin
+import org.koin.core.context.stopKoin
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.assertEquals
 
@@ -34,39 +32,33 @@ import kotlin.test.assertEquals
  * `getDefaultCurrency()` actually reads, after `initializeDefaults` has seeded every key (which
  * would otherwise overwrite it with the seeded `{"currency": "EUR"}`).
  */
+@Tag("testdb")
 @DisplayName("InitialSetup — the chosen currency is persisted, not discarded")
 class InitialSetupCurrencyTest {
-    private val service =
-        InitialSetupServiceImpl(
-            EmployeeRepositoryImpl(),
-            EmployeeInfoRepositoryImpl(),
-            ShopInfoRepositoryImpl(),
-            ConfigurationRepository(),
-            PaymentTypeRepositoryImpl(),
-            VatRepositoryImpl(),
-            ShopConfigurationManager,
-        )
+    private lateinit var db: TestDbScope
+    private val service by lazy { db.initialSetupService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        GlobalContext.getOrNull()?.let { GlobalContext.stopKoin() }
+        db = TestDbScope.open()
         // ShopConfigurationManager is a KoinComponent — it resolves ConfigurationRepository via
-        // `by inject()`. TestDatabase.setup() stops Koin, so without this every read throws
+        // `by inject()`. With no Koin running every read throws
         // "KoinApplication has not been started", is swallowed by its catch-all, and
         // getDefaultCurrency() returns its "EUR" fallback no matter what is in the database —
         // which would make this test green against a broken implementation.
-        GlobalContext.getOrNull()?.let { GlobalContext.stopKoin() }
-        startKoin { modules(serializationModule, reposModule) }
+        startKoin { modules(serializationModule, reposModuleOn { db.engine }) }
         clearShopConfigurationCache()
     }
 
     @AfterEach
     fun teardown() {
         // Process-global state: the manager caches for 30 minutes, so a config loaded from this
-        // test's throwaway H2 database would otherwise stay visible to every later test class in
+        // test's throwaway database would otherwise stay visible to every later test class in
         // the same JVM.
         clearShopConfigurationCache()
-        TestDatabase.teardown()
+        stopKoin()
+        db.close()
     }
 
     /** Nulls the manager's private 30-minute cache; it exposes no public invalidation. */

@@ -7,18 +7,19 @@ import ch.qos.logback.core.read.ListAppender
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.enums.setup.LogOperation
 import org.example.project.core.domain.enums.websocket.ChangeEntityType
-import org.example.project.features.audit.database.tables.TransactionAuditLogTable
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.operationAuditor
+import org.example.project.testutils.seed.services.closeAudited
+import org.example.project.testutils.seed.services.openAuditedScope
+import org.example.project.utils.errorHandling.AuditSpec
 import org.example.project.utils.errorHandling.ExceptionConverter
 import org.example.project.utils.log.AuditEntityRef
 import org.example.project.utils.log.EntryLogConfig
 import org.example.project.utils.log.EntryLogData
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.slf4j.LoggerFactory
 import kotlin.reflect.KVisibility
@@ -36,8 +37,9 @@ import kotlin.test.assertTrue
  * whenever the DTO used other names. "Which bill was voided?" was therefore unanswerable.
  *
  * Resolution is now declared by the call site, in two tiers. Reflection is deliberately NOT a third
- * tier — see [fallsBackToUnknown], whose fixture the deleted tier WOULD have resolved.
+ * tier — see [fallsBackToUnknown], whose fixture the deleted tier WOULD have resolved. On TestDb.
  */
+@Tag("testdb")
 @DisplayName("Audit rows identify their entity")
 class AuditEntityIdentityTest {
     /** A DTO naming its key something reflection never scanned for. */
@@ -119,11 +121,13 @@ class AuditEntityIdentityTest {
             .filter { it.level.toInt() >= Level.WARN.toInt() }
             .map { it.formattedMessage }
 
+    private lateinit var db: TestDbScope
+
     @BeforeEach
     fun setUp() {
         logCapture.start()
         converterLogger.addAppender(logCapture)
-        TestDatabase.setup()
+        db = openAuditedScope()
     }
 
     @AfterEach
@@ -131,17 +135,11 @@ class AuditEntityIdentityTest {
         converterLogger.detachAppender(logCapture)
         logCapture.stop()
         logCapture.list.clear()
-        TestDatabase.teardown()
+        db.closeAudited()
     }
 
-    private fun lastAuditRow() =
-        transaction {
-            TransactionAuditLogTable
-                .selectAll()
-                .orderBy(TransactionAuditLogTable.id to SortOrder.DESC)
-                .limit(1)
-                .single()
-        }
+    /** The newest `transaction_audit_log` row; fails when there is none. */
+    private fun lastAuditRow(): Map<String, Any?> = db.sql.rows("SELECT * FROM transaction_audit_log ORDER BY id DESC LIMIT 1").single()
 
     /**
      * Guards the one thing [fallsBackToUnknown] cannot assert about itself: that its fixture is
@@ -182,8 +180,8 @@ class AuditEntityIdentityTest {
             )
 
             val row = lastAuditRow()
-            assertEquals("4711", row[TransactionAuditLogTable.entityId])
-            assertEquals("RE-260917-369", row[TransactionAuditLogTable.entityName])
+            assertEquals("4711", row["entity_id"])
+            assertEquals("RE-260917-369", row["entity_name"])
         }
 
     @Test
@@ -204,8 +202,8 @@ class AuditEntityIdentityTest {
             // The fixture is deliberately reflectable: `Reflectable.id` is exactly what the deleted
             // tier scanned for, so the old code wrote "4711" here. A guess that lands on the wrong
             // field is worse than a visible gap in an audit trail, so nothing is guessed now.
-            assertEquals("UNKNOWN", row[TransactionAuditLogTable.entityId])
-            assertEquals("Successful operation", row[TransactionAuditLogTable.entityName])
+            assertEquals("UNKNOWN", row["entity_id"])
+            assertEquals("Successful operation", row["entity_name"])
         }
 
     /**
@@ -237,13 +235,13 @@ class AuditEntityIdentityTest {
             )
 
             val row = lastAuditRow()
-            assertEquals("UNKNOWN", row[TransactionAuditLogTable.entityId])
+            assertEquals("UNKNOWN", row["entity_id"])
 
             // NOT `.orEmpty()`: that swallows a null column, so setting `this.metadata = null` — or
             // emptying buildSuccessMetadata outright — would keep this green while silently dropping
             // `context` and `note` from every success row.
             val metadata =
-                requireNotNull(row[TransactionAuditLogTable.metadata]) {
+                requireNotNull(row["metadata"]?.toString()) {
                     "metadata must still be written; only the entity keys were removed from it"
                 }
 
@@ -274,32 +272,35 @@ class AuditEntityIdentityTest {
                     extractLogData = { EntryLogData(entityId = "9999", entityName = "from-config", message = "created") },
                 )
 
-            ExceptionConverter.catchingThrows(
-                context = "test",
-                operation = "CREATE_BILL",
-                entityType = "BILL",
-                entryLogConfig = config,
-                auditEntity = { AuditEntityRef(id = it.billId.toString(), name = "from-lambda") },
+            // The entry-log config reaches the audit row only through OperationAuditor.mutate, the one
+            // operation that writes an entry-log row with its mutation.
+            db.operationAuditor().mutate(
+                spec =
+                    AuditSpec(
+                        context = "test",
+                        operation = "CREATE_BILL",
+                        entityType = "BILL",
+                        auditEntity = { AuditEntityRef(id = it.billId.toString(), name = "from-lambda") },
+                    ),
+                entryLog = config,
                 block = { Created(4711L, "RE-260917-369") },
             )
 
             val withBoth = lastAuditRow()
-            assertEquals("4711", withBoth[TransactionAuditLogTable.entityId], "tier 1 must outrank tier 2")
-            assertEquals("from-lambda", withBoth[TransactionAuditLogTable.entityName])
+            assertEquals("4711", withBoth["entity_id"], "tier 1 must outrank tier 2")
+            assertEquals("from-lambda", withBoth["entity_name"])
 
-            ExceptionConverter.catchingThrows(
-                context = "test",
-                operation = "CREATE_BILL",
-                entityType = "BILL",
-                entryLogConfig = config,
+            db.operationAuditor().mutate(
+                spec = AuditSpec(context = "test", operation = "CREATE_BILL", entityType = "BILL"),
+                entryLog = config,
                 block = { Created(4711L, "RE-260917-369") },
             )
 
-            // The only proof tier 2 fires at all: not one of the twelve audited call sites in the
-            // repo passes an entryLogConfig today, so nothing else exercises it.
+            // The only proof tier 2 fires at all: not one of the audited call sites in the repo passes
+            // an entry-log config today, so nothing else exercises it.
             val configOnly = lastAuditRow()
-            assertEquals("9999", configOnly[TransactionAuditLogTable.entityId], "tier 2 must be reachable")
-            assertEquals("from-config", configOnly[TransactionAuditLogTable.entityName])
+            assertEquals("9999", configOnly["entity_id"], "tier 2 must be reachable")
+            assertEquals("from-config", configOnly["entity_name"])
         }
 
     @Test
@@ -317,7 +318,7 @@ class AuditEntityIdentityTest {
                 )
 
             assertEquals(4711L, result.billId, "the business operation must still succeed")
-            assertEquals("UNKNOWN", lastAuditRow()[TransactionAuditLogTable.entityId])
+            assertEquals("UNKNOWN", lastAuditRow()["entity_id"])
             // A THROW is a genuine failure and must stay loud — this is the half of the contract
             // that the quiet null path below is defined against.
             assertTrue(
@@ -350,7 +351,7 @@ class AuditEntityIdentityTest {
                 )
 
             assertEquals(4711L, result.billId, "a blank id must not fail the business operation")
-            assertEquals("UNKNOWN", lastAuditRow()[TransactionAuditLogTable.entityId], "a blank id must not be written")
+            assertEquals("UNKNOWN", lastAuditRow()["entity_id"], "a blank id must not be written")
         }
 
     @Test
@@ -373,7 +374,7 @@ class AuditEntityIdentityTest {
             assertEquals(4711L, result.billId, "an over-long id must not fail the business operation")
             assertEquals(
                 "UNKNOWN",
-                lastAuditRow()[TransactionAuditLogTable.entityId],
+                lastAuditRow()["entity_id"],
                 "the row must survive, degraded — an overflow would have lost it entirely",
             )
         }
@@ -389,11 +390,9 @@ class AuditEntityIdentityTest {
             // deliberately un-swallowed) before resolveAuditEntity is ever reached. The length
             // branch is therefore unreachable from tier 2; blank is the one that gets here.
             val result =
-                ExceptionConverter.catchingThrows(
-                    context = "test",
-                    operation = "CREATE_BILL",
-                    entityType = "BILL",
-                    entryLogConfig =
+                db.operationAuditor().mutate(
+                    spec = AuditSpec(context = "test", operation = "CREATE_BILL", entityType = "BILL"),
+                    entryLog =
                         EntryLogConfig<Created>(
                             logType = ChangeEntityType.PRODUCT,
                             logOperation = LogOperation.CREATE,
@@ -407,7 +406,7 @@ class AuditEntityIdentityTest {
                 result.billId,
                 "the guard must degrade the row, never fail an operation that has already committed",
             )
-            assertEquals("UNKNOWN", lastAuditRow()[TransactionAuditLogTable.entityId])
+            assertEquals("UNKNOWN", lastAuditRow()["entity_id"])
         }
 
     @Test
@@ -429,8 +428,8 @@ class AuditEntityIdentityTest {
 
             assertEquals(4711L, result.signingData.billId, "the business value must still be returned")
             val row = lastAuditRow()
-            assertEquals("4711", row[TransactionAuditLogTable.entityId])
-            assertEquals("RE-260917-369", row[TransactionAuditLogTable.entityName], "id and name must not be swapped")
+            assertEquals("4711", row["entity_id"])
+            assertEquals("RE-260917-369", row["entity_name"], "id and name must not be swapped")
         }
 
     @Test
@@ -455,8 +454,8 @@ class AuditEntityIdentityTest {
 
             assertEquals(9999L, result.billId, "the business value must still be returned")
             val row = lastAuditRow()
-            assertEquals("88", row[TransactionAuditLogTable.entityId], "the id must be the bill reversed, not the reversal")
-            assertEquals("Storno: RE-260917-370", row[TransactionAuditLogTable.entityName])
+            assertEquals("88", row["entity_id"], "the id must be the bill reversed, not the reversal")
+            assertEquals("Storno: RE-260917-370", row["entity_name"])
         }
 
     @Test
@@ -478,8 +477,8 @@ class AuditEntityIdentityTest {
 
             assertEquals(12L, result.sessionId, "the business value must still be returned")
             val row = lastAuditRow()
-            assertEquals("12", row[TransactionAuditLogTable.entityId])
-            assertEquals("moved session 12 from table 3 to table 7", row[TransactionAuditLogTable.entityName])
+            assertEquals("12", row["entity_id"])
+            assertEquals("moved session 12 from table 3 to table 7", row["entity_name"])
         }
 
     @Test
@@ -508,7 +507,7 @@ class AuditEntityIdentityTest {
                 )
 
             assertEquals("ITEM_TRANSFER", result.transferType, "the transfer itself must still succeed")
-            val entityId = lastAuditRow()[TransactionAuditLogTable.entityId]
+            val entityId = lastAuditRow()["entity_id"]
             assertNotEquals("null", entityId, "a bare toString on the nullable id would write this")
             assertEquals("UNKNOWN", entityId)
             assertEquals(
@@ -544,8 +543,8 @@ class AuditEntityIdentityTest {
 
             assertEquals(4711L, result.billId, "an over-long name must not fail the business operation")
             val row = lastAuditRow()
-            assertEquals("4711", row[TransactionAuditLogTable.entityId], "the id must survive intact")
-            assertEquals(longName.take(255), row[TransactionAuditLogTable.entityName])
+            assertEquals("4711", row["entity_id"], "the id must survive intact")
+            assertEquals(longName.take(255), row["entity_name"])
         }
 
     @Test
@@ -567,8 +566,8 @@ class AuditEntityIdentityTest {
 
             assertEquals("2026-09-0001", result.belegNr, "the business value must still be returned")
             val row = lastAuditRow()
-            assertEquals("77", row[TransactionAuditLogTable.entityId], "the header id, not the Beleg number")
-            assertEquals("2026-09-0001", row[TransactionAuditLogTable.entityName])
+            assertEquals("77", row["entity_id"], "the header id, not the Beleg number")
+            assertEquals("2026-09-0001", row["entity_name"])
         }
 
     @Test
@@ -590,6 +589,6 @@ class AuditEntityIdentityTest {
                 block = { EntryGroup(belegNr = "2026-09-0002", entries = emptyList()) },
             )
 
-            assertEquals("2026-09-0002", lastAuditRow()[TransactionAuditLogTable.entityId])
+            assertEquals("2026-09-0002", lastAuditRow()["entity_id"])
         }
 }

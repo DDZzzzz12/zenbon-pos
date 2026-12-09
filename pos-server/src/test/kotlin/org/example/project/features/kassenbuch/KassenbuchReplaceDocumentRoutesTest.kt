@@ -8,68 +8,67 @@ import kotlinx.serialization.json.Json
 import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.domain.enums.tse.TseSigningStatus
-import org.example.project.features.document.domain.models.Document
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
+import org.example.project.features.document.domain.models.DocumentRecord
+import org.example.project.features.employee.domain.models.EmployeeRecord
+import org.example.project.features.setup.domain.models.ShopInfoRecord
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.ClosingDocuments
+import org.example.project.testutils.seed.closing.fiscalRows
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 
 @DisplayName("Kassenbuch PUT /entries/{headerId}/replace-document")
+@Tag("testdb")
 class KassenbuchReplaceDocumentRoutesTest {
+    private lateinit var db: TestDbScope
+
     private fun seedDocument(
         filename: String,
-        uploader: org.example.project.features.employee.domain.models.Employee,
-    ): Document =
-        transaction {
-            Document.new {
-                this.filename = filename
-                this.fileType = "INVOICE"
-                this.filePath = "/tmp/test/$filename"
-                this.fileSize = 1024L
-                this.uploadedAt = currentTimeStamp()
-                this.uploadedBy = uploader
-                this.isActive = true
-                this.contentHash = "hash-$filename"
-                this.mediaType = "application/pdf"
-            }
+        uploader: org.example.project.features.employee.domain.models.EmployeeRecord,
+    ): DocumentRecord =
+        run {
+            ClosingDocuments(db.seed).create(
+                filename = filename,
+                fileType = "INVOICE",
+                filePath = "/tmp/test/$filename",
+                fileSize = 1024L,
+                uploadedAt = currentTimeStamp(),
+                uploadedBy = uploader.id,
+                contentHash = "hash-$filename",
+                mediaType = "application/pdf",
+            )
         }
 
     private fun seedHeader(
-        shop: org.example.project.features.setup.domain.models.ShopInfo,
-        employee: org.example.project.features.employee.domain.models.Employee,
-        linked: Document?,
+        shop: org.example.project.features.setup.domain.models.ShopInfoRecord,
+        employee: org.example.project.features.employee.domain.models.EmployeeRecord,
+        linked: DocumentRecord?,
         isLocked: Boolean = false,
-    ): KassenbuchHeader =
-        transaction {
-            KassenbuchHeader.new {
-                this.shop = shop
-                this.cashBook = CashBookRepositoryImpl().fiscalBookFor(shop)
-                this.employee = employee
-                this.entryType = KassenbuchEntryType.CASH_SALE
-                this.belegNr = "2026-04-0001"
-                this.belegDatum = "13.04.2026"
-                this.belegtext = "Route test entry"
-                this.waehrung = "EUR"
-                this.bu = null
-                this.gegenkonto = null
-                this.kost1 = null
-                this.kost2 = null
-                this.nachricht = null
-                this.totalAmount = BigDecimal("10.0000")
-                this.currentBalance = BigDecimal("10.0000")
-                this.tseSigningStatus = TseSigningStatus.SIGNED
-                this.linkedDocumentId = linked?.id?.value
-                this.isLocked = isLocked
-                this.createdAt = currentTimeStamp()
-            }
+    ): Long =
+        run {
+            db.fiscalRows.kassenbuchHeader(
+                shopId = shop.shopId,
+                cashBookId = db.seed.fiscalBook(shop.shopId).id,
+                employeeId = employee.id,
+                entryType = KassenbuchEntryType.CASH_SALE,
+                belegNr = "2026-04-0001",
+                belegDatum = "13.04.2026",
+                belegtext = "Route test entry",
+                waehrung = "EUR",
+                totalAmount = BigDecimal("10.0000"),
+                currentBalance = BigDecimal("10.0000"),
+                tseSigningStatus = TseSigningStatus.SIGNED,
+                linkedDocumentId = linked?.id,
+                isLocked = isLocked,
+                createdAt = currentTimeStamp(),
+            )
         }
 
     @Test
@@ -77,18 +76,19 @@ class KassenbuchReplaceDocumentRoutesTest {
         var headerId = 0L
         var oldDocId = 0L
         var newDocId = 0L
-        testApp(
+        testDbApp(
             setupData = {
-                val shop = TestData.createShopInfo()
-                val manager = TestData.createManager()
+                db = it
+                val shop = db.seed.shop()
+                val manager = db.seed.manager()
                 val oldDoc = seedDocument("old.pdf", manager)
                 val newDoc = seedDocument("new.pdf", manager)
                 val header = seedHeader(shop, manager, linked = oldDoc)
-                headerId = header.id.value
-                oldDocId = oldDoc.id.value
-                newDocId = newDoc.id.value
+                headerId = header
+                oldDocId = oldDoc.id
+                newDocId = newDoc.id
             },
-        ) { client ->
+        ) { client, _ ->
             val token = TestAuthHelper.loginAs(client, "manager")
             val response =
                 client.put("/api/v1/kassenbuch/entries/$headerId/replace-document") {
@@ -105,8 +105,8 @@ class KassenbuchReplaceDocumentRoutesTest {
             assertEquals(newDocId, detail.linkedDocument!!.id)
 
             // Soft-replace invariant: old Document row still exists for audit
-            transaction {
-                val oldReloaded = Document.findById(oldDocId)
+            run {
+                val oldReloaded = ClosingDocuments(db.seed).find(oldDocId)
                 assertNotNull(oldReloaded, "Old document row must still exist after replace")
             }
         }
@@ -116,18 +116,19 @@ class KassenbuchReplaceDocumentRoutesTest {
     fun `PUT replace-document as cashier returns 403`() {
         var headerId = 0L
         var newDocId = 0L
-        testApp(
+        testDbApp(
             setupData = {
-                val shop = TestData.createShopInfo()
-                val manager = TestData.createManager()
-                TestData.createCashier()
+                db = it
+                val shop = db.seed.shop()
+                val manager = db.seed.manager()
+                db.seed.cashier()
                 val oldDoc = seedDocument("old.pdf", manager)
                 val newDoc = seedDocument("new.pdf", manager)
                 val header = seedHeader(shop, manager, linked = oldDoc)
-                headerId = header.id.value
-                newDocId = newDoc.id.value
+                headerId = header
+                newDocId = newDoc.id
             },
-        ) { client ->
+        ) { client, _ ->
             val token = TestAuthHelper.loginAsCashier(client)
             val response =
                 client.put("/api/v1/kassenbuch/entries/$headerId/replace-document") {
@@ -142,17 +143,18 @@ class KassenbuchReplaceDocumentRoutesTest {
     fun `PUT replace-document on locked header returns 422`() {
         var headerId = 0L
         var newDocId = 0L
-        testApp(
+        testDbApp(
             setupData = {
-                val shop = TestData.createShopInfo()
-                val manager = TestData.createManager()
+                db = it
+                val shop = db.seed.shop()
+                val manager = db.seed.manager()
                 val oldDoc = seedDocument("old.pdf", manager)
                 val newDoc = seedDocument("new.pdf", manager)
                 val header = seedHeader(shop, manager, linked = oldDoc, isLocked = true)
-                headerId = header.id.value
-                newDocId = newDoc.id.value
+                headerId = header
+                newDocId = newDoc.id
             },
-        ) { client ->
+        ) { client, _ ->
             val token = TestAuthHelper.loginAs(client, "manager")
             val response =
                 client.put("/api/v1/kassenbuch/entries/$headerId/replace-document") {
@@ -165,12 +167,13 @@ class KassenbuchReplaceDocumentRoutesTest {
 
     @Test
     fun `PUT replace-document with unknown header returns 422`() {
-        testApp(
+        testDbApp(
             setupData = {
-                val manager = TestData.createManager()
+                db = it
+                val manager = db.seed.manager()
                 seedDocument("new.pdf", manager)
             },
-        ) { client ->
+        ) { client, _ ->
             val token = TestAuthHelper.loginAs(client, "manager")
             val response =
                 client.put("/api/v1/kassenbuch/entries/999999/replace-document") {

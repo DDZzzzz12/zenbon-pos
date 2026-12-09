@@ -1,7 +1,5 @@
 package org.example.project.features.terminal.domain.service
 
-import org.jetbrains.exposed.v1.core.dao.id.EntityID
-
 /**
  * Port through which the terminal service reaches the fiscal side: the TSE device (each fiscal
  * terminal is a TSE client, §146a AO), the TSE admin sitting, the ecr signing state of a
@@ -13,7 +11,7 @@ import org.jetbrains.exposed.v1.core.dao.id.EntityID
  *   sitting (for example `TSE_ADMIN_LOCKED` / 423) propagates **unchanged** — the caller decides
  *   whether to wrap it;
  * - `suspend` members talk to the device and are called **outside** any transaction;
- * - the two non-suspend database members run **inside the caller's** `dbQuery`, so their reads and
+ * - the two non-suspend database members run **inside the caller's** transaction, so their reads and
  *   writes commit or roll back with the caller's.
  */
 interface TerminalFiscalGateway {
@@ -41,12 +39,12 @@ interface TerminalFiscalGateway {
     /** How many started (unfinished) transactions the TSE holds for [clientId]. */
     suspend fun startedTransactionCount(clientId: String): Int
 
-    /** True if the terminal [terminalId] owns any PENDING-signed bill or order. Runs inside the caller's dbQuery. */
-    fun hasPendingSigning(terminalId: EntityID<Long>): Boolean
+    /** True if the terminal [terminalId] owns any PENDING-signed bill or order. Runs inside the caller's transaction. */
+    fun hasPendingSigning(terminalId: Long): Boolean
 
     /**
      * Freezes the current (pre-rewrite) cash-register Stammdaten onto every closing that has no
-     * snapshot yet. Must be called inside the caller's dbQuery, BEFORE a terminal's master data is
+     * snapshot yet. Must be called inside the caller's transaction, BEFORE a terminal's master data is
      * written in that same transaction.
      */
     fun freezeStammdatenBeforeTerminalRewrite()

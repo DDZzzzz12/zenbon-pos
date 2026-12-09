@@ -1,0 +1,69 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- The name column is always written quoted, and in expressions qualified: product_extras."name" (NAME is
+-- an SQL:2003 keyword; Exposed creates the column quoted, so on H2 an unquoted reference does not find it).
+--
+-- price is numeric(19,4): the adapter writes it rounded HALF_UP to four digits on every engine. No query
+-- here sums, compares or orders by it. Names are not unique (only the service pre-check refuses a
+-- duplicate), so the generated id is read back with EngineSql.lastInsertId() in the same transaction.
+
+selectAll:
+SELECT id, product_extras."name", en_name, ch_name, price, is_active, updated_at, linked_product_id
+FROM product_extras
+ORDER BY id;
+
+selectActive:
+SELECT id, product_extras."name", en_name, ch_name, price, is_active, updated_at, linked_product_id
+FROM product_extras
+WHERE is_active = TRUE
+ORDER BY id;
+
+selectById:
+SELECT id, product_extras."name", en_name, ch_name, price, is_active, updated_at, linked_product_id
+FROM product_extras
+WHERE id = ?;
+
+-- The caller guards an empty list: an empty IN is not valid on every engine.
+selectByIds:
+SELECT id, product_extras."name", en_name, ch_name, price, is_active, updated_at, linked_product_id
+FROM product_extras
+WHERE id IN :ids
+ORDER BY id;
+
+countByName:
+SELECT COUNT(*) FROM product_extras WHERE product_extras."name" = ?;
+
+countByNameExcludingId:
+SELECT COUNT(*) FROM product_extras WHERE product_extras."name" = :name AND id <> :excludedId;
+
+-- Strict, active and inactive alike (a deactivation is a change a sync client must see), in the order a
+-- client applies them.
+selectUpdatedAfter:
+SELECT id, product_extras."name", en_name, ch_name, price, is_active, updated_at, linked_product_id
+FROM product_extras
+WHERE updated_at > :since
+ORDER BY updated_at, id;
+
+-- linked_product_id is not written here: only the Pfand/voucher provisioning sets it.
+insert:
+INSERT INTO product_extras("name", en_name, ch_name, price, is_active, updated_at)
+VALUES (?, ?, ?, ?, ?, ?);
+
+-- Every editable field is written; updated_at is stamped.
+update:
+UPDATE product_extras
+SET "name" = :name,
+    en_name = :enName,
+    ch_name = :chName,
+    price = :price,
+    is_active = :isActive,
+    updated_at = :updatedAt
+WHERE id = :id;
+
+-- Soft delete: the row stays for the order lines that reference it.
+deactivate:
+UPDATE product_extras SET is_active = FALSE, updated_at = :updatedAt WHERE id = :id;
+
+deleteAll:
+DELETE FROM product_extras;

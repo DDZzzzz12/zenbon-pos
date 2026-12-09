@@ -1,7 +1,7 @@
 package org.example.project.features.backup.data.service
 
+import app.cash.sqldelight.db.SqlDriver
 import org.slf4j.LoggerFactory
-import java.sql.Connection
 
 /**
  * Makes absolute `documents.file_path` values that point into the BACKED-UP storage root relative
@@ -24,11 +24,11 @@ object RestoredDocumentPaths {
 
     /** Rewrites the rows and returns how many changed. A null/blank [backupStorageRoot] is a no-op. */
     fun apply(
-        conn: Connection,
+        driver: SqlDriver,
         backupStorageRoot: String?,
     ): Int {
         val root = backupStorageRoot?.trimEnd('/', '\\')?.takeIf { it.isNotBlank() } ?: return 0
-        val rewritten = listOf("/", "\\").sumOf { separator -> stripPrefix(conn, root + separator) }
+        val rewritten = listOf("/", "\\").sumOf { separator -> stripPrefix(driver, root + separator) }
         if (rewritten > 0) {
             logger.info("RestoredDocumentPaths: made {} absolute document path(s) under {} relative", rewritten, root)
         }
@@ -36,22 +36,25 @@ object RestoredDocumentPaths {
     }
 
     private fun stripPrefix(
-        conn: Connection,
+        driver: SqlDriver,
         prefix: String,
-    ): Int =
-        conn
-            .prepareStatement(
+    ): Int {
+        val start = prefix.length + 1L
+        return driver
+            .execute(
+                null,
                 """
-                UPDATE documents d SET file_path = substr(d.file_path, ?)
-                WHERE left(d.file_path, ?) = ?
-                  AND NOT EXISTS (SELECT 1 FROM documents o WHERE o.file_path = substr(d.file_path, ?))
+                UPDATE documents SET file_path = substr(file_path, CAST(? AS INTEGER))
+                WHERE substr(file_path, 1, CAST(? AS INTEGER)) = ?
+                  AND NOT EXISTS (SELECT 1 FROM documents o WHERE o.file_path = substr(documents.file_path, CAST(? AS INTEGER)))
                 """.trimIndent(),
-            ).use { ps ->
-                val start = prefix.length + 1
-                ps.setInt(1, start)
-                ps.setInt(2, prefix.length)
-                ps.setString(3, prefix)
-                ps.setInt(4, start)
-                ps.executeUpdate()
-            }
+                4,
+            ) {
+                bindLong(0, start)
+                bindLong(1, prefix.length.toLong())
+                bindString(2, prefix)
+                bindLong(3, start)
+            }.value
+            .toInt()
+    }
 }

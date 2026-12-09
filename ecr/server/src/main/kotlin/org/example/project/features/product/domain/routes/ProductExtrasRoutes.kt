@@ -22,14 +22,10 @@ import io.ktor.server.routing.route
 import io.ktor.utils.io.readRemaining
 import kotlinx.io.readByteArray
 import org.example.project.core.domain.dto.product.ProductExtrasDto
-import org.example.project.core.domain.enums.setup.LogOperation
-import org.example.project.core.domain.enums.websocket.ChangeEntityType
 import org.example.project.core.error.PosErrorCode
 import org.example.project.features.product.domain.service.ProductExtrasService
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.infrastructure.plugins.getEmployeeIdFromJwt
-import org.example.project.utils.dbQuery
-import org.example.project.utils.log.EntryLogHelper
 import org.koin.ktor.ext.inject
 import org.slf4j.LoggerFactory
 
@@ -185,17 +181,7 @@ fun Route.productExtrasRoutes() {
                     "Processing CSV import for product extras: $fileName (${bytes.size} bytes) by user $userId, overwrite=$overwrite",
                 )
 
-                val result = productExtrasService.importExtrasCsv(bytes, overwrite)
-                dbQuery {
-                    EntryLogHelper.logOperation(
-                        type = ChangeEntityType.PRODUCT_EXTRA,
-                        operation = LogOperation.CREATE,
-                        entityId = "bulk-import",
-                        entityName = "CSV Import: ${result.successCount} extras imported",
-                        message = "Bulk imported ${result.successCount} product extras from CSV (${result.errorCount} failed)",
-                        userId = userId,
-                    )
-                }
+                val result = productExtrasService.importExtrasCsv(userId, bytes, overwrite)
                 call.respond(HttpStatusCode.OK, result)
             }
         }

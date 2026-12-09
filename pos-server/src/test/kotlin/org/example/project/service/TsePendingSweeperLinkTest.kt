@@ -1,45 +1,38 @@
 package org.example.project.service
 
 import kotlinx.coroutines.runBlocking
+import kotlinx.datetime.toInstant
 import kotlinx.datetime.toLocalDateTime
 import org.example.project.core.domain.dto.audit.TransactionAuditDto
 import org.example.project.core.domain.dto.bill.BillDto
 import org.example.project.core.domain.dto.payment.PaymentDto
 import org.example.project.core.domain.dto.tse.TseDto
 import org.example.project.core.domain.enums.order.ItemStatus
+import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.domain.enums.tse.TseEntityType
 import org.example.project.core.domain.enums.tse.TseSigningStatus
 import org.example.project.features.audit.domain.service.TransactionAuditService
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.domain.models.Bill
 import org.example.project.features.bill.domain.service.BillService
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.tse.data.repository.TseSigningQueueRepositoryImpl
-import org.example.project.features.tse.data.repository.TseTransactionRepositoryImpl
-import org.example.project.features.tse.data.service.TsePendingSweeper
-import org.example.project.features.tse.data.service.TseSigningQueueServiceImpl
-import org.example.project.features.tse.domain.models.TseSigningQueue
 import org.example.project.features.tse.domain.provider.TseSignProvider
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.utils.formatter.currentInstant
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscal.fiscal
+import org.example.project.testutils.seed.setTseMode
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
 import org.example.project.utils.formatter.getTimeZone
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
-import java.math.BigDecimal
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.ExperimentalTime
 
 /**
- * A3 Task 3 regression: [TsePendingSweeper] reads `bill.terminal?.clientId` to rebuild the signing
+ * A3 Task 3 regression: `TsePendingSweeper` reads the bill's terminal `clientId` to rebuild the signing
  * client for a bill stranded PENDING with no queue row (TSER-9). Before this fix,
  * `BillServiceImpl.createBill` never wrote `bill.terminal`, so that null-check ALWAYS fired and the
  * sweeper silently skipped every real bill it exists to rescue.
@@ -48,92 +41,64 @@ import kotlin.time.ExperimentalTime
  * `this.terminal = terminal` by hand on a manually-built `Bill.new { ... }`), this test creates the
  * bill via the REAL production `BillServiceImpl.createBill` path and then only simulates the
  * crash-between-phases staleness (PENDING + aged past the grace period) — proving the production
- * code, not the test fixture, is what populates `bill.terminal`.
+ * code, not the test fixture, is what populates `bill.terminal`. On TestDb; the session is opened for the admin
+ * directly (the H2 fixture opened it for the table's cashier and re-owned it).
  */
+@Tag("testdb")
 @DisplayName("TsePendingSweeper rebuilds a production-created bill's signing client (A3 Task 3)")
 @OptIn(ExperimentalTime::class)
 class TsePendingSweeperLinkTest {
     @AfterEach
     fun resetBillNumberTracker() = BillNumberTracker.clearAll()
 
-    private fun sweeper() =
-        TsePendingSweeper(
-            TseSigningQueueRepositoryImpl(),
-            TseSigningQueueServiceImpl(
-                TseSigningQueueRepositoryImpl(),
-                TseTransactionRepositoryImpl(),
-                HealthyFakeTseSignProvider(),
-                NoOpTransactionAuditService(),
-            ),
-        )
+    private fun sweeper(db: TestDbScope) = db.fiscal.pendingSweeper(db.fiscal.queueService(HealthyFakeTseSignProvider(), NoOpTransactionAuditService()))
 
     @Test
     fun `a bill created via the real createBill path is enqueued once stranded PENDING`() =
-        testApp(
-            setupData = {
-                val admin = TestData.createAdmin(employeeNumber = "SWPL_A", username = "swpl_a")
-                val cash = TestData.createPaymentType("Cash_SWPL", isCash = true)
-                val vat19 = TestData.createDefaultVatRates().first()
-                val tws = TestData.createTableWithSession("SWPL")
-                val category = TestData.createCategory("SWPL Cat")
-                val product =
-                    TestData.createProduct(
-                        categoryId = category.id.value,
-                        productName = "SWPL Product",
-                        productNumber = "SWPL_P",
-                        price = BigDecimal("20.0000"),
-                    )
+        testDbApp(
+            setupData = { db ->
+                // The TSE mode lives in the process-wide ShopConfigurationManager: a class earlier in the same test JVM
+                // can leave it in SIMULATION, and createBill then SIGNS the bill (tse_transaction_id set), which the
+                // sweeper rightly skips. Pin DISABLED so createBill leaves it unsigned, as the scenario below assumes.
+                db.seed.setTseMode(TseMode.DISABLED)
+                val admin = db.seed.admin(employeeNumber = "SWPL_A", username = "swpl_a")
+                val cash = db.seed.paymentType("Cash_SWPL", isCash = true)
+                val vat19 = db.seed.defaultVatRates().first()
+                val tws = db.seed.tableWithSession("SWPL", owner = admin.id)
+                val category = db.seed.category("SWPL Cat")
+                val product = db.seed.product(category.id, name = "SWPL Product", productNumber = "SWPL_P", price = "20.0000")
                 val deviceId = "swpl-device"
                 val terminalClientId = "SWPL-CLIENT"
-                transaction {
-                    val now = currentTimeStamp()
-                    Terminal.new {
-                        this.deviceId = deviceId
-                        this.clientId = terminalClientId
-                        this.registeredAt = now
-                        this.lastSeenAt = now
-                        // A3 Task 4: the sweeper now refuses to re-sign under a non-fiscal/unregistered
-                        // terminal; this test is about the entity-link plumbing, not that guard, so model
-                        // a properly-provisioned fiscal + TSE-registered terminal.
-                        this.tseClientRegistered = true
-                    }
-                }
+                val now = currentTimeStamp()
+                db.seed.rows.insert(
+                    "terminals",
+                    "device_id" to deviceId,
+                    "terminal_id" to terminalClientId,
+                    "registered_at" to now,
+                    "last_seen_at" to now,
+                    // A3 Task 4: the sweeper now refuses to re-sign under a non-fiscal/unregistered
+                    // terminal; this test is about the entity-link plumbing, not that guard, so model
+                    // a properly-provisioned fiscal + TSE-registered terminal.
+                    "tse_client_registered" to true,
+                )
 
-                val itemId =
-                    transaction {
-                        val session = TableSession.findById(tws.session.id)!!
-                        session.employeeId = admin
-                        OrderItem
-                            .new {
-                                this.session = session
-                                this.product = product
-                                this.unitPrice = BigDecimal("20.00")
-                                this.finalPrice = BigDecimal("20.00")
-                                this.itemStatus = ItemStatus.OPEN
-                                this.vat = vat19
-                                this.discount = BigDecimal.ONE
-                                this.customPrice = false
-                                this.takeAway = false
-                                this.transferred = false
-                                this.sideNotes = null
-                            }.id.value
-                    }
+                val itemId = db.seed.orderItem(tws.sessionId, product.id, "20.00", vat19, ItemStatus.OPEN)
 
                 val billService = GlobalContext.get().get<BillService>()
                 val billId =
                     runBlocking {
                         billService.createBill(
-                            employeeId = admin.id.value.toString(),
+                            employeeId = admin.id.toString(),
                             deviceId = deviceId,
                             request =
                                 BillDto.CreateBillRequestDto(
-                                    tableSessionId = tws.session.id.value,
+                                    tableSessionId = tws.sessionId,
                                     orderItems = listOf(itemId),
                                     billAmount = "20.00",
                                     tips = "0.00",
                                     payments =
                                         listOf(
-                                            PaymentDto.PaymentRequest(amount = "20.00", paymentTypeId = cash.id.value),
+                                            PaymentDto.PaymentRequest(amount = "20.00", paymentTypeId = cash.id),
                                         ),
                                 ),
                         )
@@ -143,13 +108,13 @@ class TsePendingSweeperLinkTest {
                 // force it PENDING with no queue row (createBill's own Phase 2 already ran to
                 // completion under the test config's DISABLED TSE mode), and backdate past the
                 // sweeper's grace period.
-                transaction {
-                    val bill = Bill.findById(billId)!!
-                    bill.tseSigningStatus = TseSigningStatus.PENDING
-                    bill.endTime = currentInstant().minus(30.minutes).toLocalDateTime(getTimeZone())
-                }
+                // Backdated on the SAME clock the sweeper's cutoff reads (the shop clock, `currentTimeStamp`), not on
+                // the system clock: a class earlier in the JVM that pinned the shop clock must not move one side only.
+                val zone = getTimeZone()
+                val backdated = currentTimeStamp().toInstant(zone).minus(30.minutes).toLocalDateTime(zone)
+                db.seed.rows.update("bill", mapOf("tse_signing_status" to TseSigningStatus.PENDING, "end_time" to backdated), mapOf("id" to billId))
 
-                val count = runBlocking { sweeper().sweep() }
+                val count = runBlocking { sweeper(db).sweep() }
 
                 assertEquals(
                     1,
@@ -158,11 +123,8 @@ class TsePendingSweeperLinkTest {
                 )
 
                 val entry =
-                    transaction {
-                        TseSigningQueue
-                            .all()
-                            .toList()
-                            .firstOrNull { it.referenceId == billId.toString() && it.entityType == TseEntityType.BILL }
+                    db.seed.read {
+                        db.fiscal.queueRepository().findByReference(billId.toString(), TseEntityType.BILL)
                     }
                 assertNotNull(entry, "a queue row must now exist for the production-created bill")
                 assertEquals(
@@ -171,7 +133,7 @@ class TsePendingSweeperLinkTest {
                     "the rebuilt queue row's clientId must come from the bill's persisted terminal",
                 )
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     private open class HealthyFakeTseSignProvider : TseSignProvider {
         override suspend fun quickSign(
@@ -235,7 +197,6 @@ class TsePendingSweeperLinkTest {
             deviceId: String?,
             ipAddress: String?,
             reason: String?,
-            amountImpact: Double?,
             fiscalRecordId: String?,
             metadata: Map<String, Any>?,
             traceId: String?,

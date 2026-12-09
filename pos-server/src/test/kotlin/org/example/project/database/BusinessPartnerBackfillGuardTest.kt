@@ -28,7 +28,7 @@ import kotlin.test.assertTrue
  *
  * The `DO $$ … END $$;` block at the top of that migration is the only thing standing between such
  * a developer and an unreadable `column "partner_id" contains null values`. Until this test, it had
- * **never been executed**: the H2 suite builds the schema from the Exposed objects and never runs
+ * **never been executed**: the former H2 suite built the schema from the Exposed objects and never runs
  * the SQL, a fresh install baselines Flyway rather than migrating, and every other PostgreSQL
  * migration test migrates an empty database — where the guard is a silent no-op. A typo in it, or a
  * reference to a column that no longer exists, would have gone unnoticed until it hit a colleague.
@@ -84,7 +84,8 @@ class BusinessPartnerBackfillGuardTest {
             checkNotNull(onDisk.keys.filter { it < guardVersion }.maxOrNull()) {
                 "no migration below the guard at V${guardVersion.version} — the chain cannot be stopped short of it"
             }
-        maxVersion = onDisk.keys.max()
+        // V142 refuses the seeded base's deliberate duplicates (MigrationChainTest.LAST_ON_SEEDED_BASE).
+        maxVersion = MigrationChainTest.LAST_ON_SEEDED_BASE
     }
 
     @AfterAll

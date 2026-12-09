@@ -9,28 +9,22 @@ import org.example.project.core.domain.enums.promotion.DiscountType
 import org.example.project.core.domain.enums.promotion.PromotionScope
 import org.example.project.core.domain.enums.setup.LogOperation
 import org.example.project.core.domain.enums.websocket.ChangeEntityType
-import org.example.project.features.audit.database.tables.EntryLogTable
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.product.database.tables.ChoiceGroupTable
-import org.example.project.features.product.database.tables.FavouriteProductTable
-import org.example.project.features.product.database.tables.ProductChoiceGroupTable
-import org.example.project.features.product.database.tables.ProductExtrasAssignmentTable
-import org.example.project.features.product.database.tables.ProductExtrasTable
-import org.example.project.features.product.domain.models.Product
-import org.example.project.features.promotion.database.tables.PromotionTable
+import org.example.project.features.product.domain.repository.FavouriteProductRepository
+import org.example.project.features.product.domain.repository.ProductExtrasAssignmentRepository
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.insertAndGetId
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.attachChoiceGroup
+import org.example.project.testutils.seed.boolOrNull
+import org.example.project.testutils.seed.choiceGroup
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.extra
+import org.example.project.testutils.seed.long
+import org.example.project.testutils.seed.orderItemInSession
+import org.example.project.testutils.seed.sales.promotion
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import java.math.BigDecimal
 import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -41,203 +35,176 @@ import kotlin.test.assertTrue
 /**
  * `DELETE /api/products/{id}` against every table that points at a product (QA admin19 FAIL-B).
  *
- * The test schema comes from Exposed, like a fresh install: its foreign keys carry no
+ * The test schema is the fresh-install baseline (`postgres-baseline.sql`) on embedded Postgres: its foreign keys carry no
  * `ON DELETE CASCADE`, which is exactly where deleting a product with a choice group used to fail
  * with an FK violation and a 500. Configuration (placements, favourites, an option's product link)
  * is removed with the product; history (an order line, a promotion) turns the delete into a
  * deactivation.
  */
 @DisplayName("DELETE /api/products/{id} — dependencies")
+@Tag("testdb")
 class ProductDeleteDependenciesTest {
     private var productId = 0L
     private var groupId = 0
     private var extraId = 0
 
-    private fun seedProduct() {
-        TestData.createManager()
-        val category = TestData.createCategory()
-        productId = TestData.createProduct(category.id.value).id.value
+    private fun seedProduct(db: TestDbScope) {
+        db.seed.manager()
+        val category = db.seed.category()
+        productId = db.seed.createProduct(category.id).id
     }
 
-    private fun attachChoiceGroup() =
-        transaction {
-            groupId =
-                ChoiceGroupTable
-                    .insertAndGetId {
-                        it[name] = "Beilage"
-                        it[updatedAt] = currentTimeStamp()
-                    }.value
-            ProductChoiceGroupTable.insert {
-                it[ProductChoiceGroupTable.productId] = this@ProductDeleteDependenciesTest.productId
-                it[ProductChoiceGroupTable.groupId] = this@ProductDeleteDependenciesTest.groupId
-            }
-        }
+    private fun attachChoiceGroup(db: TestDbScope) {
+        groupId = db.seed.choiceGroup("Beilage")
+        db.seed.attachChoiceGroup(productId, groupId)
+    }
 
-    private fun attachExtraFavouriteAndLink() =
-        transaction {
-            extraId =
-                ProductExtrasTable
-                    .insertAndGetId {
-                        it[name] = "Extra Käse"
-                        it[price] = BigDecimal("1.5000")
-                        it[updatedAt] = currentTimeStamp()
-                        it[linkedProductId] = this@ProductDeleteDependenciesTest.productId
-                    }.value
-            ProductExtrasAssignmentTable.insert {
-                it[ProductExtrasAssignmentTable.productId] = this@ProductDeleteDependenciesTest.productId
-                it[extrasId] = this@ProductDeleteDependenciesTest.extraId
-            }
-            FavouriteProductTable.insert {
-                it[product] = this@ProductDeleteDependenciesTest.productId
-                it[sortingPosition] = 1
-            }
-        }
+    private fun attachExtraFavouriteAndLink(db: TestDbScope) {
+        extraId = db.seed.extra("Extra Käse", price = "1.5000", linkedProductId = productId)
+        val assignments = db.seed.repository<ProductExtrasAssignmentRepository>()
+        db.seed.write { assignments.createIfAbsent(productId, extraId) }
+        val favourites = db.seed.repository<FavouriteProductRepository>()
+        db.seed.write { favourites.replaceSlots(listOf(productId), limit = 1) }
+    }
 
-    private fun targetWithPromotion(createdBy: UUID) =
-        transaction {
-            PromotionTable.insert {
-                it[name] = "Aktion"
-                it[discountType] = DiscountType.FIXED_AMOUNT
-                it[discountValue] = BigDecimal("1.0000")
-                it[scope] = PromotionScope.ITEM_SPECIFIC
-                it[targetProductId] = this@ProductDeleteDependenciesTest.productId
-                it[validFrom] = currentTimeStamp()
-                it[isActive] = false
-                it[PromotionTable.createdBy] = createdBy
-                it[createdAt] = currentTimeStamp()
-            }
-        }
+    private fun targetWithPromotion(
+        db: TestDbScope,
+        createdBy: UUID,
+    ) = db.seed.promotion(
+        name = "Aktion",
+        discountType = DiscountType.FIXED_AMOUNT,
+        discountValue = "1.0000",
+        scope = PromotionScope.ITEM_SPECIFIC,
+        createdBy = createdBy,
+        targetProductId = productId,
+        isActive = false,
+    )
 
-    private fun productRow(): Boolean? = transaction { Product.findById(productId)?.isActive }
+    private fun productRow(db: TestDbScope): Boolean? =
+        db.sql
+            .rows("SELECT is_active FROM product WHERE id = ?", productId)
+            .singleOrNull()
+            ?.boolOrNull("is_active")
+
+    private fun productOfItem(
+        db: TestDbScope,
+        itemId: Long,
+    ): Long = db.sql.long("SELECT product_id FROM t_order_item WHERE id = ?", itemId)
 
     @Test
     fun `hard-deletes a product with a choice group and leaves the group in place`() =
-        testApp(setupData = {
-            seedProduct()
-            attachChoiceGroup()
-        }) { client ->
+        testDbApp(setupData = { db ->
+            seedProduct(db)
+            attachChoiceGroup(db)
+        }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val response = client.delete("/api/products/$productId") { bearerAuth(token) }
             assertEquals(HttpStatusCode.OK, response.status, response.bodyAsText())
 
-            assertNull(productRow(), "product row should be gone")
-            transaction {
-                assertEquals(0, ProductChoiceGroupTable.selectAll().where { ProductChoiceGroupTable.groupId eq groupId }.count())
-                assertNotNull(ChoiceGroupTable.selectAll().where { ChoiceGroupTable.id eq groupId }.singleOrNull())
-            }
+            assertNull(productRow(db), "product row should be gone")
+            assertEquals(0L, db.sql.long("SELECT count(*) FROM product_choice_group WHERE group_id = ?", groupId))
+            assertNotNull(db.sql.rows("SELECT id FROM choice_group WHERE id = ?", groupId).singleOrNull())
         }
 
     /** The PRODUCT/DELETE audit row of this test's product. */
-    private fun deleteAuditRow() =
-        transaction {
-            EntryLogTable
-                .selectAll()
-                .where {
-                    (EntryLogTable.type eq ChangeEntityType.PRODUCT) and
-                        (EntryLogTable.operation eq LogOperation.DELETE) and
-                        (EntryLogTable.entityId eq productId.toString())
-                }.single()
-                .let { it[EntryLogTable.entityName] to it[EntryLogTable.message] }
-        }
+    private fun deleteAuditRow(db: TestDbScope) =
+        db.sql
+            .rows(
+                "SELECT entity_name, message FROM entry_log WHERE type = ? AND operation = ? AND entity_id = ?",
+                ChangeEntityType.PRODUCT.name,
+                LogOperation.DELETE.name,
+                productId.toString(),
+            ).single()
+            .let { it["entity_name"] as String to it["message"] as String? }
 
     @Test
     fun `a hard delete is audited under the product's name, not the outcome`() =
-        testApp(setupData = { seedProduct() }) { client ->
+        testDbApp(setupData = { db -> seedProduct(db) }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val response = client.delete("/api/products/$productId") { bearerAuth(token) }
             assertEquals(HttpStatusCode.OK, response.status, response.bodyAsText())
-            assertNull(productRow())
+            assertNull(productRow(db))
 
             // QA admin21 NOTE-b21: the row read "DELETED / Deleted product 'DELETED'".
-            val (entityName, message) = deleteAuditRow()
+            val (entityName, message) = deleteAuditRow(db)
             assertEquals("Test Product", entityName)
             assertEquals("Deleted product 'Test Product'", message)
         }
 
     @Test
     fun `a delete that only deactivates says so in the audit row`() =
-        testApp(setupData = {
-            TestData.createManager()
-            val (_, session) = TestData.createTableWithSession()
-            val item = TestData.createOrderItemInSession(session, ItemStatus.OPEN)
-            productId = transaction { item.product.id.value }
-        }) { client ->
+        testDbApp(setupData = { db ->
+            db.seed.manager()
+            val (_, session) = db.seed.tableWithSession("T1")
+            val item = db.seed.orderItemInSession(session, ItemStatus.OPEN)
+            productId = productOfItem(db, item)
+        }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             client.delete("/api/products/$productId") { bearerAuth(token) }
-            val expectedName = transaction { Product.findById(productId)!!.name }
-            val (entityName, message) = deleteAuditRow()
+            val expectedName = db.sql.string("SELECT name FROM product WHERE id = ?", productId)
+            val (entityName, message) = deleteAuditRow(db)
             assertEquals(expectedName, entityName)
             assertTrue(message.orEmpty().startsWith("Deactivated product '$expectedName'"), message)
         }
 
     @Test
     fun `hard-deletes a product with extras, a favourite rank and a linked option`() =
-        testApp(setupData = {
-            seedProduct()
-            attachExtraFavouriteAndLink()
-        }) { client ->
+        testDbApp(setupData = { db ->
+            seedProduct(db)
+            attachExtraFavouriteAndLink(db)
+        }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val response = client.delete("/api/products/$productId") { bearerAuth(token) }
             assertEquals(HttpStatusCode.OK, response.status, response.bodyAsText())
 
-            assertNull(productRow())
-            transaction {
-                assertEquals(0, ProductExtrasAssignmentTable.selectAll().count())
-                assertEquals(0, FavouriteProductTable.selectAll().count())
-                val extra = ProductExtrasTable.selectAll().where { ProductExtrasTable.id eq extraId }.single()
-                assertNull(extra[ProductExtrasTable.linkedProductId], "the option survives, unlinked")
-            }
+            assertNull(productRow(db))
+            assertEquals(0L, db.sql.long("SELECT count(*) FROM product_extras_assignment"))
+            assertEquals(0L, db.sql.long("SELECT count(*) FROM favourite_product"))
+            val extra = db.sql.rows("SELECT linked_product_id FROM product_extras WHERE id = ?", extraId).single()
+            assertNull(extra["linked_product_id"], "the option survives, unlinked")
         }
 
     @Test
     fun `deactivates instead when a promotion targets the product`() =
-        testApp(setupData = {
-            seedProduct()
-            attachChoiceGroup()
-            val manager =
-                transaction {
-                    Employee
-                        .all()
-                        .first()
-                        .id.value
-                }
-            targetWithPromotion(manager)
-        }) { client ->
+        testDbApp(setupData = { db ->
+            seedProduct(db)
+            attachChoiceGroup(db)
+            val manager = db.seed.employeeByUsername("manager").id
+            targetWithPromotion(db, manager)
+        }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val response = client.delete("/api/products/$productId") { bearerAuth(token) }
             assertEquals(HttpStatusCode.OK, response.status, response.bodyAsText())
 
-            assertEquals(false, productRow(), "product should be kept, inactive")
-            transaction {
-                assertEquals(
-                    1,
-                    ProductChoiceGroupTable.selectAll().where { ProductChoiceGroupTable.productId eq productId }.count(),
-                    "a deactivated product keeps its configuration",
-                )
-            }
+            assertEquals(false, productRow(db), "product should be kept, inactive")
+            assertEquals(
+                1L,
+                db.sql.long("SELECT count(*) FROM product_choice_group WHERE product_id = ?", productId),
+                "a deactivated product keeps its configuration",
+            )
         }
 
     @Test
     fun `deactivates instead when an order line references the product`() =
-        testApp(setupData = {
-            TestData.createManager()
-            val (_, session) = TestData.createTableWithSession()
+        testDbApp(setupData = { db ->
+            db.seed.manager()
+            val (_, session) = db.seed.tableWithSession("T1")
             val item =
-                TestData.createOrderItemInSession(
+                db.seed.orderItemInSession(
                     session,
                     ItemStatus.OPEN,
                 )
-            productId = transaction { item.product.id.value }
-        }) { client ->
+            productId = productOfItem(db, item)
+        }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val response = client.delete("/api/products/$productId") { bearerAuth(token) }
             assertEquals(HttpStatusCode.OK, response.status, response.bodyAsText())
-            assertFalse(productRow() ?: true, "product should be kept, inactive")
+            assertFalse(productRow(db) ?: true, "product should be kept, inactive")
         }
 
     @Test
     fun `unknown product answers 404`() =
-        testApp(setupData = { TestData.createManager() }) { client ->
+        testDbApp(setupData = { db -> db.seed.manager() }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val response = client.delete("/api/products/999999") { bearerAuth(token) }
             assertEquals(HttpStatusCode.NotFound, response.status, response.bodyAsText())

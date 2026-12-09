@@ -1,0 +1,37 @@
+-- datev_export_log: the append-only log of DATEV exports. Rows are inserted, never UPDATEd or DELETEd.
+-- "row_count" and "source" are quoted by Exposed, so they are bare-quoted as INSERT columns and
+-- table-qualified everywhere else. Timestamps compare and order correctly as text on SQLite because
+-- LocalDateTimeTextAdapter writes one fixed-width form.
+
+insertLog:
+INSERT INTO datev_export_log (export_type, period_start, period_end, exported_at, exported_by_user_id,
+    file_hash, file_name, "row_count", entry_count, period_folder, "source")
+VALUES (:exportType, :periodStart, :periodEnd, :exportedAt, :exportedByUserId,
+    :fileHash, :fileName, :rowCount, :entryCount, :periodFolder, :source);
+
+selectById:
+SELECT datev_export_log.id, datev_export_log.export_type, datev_export_log.period_start, datev_export_log.period_end,
+       datev_export_log.exported_at, datev_export_log.exported_by_user_id, datev_export_log.file_hash,
+       datev_export_log.file_name, datev_export_log."row_count", datev_export_log.entry_count,
+       datev_export_log.period_folder, datev_export_log."source"
+FROM datev_export_log WHERE datev_export_log.id = :id;
+
+-- [periodStart, periodEnd) overlap; both filters optional.
+selectOverlapping:
+SELECT datev_export_log.id, datev_export_log.export_type, datev_export_log.period_start, datev_export_log.period_end,
+       datev_export_log.exported_at, datev_export_log.exported_by_user_id, datev_export_log.file_hash,
+       datev_export_log.file_name, datev_export_log."row_count", datev_export_log.entry_count,
+       datev_export_log.period_folder, datev_export_log."source"
+FROM datev_export_log
+WHERE datev_export_log.period_start < :periodEnd AND datev_export_log.period_end > :periodStart
+  AND (CAST(:exportType AS TEXT) IS NULL OR datev_export_log.export_type = CAST(:exportType AS TEXT))
+  AND (CAST(:source AS TEXT) IS NULL OR datev_export_log."source" = CAST(:source AS TEXT))
+ORDER BY datev_export_log.exported_at DESC, datev_export_log.id DESC;
+
+selectLatestEnd:
+SELECT datev_export_log.period_end
+FROM datev_export_log
+WHERE datev_export_log.export_type = :exportType
+  AND (CAST(:source AS TEXT) IS NULL OR datev_export_log."source" = CAST(:source AS TEXT))
+ORDER BY datev_export_log.period_end DESC, datev_export_log.id DESC
+LIMIT 1;

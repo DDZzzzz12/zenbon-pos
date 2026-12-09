@@ -1,0 +1,35 @@
+-- terminal_pairing_codes (TerminalPairingCodeTable). Shared SQL: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode).
+-- Codes are single-use: markConsumed only changes a row that is still unconsumed, and its row count is the answer.
+-- Timestamps are fixed-width text (LocalDateTimeTextAdapter), so text comparison equals time order.
+
+insert:
+INSERT INTO terminal_pairing_codes (terminal_id, code, expires_at, consumed_at, admin_session_epoch, register_tse_client, created_at)
+VALUES (:terminalId, :code, :expiresAt, NULL, :adminSessionEpoch, :registerTseClient, :createdAt);
+
+selectById:
+SELECT terminal_pairing_codes.id, terminal_pairing_codes.terminal_id, terminal_pairing_codes.code, terminal_pairing_codes.expires_at, terminal_pairing_codes.consumed_at, terminal_pairing_codes.admin_session_epoch, terminal_pairing_codes.register_tse_client, terminal_pairing_codes.created_at
+FROM terminal_pairing_codes
+WHERE terminal_pairing_codes.id = :id;
+
+findUnconsumedByCode:
+SELECT terminal_pairing_codes.id, terminal_pairing_codes.terminal_id, terminal_pairing_codes.code, terminal_pairing_codes.expires_at, terminal_pairing_codes.consumed_at, terminal_pairing_codes.admin_session_epoch, terminal_pairing_codes.register_tse_client, terminal_pairing_codes.created_at
+FROM terminal_pairing_codes
+WHERE terminal_pairing_codes.code = :code AND terminal_pairing_codes.consumed_at IS NULL
+ORDER BY terminal_pairing_codes.created_at DESC, terminal_pairing_codes.id DESC
+LIMIT 1;
+
+liveExpiryByTerminal:
+SELECT terminal_pairing_codes.terminal_id, MAX(terminal_pairing_codes.expires_at)
+FROM terminal_pairing_codes
+WHERE terminal_pairing_codes.terminal_id IN ? AND terminal_pairing_codes.consumed_at IS NULL AND terminal_pairing_codes.expires_at >= :now
+GROUP BY terminal_pairing_codes.terminal_id;
+
+markConsumed:
+UPDATE terminal_pairing_codes
+SET consumed_at = :consumedAt
+WHERE terminal_pairing_codes.id = :id AND terminal_pairing_codes.consumed_at IS NULL;
+
+consumeAllForTerminal:
+UPDATE terminal_pairing_codes
+SET consumed_at = :consumedAt
+WHERE terminal_pairing_codes.terminal_id = :terminalId AND terminal_pairing_codes.consumed_at IS NULL;

@@ -7,31 +7,24 @@ import io.ktor.client.request.post
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.runBlocking
-import org.example.project.core.domain.dto.bill.BillDto
-import org.example.project.core.domain.dto.payment.PaymentDto
 import org.example.project.core.domain.dto.report.ZBonDto
 import org.example.project.core.domain.enums.bill.TipRecipient
 import org.example.project.core.domain.enums.employee.EmployeeRole
-import org.example.project.core.domain.enums.order.ItemStatus
-import org.example.project.core.domain.enums.rTable.TableStatus
 import org.example.project.core.utils.zBonTipSections
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.bill.domain.service.BillService
 import org.example.project.features.dsfinvk.domain.service.DsfinvkExportService
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.table.domain.models.RTable
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.zBon.domain.models.ZBon
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.SeededTippedDay
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.billRecord
+import org.example.project.testutils.seed.testDbApp
+import org.example.project.testutils.seed.zbon.BilledSale
+import org.example.project.testutils.seed.zbon.billAndFree
 import org.example.project.testutils.testJson
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
@@ -45,11 +38,13 @@ import kotlin.test.assertTrue
  * CURRENT role. Deciding by role made `adminTip`/`totalPosRevenue` disagree with the VAT rows and
  * DSFinV-K whenever an employee was promoted or demoted between the sale and the closing.
  *
- * Each case closes one 20.00 bill with a tip through the real [BillService], changes the closer's
+ * Each case closes one 20.00 bill with a tip through the real `BillService`, changes the closer's
  * role, then creates the Z-Bon.
  */
 @DisplayName("Z-Bon — tips follow the bill's tipRecipient across a role change")
+@Tag("testdb")
 class ZBonTipRoleChangeTest {
+    private lateinit var db: TestDbScope
     private val deviceId = "zbon-tip-role-change-device"
     private var billId: Long = 0
 
@@ -58,7 +53,10 @@ class ZBonTipRoleChangeTest {
 
     @Test
     fun `a MANAGER promoted to ADMIN after the sale still has an employee tip on the Z-Bon`() =
-        testApp(setupData = { setupDay(closerIsAdmin = false, roleAfterSale = EmployeeRole.ADMIN) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            setupDay(closerIsAdmin = false, roleAfterSale = EmployeeRole.ADMIN)
+        }) { client, _ ->
             assertRecipient(TipRecipient.EMPLOYEE)
 
             val dto = createClosing(client)
@@ -75,7 +73,10 @@ class ZBonTipRoleChangeTest {
 
     @Test
     fun `an ADMIN demoted after an owner-tip sale keeps the owner tip in adminTip and revenue`() =
-        testApp(setupData = { setupDay(closerIsAdmin = true, roleAfterSale = EmployeeRole.MANAGER) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            setupDay(closerIsAdmin = true, roleAfterSale = EmployeeRole.MANAGER)
+        }) { client, _ ->
             assertRecipient(TipRecipient.OWNER)
 
             val dto = createClosing(client)
@@ -97,16 +98,13 @@ class ZBonTipRoleChangeTest {
      */
     @Test
     fun `a legacy closing whose ADMIN summary carries the owner tip still renders coherently`() =
-        testApp(setupData = { setupDay(closerIsAdmin = true, roleAfterSale = EmployeeRole.ADMIN) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            setupDay(closerIsAdmin = true, roleAfterSale = EmployeeRole.ADMIN)
+        }) { client, _ ->
             val created = createClosing(client)
-            transaction {
-                // Rewrite the stored summary into the pre-change shape: owner tip on the ADMIN row.
-                ZBon
-                    .findById(created.id)!!
-                    .employeeSummaries
-                    .single()
-                    .tipAmount = BigDecimal("3.0000")
-            }
+            // Rewrite the stored summary into the pre-change shape: owner tip on the ADMIN row (the closing's single one).
+            assertEquals(1L, db.seed.rows.update("employee_zbon_summary", mapOf("tips" to BigDecimal("3.0000")), mapOf("z_bon_id" to created.id)))
 
             val dto = getClosing(client, created.id)
             val admin = dto.employeeSummaries.orEmpty().single()
@@ -124,7 +122,7 @@ class ZBonTipRoleChangeTest {
     // Helpers
     // ============================================
 
-    private fun assertRecipient(expected: TipRecipient) = transaction { assertEquals(expected, Bill.findById(billId)!!.tipRecipient, "fixture sanity") }
+    private fun assertRecipient(expected: TipRecipient) = assertEquals(expected, db.seed.billRecord(billId).tipRecipient, "fixture sanity")
 
     /** The Z-Bon's revenue equals its VAT gross and the DSFinV-K export's revenue for the day. */
     private fun assertRevenueAgrees(dto: ZBonDto.ZBonResponseDto) {
@@ -167,71 +165,25 @@ class ZBonTipRoleChangeTest {
         closerIsAdmin: Boolean,
         roleAfterSale: EmployeeRole,
     ) {
-        TestData.createShopInfo()
-        TestData.createAdmin(employeeNumber = "ZRC_ADM", username = "admin")
-        val closer: Employee =
+        val seed = db.seed
+        seed.shop()
+        seed.admin(employeeNumber = "ZRC_ADM", username = "admin")
+        val closer =
             if (closerIsAdmin) {
-                TestData.createAdmin(employeeNumber = CLOSER, username = "zrc_closer")
+                seed.admin(employeeNumber = CLOSER, username = "zrc_closer")
             } else {
-                TestData.createManager(employeeNumber = CLOSER, username = "zrc_closer")
-            }
-        val vat19 = TestData.createDefaultVatRates().first()
-        val cash = TestData.createPaymentType("Cash_ZRC", isCash = true)
-        val tws = TestData.createTableWithSession("ZRC1")
-        val category = TestData.createCategory("ZRC Cat")
-        val product = TestData.createProduct(category.id.value, "ZRC Product", "ZRC_P", BigDecimal("20.0000"))
-        TestData.createFiscalRegisteredTerminal(deviceId = deviceId, clientId = "TERM-ZRC")
+                seed.manager(employeeNumber = CLOSER, username = "zrc_closer")
+            }.id
+        val vat19 = seed.defaultVatRates().first()
+        val cash = seed.paymentType("Cash_ZRC", isCash = true)
+        val tws = seed.tableWithSession("ZRC1")
+        val category = seed.category("ZRC Cat")
+        val product = seed.product(category.id, "ZRC Product", "ZRC_P", "20.0000")
+        SeededTippedDay.fiscalTerminal(seed, deviceId = deviceId, clientId = "TERM-ZRC")
 
-        val itemId =
-            transaction {
-                // H2 stand-in for the Postgres advisory lock used to serialize Z-Bon creation.
-                exec("CREATE ALIAS IF NOT EXISTS PG_ADVISORY_XACT_LOCK AS 'long pgAdvisoryXactLock(long key) { return key; }'")
-                val session = TableSession.findById(tws.session.id)!!
-                session.employeeId = closer
-                OrderItem
-                    .new {
-                        this.session = session
-                        this.product = product
-                        this.unitPrice = BigDecimal("20.00")
-                        this.finalPrice = BigDecimal("20.00")
-                        this.itemStatus = ItemStatus.OPEN
-                        this.vat = vat19
-                        this.discount = BigDecimal.ONE
-                        this.customPrice = false
-                        this.takeAway = false
-                        this.transferred = false
-                        this.sideNotes = null
-                    }.id.value
-            }
-
-        billId =
-            runBlocking {
-                GlobalContext
-                    .get()
-                    .get<BillService>()
-                    .createBill(
-                        employeeId = closer.id.value.toString(),
-                        deviceId = deviceId,
-                        request =
-                            BillDto.CreateBillRequestDto(
-                                tableSessionId = tws.session.id.value,
-                                orderItems = listOf(itemId),
-                                billAmount = "20.00",
-                                tips = "3.00",
-                                payments = listOf(PaymentDto.PaymentRequest(amount = "23.00", paymentTypeId = cash.id.value)),
-                            ),
-                    ).billId
-            }
-
-        transaction {
-            Employee.findById(closer.id)!!.role = roleAfterSale
-            val session = TableSession.findById(tws.session.id)!!
-            val table = RTable.findById(tws.table.id)!!
-            session.completed = true
-            session.endTime = currentTimeStamp()
-            table.currentSession = null
-            table.tableStatus = TableStatus.FREE
-        }
+        billId = seed.billAndFree(tws, BilledSale(closer, product.id, vat19, cash.id, deviceId, tip = "3.00"))
+        // The H2 test assigned the role on the entity; the row builder writes the same column.
+        seed.rows.update("employees", mapOf("role" to roleAfterSale), mapOf("employee_id" to closer))
     }
 
     private companion object {

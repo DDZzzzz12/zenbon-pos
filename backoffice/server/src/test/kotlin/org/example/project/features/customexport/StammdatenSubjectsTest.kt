@@ -1,7 +1,7 @@
 package org.example.project.features.customexport
 
 import org.example.project.core.domain.enums.auth.Capability
-import org.example.project.features.customer.database.tables.CustomerTable
+import org.example.project.db.testing.BaselineColumns
 import org.example.project.features.customexport.domain.catalogue.Cardinality
 import org.example.project.features.customexport.domain.catalogue.ExportCatalogue
 import org.example.project.features.customexport.domain.catalogue.ExportField
@@ -11,9 +11,6 @@ import org.example.project.features.customexport.domain.catalogue.ExportTableReg
 import org.example.project.features.customexport.domain.catalogue.RelationHop
 import org.example.project.features.customexport.domain.catalogue.SchemaGraph
 import org.example.project.features.customexport.domain.catalogue.subjects.PartnerSubject
-import org.example.project.features.order.database.tables.OrderItemTable
-import org.example.project.features.product.database.tables.ProductTable
-import org.example.project.features.voucher.database.tables.VoucherTable
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
@@ -42,7 +39,7 @@ class StammdatenSubjectsTest {
     fun `the Produkte subject is offered under CATALOG_READ with its own columns ungrouped`() {
         val subject = assertNotNull(ExportCatalogue.subject("produkt"))
         assertEquals("Produkte", subject.label)
-        assertEquals(Capability.CATALOG_READ, assertNotNull(ExportTableRegistry.entryFor(ProductTable)).capability)
+        assertEquals(Capability.CATALOG_READ, assertNotNull(ExportTableRegistry.entryFor("product")).capability)
 
         val own = subject.allFields.filter { it.group == null }
         assertEquals(
@@ -91,7 +88,7 @@ class StammdatenSubjectsTest {
         val subject = assertNotNull(ExportCatalogue.subject("produkt"))
         assertNull(subject.dateColumn)
         assertTrue(
-            ProductTable.columns.none { it.name == "created_at" },
+            "created_at" !in BaselineColumns.columnsOf("product"),
             "product gained a created_at; the subject should now declare it as its dateColumn",
         )
     }
@@ -106,12 +103,12 @@ class StammdatenSubjectsTest {
      */
     @Test
     fun `the Kunden subject costs the enumeration capability, not the lookup one`() {
-        val entry = assertNotNull(ExportTableRegistry.entryFor(CustomerTable))
+        val entry = assertNotNull(ExportTableRegistry.entryFor("customers"))
         assertEquals(Capability.CUSTOMER_LIST, entry.capability)
 
         val subject = assertNotNull(ExportCatalogue.subject("kunde"))
         assertEquals("Kunden", subject.label)
-        assertEquals(CustomerTable.createdAt, subject.dateColumn)
+        assertEquals("created_at", subject.dateColumn)
 
         val visibleToTheTill =
             ExportCatalogue
@@ -192,12 +189,12 @@ class StammdatenSubjectsTest {
      */
     @Test
     fun `the Gutscheine subject costs the reporting capability, not the till's`() {
-        val entry = assertNotNull(ExportTableRegistry.entryFor(VoucherTable))
+        val entry = assertNotNull(ExportTableRegistry.entryFor("voucher"))
         assertEquals(Capability.VOUCHER_REPORT, entry.capability)
 
         val subject = assertNotNull(ExportCatalogue.subject("gutschein"))
         assertEquals("Gutscheine", subject.label)
-        assertEquals(VoucherTable.createdAt, subject.dateColumn)
+        assertEquals("created_at", subject.dateColumn)
         assertEquals(
             listOf(
                 "gutschein.voucher_number",
@@ -241,13 +238,13 @@ class StammdatenSubjectsTest {
      */
     @Test
     fun `the voucher aggregates sum what is left and are scoped by the issue date`() {
-        val entry = assertNotNull(ExportTableRegistry.entryFor(VoucherTable))
+        val entry = assertNotNull(ExportTableRegistry.entryFor("voucher"))
 
-        assertEquals(VoucherTable.createdAt, entry.periodColumn)
+        assertEquals("created_at", entry.periodColumn)
         assertEquals(listOf("count", "sum", "first", "last"), entry.aggregates.map { it.key })
 
         val sum = assertNotNull(entry.aggregates.firstOrNull { it.key == "sum" })
-        assertEquals(VoucherTable.remainingValue, sum.column)
+        assertEquals("remaining_value", sum.column)
         assertEquals(ExportFieldType.MONEY, sum.type)
     }
 
@@ -271,9 +268,11 @@ class StammdatenSubjectsTest {
                 hops =
                     listOf(
                         RelationHop(
-                            target = VoucherTable,
-                            from = OrderItemTable.id,
-                            to = VoucherTable.orderItem,
+                            target = "voucher",
+                            fromTable = "order_item",
+                            fromColumn = "id",
+                            toTable = "voucher",
+                            toColumn = "order_item_id",
                         ),
                     ),
                 cardinality = Cardinality.MANY,

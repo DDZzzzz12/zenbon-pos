@@ -1,35 +1,26 @@
 /**
- * Product Category entity to DTO mapping functions.
+ * Product category record to DTO mapping.
  *
- * Provides conversion methods for ProductCategory entities to their corresponding DTOs
- * for API responses and data transfer operations.
- *
- * @since 1.0.0
- * @author Generated with Claude Code
+ * Converts the framework-free [ProductCategoryRecord] read from the catalog repository into its API response DTO.
  */
 package org.example.project.features.product.mapper
 
+import org.example.project.catalog.ProductCategoryRecord
 import org.example.project.core.domain.dto.product.ProductCategoryDto
-import org.example.project.features.product.domain.models.ProductCategory
 
 /**
- * Converts ProductCategory entity to ProductCategoryResponseDto.
+ * Converts a [ProductCategoryRecord] to a ProductCategoryResponseDto. The DTO's `sortPosition` is an
+ * ordering ratio carried as a Double, so the stored decimal is converted lossily at this boundary only.
  */
-fun ProductCategory.toResponse(): ProductCategoryDto.ProductCategoryResponseDto =
+fun ProductCategoryRecord.toResponse(): ProductCategoryDto.ProductCategoryResponseDto =
     ProductCategoryDto.ProductCategoryResponseDto(
-        id = this.id.value,
+        id = this.id,
         name = this.name,
         en = this.enName,
         ch = this.chName,
         description = this.description,
         isActive = this.isActive,
-        sortPosition = this.sortPosition.toDouble(),
+        sortPosition = this.sortPosition.toDoubleLossy(),
         updatedAt = this.updatedAt.toString(),
         visibility = this.visibility,
     )
-
-/**
- * Extension function to create ProductCategoryResponseDto.fromEntity() functionality.
- */
-fun ProductCategoryDto.ProductCategoryResponseDto.Companion.fromEntity(entity: ProductCategory): ProductCategoryDto.ProductCategoryResponseDto =
-    entity.toResponse()

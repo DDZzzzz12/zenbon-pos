@@ -6,8 +6,9 @@ import io.ktor.http.HttpStatusCode
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
 import org.example.project.testutils.Snapshots
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.services.setApiDocsEnabled
+import org.example.project.testutils.seed.testDbApp
+import org.junit.jupiter.api.Tag
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
@@ -18,6 +19,7 @@ import kotlin.test.assertEquals
  * keeps working — nothing else notices. The snapshot is `openapi-paths.snapshot.txt`; see
  * [Snapshots] for re-recording, which the platform extraction never does.
  */
+@Tag("testdb")
 class OpenApiPathSnapshotTest {
     private companion object {
         /** Operation keys in a path item; everything else there is metadata, not an endpoint. */
@@ -26,15 +28,15 @@ class OpenApiPathSnapshotTest {
 
     @Test
     fun `generated spec lists the same operations`() =
-        testApp { client ->
-            TestData.setApiDocsEnabled(true)
+        testDbApp { client, db ->
+            db.seed.setApiDocsEnabled(true)
             val body =
                 try {
                     val response = client.get("/openapi-generated.json")
                     assertEquals(HttpStatusCode.OK, response.status)
                     response.bodyAsText()
                 } finally {
-                    TestData.setApiDocsEnabled(false)
+                    db.seed.setApiDocsEnabled(false)
                 }
             val operations =
                 Json

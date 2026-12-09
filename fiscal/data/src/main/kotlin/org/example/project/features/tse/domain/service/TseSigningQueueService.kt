@@ -20,6 +20,7 @@ import org.example.project.core.domain.dto.tse.TseSigningQueueDto
 import org.example.project.core.domain.enums.tse.TseEntityType
 import org.example.project.core.domain.enums.tse.TseLateSigningReason
 import org.example.project.core.domain.enums.tse.TseSigningStatus
+import org.example.project.features.tse.domain.models.TseEnqueueRequest
 import org.example.project.features.tse.domain.dto.TseSigningQueueDto as ServerQueueDto
 
 /**
@@ -47,6 +48,13 @@ interface TseSigningQueueService {
          */
         openTseTransactionNumber: Long? = null,
     ): TseSigningQueueDto.QueueEntryResponseDto
+
+    /**
+     * The body of [enqueue], for a caller that queues a Vorgang inside its own write transaction. Non-suspend: runs on
+     * the caller's write transaction and never opens one, so the queue row, the `tse_late_signing` record and the
+     * Vorgang's PENDING status commit with the caller's writes or not at all.
+     */
+    fun enqueueInTransaction(request: TseEnqueueRequest): TseSigningQueueDto.QueueEntryResponseDto
 
     /** Attempts to sign a specific queue entry. */
     suspend fun processEntry(queueEntryId: Long): TseSigningQueueDto.QueueEntryResponseDto

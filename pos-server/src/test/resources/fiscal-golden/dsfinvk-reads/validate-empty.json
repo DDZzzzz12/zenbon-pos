@@ -1,0 +1,11 @@
+{
+    "isValid": false,
+    "canExport": false,
+    "errors": [
+        "No Z-reports found in the specified date range"
+    ],
+    "warnings": [],
+    "missingTseCount": 0,
+    "unclosedZBonCount": 0,
+    "dateRange": "2026-02-01 to 2026-02-28"
+}

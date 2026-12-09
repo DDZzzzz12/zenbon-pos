@@ -5,22 +5,23 @@ import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.http.content.*
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
+@Tag("testdb")
 class PfandTypeRoutesTest {
     @Test
     fun `create then list returns the type`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createShopInfo()
-                TestData.createDefaultVatRates()
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.shop()
+                db.seed.defaultVatRates()
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val create =
                 client.post("/api/pfand-types") {
@@ -36,13 +37,13 @@ class PfandTypeRoutesTest {
 
     @Test
     fun `create with unseeded vat class C is 400`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createShopInfo()
-                TestData.createDefaultVatRates()
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.shop()
+                db.seed.defaultVatRates()
             },
-        ) { client ->
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val res =
                 client.post("/api/pfand-types") {

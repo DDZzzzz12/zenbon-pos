@@ -1,0 +1,34 @@
+{
+    "kassenbuchHeaderId": null,
+    "belegNr": null,
+    "status": {
+        "employeeId": "<uuid#2>",
+        "employeeNumber": "GOLD_W0",
+        "employeeName": "gold_anna",
+        "tipTotal": "3.00",
+        "paidOut": "1.00",
+        "remaining": "2.00",
+        "payouts": [
+            {
+                "kassenbuchHeaderId": 20,
+                "belegNr": "2026-03-0018",
+                "amount": "3.00",
+                "createdAt": "2026-03-03T09:10",
+                "reversed": true,
+                "payoutId": 1,
+                "method": "CASH"
+            },
+            {
+                "kassenbuchHeaderId": null,
+                "belegNr": null,
+                "amount": "1.00",
+                "createdAt": "2026-03-04T09:50",
+                "reversed": false,
+                "payoutId": 3,
+                "method": "BANK_PAYROLL"
+            }
+        ]
+    },
+    "payoutId": 3,
+    "method": "BANK_PAYROLL"
+}

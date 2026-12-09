@@ -14,9 +14,9 @@ import org.example.project.core.domain.dto.websocket.NotificationDto
 import org.example.project.core.websocket.NotificationHub
 import org.example.project.core.websocket.OutgoingFrame
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -25,6 +25,7 @@ import kotlin.test.assertTrue
 /**
  * Server-side integration tests for terminal lifecycle SSE notifications.
  */
+@Tag("testdb")
 class TerminalRevocationNotificationTest {
     @BeforeEach
     fun resetNotificationState() {
@@ -33,7 +34,7 @@ class TerminalRevocationNotificationTest {
 
     @Test
     fun `revokeBinding emits terminal_session_terminated to bound device`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val id = client.provisionTerminal(token, name = "Bar", role = "CASHIER")
             val deviceId = "dev-REVOKE-TEST"
@@ -67,7 +68,7 @@ class TerminalRevocationNotificationTest {
 
     @Test
     fun `changing a terminal's role emits ROLE_CHANGED and does not ask the device to re-pair`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
             // F20: the role change used to reach neither the device nor the capability cache, so a
             // terminal demoted for a reason kept running — and kept being AUTHORIZED — in its old role
             // until the app restarted.
@@ -106,7 +107,7 @@ class TerminalRevocationNotificationTest {
 
     @Test
     fun `an edit that does not move the role pushes nothing to the device`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
             // Both shapes of no-op: a name-only edit, and re-saving the role the terminal already has.
             // Either one evicting the device's session would log an operator out for renaming a till.
             val token = TestAuthHelper.loginAsAdmin(client)

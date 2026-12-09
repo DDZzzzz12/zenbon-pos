@@ -4,7 +4,7 @@ import org.example.project.features.dashboard.presentation.state.AppliedPromotio
 
 /**
  * Client-side mirror of the server's combinability guard
- * (`BillServiceImpl.createBillInternal` / `PosErrorCode.PROMOTION_NOT_COMBINABLE`).
+ * (`BillServiceImpl.writeSale` / `PosErrorCode.PROMOTION_NOT_COMBINABLE`).
  *
  * The server rejects a bill that offers **more than one distinct** promotion when any of them is
  * flagged `combinable == false`. This decides the same question for a single candidate, so the till

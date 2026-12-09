@@ -1,0 +1,45 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- card_transaction has no unique key, so an insert reads its id back with lastInsertId. Amounts stay cents
+-- (amount_cents BIGINT; kept for parity). Lists are ordered by id.
+
+insert:
+INSERT INTO card_transaction(payment_id, card_terminal_id, trace_number, receipt_number, amount_cents, currency, card_type,
+                             card_type_name, pan_last4, expiry_date, aid, payment_type, result_code, receipt_text_merchant,
+                             receipt_text_customer, transaction_time, created_at)
+VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+selectById:
+SELECT id, payment_id, card_terminal_id, trace_number, receipt_number, amount_cents, currency, card_type, card_type_name,
+       pan_last4, expiry_date, aid, payment_type, result_code, receipt_text_merchant, receipt_text_customer,
+       transaction_time, created_at
+FROM card_transaction
+WHERE id = ?;
+
+selectByTerminal:
+SELECT id, payment_id, card_terminal_id, trace_number, receipt_number, amount_cents, currency, card_type, card_type_name,
+       pan_last4, expiry_date, aid, payment_type, result_code, receipt_text_merchant, receipt_text_customer,
+       transaction_time, created_at
+FROM card_transaction
+WHERE card_terminal_id = ?
+ORDER BY id;
+
+-- Strictly after :since (a transaction stamped at the settlement's own instant belongs to that settlement).
+selectByTerminalSince:
+SELECT id, payment_id, card_terminal_id, trace_number, receipt_number, amount_cents, currency, card_type, card_type_name,
+       pan_last4, expiry_date, aid, payment_type, result_code, receipt_text_merchant, receipt_text_customer,
+       transaction_time, created_at
+FROM card_transaction
+WHERE card_terminal_id = :terminalId AND transaction_time > :since
+ORDER BY id;
+
+countById:
+SELECT COUNT(*) FROM card_transaction WHERE id = ?;
+
+-- payment.id is a bare column (no AS type), so this reads the payment table without an adapter.
+paymentExists:
+SELECT COUNT(*) FROM payment WHERE payment.id = ?;
+
+setPayment:
+UPDATE card_transaction SET payment_id = :paymentId WHERE id = :id;

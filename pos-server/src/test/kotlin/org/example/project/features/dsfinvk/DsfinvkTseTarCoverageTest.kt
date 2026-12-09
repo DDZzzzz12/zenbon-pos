@@ -8,26 +8,21 @@ import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.domain.enums.tse.TseExportArchiveOrigin
 import org.example.project.core.domain.enums.tse.TseSigningStatus
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.table.domain.models.TableSession
 import org.example.project.features.tse.data.repository.TseExportArchiveRepositoryImpl
 import org.example.project.features.tse.domain.models.TseExportArchiveRecord
-import org.example.project.features.tse.domain.models.TseTransaction
 import org.example.project.features.tse.domain.models.TseTransactionState
 import org.example.project.features.tse.domain.provider.TseAdminProvider
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.adminOrNew
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShopOrNull
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.ByteArrayInputStream
@@ -53,19 +48,22 @@ import kotlin.test.assertTrue
  * or wrong device). The package must carry a TAR covering the period's signed transactions, or
  * refuse with TSE_EXPORT_INCOMPLETE naming the uncovered device.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K TSE TAR must cover the period's signed transactions (28.4)")
 class DsfinvkTseTarCoverageTest {
+    private lateinit var db: FiscalTestDb
+
     private val serialA = "AB".repeat(32)
     private val serialB = "CD".repeat(32)
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
@@ -175,8 +173,8 @@ class DsfinvkTseTarCoverageTest {
     ): File {
         val file = File(archiveDir, name).apply { writeBytes(bytes) }
         val sha = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
-        transaction {
-            TseExportArchiveRepositoryImpl().insert(
+        db.seed.write {
+            TseExportArchiveRepositoryImpl(db.engine).insert(
                 TseExportArchiveRecord(
                     fileName = name,
                     filePath = file.path,
@@ -277,7 +275,8 @@ class DsfinvkTseTarCoverageTest {
         tar: ByteArray,
         allowMissingTseTar: Boolean = false,
     ): ByteArray {
-        val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink(), tseAdminProvider = providerReturning(tar))
+        val service =
+            db.seed.dsfinvkExportService(tseAdminProvider = providerReturning(tar))
         return runBlocking {
             service.generateExport(
                 DsfinvkExportDto.ExportRequestDto(
@@ -316,50 +315,42 @@ class DsfinvkTseTarCoverageTest {
         tanr: Long,
         mode: TseMode = TseMode.NORMAL,
     ) {
-        transaction {
-            val admin =
-                org.example.project.features.employee.domain.models.Employee
-                    .find { org.example.project.features.employee.database.tables.EmployeeTable.username eq "admin" }
-                    .firstOrNull() ?: TestData.createAdmin()
-            val shop =
-                org.example.project.features.setup.domain.models.ShopInfo
-                    .all()
-                    .firstOrNull() ?: TestData.createShopInfo()
-            val zBon =
-                org.example.project.features.zBon.domain.models.ZBon
-                    .all()
-                    .firstOrNull() ?: TestData.createZBonFullDay(shop, admin, nummer = 1L)
-            val tse =
-                TseTransaction.new {
-                    this.transactionNumber = tanr
-                    this.signatureCounter = tanr
-                    this.signature = "sig-$number"
-                    this.signatureAlgorithm = "ecdsa-plain-SHA384"
-                    this.tseSerialNumber = serialHex
-                    this.tseSerialHex = serialHex
-                    this.clientId = "POS-1"
-                    this.processType = "Kassenbeleg-V1"
-                    this.startTime = currentTimeStamp()
-                    this.endTime = currentTimeStamp()
-                    this.tseMode = mode
-                    this.state = TseTransactionState.FINISHED
-                }
-            val tws = TestData.createTableWithSession("COV-$number")
-            val now = currentTimeStamp()
-            Bill.new {
-                this.employeeId = admin
-                this.tableSession = TableSession.findById(tws.session.id)!!
-                this.billNumber = number
-                this.billAmount = BigDecimal("10.00")
-                this.paidAmount = BigDecimal("10.00")
-                this.tips = BigDecimal.ZERO
-                this.startTime = now
-                this.endTime = now
-                this.zBon = zBon
-                this.tseTransaction = tse
-                this.tseSigningStatus = TseSigningStatus.SIGNED
-            }
-        }
+        val admin =
+            db.seed.adminOrNew()
+        val shop =
+            db.seed.firstShopOrNull() ?: db.seed.shop()
+        val zBon =
+            db.sql.longs("SELECT zbon_id FROM zbon ORDER BY zbon_id LIMIT 1").firstOrNull() ?: db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
+        val tse =
+            db.fiscal.tseTransaction(
+                transactionNumber = tanr,
+                signatureCounter = tanr,
+                signature = "sig-$number",
+                signatureAlgorithm = "ecdsa-plain-SHA384",
+                tseSerialNumber = serialHex,
+                tseSerialHex = serialHex,
+                clientId = "POS-1",
+                processType = "Kassenbeleg-V1",
+                startTime = currentTimeStamp(),
+                endTime = currentTimeStamp(),
+                tseMode = mode,
+                state = TseTransactionState.FINISHED,
+            )
+        val tws = db.seed.tableSession("COV-$number")
+        val now = currentTimeStamp()
+        db.fiscal.bill(
+            employeeId = admin.id,
+            tableSessionId = tws.sessionId,
+            billNumber = number,
+            billAmount = BigDecimal("10.00"),
+            paidAmount = BigDecimal("10.00"),
+            tips = BigDecimal.ZERO,
+            startTime = now,
+            endTime = now,
+            zBonId = zBon,
+            tseTransactionId = tse,
+            tseSigningStatus = TseSigningStatus.SIGNED,
+        )
     }
 
     private fun zipEntryBytes(

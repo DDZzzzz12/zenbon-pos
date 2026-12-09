@@ -3,7 +3,7 @@ package org.example.project.core.domain.enums.update
 /**
  * Why the pre-install preflight refused an update, in a form a client can localize.
  *
- * The server carries the same six values as `PreflightVerdict.Reason`, a pos-server type the
+ * The server carries the same five values as `PreflightVerdict.Reason`, a pos-server type the
  * clients cannot see. Rather than ship the operator an English sentence assembled on the server,
  * `POST /api/update/apply` answers 409 with a `FieldError("preflight", <name>)`, and this enum is
  * what the name is read back into. `UpdateBlockedReasonParityTest` in pos-server fails the build if

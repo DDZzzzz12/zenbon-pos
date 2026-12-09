@@ -1,33 +1,40 @@
 package org.example.project.features.timetracking.data.repository
 
-import org.example.project.features.timetracking.database.tables.WageTypeTable
-import org.example.project.features.timetracking.domain.models.WageType
+import org.example.project.backoffice.db.BackofficeDatabases
+import org.example.project.db.DatabaseEngine
+import org.example.project.features.timetracking.domain.models.WageTypeRecord
 import org.example.project.features.timetracking.domain.repository.WageTypeRepository
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.jdbc.*
 import java.util.UUID
+import kotlin.uuid.Uuid
+import kotlin.uuid.toJavaUuid
+import kotlin.uuid.toKotlinUuid
 
-class WageTypeRepositoryImpl : WageTypeRepository {
-    override fun findAll(): List<WageType> = WageType.all().toList()
+/**
+ * [WageTypeRepository] on any [DatabaseEngine] (SQLite or PostgreSQL). Never opens a transaction.
+ */
+class WageTypeRepositoryImpl(
+    engine: DatabaseEngine,
+) : WageTypeRepository {
+    private val queries = BackofficeDatabases.create(engine.driver).wageTypeQueries
 
-    override fun findById(id: UUID): WageType? = WageType.findById(id)
+    override fun findAll(): List<WageTypeRecord> = queries.selectAll(::toRecord).executeAsList()
 
-    override fun findByCode(code: Int): WageType? = WageType.find { WageTypeTable.code eq code }.firstOrNull()
+    override fun findById(id: UUID): WageTypeRecord? = queries.selectById(id.toKotlinUuid(), ::toRecord).executeAsOneOrNull()
 
-    override fun findDefault(): WageType? = WageType.find { WageTypeTable.isDefault eq true }.firstOrNull()
+    override fun findByCode(code: Int): WageTypeRecord? = queries.selectByCode(code.toLong(), ::toRecord).executeAsOneOrNull()
+
+    override fun findDefault(): WageTypeRecord? = queries.selectDefault(::toRecord).executeAsOneOrNull()
 
     override fun create(
         code: Int,
         name: String,
         description: String?,
         isDefault: Boolean,
-    ): WageType =
-        WageType.new {
-            this.code = code
-            this.name = name
-            this.description = description
-            this.isDefault = isDefault
-        }
+    ): WageTypeRecord {
+        val id = UUID.randomUUID()
+        queries.insert(id.toKotlinUuid(), code.toLong(), name, description, isDefault)
+        return WageTypeRecord(id, code, name, description, isDefault)
+    }
 
     override fun update(
         id: UUID,
@@ -35,18 +42,23 @@ class WageTypeRepositoryImpl : WageTypeRepository {
         name: String?,
         description: String?,
         isDefault: Boolean?,
-    ): WageType? {
-        val wageType = WageType.findById(id) ?: return null
-        code?.let { wageType.code = it }
-        name?.let { wageType.name = it }
-        description?.let { wageType.description = it }
-        isDefault?.let { wageType.isDefault = it }
-        return wageType
+    ): WageTypeRecord? {
+        if (findById(id) == null) return null
+        queries.update(code?.toLong(), name, description, isDefault, id.toKotlinUuid())
+        return findById(id)
     }
 
     override fun delete(id: UUID): Boolean {
-        val wageType = WageType.findById(id) ?: return false
-        wageType.delete()
+        if (findById(id) == null) return false
+        queries.deleteById(id.toKotlinUuid())
         return true
     }
+
+    private fun toRecord(
+        id: Uuid,
+        code: Long,
+        name: String,
+        description: String?,
+        isDefault: Boolean,
+    ) = WageTypeRecord(id.toJavaUuid(), code.toInt(), name, description, isDefault)
 }

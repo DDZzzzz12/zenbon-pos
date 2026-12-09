@@ -4,17 +4,13 @@ import io.ktor.http.HttpStatusCode
 import org.example.project.core.domain.dto.report.ZBonDto
 import org.example.project.core.domain.enums.zBon.TipPayoutMethod
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.zBon.database.tables.EmployeeTipPayoutTable
 import org.example.project.features.zBon.domain.EmployeeTipPayoutLedger
-import org.example.project.features.zBon.domain.models.ZBon
+import org.example.project.features.zBon.domain.models.NewEmployeeTipPayout
+import org.example.project.features.zBon.domain.repository.EmployeeTipPayoutRepository
+import org.example.project.features.zBon.domain.repository.ZBonRecordRepository
 import org.example.project.features.zBon.mapper.toStatusDto
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.core.isNull
-import org.jetbrains.exposed.v1.jdbc.insertAndGetId
-import org.jetbrains.exposed.v1.jdbc.selectAll
 import java.math.BigDecimal
 import java.util.UUID
 
@@ -26,11 +22,16 @@ import java.util.UUID
  * pointing at the settlement through `reverses_payout_id`, once only (the unique index is the
  * structural backstop), the amount open again — minus the Kassenbuch entry: the settlement moved no
  * cash, so its storno moves none either. Every function needs an ambient transaction; the caller
- * holds `pg_advisory_xact_lock(1)`.
+ * holds `FiscalLocks.CASH_LEDGER`.
+ *
+ * The payout rows are read and written through [payouts], the closing through [zBons], the position through [ledger].
  */
 internal class EmployeeTipSettlementReversal(
     val zBonId: Long,
     val payoutId: Long,
+    private val payouts: EmployeeTipPayoutRepository,
+    private val zBons: ZBonRecordRepository,
+    private val ledger: EmployeeTipPayoutLedger,
 ) {
     /** The settlement row being reversed. */
     data class Settlement(
@@ -45,62 +46,48 @@ internal class EmployeeTipSettlementReversal(
      * [PosErrorCode.ZBON_TIP_PAYOUT_ALREADY_REVERSED] when it was stornoed already.
      */
     fun requireSettlement(): Settlement {
-        ZBon.findById(zBonId)
+        zBons.findById(zBonId)
             ?: throw PosException(PosErrorCode.ZBON_NOT_FOUND, HttpStatusCode.NotFound, "ZBon with id=$zBonId not found")
         val row =
-            EmployeeTipPayoutTable
-                .selectAll()
-                .where {
-                    (EmployeeTipPayoutTable.id eq payoutId) and
-                        (EmployeeTipPayoutTable.zBonId eq zBonId) and
-                        (EmployeeTipPayoutTable.method eq TipPayoutMethod.BANK_PAYROLL) and
-                        EmployeeTipPayoutTable.reversesPayoutId.isNull()
-                }.firstOrNull()
+            payouts.openSettlement(zBonId, payoutId)
                 ?: throw PosException(
                     PosErrorCode.ZBON_TIP_PAYOUT_NOT_A_PAYOUT,
                     HttpStatusCode.Conflict,
                     "Tip payout $payoutId is not a bank/payroll settlement of Z-Bon id=$zBonId",
                 )
-        val alreadyReversed =
-            EmployeeTipPayoutTable
-                .selectAll()
-                .where { EmployeeTipPayoutTable.reversesPayoutId eq payoutId }
-                .any()
-        if (alreadyReversed) {
+        if (payouts.reversalOf(payoutId) != null) {
             throw PosException(
                 PosErrorCode.ZBON_TIP_PAYOUT_ALREADY_REVERSED,
                 HttpStatusCode.Conflict,
                 "Tip settlement $payoutId has already been reversed",
             )
         }
-        return Settlement(
-            employeeId = row[EmployeeTipPayoutTable.employeeId].value,
-            amount = row[EmployeeTipPayoutTable.amount],
-        )
+        return Settlement(employeeId = row.employeeId, amount = row.amount)
     }
 
     /** Re-checks, then writes the reversal row. @return its id and the settlement it reversed. */
     fun reverse(createdBy: UUID): Pair<Long, Settlement> {
         val settlement = requireSettlement()
         val id =
-            EmployeeTipPayoutTable
-                .insertAndGetId {
-                    it[EmployeeTipPayoutTable.zBonId] = this@EmployeeTipSettlementReversal.zBonId
-                    it[EmployeeTipPayoutTable.employeeId] = settlement.employeeId
-                    it[EmployeeTipPayoutTable.kassenbuchHeaderId] = null
-                    it[EmployeeTipPayoutTable.method] = TipPayoutMethod.BANK_PAYROLL
-                    it[EmployeeTipPayoutTable.amount] = settlement.amount
-                    it[EmployeeTipPayoutTable.createdByEmployeeId] = createdBy
-                    it[EmployeeTipPayoutTable.createdAt] = currentTimeStamp()
-                    it[EmployeeTipPayoutTable.reversesPayoutId] = this@EmployeeTipSettlementReversal.payoutId
-                }.value
+            payouts.insert(
+                NewEmployeeTipPayout(
+                    zBonId = zBonId,
+                    employeeId = settlement.employeeId,
+                    kassenbuchHeaderId = null,
+                    method = TipPayoutMethod.BANK_PAYROLL,
+                    amount = settlement.amount,
+                    createdBy = createdBy,
+                    createdAt = currentTimeStamp(),
+                    reversesPayoutId = payoutId,
+                ),
+            )
         return id to settlement
     }
 
     /** The employee's position after the storno — the freed amount is open again. */
     fun currentStatus(employeeId: UUID): ZBonDto.EmployeeTipPayoutStatusDto {
-        val zBon = ZBon.findById(zBonId) ?: error("ZBon $zBonId vanished after its tip settlement storno")
-        return EmployeeTipPayoutLedger.positionOf(zBon, employeeId)?.toStatusDto()
+        val zBon = zBons.findById(zBonId) ?: error("ZBon $zBonId vanished after its tip settlement storno")
+        return ledger.positionOf(zBon, employeeId)?.toStatusDto()
             ?: error("Employee $employeeId lost their tip position in Z-Bon $zBonId")
     }
 }

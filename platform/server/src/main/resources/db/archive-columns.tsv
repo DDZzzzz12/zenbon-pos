@@ -1,0 +1,1352 @@
+# The archive column catalog: table, column, family, scale (DECIMAL), primary-key ordinal.
+# Generated from a fresh install by ArchiveCatalogSnapshotPostgresTest; do not edit by hand.
+ar_number_sequence	id	INTEGER		1
+ar_number_sequence	prefix	TEXT		
+ar_number_sequence	year	INTEGER		
+ar_number_sequence	next_value	INTEGER		
+bank_account	id	INTEGER		1
+bank_account	shop_id	INTEGER		
+bank_account	iban	TEXT		
+bank_account	bic	TEXT		
+bank_account	bank_name	TEXT		
+bank_account	account_holder	TEXT		
+bank_account	ledger_account	TEXT		
+bank_account	currency	TEXT		
+bank_account	is_active	BOOLEAN		
+bank_account	created_at	TIMESTAMP		
+bank_account	updated_at	TIMESTAMP		
+bank_statement	id	INTEGER		1
+bank_statement	source_document_id	INTEGER		
+bank_statement	bank_account_id	INTEGER		
+bank_statement	format	TEXT		
+bank_statement	account_iban	TEXT		
+bank_statement	account_bic	TEXT		
+bank_statement	bank_name	TEXT		
+bank_statement	account_number	TEXT		
+bank_statement	statement_number	TEXT		
+bank_statement	legal_sequence_number	TEXT		
+bank_statement	statement_date	TIMESTAMP		
+bank_statement	period_start	TIMESTAMP		
+bank_statement	period_end	TIMESTAMP		
+bank_statement	opening_balance	DECIMAL	4	
+bank_statement	closing_balance	DECIMAL	4	
+bank_statement	currency	TEXT		
+bank_statement	overlapping_statement_id	INTEGER		
+bank_statement	created_at	TIMESTAMP		
+bank_statement	updated_at	TIMESTAMP		
+bank_statement_transaction	id	INTEGER		1
+bank_statement_transaction	statement_id	INTEGER		
+bank_statement_transaction	booking_date	TIMESTAMP		
+bank_statement_transaction	value_date	TIMESTAMP		
+bank_statement_transaction	amount	DECIMAL	4	
+bank_statement_transaction	currency	TEXT		
+bank_statement_transaction	credit_debit	TEXT		
+bank_statement_transaction	status	TEXT		
+bank_statement_transaction	bank_tx_domain	TEXT		
+bank_statement_transaction	bank_tx_family	TEXT		
+bank_statement_transaction	bank_tx_subfamily	TEXT		
+bank_statement_transaction	account_servicer_reference	TEXT		
+bank_statement_transaction	end_to_end_id	TEXT		
+bank_statement_transaction	mandate_id	TEXT		
+bank_statement_transaction	creditor_id	TEXT		
+bank_statement_transaction	counterparty_name	TEXT		
+bank_statement_transaction	counterparty_iban	TEXT		
+bank_statement_transaction	counterparty_bic	TEXT		
+bank_statement_transaction	remittance_unstructured	TEXT		
+bank_statement_transaction	remittance_structured_ref	TEXT		
+bank_statement_transaction	reversal_indicator	BOOLEAN		
+bank_statement_transaction	reversal_processed_at	TIMESTAMP		
+bank_statement_transaction	raw_entry	TEXT		
+bank_statement_transaction	open_amount	DECIMAL	4	
+bank_statement_transaction	duplicate_of_transaction_id	INTEGER		
+bill	id	INTEGER		1
+bill	employee_id	UUID		
+bill	tip_recipient	TEXT		
+bill	table_session	INTEGER		
+bill	bill_number	TEXT		
+bill	bill_amount	DECIMAL	4	
+bill	discount_amount	DECIMAL	4	
+bill	promotion_amount	DECIMAL	4	
+bill	paid_amount	DECIMAL	4	
+bill	tips	DECIMAL	4	
+bill	start_time	TIMESTAMP		
+bill	end_time	TIMESTAMP		
+bill	deleting_reason	TEXT		
+bill	tse_transaction_id	INTEGER		
+bill	deleted_bill_id	INTEGER		
+bill	storno_reason	TEXT		
+bill	rebooks_bill_id	INTEGER		
+bill	zbon_id	INTEGER		
+bill	tse_signing_status	TEXT		
+bill	is_training	BOOLEAN		
+bill	terminal_id	INTEGER		
+bill	clears_sales_invoice_id	INTEGER		
+bill_number_sequence	id	INTEGER		1
+bill_number_sequence	period	TEXT		
+bill_number_sequence	next_value	INTEGER		
+bill_promotion	id	INTEGER		1
+bill_promotion	bill_id	INTEGER		
+bill_promotion	promotion_id	INTEGER		
+bill_promotion	order_item_id	INTEGER		
+bill_promotion	deducted_amount	DECIMAL	4	
+bill_promotion	applied_by	UUID		
+bill_promotion	applied_at	TIMESTAMP		
+bill_vat_detail	id	INTEGER		1
+bill_vat_detail	bill_id	INTEGER		
+bill_vat_detail	vat_id	TEXT		
+bill_vat_detail	vat_amount	DECIMAL	4	
+bill_vat_detail	net_amount	DECIMAL	4	
+bill_vat_detail	total_amount	DECIMAL	4	
+business_partner	id	INTEGER		1
+business_partner	shop_id	INTEGER		
+business_partner	name	TEXT		
+business_partner	legal_name	TEXT		
+business_partner	vat_id	TEXT		
+business_partner	tax_number	TEXT		
+business_partner	street	TEXT		
+business_partner	zip	TEXT		
+business_partner	city	TEXT		
+business_partner	country	TEXT		
+business_partner	email	TEXT		
+business_partner	phone	TEXT		
+business_partner	normalized_name	TEXT		
+business_partner	merged_into_partner_id	INTEGER		
+business_partner	is_active	BOOLEAN		
+business_partner	notes	TEXT		
+business_partner	created_at	TIMESTAMP		
+business_partner	updated_at	TIMESTAMP		
+cancellation	id	INTEGER		1
+cancellation	order_item_id	INTEGER		
+cancellation	reason	TEXT		
+cancellation	user_mapping_id	UUID		
+cancellation	created_at	TIMESTAMP		
+cancellation	zbon_id	INTEGER		
+cancellation	tse_transaction_id	INTEGER		
+cancellation	tse_signing_status	TEXT		
+cancellation	is_training	BOOLEAN		
+cancellation	batch_id	TEXT		
+card_settlement	id	INTEGER		1
+card_settlement	card_terminal_id	INTEGER		
+card_settlement	zbon_id	INTEGER		
+card_settlement	settlement_time	TIMESTAMP		
+card_settlement	success	BOOLEAN		
+card_settlement	result_code	INTEGER		
+card_settlement	receipt_text	TEXT		
+card_settlement	total_amount_cents	INTEGER		
+card_settlement	total_transaction_count	INTEGER		
+card_settlement	created_at	TIMESTAMP		
+card_settlement_detail	id	INTEGER		1
+card_settlement_detail	card_settlement_id	INTEGER		
+card_settlement_detail	card_type	INTEGER		
+card_settlement_detail	card_type_name	TEXT		
+card_settlement_detail	transaction_count	INTEGER		
+card_settlement_detail	total_amount_cents	INTEGER		
+card_terminal	id	INTEGER		1
+card_terminal	name	TEXT		
+card_terminal	host	TEXT		
+card_terminal	port	INTEGER		
+card_terminal	password	TEXT		
+card_terminal	terminal_id	TEXT		
+card_terminal	software_version	TEXT		
+card_terminal	is_active	BOOLEAN		
+card_terminal	is_connected	BOOLEAN		
+card_terminal	is_busy	BOOLEAN		
+card_terminal	shop_info_id	INTEGER		
+card_terminal	created_at	TIMESTAMP		
+card_terminal	updated_at	TIMESTAMP		
+card_transaction	id	INTEGER		1
+card_transaction	payment_id	INTEGER		
+card_transaction	card_terminal_id	INTEGER		
+card_transaction	trace_number	TEXT		
+card_transaction	receipt_number	TEXT		
+card_transaction	amount_cents	INTEGER		
+card_transaction	currency	TEXT		
+card_transaction	card_type	INTEGER		
+card_transaction	card_type_name	TEXT		
+card_transaction	pan_last4	TEXT		
+card_transaction	expiry_date	TEXT		
+card_transaction	aid	TEXT		
+card_transaction	payment_type	TEXT		
+card_transaction	result_code	INTEGER		
+card_transaction	receipt_text_merchant	TEXT		
+card_transaction	receipt_text_customer	TEXT		
+card_transaction	transaction_time	TIMESTAMP		
+card_transaction	created_at	TIMESTAMP		
+cash_book	id	INTEGER		1
+cash_book	shop_id	INTEGER		
+cash_book	name	TEXT		
+cash_book	is_fiscal	BOOLEAN		
+cash_book	datev_account	TEXT		
+cash_book	kost1	TEXT		
+cash_book	kost2	TEXT		
+cash_book	close_interval	TEXT		
+cash_book	is_active	BOOLEAN		
+cash_book	sort_order	INTEGER		
+cash_book	signing_terminal_id	INTEGER		
+cash_book	created_at	TIMESTAMP		
+cash_book_close	id	INTEGER		1
+cash_book_close	cash_book_id	INTEGER		
+cash_book_close	period_start	DATE		
+cash_book_close	period_end	DATE		
+cash_book_close	book_balance	DECIMAL	4	
+cash_book_close	counted_balance	DECIMAL	4	
+cash_book_close	difference	DECIMAL	4	
+cash_book_close	difference_header_id	INTEGER		
+cash_book_close	closed_by	UUID		
+cash_book_close	closed_at	TIMESTAMP		
+cash_book_close	notes	TEXT		
+changelog_release	release_version	TEXT		1
+changelog_release	release_date	TIMESTAMP		
+changelog_release	title_en	TEXT		
+changelog_release	title_de	TEXT		
+changelog_release	title_zh	TEXT		
+changelog_release	summary_en	TEXT		
+changelog_release	summary_de	TEXT		
+changelog_release	summary_zh	TEXT		
+changelog_release	highlights_en	JSON		
+changelog_release	highlights_de	JSON		
+changelog_release	highlights_zh	JSON		
+changelog_release	known_issues_en	JSON		
+changelog_release	known_issues_de	JSON		
+changelog_release	known_issues_zh	JSON		
+changelog_release	applied_at	TIMESTAMP		
+changelog_release	applied_by	TEXT		
+changelog_release	created_at	TIMESTAMP		
+choice_group	id	INTEGER		1
+choice_group	name	TEXT		
+choice_group	en_name	TEXT		
+choice_group	ch_name	TEXT		
+choice_group	min_selections	INTEGER		
+choice_group	max_selections	INTEGER		
+choice_group	is_active	BOOLEAN		
+choice_group	updated_at	TIMESTAMP		
+choice_group_option	group_id	INTEGER		1
+choice_group_option	option_id	INTEGER		2
+choice_group_option	price_delta	DECIMAL	4	
+choice_group_option	sort_position	INTEGER		
+choice_group_option	is_default	BOOLEAN		
+choice_group_option	updated_at	TIMESTAMP		
+combinable_tables	table_a_id	INTEGER		1
+combinable_tables	table_b_id	INTEGER		2
+contract	id	INTEGER		1
+contract	shop_id	INTEGER		
+contract	supplier_id	INTEGER		
+contract	name	TEXT		
+contract	description	TEXT		
+contract	expected_amount	DECIMAL	4	
+contract	tolerance_pct	DECIMAL	4	
+contract	tolerance_abs	DECIMAL	4	
+contract	interval	TEXT		
+contract	due_day	INTEGER		
+contract	due_weekday	INTEGER		
+contract	start_date	TIMESTAMP		
+contract	end_date	TIMESTAMP		
+contract	notice_period_days	INTEGER		
+contract	expects_invoice	BOOLEAN		
+contract	sepa_mandate_id	TEXT		
+contract	default_account_no	TEXT		
+contract	default_bu_code	TEXT		
+contract	default_cost_center	TEXT		
+contract	document_id	INTEGER		
+contract	is_active	BOOLEAN		
+contract	created_at	TIMESTAMP		
+contract	updated_at	TIMESTAMP		
+contract_instalment	id	INTEGER		1
+contract_instalment	contract_id	INTEGER		
+contract_instalment	due_date	TIMESTAMP		
+contract_instalment	expected_amount	DECIMAL	4	
+contract_instalment	invoice_id	INTEGER		
+contract_instalment	status	TEXT		
+contract_instalment	open_amount	DECIMAL	4	
+contract_instalment	created_at	TIMESTAMP		
+cost_center	id	UUID		1
+cost_center	code	TEXT		
+cost_center	name	TEXT		
+cost_center	is_active	BOOLEAN		
+customer_addresses	address_id	UUID		1
+customer_addresses	customer_id	UUID		
+customer_addresses	address_type	TEXT		
+customer_addresses	is_default	BOOLEAN		
+customer_addresses	street	TEXT		
+customer_addresses	house_number	TEXT		
+customer_addresses	apartment	TEXT		
+customer_addresses	postal_code	TEXT		
+customer_addresses	city	TEXT		
+customer_addresses	state	TEXT		
+customer_addresses	country	TEXT		
+customer_addresses	additional_info	TEXT		
+customer_addresses	latitude	DECIMAL	8	
+customer_addresses	longitude	DECIMAL	8	
+customer_addresses	created_at	TIMESTAMP		
+customer_addresses	updated_at	TIMESTAMP		
+customers	customer_id	UUID		1
+customers	customer_number	TEXT		
+customers	first_name	TEXT		
+customers	last_name	TEXT		
+customers	email	TEXT		
+customers	phone	TEXT		
+customers	notes	TEXT		
+customers	marketing_consent	BOOLEAN		
+customers	data_processing_consent	BOOLEAN		
+customers	last_purchase_at	TIMESTAMP		
+customers	is_active	BOOLEAN		
+customers	created_at	TIMESTAMP		
+customers	updated_at	TIMESTAMP		
+datev_export_log	id	INTEGER		1
+datev_export_log	export_type	TEXT		
+datev_export_log	period_start	TIMESTAMP		
+datev_export_log	period_end	TIMESTAMP		
+datev_export_log	exported_at	TIMESTAMP		
+datev_export_log	exported_by_user_id	UUID		
+datev_export_log	file_hash	TEXT		
+datev_export_log	file_name	TEXT		
+datev_export_log	row_count	INTEGER		
+datev_export_log	entry_count	INTEGER		
+datev_export_log	period_folder	TEXT		
+datev_export_log	source	TEXT		
+debtor	id	INTEGER		1
+debtor	shop_id	INTEGER		
+debtor	partner_id	INTEGER		
+debtor	customer_id	UUID		
+debtor	debtor_no	TEXT		
+debtor	default_revenue_account_no	TEXT		
+debtor	default_bu_code	TEXT		
+debtor	payment_terms_days	INTEGER		
+debtor	is_active	BOOLEAN		
+debtor	notes	TEXT		
+debtor	einvoice_format	TEXT		
+debtor	created_at	TIMESTAMP		
+debtor	updated_at	TIMESTAMP		
+document_bank_statement_metadata	id	INTEGER		1
+document_bank_statement_metadata	pdf_document_id	INTEGER		
+document_bank_statement_metadata	bank_name	TEXT		
+document_bank_statement_metadata	bic	TEXT		
+document_bank_statement_metadata	iban	TEXT		
+document_bank_statement_metadata	account_number	TEXT		
+document_bank_statement_metadata	statement_number	TEXT		
+document_bank_statement_metadata	statement_date	TIMESTAMP		
+document_bank_statement_metadata	period_start	TIMESTAMP		
+document_bank_statement_metadata	period_end	TIMESTAMP		
+document_bank_statement_metadata	opening_balance	DECIMAL	2	
+document_bank_statement_metadata	closing_balance	DECIMAL	2	
+document_bank_statement_metadata	currency	TEXT		
+document_bank_statement_metadata	transactions_json	TEXT		
+document_invoice_metadata	id	INTEGER		1
+document_invoice_metadata	pdf_document_id	INTEGER		
+document_invoice_metadata	vendor_name	TEXT		
+document_invoice_metadata	invoice_number	TEXT		
+document_invoice_metadata	invoice_date	TIMESTAMP		
+document_invoice_metadata	due_date	TIMESTAMP		
+document_invoice_metadata	net_amount	DECIMAL	2	
+document_invoice_metadata	gross_amount	DECIMAL	2	
+document_invoice_metadata	tax_amount	DECIMAL	2	
+document_invoice_metadata	tax_rate	DECIMAL	2	
+document_invoice_metadata	currency	TEXT		
+document_invoice_metadata	iban	TEXT		
+document_invoice_metadata	payment_reference	TEXT		
+document_invoice_metadata	supplier_city	TEXT		
+document_invoice_metadata	vat_id	TEXT		
+document_invoice_metadata	account_no	TEXT		
+document_invoice_metadata	bp_account_no	TEXT		
+document_invoice_metadata	delivery_date	TIMESTAMP		
+document_invoice_metadata	booking_text	TEXT		
+document_invoice_metadata	tax_line_items_json	TEXT		
+document_invoice_metadata	line_items_json	TEXT		
+document_invoice_metadata	payment_details_json	TEXT		
+document_invoice_metadata	discount_terms_json	TEXT		
+document_invoice_metadata	invoice_type	TEXT		
+document_invoice_metadata	drawee_no	TEXT		
+document_invoice_metadata	order_id	TEXT		
+document_invoice_metadata	supplier_street	TEXT		
+document_invoice_metadata	supplier_zip	TEXT		
+document_invoice_metadata	supplier_country	TEXT		
+document_invoice_metadata	supplier_phone	TEXT		
+document_invoice_metadata	supplier_email	TEXT		
+document_invoice_metadata	ship_to_country	TEXT		
+document_invoice_metadata	ship_from_country	TEXT		
+document_invoice_metadata	payment_conditions_text	TEXT		
+document_invoice_metadata	paid_at	TIMESTAMP		
+document_invoice_metadata	payment_dunning_block	BOOLEAN		
+document_invoice_metadata	cost_category_id	TEXT		
+document_invoice_metadata	cost_category_id2	TEXT		
+document_invoice_metadata	cost_amount	DECIMAL	2	
+document_invoice_metadata	exchange_rate	DECIMAL	6	
+document_invoice_metadata	eu_tax_rate	DECIMAL	2	
+document_invoice_metadata	bu_code	TEXT		
+document_invoice_metadata	type_of_receivable	TEXT		
+document_invoice_metadata	delivery_date_start	TIMESTAMP		
+document_invoice_metadata	delivery_date_end	TIMESTAMP		
+document_invoice_metadata	additional_info_json	TEXT		
+document_links	id	INTEGER		1
+document_links	document_id	INTEGER		
+document_links	bank_statement_document_id	INTEGER		
+document_links	linked_by	TEXT		
+document_links	linked_at	TIMESTAMP		
+document_links	notes	TEXT		
+documents	id	INTEGER		1
+documents	filename	TEXT		
+documents	file_type	TEXT		
+documents	file_path	TEXT		
+documents	file_size	INTEGER		
+documents	uploaded_at	TIMESTAMP		
+documents	updated_at	TIMESTAMP		
+documents	uploaded_by	UUID		
+documents	metadata_json	TEXT		
+documents	is_active	BOOLEAN		
+documents	content_hash	TEXT		
+documents	ocr_text	TEXT		
+documents	media_type	TEXT		
+documents	processing_status	TEXT		
+documents	processing_retry_count	INTEGER		
+documents	processing_error	TEXT		
+documents	processing_started_at	INTEGER		
+employee_info	employee_info_id	INTEGER		1
+employee_info	employee_id	UUID		
+employee_info	first_name	TEXT		
+employee_info	last_name	TEXT		
+employee_info	email	TEXT		
+employee_info	phone_number	TEXT		
+employee_info	date_of_birth	DATE		
+employee_info	street	TEXT		
+employee_info	city	TEXT		
+employee_info	state	TEXT		
+employee_info	zip_code	TEXT		
+employee_info	country	TEXT		
+employee_info	hire_date	DATE		
+employee_info	job_title	TEXT		
+employee_info	hourly_rate	DECIMAL	2	
+employee_info	salary	DECIMAL	2	
+employee_info	contracted_hours	DECIMAL	2	
+employee_info	contracted_hours_period	TEXT		
+employee_info	created_at	TIMESTAMP		
+employee_info	updated_at	TIMESTAMP		
+employee_permission_group	employee_id	UUID		1
+employee_permission_group	group_id	INTEGER		
+employee_tip_payout	id	INTEGER		1
+employee_tip_payout	zbon_id	INTEGER		
+employee_tip_payout	employee_id	UUID		
+employee_tip_payout	kassenbuch_header_id	INTEGER		
+employee_tip_payout	method	TEXT		
+employee_tip_payout	amount	DECIMAL	4	
+employee_tip_payout	created_by_employee_id	UUID		
+employee_tip_payout	created_at	TIMESTAMP		
+employee_tip_payout	reverses_payout_id	INTEGER		
+employee_zbon_payment_breakdown	id	INTEGER		1
+employee_zbon_payment_breakdown	employee_zbon_summary_id	INTEGER		
+employee_zbon_payment_breakdown	payment_type_id	INTEGER		
+employee_zbon_payment_breakdown	currency	TEXT		
+employee_zbon_payment_breakdown	amount	DECIMAL	4	
+employee_zbon_summary	id	INTEGER		1
+employee_zbon_summary	z_bon_id	INTEGER		
+employee_zbon_summary	employee_id	UUID		
+employee_zbon_summary	tips	DECIMAL	4	
+employee_zbon_summary	total_revenue	DECIMAL	4	
+employee_zbon_summary	created_at	TIMESTAMP		
+employees	employee_id	UUID		1
+employees	username	TEXT		
+employees	password_hash	TEXT		
+employees	employee_number	TEXT		
+employees	employment_status	TEXT		
+employees	info_id	INTEGER		
+employees	role	TEXT		
+employees	pin	TEXT		
+employees	created_at	TIMESTAMP		
+employees	updated_at	TIMESTAMP		
+employees	last_login	TIMESTAMP		
+employees	notes	TEXT		
+employees	language_preference	TEXT		
+employees	training_mode	BOOLEAN		
+employees	default_cost_center_id	UUID		
+employees	personnel_number	TEXT		
+employees	in_rotation_pool	BOOLEAN		
+entry_log	id	INTEGER		1
+entry_log	type	TEXT		
+entry_log	operation	TEXT		
+entry_log	entity_id	TEXT		
+entry_log	entity_name	TEXT		
+entry_log	message	TEXT		
+entry_log	employee_id	UUID		
+entry_log	created_at	TIMESTAMP		
+export_definition	id	INTEGER		1
+export_definition	shop_id	INTEGER		
+export_definition	name	TEXT		
+export_definition	subject_key	TEXT		
+export_definition	created_by_employee_id	TEXT		
+export_definition	date_from	TIMESTAMP		
+export_definition	date_to	TIMESTAMP		
+export_definition	enabled_toggles	TEXT		
+export_definition	created_at	TIMESTAMP		
+export_definition	updated_at	TIMESTAMP		
+export_definition_field	id	INTEGER		1
+export_definition_field	definition_id	INTEGER		
+export_definition_field	field_key	TEXT		
+export_definition_field	position	INTEGER		
+export_definition_field	heading	TEXT		
+favourite_product	id	INTEGER		1
+favourite_product	product_id	INTEGER		
+favourite_product	sorting_position	INTEGER		
+favourite_product	order_count	INTEGER		
+favourite_product	total_revenue	DECIMAL	4	
+favourite_product	last_period_count	INTEGER		
+favourite_product	last_period_revenue	DECIMAL	4	
+favourite_product	calculated_at	TEXT		
+favourite_product	period_days	INTEGER		
+invoice	id	INTEGER		1
+invoice	source_document_id	INTEGER		
+invoice	e_invoice_format	TEXT		
+invoice	extraction_source	TEXT		
+invoice	invoice_number	TEXT		
+invoice	issue_date	TIMESTAMP		
+invoice	due_date	TIMESTAMP		
+invoice	delivery_date	TIMESTAMP		
+invoice	currency	TEXT		
+invoice	invoice_type_code	TEXT		
+invoice	preceding_invoice_reference	TEXT		
+invoice	buyer_reference	TEXT		
+invoice	seller_name	TEXT		
+invoice	seller_vat_id	TEXT		
+invoice	seller_tax_number	TEXT		
+invoice	seller_street	TEXT		
+invoice	seller_zip	TEXT		
+invoice	seller_city	TEXT		
+invoice	seller_country	TEXT		
+invoice	seller_phone	TEXT		
+invoice	seller_email	TEXT		
+invoice	supplier_id	INTEGER		
+invoice	contract_id	INTEGER		
+invoice	payment_iban	TEXT		
+invoice	payment_reference	TEXT		
+invoice	payment_terms_text	TEXT		
+invoice	line_net_total	DECIMAL	4	
+invoice	tax_exclusive_total	DECIMAL	4	
+invoice	tax_total	DECIMAL	4	
+invoice	tax_inclusive_total	DECIMAL	4	
+invoice	amount_due	DECIMAL	4	
+invoice	open_amount	DECIMAL	4	
+invoice	created_at	TIMESTAMP		
+invoice	updated_at	TIMESTAMP		
+invoice	reviewed_at	TIMESTAMP		
+invoice_allowance_charge	id	INTEGER		1
+invoice_allowance_charge	invoice_id	INTEGER		
+invoice_allowance_charge	is_charge	BOOLEAN		
+invoice_allowance_charge	amount	DECIMAL	4	
+invoice_allowance_charge	base_amount	DECIMAL	4	
+invoice_allowance_charge	percentage	DECIMAL	2	
+invoice_allowance_charge	reason_code	TEXT		
+invoice_allowance_charge	reason_text	TEXT		
+invoice_allowance_charge	vat_category_code	TEXT		
+invoice_allowance_charge	vat_rate	DECIMAL	2	
+invoice_booking	id	INTEGER		1
+invoice_booking	invoice_id	INTEGER		
+invoice_booking	account_no	TEXT		
+invoice_booking	bp_account_no	TEXT		
+invoice_booking	bu_code	TEXT		
+invoice_booking	booking_text	TEXT		
+invoice_booking	cost_category_id	TEXT		
+invoice_booking	cost_category_id2	TEXT		
+invoice_booking	cost_amount	DECIMAL	4	
+invoice_booking	type_of_receivable	TEXT		
+invoice_booking	payment_dunning_block	BOOLEAN		
+invoice_booking	paid_at	TIMESTAMP		
+invoice_line	id	INTEGER		1
+invoice_line	invoice_id	INTEGER		
+invoice_line	line_id	TEXT		
+invoice_line	item_name	TEXT		
+invoice_line	item_description	TEXT		
+invoice_line	quantity	DECIMAL	4	
+invoice_line	unit_code	TEXT		
+invoice_line	net_unit_price	DECIMAL	4	
+invoice_line	line_net_amount	DECIMAL	4	
+invoice_line	vat_category_code	TEXT		
+invoice_line	vat_rate	DECIMAL	2	
+invoice_line	seller_item_id	TEXT		
+invoice_line	buyer_item_id	TEXT		
+invoice_line	item_standard_id	TEXT		
+invoice_vat_breakdown	id	INTEGER		1
+invoice_vat_breakdown	invoice_id	INTEGER		
+invoice_vat_breakdown	vat_category_code	TEXT		
+invoice_vat_breakdown	vat_rate	DECIMAL	2	
+invoice_vat_breakdown	taxable_amount	DECIMAL	4	
+invoice_vat_breakdown	vat_amount	DECIMAL	4	
+invoice_vat_breakdown	exemption_reason_code	TEXT		
+invoice_vat_breakdown	exemption_reason_text	TEXT		
+invoice_vat_breakdown	description	TEXT		
+issue_report_settings	id	INTEGER		1
+issue_report_settings	owner	TEXT		
+issue_report_settings	repo	TEXT		
+issue_report_settings	api_base_url	TEXT		
+issue_report_settings	is_public	BOOLEAN		
+issue_report_settings	use_update_token	BOOLEAN		
+issue_report_settings	token_ciphertext	TEXT		
+issue_report_settings	token_nonce	TEXT		
+issue_report_settings	token_set_at	TIMESTAMPTZ		
+issue_report_settings	updated_at	TIMESTAMPTZ		
+item_extras	id	INTEGER		1
+item_extras	order_item_id	INTEGER		
+item_extras	product_extras_id	INTEGER		
+item_extras	option_name_snapshot	TEXT		
+item_extras	price_delta_snapshot	DECIMAL	4	
+item_extras	group_name_snapshot	TEXT		
+item_extras	quantity	INTEGER		
+item_extras	group_id	INTEGER		
+item_transfer	id	INTEGER		1
+item_transfer	order_item_id	INTEGER		
+item_transfer	order_item_ids	JSON		
+item_transfer	employee_id	UUID		
+item_transfer	from_table_id	INTEGER		
+item_transfer	to_table_id	INTEGER		
+item_transfer	transfer_time	TIMESTAMP		
+item_transfer	reason	TEXT		
+job_executions	id	UUID		1
+job_executions	job_id	UUID		
+job_executions	started_at	TIMESTAMP		
+job_executions	finished_at	TIMESTAMP		
+job_executions	status	TEXT		
+job_executions	trigger_source	TEXT		
+job_executions	result_message	TEXT		
+job_executions	error_message	TEXT		
+kassenbuch_header	id	INTEGER		1
+kassenbuch_header	shop_id	INTEGER		
+kassenbuch_header	cash_book_id	INTEGER		
+kassenbuch_header	counterparty_book_id	INTEGER		
+kassenbuch_header	transfer_id	TEXT		
+kassenbuch_header	employee_id	UUID		
+kassenbuch_header	entry_type	TEXT		
+kassenbuch_header	beleg_nr	TEXT		
+kassenbuch_header	beleg_datum	TEXT		
+kassenbuch_header	belegtext	TEXT		
+kassenbuch_header	waehrung	TEXT		
+kassenbuch_header	bu	TEXT		
+kassenbuch_header	gegenkonto	TEXT		
+kassenbuch_header	kost1	TEXT		
+kassenbuch_header	kost2	TEXT		
+kassenbuch_header	nachricht	TEXT		
+kassenbuch_header	late_booking_reason	TEXT		
+kassenbuch_header	total_amount	DECIMAL	4	
+kassenbuch_header	current_balance	DECIMAL	4	
+kassenbuch_header	tse_transaction_id	INTEGER		
+kassenbuch_header	zbon_id	INTEGER		
+kassenbuch_header	tse_signing_status	TEXT		
+kassenbuch_header	linked_document_id	INTEGER		
+kassenbuch_header	corrects_header_id	INTEGER		
+kassenbuch_header	correction_role	TEXT		
+kassenbuch_header	is_locked	BOOLEAN		
+kassenbuch_header	is_zbon_aggregate	BOOLEAN		
+kassenbuch_header	created_at	TIMESTAMP		
+kassenbuch_line_item	id	INTEGER		1
+kassenbuch_line_item	header_id	INTEGER		
+kassenbuch_line_item	line_number	INTEGER		
+kassenbuch_line_item	vorz_betrag	DECIMAL	2	
+kassenbuch_line_item	ust_satz	TEXT		
+kassenbuch_line_item	belegtext	TEXT		
+kassenbuch_line_item	kostmenge	DECIMAL	4	
+kassenbuch_line_item	skonto	DECIMAL	2	
+kassenbuch_line_item	sub_balance	DECIMAL	4	
+kassenbuch_line_item	kind	TEXT		
+kassenbuch_line_item	payment_type_id	INTEGER		
+location_types	id	INTEGER		1
+location_types	name	TEXT		
+location_types	english_name	TEXT		
+location_types	chinese_name	TEXT		
+location_types	is_virtual	BOOLEAN		
+location_types	is_takeaway	BOOLEAN		
+location_types	sort_order	INTEGER		
+location_types	is_system	BOOLEAN		
+location_types	created_at	TIMESTAMP		
+location_types	updated_at	TIMESTAMP		
+opening_hours	id	INTEGER		1
+opening_hours	day_of_week	INTEGER		
+opening_hours	open_time	TIME		
+opening_hours	close_time	TIME		
+opening_hours	is_closed	BOOLEAN		
+opening_hours	shop_id	INTEGER		
+opening_hours	created_at	TIMESTAMP		
+opening_hours_override	id	INTEGER		1
+opening_hours_override	override_date	DATE		
+opening_hours_override	open_time	TIME		
+opening_hours_override	close_time	TIME		
+opening_hours_override	is_closed	BOOLEAN		
+opening_hours_override	reason	TEXT		
+opening_hours_override	shop_id	INTEGER		
+opening_hours_override	created_at	TIMESTAMP		
+order_number_sequence	id	INTEGER		1
+order_number_sequence	prefix	TEXT		
+order_number_sequence	next_value	INTEGER		
+payment	id	INTEGER		1
+payment	bill_id	INTEGER		
+payment	payment_type_id	INTEGER		
+payment	amount	DECIMAL	4	
+payment	payment_status	TEXT		
+payment	payment_time	TIMESTAMP		
+payment	refunded_bill_id	INTEGER		
+payment	currency	TEXT		
+payment	creates_receivable	BOOLEAN		
+payment	refund_time	TIMESTAMP		
+payment	transaction_id	TEXT		
+payment_allocation	id	INTEGER		1
+payment_allocation	source_kind	TEXT		
+payment_allocation	bank_transaction_id	INTEGER		
+payment_allocation	kassenbuch_header_id	INTEGER		
+payment_allocation	bill_id	INTEGER		
+payment_allocation	target_kind	TEXT		
+payment_allocation	invoice_id	INTEGER		
+payment_allocation	sales_invoice_id	INTEGER		
+payment_allocation	contract_instalment_id	INTEGER		
+payment_allocation	counter_kassenbuch_header_id	INTEGER		
+payment_allocation	counter_bank_account_id	INTEGER		
+payment_allocation	amount	DECIMAL	4	
+payment_allocation	account_no	TEXT		
+payment_allocation	booking_text	TEXT		
+payment_allocation	matched_by	TEXT		
+payment_allocation	matched_signal	TEXT		
+payment_allocation	rule_id	INTEGER		
+payment_allocation	confidence	DECIMAL	4	
+payment_allocation	note	TEXT		
+payment_allocation	created_at	TIMESTAMP		
+payment_allocation	created_by	TEXT		
+payment_type	id	INTEGER		1
+payment_type	name	TEXT		
+payment_type	en_name	TEXT		
+payment_type	ch_name	TEXT		
+payment_type	is_cash	BOOLEAN		
+payment_type	is_voucher	BOOLEAN		
+payment_type	creates_receivable	BOOLEAN		
+payment_type	is_active	BOOLEAN		
+payment_type	updated_at	TIMESTAMP		
+permission_group	id	INTEGER		1
+permission_group	code	TEXT		
+permission_group	name	TEXT		
+permission_group	description	TEXT		
+permission_group	is_system	BOOLEAN		
+permission_group	is_deletable	BOOLEAN		
+permission_group	created_at	TIMESTAMP		
+permission_group	updated_at	TIMESTAMP		
+permission_group_capability	group_id	INTEGER		1
+permission_group_capability	capability	TEXT		2
+pfand_type	id	INTEGER		1
+pfand_type	name	TEXT		
+pfand_type	deposit_value	DECIMAL	4	
+pfand_type	vat_class	TEXT		
+pfand_type	is_active	BOOLEAN		
+pfand_type	created_at	TIMESTAMP		
+pfand_type	updated_at	TIMESTAMP		
+print_job_history	id	INTEGER		1
+print_job_history	print_type	TEXT		
+print_job_history	printer_type	TEXT		
+print_job_history	document_id	TEXT		
+print_job_history	status	TEXT		
+print_job_history	error_message	TEXT		
+print_job_history	printed_at	TIMESTAMP		
+print_job_history	printed_by	TEXT		
+print_job_history	printer_location_id	INTEGER		
+printer_location	id	INTEGER		1
+printer_location	printer_location	TEXT		
+printer_location	print_bill	BOOLEAN		
+printer_location	is_active	BOOLEAN		
+printer_location	language	TEXT		
+printer_location	beep_mode	TEXT		
+printer_location	printer_setup_id	INTEGER		
+printer_setup	id	INTEGER		1
+printer_setup	printer_type	TEXT		
+printer_setup	printer_name	TEXT		
+printer_setup	printer_ip	TEXT		
+printer_setup	printer_port	INTEGER		
+printer_setup	default_printer	BOOLEAN		
+printer_setup	ipp_document_format	TEXT		
+product	id	INTEGER		1
+product	product_number	TEXT		
+product	name	TEXT		
+product	en_name	TEXT		
+product	ch_name	TEXT		
+product	description	TEXT		
+product	price	DECIMAL	4	
+product	category_id	INTEGER		
+product	product_type	TEXT		
+product	product_code	TEXT		
+product	is_active	BOOLEAN		
+product	updated_at	TIMESTAMP		
+product	is_deposit	BOOLEAN		
+product	is_deposit_return	BOOLEAN		
+product	allow_custom_price	BOOLEAN		
+product	image_url	TEXT		
+product	pfand_type_id	INTEGER		
+product_category	id	INTEGER		1
+product_category	name	TEXT		
+product_category	en_name	TEXT		
+product_category	ch_name	TEXT		
+product_category	description	TEXT		
+product_category	is_active	BOOLEAN		
+product_category	sort_position	DECIMAL	5	
+product_category	updated_at	TIMESTAMP		
+product_category	visibility	TEXT		
+product_category_printer_location	product_category_id	INTEGER		1
+product_category_printer_location	printer_location_id	INTEGER		2
+product_choice_group	product_id	INTEGER		1
+product_choice_group	group_id	INTEGER		2
+product_choice_group	sort_position	INTEGER		
+product_choice_group	updated_at	TIMESTAMP		
+product_extras	id	INTEGER		1
+product_extras	name	TEXT		
+product_extras	en_name	TEXT		
+product_extras	ch_name	TEXT		
+product_extras	price	DECIMAL	4	
+product_extras	is_active	BOOLEAN		
+product_extras	updated_at	TIMESTAMP		
+product_extras	linked_product_id	INTEGER		
+product_extras_assignment	product_id	INTEGER		1
+product_extras_assignment	extras_id	INTEGER		2
+product_extras_assignment	updated_at	TIMESTAMP		
+promotion	id	INTEGER		1
+promotion	name	TEXT		
+promotion	description	TEXT		
+promotion	discount_type	TEXT		
+promotion	discount_value	DECIMAL	4	
+promotion	scope	TEXT		
+promotion	target_product_id	INTEGER		
+promotion	is_multi_use	BOOLEAN		
+promotion	combinable	BOOLEAN		
+promotion	valid_from	TIMESTAMP		
+promotion	valid_until	TIMESTAMP		
+promotion	is_active	BOOLEAN		
+promotion	created_by	UUID		
+promotion	created_at	TIMESTAMP		
+r_table	table_id	INTEGER		1
+r_table	table_number	TEXT		
+r_table	seats	INTEGER		
+r_table	location_type_id	INTEGER		
+r_table	table_status	TEXT		
+r_table	created_at	TIMESTAMP		
+r_table	current_table_session_id	INTEGER		
+r_table	position_x	REAL		
+r_table	position_y	REAL		
+r_table	rotation	REAL		
+r_table	width	REAL		
+r_table	height	REAL		
+r_table	is_active	BOOLEAN		
+r_table	assignment_priority	INTEGER		
+r_table	is_system	BOOLEAN		
+refresh_tokens	id	UUID		1
+refresh_tokens	jti	TEXT		
+refresh_tokens	token_hash	TEXT		
+refresh_tokens	employee_id	UUID		
+refresh_tokens	device_id	TEXT		
+refresh_tokens	issued_at	TIMESTAMP		
+refresh_tokens	expires_at	TIMESTAMP		
+refresh_tokens	revoked_at	TIMESTAMP		
+refresh_tokens	replaced_by_jti	TEXT		
+refresh_tokens	last_used_at	TIMESTAMP		
+reservation_rules	id	INTEGER		1
+reservation_rules	rule_date	DATE		
+reservation_rules	rule_type	TEXT		
+reservation_rules	duration_minutes	INTEGER		
+reservation_rules	time_slots	TEXT		
+reservation_rules	start_time	TIME		
+reservation_rules	end_time	TIME		
+reservation_rules	created_at	TIMESTAMP		
+reservation_table_assignments	id	INTEGER		1
+reservation_table_assignments	reservation_id	INTEGER		
+reservation_table_assignments	table_id	INTEGER		
+reservation_table_assignments	group_number	INTEGER		
+reservation_table_assignments	assigned_by	UUID		
+reservation_table_assignments	assigned_at	TIMESTAMP		
+reservations	id	INTEGER		1
+reservations	customer_id	UUID		
+reservations	guest_name	TEXT		
+reservations	guest_phone	TEXT		
+reservations	party_size	INTEGER		
+reservations	reservation_date	DATE		
+reservations	reservation_time	TIME		
+reservations	duration_minutes	INTEGER		
+reservations	status	TEXT		
+reservations	notes	TEXT		
+reservations	created_by	UUID		
+reservations	updated_by	UUID		
+reservations	created_at	TIMESTAMP		
+reservations	updated_at	TIMESTAMP		
+reservations	table_groups	INTEGER		
+reservations	max_tables_per_group	INTEGER		
+reservations	location_preference	TEXT		
+room_element	element_id	INTEGER		1
+room_element	element_type	TEXT		
+room_element	position_x	REAL		
+room_element	position_y	REAL		
+room_element	width	REAL		
+room_element	height	REAL		
+room_element	rotation	REAL		
+room_element	location_type_id	INTEGER		
+room_element	metadata	TEXT		
+room_element	created_at	TIMESTAMP		
+room_element	updated_at	TIMESTAMP		
+sales_invoice	id	INTEGER		1
+sales_invoice	shop_id	INTEGER		
+sales_invoice	invoice_number	TEXT		
+sales_invoice	status	TEXT		
+sales_invoice	revenue_origin	TEXT		
+sales_invoice	invoice_type_code	TEXT		
+sales_invoice	preceding_sales_invoice_id	INTEGER		
+sales_invoice	bill_id	INTEGER		
+sales_invoice	debtor_id	INTEGER		
+sales_invoice	buyer_name	TEXT		
+sales_invoice	buyer_vat_id	TEXT		
+sales_invoice	buyer_street	TEXT		
+sales_invoice	buyer_zip	TEXT		
+sales_invoice	buyer_city	TEXT		
+sales_invoice	buyer_country	TEXT		
+sales_invoice	buyer_email	TEXT		
+sales_invoice	seller_name	TEXT		
+sales_invoice	seller_vat_id	TEXT		
+sales_invoice	seller_tax_number	TEXT		
+sales_invoice	seller_street	TEXT		
+sales_invoice	seller_zip	TEXT		
+sales_invoice	seller_city	TEXT		
+sales_invoice	seller_country	TEXT		
+sales_invoice	issue_date	TIMESTAMP		
+sales_invoice	service_date	TIMESTAMP		
+sales_invoice	due_date	TIMESTAMP		
+sales_invoice	currency	TEXT		
+sales_invoice	line_net_total	DECIMAL	4	
+sales_invoice	allowance_total	DECIMAL	4	
+sales_invoice	charge_total	DECIMAL	4	
+sales_invoice	tax_exclusive_total	DECIMAL	4	
+sales_invoice	tax_total	DECIMAL	4	
+sales_invoice	tax_inclusive_total	DECIMAL	4	
+sales_invoice	prepaid_amount	DECIMAL	4	
+sales_invoice	amount_due	DECIMAL	4	
+sales_invoice	open_amount	DECIMAL	4	
+sales_invoice	payment_terms_text	TEXT		
+sales_invoice	payment_reference	TEXT		
+sales_invoice	notes	TEXT		
+sales_invoice	tse_serial_number	TEXT		
+sales_invoice	tse_transaction_number	INTEGER		
+sales_invoice	tse_signature_counter	INTEGER		
+sales_invoice	tse_signature	TEXT		
+sales_invoice	tse_signature_algorithm	TEXT		
+sales_invoice	tse_log_time_format	TEXT		
+sales_invoice	tse_process_type	TEXT		
+sales_invoice	tse_start_time	TIMESTAMP		
+sales_invoice	tse_end_time	TIMESTAMP		
+sales_invoice	tse_timestamp	INTEGER		
+sales_invoice	tse_start_timestamp	INTEGER		
+sales_invoice	tse_qr_code_payload	TEXT		
+sales_invoice	issued_at	TIMESTAMP		
+sales_invoice	issued_by	UUID		
+sales_invoice	cancelled_at	TIMESTAMP		
+sales_invoice	cancelled_by	UUID		
+sales_invoice	cancellation_reason	TEXT		
+sales_invoice	document_id	INTEGER		
+sales_invoice	created_at	TIMESTAMP		
+sales_invoice	updated_at	TIMESTAMP		
+sales_invoice_allowance_charge	id	INTEGER		1
+sales_invoice_allowance_charge	sales_invoice_id	INTEGER		
+sales_invoice_allowance_charge	position	INTEGER		
+sales_invoice_allowance_charge	is_charge	BOOLEAN		
+sales_invoice_allowance_charge	amount	DECIMAL	4	
+sales_invoice_allowance_charge	base_amount	DECIMAL	4	
+sales_invoice_allowance_charge	percentage	DECIMAL	2	
+sales_invoice_allowance_charge	vat_category_code	TEXT		
+sales_invoice_allowance_charge	vat_rate	DECIMAL	2	
+sales_invoice_allowance_charge	vat_amount	DECIMAL	4	
+sales_invoice_allowance_charge	gross_amount	DECIMAL	4	
+sales_invoice_allowance_charge	reason_text	TEXT		
+sales_invoice_allowance_charge	reason_code	TEXT		
+sales_invoice_allowance_charge	bill_promotion_id	INTEGER		
+sales_invoice_booking	id	INTEGER		1
+sales_invoice_booking	sales_invoice_id	INTEGER		
+sales_invoice_booking	bp_account_no	TEXT		
+sales_invoice_booking	revenue_account_no	TEXT		
+sales_invoice_booking	bu_code	TEXT		
+sales_invoice_booking	cost_center	TEXT		
+sales_invoice_booking	booking_text	TEXT		
+sales_invoice_booking	posted_at	TIMESTAMP		
+sales_invoice_line	id	INTEGER		1
+sales_invoice_line	sales_invoice_id	INTEGER		
+sales_invoice_line	line_no	INTEGER		
+sales_invoice_line	item_name	TEXT		
+sales_invoice_line	item_description	TEXT		
+sales_invoice_line	quantity	DECIMAL	4	
+sales_invoice_line	unit_code	TEXT		
+sales_invoice_line	net_unit_price	DECIMAL	4	
+sales_invoice_line	line_net_amount	DECIMAL	4	
+sales_invoice_line	vat_rate	DECIMAL	2	
+sales_invoice_line	vat_category_code	TEXT		
+sales_invoice_line	vat_amount	DECIMAL	4	
+sales_invoice_line	line_gross_amount	DECIMAL	4	
+sales_invoice_line	gross_unit_price	DECIMAL	4	
+sales_invoice_line	source_order_item_id	INTEGER		
+sales_invoice_vat_breakdown	id	INTEGER		1
+sales_invoice_vat_breakdown	sales_invoice_id	INTEGER		
+sales_invoice_vat_breakdown	vat_category_code	TEXT		
+sales_invoice_vat_breakdown	vat_rate	DECIMAL	2	
+sales_invoice_vat_breakdown	taxable_amount	DECIMAL	4	
+sales_invoice_vat_breakdown	vat_amount	DECIMAL	4	
+sales_invoice_vat_breakdown	exemption_reason_text	TEXT		
+scheduled_jobs	id	UUID		1
+scheduled_jobs	name	TEXT		
+scheduled_jobs	type	TEXT		
+scheduled_jobs	enabled	BOOLEAN		
+scheduled_jobs	frequency	TEXT		
+scheduled_jobs	time_of_day	TEXT		
+scheduled_jobs	day_of_week	INTEGER		
+scheduled_jobs	day_of_month	INTEGER		
+scheduled_jobs	parameters_json	TEXT		
+scheduled_jobs	timezone	TEXT		
+scheduled_jobs	next_run_at	TIMESTAMP		
+scheduled_jobs	last_run_at	TIMESTAMP		
+scheduled_jobs	last_status	TEXT		
+scheduled_jobs	created_at	TIMESTAMP		
+scheduled_jobs	updated_at	TIMESTAMP		
+shop_configuration	shop_id	INTEGER		1
+shop_configuration	key	TEXT		2
+shop_configuration	value	JSON		
+shop_configuration	description	TEXT		
+shop_configuration	updated_at	TIMESTAMP		
+shop_info	shop_id	INTEGER		1
+shop_info	shop_name	TEXT		
+shop_info	company_name	TEXT		
+shop_info	shop_address	TEXT		
+shop_info	shop_city	TEXT		
+shop_info	zip_code	INTEGER		
+shop_info	ust_id_nr	TEXT		
+shop_info	shop_country	TEXT		
+shop_info	shop_phone	TEXT		
+shop_info	shop_tax_number	TEXT		
+shop_info	shop_bank_name	TEXT		
+shop_info	shop_bank_bic	TEXT		
+shop_info	shop_bank_iban	TEXT		
+shop_info	shop_email	TEXT		
+shop_info	shop_timezone	TEXT		
+shop_info	shop_website	TEXT		
+shop_info	restaurant_mode	BOOLEAN		
+shop_info	kiosk_mode	BOOLEAN		
+shop_info	logo_url	TEXT		
+shop_info	create_at	TIMESTAMP		
+supplier	id	INTEGER		1
+supplier	partner_id	INTEGER		
+supplier	creditor_no	TEXT		
+supplier	sepa_creditor_id	TEXT		
+supplier	default_account_no	TEXT		
+supplier	default_bu_code	TEXT		
+supplier	default_cost_center	TEXT		
+supplier	payment_terms_days	INTEGER		
+supplier	is_provisional	BOOLEAN		
+supplier	is_active	BOOLEAN		
+supplier	notes	TEXT		
+supplier	created_at	TIMESTAMP		
+supplier	updated_at	TIMESTAMP		
+supplier_bank_account	id	INTEGER		1
+supplier_bank_account	partner_id	INTEGER		
+supplier_bank_account	iban	TEXT		
+supplier_bank_account	bic	TEXT		
+supplier_bank_account	first_seen_on_invoice_id	INTEGER		
+supplier_bank_account	verified	BOOLEAN		
+t_order	id	INTEGER		1
+t_order	order_number	TEXT		
+t_order	employee_id	UUID		
+t_order	table_session_id	INTEGER		
+t_order	order_status	TEXT		
+t_order	order_time	TIMESTAMP		
+t_order	order_total	DECIMAL	4	
+t_order	tse_transaction_id	INTEGER		
+t_order	zbon_id	INTEGER		
+t_order	tse_signing_status	TEXT		
+t_order	is_training	BOOLEAN		
+t_order	terminal_id	INTEGER		
+t_order_item	id	INTEGER		1
+t_order_item	orders_id	INTEGER		
+t_order_item	table_session_id	INTEGER		
+t_order_item	bill_id	INTEGER		
+t_order_item	product_id	INTEGER		
+t_order_item	unit_price	DECIMAL	4	
+t_order_item	final_price	DECIMAL	4	
+t_order_item	item_status	TEXT		
+t_order_item	vat_id	TEXT		
+t_order_item	discount	DECIMAL	2	
+t_order_item	custom_price	BOOLEAN		
+t_order_item	take_away	BOOLEAN		
+t_order_item	transferred	BOOLEAN		
+t_order_item	side_notes	TEXT		
+t_order_item	duplicated_from_bill_id	INTEGER		
+t_order_item	timestamp	TIMESTAMP		
+table_session	table_session_id	INTEGER		1
+table_session	table_id	INTEGER		
+table_session	employee_id	UUID		
+table_session	start_time	TIMESTAMP		
+table_session	end_time	TIMESTAMP		
+table_session	completed	BOOLEAN		
+table_session	zbon_id	INTEGER		
+table_session	note	TEXT		
+table_session	session_type	TEXT		
+table_session	tse_transaction_id	INTEGER		
+table_session	is_training	BOOLEAN		
+table_session	delivery	BOOLEAN		
+table_session	customer_id	UUID		
+table_session	delivery_address_id	UUID		
+table_session	delivery_phone_number	TEXT		
+tax_group	id	INTEGER		1
+tax_group	vat_id	TEXT		
+tax_group	net_amount	DECIMAL	4	
+tax_group	tax_amount	DECIMAL	4	
+tax_group	gross_amount	DECIMAL	4	
+tax_group	zbon_id	INTEGER		
+terminal_pairing_codes	id	INTEGER		1
+terminal_pairing_codes	terminal_id	INTEGER		
+terminal_pairing_codes	code	TEXT		
+terminal_pairing_codes	expires_at	TIMESTAMP		
+terminal_pairing_codes	consumed_at	TIMESTAMP		
+terminal_pairing_codes	admin_session_epoch	INTEGER		
+terminal_pairing_codes	register_tse_client	BOOLEAN		
+terminal_pairing_codes	created_at	TIMESTAMP		
+terminals	id	INTEGER		1
+terminals	device_id	TEXT		
+terminals	terminal_id	TEXT		
+terminals	name	TEXT		
+terminals	terminal_brand	TEXT		
+terminals	terminal_model	TEXT		
+terminals	terminal_serial_nr	TEXT		
+terminals	terminal_sw_brand	TEXT		
+terminals	terminal_sw_version	TEXT		
+terminals	is_active	BOOLEAN		
+terminals	tse_client_registered	BOOLEAN		
+terminals	role	TEXT		
+terminals	client_kind	TEXT		
+terminals	fiscal	BOOLEAN		
+terminals	device_token_hash	TEXT		
+terminals	device_token_expires_at	TIMESTAMP		
+terminals	bound_at	TIMESTAMP		
+terminals	location	TEXT		
+terminals	display_config	TEXT		
+terminals	shop_info_id	INTEGER		
+terminals	registered_at	TIMESTAMP		
+terminals	last_seen_at	TIMESTAMP		
+time_approval	id	UUID		1
+time_approval	employee_id	UUID		
+time_approval	approved_by	UUID		
+time_approval	period_year	INTEGER		
+time_approval	period_month	INTEGER		
+time_approval	submitted_at	TIMESTAMP		
+time_approval	approved_at	TIMESTAMP		
+time_approval	status	TEXT		
+time_approval	rejection_reason	TEXT		
+time_break	id	UUID		1
+time_break	time_entry_id	UUID		
+time_break	break_start	TIMESTAMP		
+time_break	break_end	TIMESTAMP		
+time_entry	id	UUID		1
+time_entry	employee_id	UUID		
+time_entry	date	DATE		
+time_entry	clock_in	TIMESTAMP		
+time_entry	clock_out	TIMESTAMP		
+time_entry	manual_entry	BOOLEAN		
+time_entry	cost_center_id	UUID		
+time_entry	comment	TEXT		
+time_entry	status	TEXT		
+time_entry	created_at	TIMESTAMP		
+time_entry	updated_at	TIMESTAMP		
+transaction_audit_log	id	INTEGER		1
+transaction_audit_log	transaction_id	TEXT		
+transaction_audit_log	employee_id	TEXT		
+transaction_audit_log	employee_number	TEXT		
+transaction_audit_log	authorization_type	TEXT		
+transaction_audit_log	authorizing_manager_id	TEXT		
+transaction_audit_log	authorizing_manager_name	TEXT		
+transaction_audit_log	operation	TEXT		
+transaction_audit_log	entity_type	TEXT		
+transaction_audit_log	entity_id	TEXT		
+transaction_audit_log	entity_name	TEXT		
+transaction_audit_log	before_state	TEXT		
+transaction_audit_log	after_state	TEXT		
+transaction_audit_log	changes_summary	TEXT		
+transaction_audit_log	device_id	TEXT		
+transaction_audit_log	ip_address	TEXT		
+transaction_audit_log	reason	TEXT		
+transaction_audit_log	amount_impact	DECIMAL	2	
+transaction_audit_log	currency_code	TEXT		
+transaction_audit_log	metadata	TEXT		
+transaction_audit_log	timestamp	TEXT		
+transaction_audit_log	fiscal_record_id	TEXT		
+transaction_audit_log	trace_id	TEXT		
+transaction_audit_log	created_at	TEXT		
+tse_explanation	id	INTEGER		1
+tse_explanation	tse_serial_hex	TEXT		
+tse_explanation	tanr_from	INTEGER		
+tse_explanation	tanr_to	INTEGER		
+tse_explanation	category	TEXT		
+tse_explanation	text	TEXT		
+tse_explanation	source	TEXT		
+tse_explanation	created_at	TIMESTAMP		
+tse_explanation	created_by_employee_id	TEXT		
+tse_explanation	supersedes_id	INTEGER		
+tse_export_archive	id	INTEGER		1
+tse_export_archive	file_name	TEXT		
+tse_export_archive	file_path	TEXT		
+tse_export_archive	tse_serial_hex	TEXT		
+tse_export_archive	tanr_from	INTEGER		
+tse_export_archive	tanr_to	INTEGER		
+tse_export_archive	signature_counter_from	INTEGER		
+tse_export_archive	signature_counter_to	INTEGER		
+tse_export_archive	log_time_from	INTEGER		
+tse_export_archive	log_time_to	INTEGER		
+tse_export_archive	size_bytes	INTEGER		
+tse_export_archive	sha256	TEXT		
+tse_export_archive	origin	TEXT		
+tse_export_archive	created_at	TIMESTAMP		
+tse_export_archive	created_by_employee_id	TEXT		
+tse_late_signing	id	INTEGER		1
+tse_late_signing	entity_type	TEXT		
+tse_late_signing	reference_id	TEXT		
+tse_late_signing	queued_at	TIMESTAMP		
+tse_late_signing	reason_code	TEXT		
+tse_late_signing	reason_text	TEXT		
+tse_late_signing	signed_at	TIMESTAMP		
+tse_late_signing	tse_transaction_id	INTEGER		
+tse_late_signing	abandoned_at	TIMESTAMP		
+tse_late_signing	failed_at	TIMESTAMP		
+tse_signing_queue	id	INTEGER		1
+tse_signing_queue	reference_id	TEXT		
+tse_signing_queue	open_tse_transaction_number	INTEGER		
+tse_signing_queue	entity_type	TEXT		
+tse_signing_queue	process_type	TEXT		
+tse_signing_queue	process_data	TEXT		
+tse_signing_queue	client_id	TEXT		
+tse_signing_queue	signing_status	TEXT		
+tse_signing_queue	retry_count	INTEGER		
+tse_signing_queue	max_retries	INTEGER		
+tse_signing_queue	last_error	TEXT		
+tse_signing_queue	last_error_code	TEXT		
+tse_signing_queue	created_at	TIMESTAMP		
+tse_signing_queue	last_attempt_at	TIMESTAMP		
+tse_signing_queue	signed_at	TIMESTAMP		
+tse_signing_queue	next_retry_at	TIMESTAMP		
+tse_signing_queue	priority	INTEGER		
+tse_signing_queue	tse_transaction_id	INTEGER		
+tse_transaction	id	INTEGER		1
+tse_transaction	tse_serial_number	TEXT		
+tse_transaction	transaction_number	INTEGER		
+tse_transaction	process_type	TEXT		
+tse_transaction	process_data_hash	TEXT		
+tse_transaction	signature	TEXT		
+tse_transaction	start_time	TIMESTAMP		
+tse_transaction	end_time	TIMESTAMP		
+tse_transaction	client_id	TEXT		
+tse_transaction	tse_mode	TEXT		
+tse_transaction	reference_id	TEXT		
+tse_transaction	entity_type	TEXT		
+tse_transaction	exported_file_reference	TEXT		
+tse_transaction	tse_timestamp	INTEGER		
+tse_transaction	tse_start_timestamp	INTEGER		
+tse_transaction	signature_counter	INTEGER		
+tse_transaction	signature_algorithm	TEXT		
+tse_transaction	log_time_format	TEXT		
+tse_transaction	public_key	TEXT		
+tse_transaction	certificate	TEXT		
+tse_transaction	state	TEXT		
+tse_transaction	superseded_by_id	INTEGER		
+tse_transaction	tse_serial_hex	TEXT		
+update_settings	id	INTEGER		1
+update_settings	channel	TEXT		
+update_settings	api_base_url	TEXT		
+update_settings	auto_apply	BOOLEAN		
+update_settings	token_ciphertext	TEXT		
+update_settings	token_nonce	TEXT		
+update_settings	token_set_at	TIMESTAMPTZ		
+update_settings	last_checked_at	TIMESTAMPTZ		
+update_settings	last_check_outcome	TEXT		
+update_settings	last_blocked_reason	TEXT		
+update_settings	available_version	TEXT		
+update_settings	available_notes	TEXT		
+update_settings	available_asset_id	INTEGER		
+update_settings	staged_path	TEXT		
+update_settings	updated_at	TIMESTAMPTZ		
+vat	id	TEXT		1
+vat	vat_class	TEXT		
+vat	vat_rate	DECIMAL	4	
+voucher	id	INTEGER		1
+voucher	order_item_id	INTEGER		
+voucher	voucher_number	TEXT		
+voucher	original_value	DECIMAL	2	
+voucher	remaining_value	DECIMAL	2	
+voucher	created_at	TIMESTAMP		
+voucher	fully_redeemed_at	TIMESTAMP		
+voucher	zbon_id	INTEGER		
+voucher	status	TEXT		
+voucher	invalidation_reason	TEXT		
+voucher	invalidated_at	TIMESTAMP		
+voucher	invalidation_source	TEXT		
+voucher_redeem	id	INTEGER		1
+voucher_redeem	voucher_id	INTEGER		
+voucher_redeem	payment_id	INTEGER		
+voucher_redeem	redeem_amount	DECIMAL	2	
+voucher_redeem	redeemed_at	TIMESTAMP		
+voucher_redeem	voucher_type	TEXT		
+voucher_redeem	voucher_number	TEXT		
+voucher_redeem	zbon_id	INTEGER		
+voucher_redeem	reversed_by_bill_id	INTEGER		
+wage_type	id	UUID		1
+wage_type	code	INTEGER		
+wage_type	name	TEXT		
+wage_type	description	TEXT		
+wage_type	is_default	BOOLEAN		
+work_schedules	id	UUID		1
+work_schedules	employee_id	UUID		
+work_schedules	day_of_week	INTEGER		
+work_schedules	start_time	TEXT		
+work_schedules	end_time	TEXT		
+work_schedules	break_duration	INTEGER		
+work_schedules	created_at	TIMESTAMP		
+work_schedules	updated_at	TIMESTAMP		
+zbon	zbon_id	INTEGER		1
+zbon	shop_info_id	INTEGER		
+zbon	employee_id	UUID		
+zbon	start_time	TIMESTAMP		
+zbon	end_time	TIMESTAMP		
+zbon	cancelled_amount	DECIMAL	4	
+zbon	total_discounts	DECIMAL	4	
+zbon	total_promotions	DECIMAL	4	
+zbon	total_pos_revenue	DECIMAL	4	
+zbon	total_receivable_cleared	DECIMAL	4	
+zbon	admin_tip_revenue	DECIMAL	4	
+zbon	opening_balance	DECIMAL	4	
+zbon	expenses	DECIMAL	4	
+zbon	cash_revenue	DECIMAL	4	
+zbon	closing_balance	DECIMAL	4	
+zbon	created_at	TIMESTAMP		
+zbon	training_revenue	DECIMAL	4	
+zbon	training_bill_count	INTEGER		
+zbon	refund_amount	DECIMAL	4	
+zbon	storno_bill_count	INTEGER		
+zbon	rebook_storno_count	INTEGER		
+zbon	rebook_storno_amount	DECIMAL	4	
+zbon	zbon_nummer	INTEGER		
+zbon	stamm_name	TEXT		
+zbon	stamm_strasse	TEXT		
+zbon	stamm_plz	TEXT		
+zbon	stamm_ort	TEXT		
+zbon	stamm_land	TEXT		
+zbon	stamm_stnr	TEXT		
+zbon	stamm_ustid	TEXT		
+zbon	stamm_kasse_snapshot_at	TIMESTAMP		
+zbon	stamm_kasse_brand	TEXT		
+zbon	stamm_kasse_modell	TEXT		
+zbon	stamm_kasse_sw_brand	TEXT		
+zbon	stamm_kasse_sw_version	TEXT		
+zbon_payment_summary	id	INTEGER		1
+zbon_payment_summary	zbon_id	INTEGER		
+zbon_payment_summary	payment_type_name	INTEGER		
+zbon_payment_summary	currency	TEXT		
+zbon_payment_summary	amount	DECIMAL	4	
+zbon_promotion_summary	id	INTEGER		1
+zbon_promotion_summary	zbon_id	INTEGER		
+zbon_promotion_summary	promotion_id	INTEGER		
+zbon_promotion_summary	promotion_name	TEXT		
+zbon_promotion_summary	discount_type	TEXT		
+zbon_promotion_summary	times_applied	INTEGER		
+zbon_promotion_summary	total_deducted	DECIMAL	4	
+zbon_promotion_summary	created_at	TIMESTAMP		
+zbon_stamm_terminals	id	INTEGER		1
+zbon_stamm_terminals	zbon_id	INTEGER		
+zbon_stamm_terminals	terminal_id	TEXT		
+zbon_stamm_terminals	terminal_brand	TEXT		
+zbon_stamm_terminals	terminal_modell	TEXT		
+zbon_stamm_terminals	terminal_seriennr	TEXT		
+zbon_stamm_terminals	terminal_sw_brand	TEXT		
+zbon_stamm_terminals	terminal_sw_version	TEXT		

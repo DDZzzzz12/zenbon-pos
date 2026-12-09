@@ -3,20 +3,16 @@ package org.example.project.infrastructure.security
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.auth.CapabilityBundles
 import org.example.project.core.domain.enums.employee.EmployeeRole
-import org.example.project.database.SchemaManager
 import org.example.project.features.employee.data.service.GroupCapabilityResolver
-import org.example.project.features.employee.database.tables.EmployeePermissionGroupTable
-import org.example.project.features.employee.database.tables.EmployeeTable
+import org.example.project.features.employee.domain.repository.EmployeeRepository
 import org.example.project.features.terminal.domain.TerminalEmployee
-import org.example.project.testutils.TestDatabase
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.deleteWhere
-import org.jetbrains.exposed.v1.jdbc.insertAndGetId
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.BootDefaults
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.groupCapabilityResolver
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
 import java.util.UUID
@@ -34,8 +30,10 @@ import kotlin.test.assertTrue
  * session exchange, and a paired ORDER_STATION could never come up. Confirmed live on a freshly
  * initialized install: `GET /api/employees/summary` returned `[]`.
  *
- * `TestDatabase.setup()` takes exactly that fresh path — H2, Exposed DDL, no Flyway — so this class
- * is the fresh install under test.
+ * On TestDb (step 5) this class is the fresh install under test: the fresh-install baseline holds the schema and
+ * no rows, and the boot seed steps ([BootDefaults.seed], the production `BootSeeds` functions in boot's order)
+ * provision the data. A re-seed is the same call; the H2 class ran `bootstrapInitialData`, whose extra steps
+ * (release notes, legacy backfills) touch no employee.
  *
  * The capability assertion is the half that matters most. An employee row that exists but belongs to
  * no permission group resolves to NOTHING, because [GroupCapabilityResolver] fails closed by design,
@@ -43,35 +41,36 @@ import kotlin.test.assertTrue
  * here (see `NoDirectEmployeeCreationTest`), so the row's mere existence is not the property worth
  * asserting — its resolved capability set is.
  */
+@Tag("testdb")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @DisplayName("A fresh install seeds the shared terminal-device employee")
 class TerminalEmployeeSeededTest {
+    private lateinit var db: TestDbScope
     private lateinit var resolver: GroupCapabilityResolver
 
     @BeforeAll
     fun setUp() {
-        TestDatabase.setup()
-        resolver = GroupCapabilityResolver()
+        db = TestDbScope.open()
+        resolver = db.groupCapabilityResolver()
     }
 
     @AfterAll
     fun tearDown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
+    private val employees get() = db.seed.repository<EmployeeRepository>()
+
     private fun terminalRows(): List<UUID> =
-        transaction {
-            EmployeeTable
-                .selectAll()
-                .where { EmployeeTable.username eq TerminalEmployee.USERNAME }
-                .map { it[EmployeeTable.id].value }
-        }
+        db.sql.strings("SELECT employee_id FROM employees WHERE username = ?", TerminalEmployee.USERNAME).map { UUID.fromString(it) }
+
+    private fun reseed() = BootDefaults.seed(db.engine)
 
     @Test
     fun `the row exists after a fresh bootstrap`() {
         val row =
-            transaction {
-                TerminalEmployee.findRow()?.let {
+            db.seed.read {
+                TerminalEmployee.findRow(employees)?.let {
                     Triple(it.role, it.employeeNumber, it.passwordHash)
                 }
             }
@@ -87,7 +86,7 @@ class TerminalEmployeeSeededTest {
     @Test
     fun `it resolves a non-empty capability set`() =
         runBlocking {
-            val id = transaction { TerminalEmployee.requireRow().id.value }
+            val id = db.seed.read { TerminalEmployee.requireRow(employees).id }
             resolver.invalidate(id)
 
             val capabilities = resolver.forEmployee(id)
@@ -106,7 +105,7 @@ class TerminalEmployeeSeededTest {
             val before = terminalRows()
             assertEquals(1, before.size)
 
-            SchemaManager.bootstrapInitialData()
+            reseed()
 
             assertEquals(before, terminalRows(), "seeding must be idempotent — a boot must not add a second row")
             resolver.invalidate(before.single())
@@ -117,11 +116,11 @@ class TerminalEmployeeSeededTest {
     fun `a re-seed re-attaches a group that was lost`() =
         runBlocking {
             val id = terminalRows().single()
-            transaction { EmployeePermissionGroupTable.deleteWhere { EmployeePermissionGroupTable.employee eq id } }
+            db.seed.rows.delete("employee_permission_group", mapOf("employee_id" to id))
             resolver.invalidate(id)
             assertEquals(emptySet(), resolver.forEmployee(id))
 
-            SchemaManager.bootstrapInitialData()
+            reseed()
 
             resolver.invalidate(id)
             assertEquals(CapabilityBundles.forRole(EmployeeRole.TERMINAL_DEVICE), resolver.forEmployee(id))
@@ -131,21 +130,14 @@ class TerminalEmployeeSeededTest {
     fun `an existing terminal-role employee is adopted rather than duplicated`() =
         runBlocking {
             // V79 step 6a. Recreate the shape it guards against: a terminal-role account under some
-            // other username, and no canonical row. Inserted through the table rather than the DAO
-            // entity, which `NoDirectEmployeeCreationTest` reserves for TestData.
-            val legacyId =
-                transaction {
-                    EmployeeTable.deleteWhere { EmployeeTable.username eq TerminalEmployee.USERNAME }
-                    EmployeeTable
-                        .insertAndGetId {
-                            it[username] = "legacy-terminal"
-                            it[passwordHash] = ""
-                            it[employeeNumber] = "LEGACY-TER"
-                            it[role] = EmployeeRole.TERMINAL_DEVICE
-                        }.value
-                }
+            // other username, no group and an empty password, and no canonical row. Created through the
+            // repository, then brought into that pre-V79 shape with the row builder.
+            db.seed.rows.delete("employees", mapOf("username" to TerminalEmployee.USERNAME))
+            val legacyId = db.seed.employee(EmployeeRole.TERMINAL_DEVICE, "LEGACY-TER", "legacy-terminal").id
+            db.seed.rows.delete("employee_permission_group", mapOf("employee_id" to legacyId))
+            db.seed.rows.update("employees", mapOf("password_hash" to ""), mapOf("employee_id" to legacyId))
 
-            SchemaManager.bootstrapInitialData()
+            reseed()
 
             assertEquals(
                 listOf(legacyId),
@@ -153,7 +145,7 @@ class TerminalEmployeeSeededTest {
                 "the existing terminal-role employee must BE the shared account — inserting a second " +
                     "one leaves two TERMINAL_DEVICE rows and the wrong one may answer the lookup",
             )
-            assertEquals(TerminalEmployee.EMPLOYEE_NUMBER, transaction { TerminalEmployee.requireRow().employeeNumber })
+            assertEquals(TerminalEmployee.EMPLOYEE_NUMBER, db.seed.read { TerminalEmployee.requireRow(employees).employeeNumber })
             resolver.invalidate(legacyId)
             assertEquals(CapabilityBundles.forRole(EmployeeRole.TERMINAL_DEVICE), resolver.forEmployee(legacyId))
         }

@@ -6,22 +6,20 @@ import org.example.project.core.domain.dto.payment.PaymentDto
 import org.example.project.core.domain.enums.bill.TipRecipient
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.websocket.NotificationHub
-import org.example.project.features.bill.RebookFixture.SaleSpec
-import org.example.project.features.bill.RebookFixture.Tender
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.database.tables.BillTable
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.payment.domain.models.PaymentType
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.sales.SeededRebookFixture
+import org.example.project.testutils.seed.sales.SeededRebookFixture.SaleSpec
+import org.example.project.testutils.seed.sales.SeededRebookFixture.Tender
+import org.example.project.testutils.seed.sales.setPaymentTypeActive
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 /**
@@ -29,10 +27,12 @@ import kotlin.test.assertTrue
  * another onto a type deleted (soft, `is_active = false`) minutes earlier — the till's picker hid it,
  * the server did not. Historic bills keep their type: a storno of one still refunds through it.
  */
+@Tag("testdb")
 @DisplayName("A deactivated payment type takes no new payments")
 class BillInactivePaymentTypeTest {
     private val deviceId = "md06-inactive-tender-device"
-    private val fixture = RebookFixture(deviceId)
+    private lateinit var db: TestDbScope
+    private lateinit var fixture: SeededRebookFixture
 
     @AfterEach
     fun tearDown() {
@@ -40,7 +40,7 @@ class BillInactivePaymentTypeTest {
         BillNumberTracker.clearAll()
     }
 
-    private fun deactivate(paymentTypeId: Long) = transaction { PaymentType.findById(paymentTypeId)!!.isActive = false }
+    private fun deactivate(paymentTypeId: Long) = db.seed.setPaymentTypeActive(paymentTypeId, false)
 
     private fun rebookTo(
         amount: String,
@@ -53,7 +53,9 @@ class BillInactivePaymentTypeTest {
 
     @Test
     fun `a new bill with a deactivated type is refused with 409`() =
-        testApp { _ ->
+        testDbApp { _, scope ->
+            db = scope
+            fixture = SeededRebookFixture(scope.seed, deviceId)
             val error =
                 assertFailsWith<PosException> {
                     fixture.closeSale(SaleSpec(recipient = TipRecipient.EMPLOYEE, tender = Tender.CARD, tenderInactive = true))
@@ -61,12 +63,14 @@ class BillInactivePaymentTypeTest {
 
             assertEquals(PosErrorCode.PAYMENT_TYPE_INACTIVE, error.code)
             assertEquals(HttpStatusCode.Conflict, error.httpStatus)
-            transaction { assertTrue(Bill.all().empty(), "a refused bill must leave no row") }
+            assertEquals(0L, db.sql.long("SELECT count(*) FROM bill"), "a refused bill must leave no row")
         }
 
     @Test
     fun `a Zahlartwechsel onto a deactivated type is refused before the Storno`() =
-        testApp { _ ->
+        testDbApp { _, scope ->
+            db = scope
+            fixture = SeededRebookFixture(scope.seed, deviceId)
             val sale = fixture.closeSale(TipRecipient.EMPLOYEE, payByCard = false)
             deactivate(sale.cardTypeId)
 
@@ -74,29 +78,24 @@ class BillInactivePaymentTypeTest {
 
             assertEquals(PosErrorCode.PAYMENT_TYPE_INACTIVE, error.code)
             assertEquals(HttpStatusCode.Conflict, error.httpStatus)
-            transaction {
-                assertTrue(Bill.find { BillTable.deletedBillId eq sale.billId }.empty(), "the original must not be stornoed")
-            }
+            assertEquals(0L, db.sql.long("SELECT count(*) FROM bill WHERE deleted_bill_id = ?", sale.billId), "the original must not be stornoed")
         }
 
     @Test
     fun `a historic bill keeps its deactivated type and can still be stornoed`() =
-        testApp { _ ->
+        testDbApp { _, scope ->
+            db = scope
+            fixture = SeededRebookFixture(scope.seed, deviceId)
             val sale = fixture.closeSale(TipRecipient.EMPLOYEE, payByCard = true)
             deactivate(sale.cardTypeId)
 
             fixture.storno(sale)
 
-            transaction {
-                val original = assertNotNull(Bill.findById(sale.billId))
-                assertEquals(
-                    sale.cardTypeId,
-                    original.payments
-                        .single()
-                        .paymentType.id.value,
-                    "the original keeps its type",
-                )
-                assertTrue(!Bill.find { BillTable.deletedBillId eq sale.billId }.empty(), "the storno went through")
-            }
+            assertEquals(
+                listOf(sale.cardTypeId),
+                db.sql.longs("SELECT payment_type_id FROM payment WHERE bill_id = ?", sale.billId),
+                "the original keeps its type",
+            )
+            assertTrue(db.sql.long("SELECT count(*) FROM bill WHERE deleted_bill_id = ?", sale.billId) > 0, "the storno went through")
         }
 }

@@ -14,41 +14,21 @@ package org.example.project.features.order.domain.service
 
 import org.example.project.core.domain.dto.order.OrderDto
 import org.example.project.core.domain.enums.auth.Capability
-import java.util.UUID
+import org.example.project.features.order.domain.models.OrderCreateCall
+import org.example.project.features.order.domain.models.OrderCreateSettings
+import org.example.project.features.order.domain.models.PreparedOrder
 
 interface OrderService {
     /**
-     * Retrieves all orders from the system.
-     */
-    suspend fun getAllOrders(): List<OrderDto.OrderResponseDto>
-
-    /**
-     * Retrieves an order by its unique ID, or null if not found.
-     */
-    suspend fun getOrderById(orderId: Long): OrderDto.OrderResponseDto?
-
-    /**
-     * Retrieves an order by its business order number, or null if not found.
-     */
-    suspend fun getOrderByOrderNumber(orderNumber: String): OrderDto.OrderResponseDto?
-
-    /**
-     * Retrieves all orders for a specific table session.
+     * Retrieves the orders of a table session, by id, each with its lines (also those since moved to another
+     * table) and the TSE QR content of a signed order.
      */
     suspend fun getOrdersByTableSessionId(tableSessionId: Long): List<OrderDto.OrderResponseDto>
 
     /**
-     * Retrieves all orders created by a specific employee.
-     */
-    suspend fun getOrdersByEmployeeId(employeeId: UUID): List<OrderDto.OrderResponseDto>
-
-    /**
-     * Retrieves order summaries for list views.
-     */
-    suspend fun getOrderSummaries(): List<OrderDto.OrderSummaryDto>
-
-    /**
-     * Creates a new order with business rule validation, TSE signing, and printing.
+     * Creates a new order with business rule validation, TSE signing, and printing: [prepareSettings], then
+     * [createInTransaction] in one REPEATABLE_READ write transaction (retried on a serialization failure), then
+     * [completeCreated] after the commit. Audited as `CREATE_ORDER`.
      *
      * @param actorCapabilities What the acting principal holds **for this request**, exactly as the
      *   route-authorization plugin resolved it (`call.heldCapabilities()`): the permission group,
@@ -77,6 +57,36 @@ interface OrderService {
         actorCapabilities: Set<Capability>,
         allowVoucherProduct: Boolean = false,
     ): OrderDto.OrderResponseDto
+
+    /**
+     * The shop settings an order create reads before its transaction (TSE mode, VAT mapping, printing, round-robin
+     * assignment), and the order-number counter seeded (`OrderNumberAllocator.ensureSeeded`, its own transaction).
+     * Call once per attempt, before the transaction [createInTransaction] runs on opens.
+     */
+    suspend fun prepareSettings(): OrderCreateSettings
+
+    /**
+     * Writes the order [call] asks for on the caller's write transaction (REPEATABLE_READ), with [settings] from
+     * [prepareSettings]; opens no transaction and does nothing outside the database. Checks and refusals are
+     * [createOrder]'s, in its order. Returns the response, the AVBestellung to sign, the kitchen tickets and the
+     * table card, all built from the values written, for [completeCreated] once the transaction committed.
+     *
+     * Lock order: the `r_table` row, the rotation lock and its cursor (1003, 1004) when the order opens the table,
+     * then the `table_session` row.
+     */
+    fun createInTransaction(
+        call: OrderCreateCall,
+        settings: OrderCreateSettings,
+    ): PreparedOrder
+
+    /**
+     * What follows the commit of [prepared]: the table card, the rotation's new "next" when the order ran the pick,
+     * the TSE signing of the AVBestellung and its outcome on the order (both run to completion even when the caller
+     * is cancelled meanwhile; the cancellation is rethrown afterwards), then the kitchen tickets, detached. In FAIL
+     * mode the committed order is CANCELLED and 503 `TSE_SIGNING_FAILED` thrown — attached as suppressed to the
+     * caller's cancellation when the caller was cancelled. Returns the response.
+     */
+    suspend fun completeCreated(prepared: PreparedOrder): OrderDto.OrderResponseDto
 
     /**
      * Prints a reference receipt (Referenzdruck) for a table's current order items.

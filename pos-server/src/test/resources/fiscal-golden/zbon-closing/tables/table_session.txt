@@ -1,0 +1,5 @@
+table_session_id|completed|end_time|zbon_id
+1|TRUE|2026-03-02 10:00:00|1
+2|TRUE|2026-03-02 10:00:00|1
+3|TRUE|2026-03-02 22:00:00|1
+4|TRUE|2026-03-02 12:00:00|1

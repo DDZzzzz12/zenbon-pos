@@ -1,0 +1,50 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- The five geometry columns are REAL (float4 on PostgreSQL and H2, float8 on SQLite) and carry no AS type: the
+-- repository reads a Double and returns toFloat(), and writes Float.toDouble(); both are exact for a float4.
+-- element_type is the enum name. The generated id is read back with EngineSql.lastInsertId().
+-- Pages are LIMIT :limit OFFSET :offset; an unbounded page passes Int.MAX_VALUE. An optional filter is
+-- (CAST(:x AS TEXT) IS NULL OR col = CAST(:x AS TEXT)) because SQLDelight rewrites a bare `= :x` to `IS ?`
+-- for a nullable parameter, which PostgreSQL rejects.
+
+selectList:
+SELECT element_id, element_type, position_x, position_y, width, height, rotation, location_type_id, metadata, created_at, updated_at
+FROM room_element
+WHERE (CAST(:elementType AS TEXT) IS NULL OR element_type = CAST(:elementType AS TEXT))
+  AND (CAST(:locationTypeId AS INTEGER) IS NULL OR location_type_id = CAST(:locationTypeId AS INTEGER))
+ORDER BY element_id
+LIMIT :limit OFFSET :offset;
+
+selectById:
+SELECT element_id, element_type, position_x, position_y, width, height, rotation, location_type_id, metadata, created_at, updated_at
+FROM room_element
+WHERE element_id = ?;
+
+-- Strict: a row stamped exactly at :since is not returned.
+selectUpdatedAfter:
+SELECT element_id, element_type, position_x, position_y, width, height, rotation, location_type_id, metadata, created_at, updated_at
+FROM room_element
+WHERE updated_at > :since
+ORDER BY element_id;
+
+insert:
+INSERT INTO room_element(element_type, position_x, position_y, width, height, rotation, location_type_id, metadata, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+-- Writes every value; created_at is never touched.
+update:
+UPDATE room_element
+SET element_type = :elementType,
+    position_x = :positionX,
+    position_y = :positionY,
+    width = :width,
+    height = :height,
+    rotation = :rotation,
+    location_type_id = :locationTypeId,
+    metadata = :metadata,
+    updated_at = :updatedAt
+WHERE element_id = :id;
+
+deleteById:
+DELETE FROM room_element WHERE element_id = ?;

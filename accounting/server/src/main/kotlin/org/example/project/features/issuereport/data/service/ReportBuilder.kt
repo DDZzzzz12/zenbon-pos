@@ -28,7 +28,7 @@ object ReportBuilder {
                 append(operatorText(description.trim()))
                 append("\n\n---\n**Context** (added automatically)\n")
                 append("- App version: ${context.appVersion}\n")
-                append("- Platform: ${context.platform}\n")
+                context.platform?.takeIf { it.isNotBlank() }?.let { append("- Platform: $it\n") }
                 append("- Reported from: ${context.source.name}\n")
                 context.screen?.takeIf { it.isNotBlank() }?.let { append("- Screen: ${operatorText(it)}\n") }
                 append("- Time: ${context.timestamp}\n")

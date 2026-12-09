@@ -71,9 +71,15 @@ object EnglishCommonStrings {
             BackOfficeErrorKeys.pdfPasswordRequired to "This PDF needs a password to be opened. Enter it to store an unlocked copy.",
             BackOfficeErrorKeys.pdfPasswordIncorrectTitle to "Wrong password",
             BackOfficeErrorKeys.pdfPasswordIncorrect to "That password does not open this PDF. Check it and try again.",
+            BackOfficeErrorKeys.documentDuplicateTitle to "Document already archived",
+            BackOfficeErrorKeys.documentDuplicate to "A document with identical content is already in the archive. Nothing was stored again.",
             BackOfficeErrorKeys.systemRecordTitle to "System record",
             BackOfficeErrorKeys.systemRecordProtected to "This record is created and used by the system itself and cannot be changed or deleted.",
             BackOfficeErrorKeys.systemRecordHint to "System record",
+            BackOfficeErrorKeys.tableActiveSessionTitle to "Table is occupied",
+            BackOfficeErrorKeys.tableActiveSession to
+                "This table still has an open session. Settle or close the session first, then try again.",
+            BackOfficeErrorKeys.tableOccupiedHint to "An occupied table cannot be deleted",
             BackOfficeErrorKeys.choiceGroupOptionRequiredTitle to "Extra still needed",
             BackOfficeErrorKeys.choiceGroupOptionRequired to
                 "A required choice group would be left with fewer options than its minimum without this extra. Add another option to the group, lower its minimum, or remove the group first.",

@@ -1,7 +1,6 @@
 package org.example.project.features.kassenbuch
 
 import kotlinx.coroutines.runBlocking
-import org.example.project.core.domain.dto.document.DocumentDto
 import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.domain.enums.tse.TseEntityType
@@ -9,107 +8,111 @@ import org.example.project.core.domain.enums.tse.TseLateSigningReason
 import org.example.project.core.domain.enums.tse.TseSigningStatus
 import org.example.project.core.error.PosErrorCode
 import org.example.project.features.audit.domain.service.TransactionAuditService
-import org.example.project.features.document.domain.models.Document
+import org.example.project.features.document.domain.models.GeneratedPdfFile
 import org.example.project.features.document.domain.service.DocumentManagementService
 import org.example.project.features.document.domain.service.PdfGenerationService
-import org.example.project.features.employee.data.repository.EmployeeRepositoryImpl
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
+import org.example.project.features.employee.domain.models.EmployeeRecord
+import org.example.project.features.kassenbuch.data.repository.KassenbuchRecordRepositoryImpl
 import org.example.project.features.kassenbuch.data.service.KassenbuchServiceImpl
-import org.example.project.features.kassenbuch.database.tables.KassenbuchHeaderTable
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.setup.data.repository.ShopInfoRepositoryImpl
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.terminal.data.repository.TerminalRepositoryImpl
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.tse.data.service.TseSigningQueueServiceImpl
-import org.example.project.features.tse.data.service.TseVorgangSigner
+import org.example.project.features.kassenbuch.domain.models.KassenbuchHeaderRecord
+import org.example.project.features.kassenbuch.domain.repository.CashBookRecordRepository
+import org.example.project.features.setup.domain.models.ShopInfoRecord
+import org.example.project.features.tse.data.service.TseVorgangStatusWriter
 import org.example.project.features.tse.domain.provider.TseSignProvider
 import org.example.project.features.tse.domain.repository.TseSigningQueueRepository
 import org.example.project.features.tse.domain.repository.TseTransactionRepository
-import org.example.project.features.zBon.data.repository.ZBonRepositoryImpl
+import org.example.project.features.tse.findings.TseExplanationRepositoryImpl
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testKassenbuchDocuments
+import org.example.project.testutils.seed.EngineEigenbelegPdf
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.ClosingDocuments
+import org.example.project.testutils.seed.closing.fiscalRows
+import org.example.project.testutils.seed.closing.fundFirstShop
+import org.example.project.testutils.seed.closing.header
+import org.example.project.testutils.seed.closing.headerIds
+import org.example.project.testutils.seed.closing.headers
+import org.example.project.testutils.seed.closing.kassenbuchServiceOf
+import org.example.project.testutils.seed.kassenbuchDocuments
+import org.example.project.testutils.seed.kassenbuchTseSigner
+import org.example.project.testutils.seed.terminal
+import org.example.project.testutils.seed.tseVorgangSigner
+import org.example.project.testutils.testTseSigningQueueService
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Proxy
+import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 
 @DisplayName("Non-fiscal cash books are never TSE-signed")
+@Tag("testdb")
 class NonFiscalSigningTest {
+    private lateinit var db: TestDbScope
+
     // === fixture copied verbatim from KassenbuchSignedEntryServiceTest (lines 41-211) ===
     private val DEV = "test-device"
 
     private lateinit var service: KassenbuchServiceImpl
-    private lateinit var repository: KassenbuchRepositoryImpl
-    private lateinit var shop: ShopInfo
-    private lateinit var employee: Employee
+    private lateinit var shop: ShopInfoRecord
+    private lateinit var employee: EmployeeRecord
     private lateinit var emp: String
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
-        repository = KassenbuchRepositoryImpl(testKassenbuchDocuments())
+        db = TestDbScope.open()
 
         // Real TseServiceFactory: with no global TSE config it falls back to DISABLED mode,
         // whose signTransaction returns null (no signing, no FAIL/QUEUE branch). The repo/client
         // collaborators are never touched in DISABLED mode, so noop proxies are safe.
         val tseFactory =
             org.example.project.features.tse.domain.factory.TseServiceFactory(
-                tseTransactionRepository = noopProxy(),
                 tseSignClient = noopProxy(),
-                signer = TseVorgangSigner(noopProxy(), noopProxy(), noopProxy()),
+                signer = db.seed.tseVorgangSigner(noopProxy(), noopProxy(), noopProxy()),
             )
 
         service =
-            KassenbuchServiceImpl(
-                kassenbuchRepository = repository,
-                zBonRepository = ZBonRepositoryImpl(),
-                employeeRepository = EmployeeRepositoryImpl(),
-                shopInfoRepository = ShopInfoRepositoryImpl(),
-                tseServiceFactory = tseFactory,
-                tseSigningQueueService = noopProxy(),
-                terminalRepository = TerminalRepositoryImpl(),
-                documents = testKassenbuchDocuments(pdfGenerationService = fakePdfGenerationService, documentManagementService = fakeDocumentManagementService),
+            db.seed.kassenbuchServiceOf(
+                terminalRepository = db.seed.repository(),
+                documents =
+                    db.seed.kassenbuchDocuments(
+                        pdfGenerationService = fakePdfGenerationService,
+                        documentManagementService = fakeDocumentManagementService,
+                    ),
                 configManager = disabledTseConfigManager,
+                signer = db.seed.kassenbuchTseSigner(disabledTseConfigManager, tseFactory, noopProxy()),
             )
 
-        shop = TestData.createShopInfo()
-        employee = TestData.createAdmin()
-        emp = employee.id.value.toString()
+        shop = db.seed.shop()
+        employee = db.seed.admin()
+        emp = employee.id.toString()
 
         // Terminal so terminalRepository.findByDeviceId(DEV) resolves with a clientId.
-        transaction {
-            Terminal.new {
-                this.deviceId = DEV
-                this.clientId = "client-1"
-                this.terminalBrand = "TestBrand"
-                this.terminalModel = "TestModel"
-                this.terminalSerialNr = "SN-1"
-                this.terminalSwBrand = "SwBrand"
-                this.terminalSwVersion = "1.0"
-                this.isActive = true
-                this.tseClientRegistered = true
-                this.registeredAt = currentTimeStamp()
-                this.lastSeenAt = currentTimeStamp()
-            }
+        run {
+            db.fiscalRows.terminal(
+                deviceId = DEV,
+                clientId = "client-1",
+                terminalBrand = "TestBrand",
+                terminalModel = "TestModel",
+                terminalSerialNr = "SN-1",
+                terminalSwBrand = "SwBrand",
+                terminalSwVersion = "1.0",
+                isActive = true,
+                tseClientRegistered = true,
+                registeredAt = currentTimeStamp(),
+                lastSeenAt = currentTimeStamp(),
+            )
         }
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     // -------------------------------------------------------------------------
@@ -163,48 +166,32 @@ class NonFiscalSigningTest {
     private var docCounter = 0
 
     private fun newDocumentId(filename: String): Long =
-        transaction {
-            Document
-                .new {
-                    this.filename = filename
-                    this.fileType = "INVOICE"
-                    this.filePath = "/tmp/test/${++docCounter}-$filename"
-                    this.fileSize = 1024L
-                    this.uploadedAt = currentTimeStamp()
-                    this.uploadedBy = employee
-                    this.isActive = true
-                    this.contentHash = "hash-$docCounter-$filename"
-                    this.mediaType = "application/pdf"
-                }.id.value
+        run {
+            ClosingDocuments(db.seed)
+                .create(
+                    filename = filename,
+                    fileType = "INVOICE",
+                    filePath = "/tmp/test/${++docCounter}-$filename",
+                    fileSize = 1024L,
+                    uploadedAt = currentTimeStamp(),
+                    uploadedBy = employee.id,
+                    contentHash = "hash-$docCounter-$filename",
+                    mediaType = "application/pdf",
+                ).id
         }
 
-    /** PdfGenerationService fake: generateEigenbelegPdf creates a real Document, returns its summary. */
+    /** PdfGenerationService fake: the Eigenbeleg render fabricates a file, its record inserts a real `documents` row. */
     private val fakePdfGenerationService: PdfGenerationService by lazy {
         @Suppress("UNCHECKED_CAST")
         Proxy.newProxyInstance(
             PdfGenerationService::class.java.classLoader,
             arrayOf(PdfGenerationService::class.java),
-        ) { _, method, _ ->
-            if (method.name == "generateEigenbelegPdf") {
-                // Mirror the real impl: it persists a Document + maps the entity, so it MUST
-                // run within a transaction. This guards against the caller forgetting dbQuery.
-                org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
-                    .currentOrNull()
-                    ?: error("generateEigenbelegPdf must be called within a transaction")
-                val id = newDocumentId("storno-eigenbeleg.pdf")
-                DocumentDto.DocumentResponseDto(
-                    id = id,
-                    filename = "storno-eigenbeleg.pdf",
-                    fileType = "INVOICE",
-                    fileSize = 1024L,
-                    uploadedAt = "2026-06-24T00:00:00",
-                    uploadedBy = emp,
-                    downloadUrl = "/download/$id",
-                    formattedFileSize = "1.0 KB",
-                    monthFolder = "2026-06",
-                )
-            } else {
-                throw NotImplementedError("PdfGenerationService.${method.name} should not be called")
+        ) { _, method, args ->
+            when (method.name) {
+                // The correction renders its Storno-Eigenbeleg outside any transaction, then records its row in one.
+                "renderEigenbelegPdf" -> EngineEigenbelegPdf(db.engine).render("storno-eigenbeleg.pdf")
+                "recordGeneratedPdf" -> EngineEigenbelegPdf(db.engine).record(args!![0] as GeneratedPdfFile, args[2] as UUID, ::newDocumentId)
+                else -> throw NotImplementedError("PdfGenerationService.${method.name} should not be called")
             }
         } as PdfGenerationService
     }
@@ -226,14 +213,11 @@ class NonFiscalSigningTest {
 
     // === end of copied fixture ===
 
-    private val books = CashBookRepositoryImpl()
+    private fun tresorId(): Long = run { db.seed.cashBook(shop.shopId, "Tresor", false, "1010").id }
 
-    private fun tresorId(): Long = transaction { books.create(shop, "Tresor", false, "1010").id.value }
+    private fun lastHeader(): KassenbuchHeaderRecord = db.seed.header(db.headerIds().last())
 
-    private fun lastHeader(): KassenbuchHeader =
-        transaction {
-            KassenbuchHeader.all().orderBy(KassenbuchHeaderTable.id to SortOrder.DESC).first()
-        }
+    private fun isFiscal(cashBookId: Long): Boolean = db.seed.read { db.seed.repository<CashBookRecordRepository>().findById(cashBookId) }!!.isFiscal
 
     private suspend fun expenseIn(
         cashBookId: Long?,
@@ -242,7 +226,7 @@ class NonFiscalSigningTest {
         // F59: the 50.00 expense is paid out of what the book holds (Kassenminus guard). Funded
         // through the repository — unsigned, no terminal — before the expense, which therefore stays
         // the newest header `lastHeader()` reads.
-        TestData.fundCashBook("50.00", cashBookId)
+        db.seed.fundFirstShop("50.00", cashBookId)
         val docId = newDocumentId("beleg.pdf")
         service.createEntry(
             employee = emp,
@@ -263,15 +247,15 @@ class NonFiscalSigningTest {
         runBlocking {
             expenseIn(tresorId())
 
-            transaction {
+            run {
                 val header = lastHeader()
                 assertEquals(
                     TseSigningStatus.NOT_APPLICABLE,
                     header.tseSigningStatus,
                     "a Tresor is not an elektronisches Aufzeichnungssystem — §146a does not reach it",
                 )
-                assertNull(header.tseTransaction, "no TSE transaction may be attached")
-                assertEquals(false, header.cashBook.isFiscal)
+                assertNull(header.tseTransactionId, "no TSE transaction may be attached")
+                assertEquals(false, isFiscal(header.cashBookId))
             }
         }
 
@@ -280,14 +264,14 @@ class NonFiscalSigningTest {
         runBlocking {
             expenseIn(null) // null = the shop's fiscal Ladenkasse
 
-            transaction {
+            run {
                 val header = lastHeader()
                 // This harness runs TseMode.DISABLED and signTransaction returns null, so
                 // TseSignOutcome.NoSignature -> TseSigningStatus.DISABLED
                 // (TseSigningOutcomeResolver.kt:26-27). Asserting SIGNED here would be wrong.
                 assertEquals(TseSigningStatus.DISABLED, header.tseSigningStatus)
                 assertNotEquals(TseSigningStatus.NOT_APPLICABLE, header.tseSigningStatus)
-                assertEquals(true, header.cashBook.isFiscal)
+                assertEquals(true, isFiscal(header.cashBookId))
             }
         }
 
@@ -300,17 +284,24 @@ class NonFiscalSigningTest {
             // header — proving the guard holds even if a future caller writes its own query
             // rather than going through createEntry/createSignedEntry.
             expenseIn(tresorId())
-            val headerId = transaction { lastHeader().id.value }
+            val headerId = lastHeader().id
 
             // Construct the REAL TseSigningQueueServiceImpl (not the noop proxy used by
             // `service`), with noop proxies for its own collaborators — the guard must fire
             // before any of them are touched.
             val queueService =
-                TseSigningQueueServiceImpl(
+                testTseSigningQueueService(
                     queueRepository = noopProxy<TseSigningQueueRepository>(),
                     tseTransactionRepository = noopProxy<TseTransactionRepository>(),
                     tseSignClient = noopProxy<TseSignProvider>(),
                     transactionAuditService = noopProxy<TransactionAuditService>(),
+                    statusWriter = TseVorgangStatusWriter(noopProxy(), noopProxy(), noopProxy(), noopProxy()),
+                    tx = db.engine.transactor,
+                    kassenbuch = KassenbuchRecordRepositoryImpl(db.engine),
+                    lateSigningRepository = noopProxy(),
+                    signer = db.seed.tseVorgangSigner(noopProxy(), noopProxy(), noopProxy()),
+                    auditRows = noopProxy(),
+                    explanations = TseExplanationRepositoryImpl(db.engine, ::currentTimeStamp),
                 )
 
             assertFailsWith<IllegalArgumentException> {
@@ -336,11 +327,11 @@ class NonFiscalSigningTest {
             // for a clientId a NOT_APPLICABLE entry never uses.
             expenseIn(tresorId(), deviceId = "admin-web-abc123")
 
-            transaction {
+            run {
                 val header = lastHeader()
                 assertEquals(TseSigningStatus.NOT_APPLICABLE, header.tseSigningStatus)
-                assertNull(header.tseTransaction, "no TSE transaction may be attached")
-                assertEquals(false, header.cashBook.isFiscal)
+                assertNull(header.tseTransactionId, "no TSE transaction may be attached")
+                assertEquals(false, isFiscal(header.cashBookId))
             }
         }
 
@@ -370,11 +361,11 @@ class NonFiscalSigningTest {
             expenseIn(null, deviceId = "admin-web-abc123")
             expenseIn(null, deviceId = "no-such-terminal")
 
-            transaction {
+            run {
                 val header = lastHeader()
                 assertEquals(TseSigningStatus.DISABLED, header.tseSigningStatus)
-                assertNull(header.tseTransaction)
-                assertEquals(true, header.cashBook.isFiscal)
+                assertNull(header.tseTransactionId)
+                assertEquals(true, isFiscal(header.cashBookId))
             }
             Unit
         }
@@ -399,7 +390,7 @@ class NonFiscalSigningTest {
         runBlocking {
             val tresor = tresorId()
             expenseIn(tresor)
-            val originalId = transaction { lastHeader().id.value }
+            val originalId = lastHeader().id
 
             service.createCorrection(
                 employeeId = emp,
@@ -419,8 +410,8 @@ class NonFiscalSigningTest {
             )
 
             val booksOfEveryHeader =
-                transaction {
-                    KassenbuchHeader.all().map { it.belegNr to it.cashBook.id.value }
+                run {
+                    db.headers().map { it.belegNr to it.cashBookId }
                 }
 
             assertEquals(

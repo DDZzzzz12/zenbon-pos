@@ -1,9 +1,9 @@
 package org.example.project.features.document.data.service
 
 import kotlinx.datetime.LocalDateTime
-import org.example.project.features.document.domain.models.BankStatement
-import org.example.project.features.document.domain.models.BankStatementTransaction
-import org.example.project.features.document.domain.repository.DocumentRepository
+import org.example.project.features.document.domain.models.BankStatementRecord
+import org.example.project.features.document.domain.models.BankStatementTransactionRecord
+import org.example.project.features.document.domain.repository.BankStatementRecordRepository
 
 /**
  * Records what a freshly-written statement repeats — without removing anything.
@@ -16,34 +16,44 @@ import org.example.project.features.document.domain.repository.DocumentRepositor
  * legitimately identical same-day payments, so a false positive must cost a misleading hint rather
  * than a lost transaction.
  *
- * Requires an ambient transaction.
+ * **Concurrency.** The candidate read and the marks are a check-then-act: [ParsedStatementWriter] takes
+ * `AccountingLocks.STATEMENT_INGEST` before calling this, so a concurrent overlapping import cannot be
+ * missed.
+ *
+ * Never opens a transaction; requires an ambient write transaction.
  */
 class StatementDuplicateMarker(
-    private val repository: DocumentRepository,
+    private val statements: BankStatementRecordRepository,
 ) {
-    fun mark(statement: BankStatement) {
-        val statementId = statement.id.value
+    fun mark(statement: BankStatementRecord) {
+        val statementId = statement.id
         val candidates =
-            repository.findStatementsForAccount(
+            statements.otherStatementsOfAccount(
                 accountIban = statement.accountIban,
                 accountNumber = statement.accountNumber,
-                excludeStatementId = statementId,
+                excludeId = statementId,
             )
         // One query for every span involved, this statement's included — the derivation below needs
         // the candidates' entry dates as well as its own.
-        val entrySpans = repository.getTransactionDateRanges(candidates.map { it.id.value } + statementId)
+        val entrySpans = statements.entryDateRanges(candidates.map { it.id } + statementId)
         val period = effectivePeriod(statement, entrySpans)
         val overlapping =
             candidates.filter { candidate ->
                 overlaps(period, effectivePeriod(candidate, entrySpans))
             }
 
-        repository.markStatementOverlap(statementId, overlapping.firstOrNull()?.id?.value)
+        statements.markOverlap(statementId, overlapping.firstOrNull()?.id)
 
         // Compared only against *other* statements: a re-parse replaces this statement's own rows,
         // and comparing against the rows it just replaced would mark every entry a duplicate of
         // itself.
-        val known = repository.getTransactionsForStatements(overlapping.map { it.id.value })
+        // In entry id order across the statements, as the pairing below expects.
+        val known =
+            statements
+                .transactionsOf(overlapping.map { it.id })
+                .values
+                .flatten()
+                .sortedBy { it.id }
         if (known.isEmpty()) return
 
         // Each known row is consumed at most once. Set membership would be wrong, and dangerously
@@ -58,11 +68,11 @@ class StatementDuplicateMarker(
         val byServicerRef = known.filter { it.accountServicerReference != null }.groupByTo(mutableMapOf()) { it.accountServicerReference!! }
         val byComposite = known.groupByTo(mutableMapOf(), ::compositeKey)
 
-        repository.getTransactions(statementId).forEach { entry ->
+        statements.transactionsOf(statementId).forEach { entry ->
             val match =
                 entry.accountServicerReference?.let { byServicerRef.consume(it) }
                     ?: byComposite.consume(compositeKey(entry))
-            repository.markTransactionDuplicate(entry.id.value, match?.id?.value)
+            statements.markDuplicate(entry.id, match?.id)
         }
     }
 
@@ -82,13 +92,13 @@ class StatementDuplicateMarker(
      * Null when the statement states no period and has no entries — there is then nothing to compare.
      */
     private fun effectivePeriod(
-        statement: BankStatement,
+        statement: BankStatementRecord,
         entrySpans: Map<Long, Pair<LocalDateTime, LocalDateTime>>,
     ): Pair<LocalDateTime, LocalDateTime>? {
         val start = statement.periodStart
         val end = statement.periodEnd
         if (start != null && end != null) return start to end
-        return entrySpans[statement.id.value]
+        return entrySpans[statement.id]
     }
 
     /** Two spans overlap when each starts no later than the other ends. Null means "unknown", never "matches". */
@@ -105,7 +115,7 @@ class StatementDuplicateMarker(
      * Returns null once the known copies are exhausted — which is what leaves a genuinely new
      * payment unmarked.
      */
-    private fun MutableMap<String, MutableList<BankStatementTransaction>>.consume(key: String): BankStatementTransaction? {
+    private fun MutableMap<String, MutableList<BankStatementTransactionRecord>>.consume(key: String): BankStatementTransactionRecord? {
         val bucket = this[key] ?: return null
         val row = bucket.removeFirstOrNull()
         if (bucket.isEmpty()) remove(key)
@@ -121,7 +131,7 @@ class StatementDuplicateMarker(
      * counterparty will collide here — which is exactly why this marks rather than removes, and why
      * matching pairs off rather than testing set membership.
      */
-    private fun compositeKey(entry: BankStatementTransaction): String =
+    private fun compositeKey(entry: BankStatementTransactionRecord): String =
         listOf(
             entry.bookingDate.toString(),
             entry.valueDate.toString(),

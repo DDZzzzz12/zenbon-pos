@@ -1,28 +1,21 @@
 package org.example.project.features.scheduler
 
 import kotlinx.coroutines.runBlocking
-import kotlinx.datetime.TimeZone
-import kotlinx.datetime.toLocalDateTime
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import org.example.project.core.domain.enums.scheduler.JobFrequency
 import org.example.project.core.domain.enums.scheduler.JobStatus
 import org.example.project.core.domain.enums.scheduler.ScheduledJobType
-import org.example.project.features.scheduler.data.repository.JobExecutionRepositoryImpl
-import org.example.project.features.scheduler.data.repository.ScheduledJobRepositoryImpl
 import org.example.project.features.scheduler.data.service.SchedulerEngine
-import org.example.project.features.scheduler.database.tables.JobExecutionEntity
-import org.example.project.features.scheduler.database.tables.JobExecutions
-import org.example.project.features.scheduler.database.tables.ScheduledJobEntity
 import org.example.project.features.scheduler.domain.models.ScheduledJob
 import org.example.project.features.scheduler.domain.service.JobPartiallyFailedException
 import org.example.project.features.scheduler.domain.service.ScheduledJobExecutor
-import org.example.project.testutils.TestDatabase
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.SchedulerStore
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.time.Instant
 import java.util.UUID
@@ -35,6 +28,7 @@ import kotlin.test.assertTrue
  * recorded as FAILED — on the execution row and as the job's last status — keeping what did work as
  * the result and naming what failed as the error.
  */
+@Tag("testdb")
 @DisplayName("SchedulerEngine records a partly failed run as FAILED")
 class SchedulerPartialFailureTest {
     private val partlyFailing =
@@ -54,17 +48,20 @@ class SchedulerPartialFailureTest {
             override fun parameterSchema(): JsonElement = JsonObject(emptyMap())
         }
 
+    private lateinit var db: TestDbScope
+    private lateinit var store: SchedulerStore
     private lateinit var engine: SchedulerEngine
 
     @BeforeEach
     fun setUp() {
-        TestDatabase.setup()
-        engine = SchedulerEngine(ScheduledJobRepositoryImpl(), JobExecutionRepositoryImpl(), listOf(partlyFailing))
+        db = TestDbScope.open()
+        store = SchedulerStore(db.engine)
+        engine = store.engine(listOf(partlyFailing))
     }
 
     @AfterEach
     fun tearDown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
@@ -76,8 +73,8 @@ class SchedulerPartialFailureTest {
         assertEquals(JobStatus.FAILED, execution.status)
         assertEquals("KASSENBUCH: 0 periods, 1 failed, AP_LEDGER: 2 periods", execution.resultMessage)
         assertEquals("Failed: KASSENBUCH 2026-09: disk full", execution.errorMessage)
-        val row = transaction { JobExecutionEntity.find { JobExecutions.jobId eq job.id }.single() }
-        assertEquals(JobStatus.FAILED.name, row.status)
+        val row = store.executionsOf(job.id).single()
+        assertEquals(JobStatus.FAILED, row.status)
         assertEquals(execution.errorMessage, row.errorMessage)
     }
 
@@ -92,7 +89,7 @@ class SchedulerPartialFailureTest {
 
     private fun awaitLastStatus(jobId: UUID): String {
         repeat(50) {
-            val status = transaction { ScheduledJobEntity.findById(jobId)!!.lastStatus }
+            val status = store.job(jobId)!!.lastStatus?.name
             if (status != null) return status
             Thread.sleep(100)
         }
@@ -119,30 +116,8 @@ class SchedulerPartialFailureTest {
                 createdAt = now,
                 updatedAt = now,
             )
-        transaction {
-            ScheduledJobEntity.new(job.id) {
-                name = job.name
-                type = job.type.name
-                enabled = job.enabled
-                frequency = job.frequency.name
-                timeOfDay = job.timeOfDay
-                dayOfWeek = null
-                dayOfMonth = null
-                parametersJson = job.parametersJson
-                timezone = job.timezone
-                nextRunAt = job.nextRunAt.toUtcLocal()
-                lastRunAt = null
-                lastStatus = null
-                createdAt = job.createdAt.toUtcLocal()
-                updatedAt = job.updatedAt.toUtcLocal()
-            }
-        }
-        assertTrue(transaction { ScheduledJobEntity.findById(job.id) } != null)
+        store.seed(job)
+        assertTrue(store.job(job.id) != null)
         return job
     }
-
-    private fun Instant.toUtcLocal() =
-        kotlinx.datetime.Instant
-            .fromEpochMilliseconds(toEpochMilli())
-            .toLocalDateTime(TimeZone.UTC)
 }

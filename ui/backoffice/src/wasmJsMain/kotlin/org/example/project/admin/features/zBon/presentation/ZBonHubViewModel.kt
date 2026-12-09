@@ -59,16 +59,24 @@ class ZBonHubViewModel(
         }
     }
 
-    /** Download this Z-Bon's PDF and hand it to the browser. */
+    /**
+     * Download this Z-Bon's PDF and hand it to the browser, named by its Z-Nr ([pdfFileName]). Offered only once the
+     * Z-Bon is loaded, so its number is known.
+     */
     fun downloadPdf() {
         if (state.pdfDownloading) return
+        val zbonNummer =
+            state.zBon?.zbonNummer ?: run {
+                log.w { "Z-Bon $zbonId PDF download before the Z-Bon was loaded; ignored" }
+                return
+            }
         state = state.copy(pdfDownloading = true, actionError = null)
         viewModelScope.launch {
             runCatchingApi { zBonApiClient.downloadZBonPdf(zbonId) }
                 .onSuccess { bytes ->
                     FileSaver.saveFile(
                         data = bytes,
-                        filename = "zbon-$zbonId.pdf",
+                        filename = pdfFileName(zbonNummer),
                         mimeType = "application/pdf",
                         onSuccess = { log.i { "Z-Bon $zbonId PDF downloaded" } },
                         onError = { message -> log.e { "Z-Bon $zbonId PDF save failed: $message" } },
@@ -196,6 +204,11 @@ class ZBonHubViewModel(
                         )
                 }
         }
+    }
+
+    companion object {
+        /** The downloaded PDF's name: `zbon-<Z-Nr>.pdf`, the number the closing is known by, never its surrogate id. */
+        fun pdfFileName(zbonNummer: Long): String = "zbon-$zbonNummer.pdf"
     }
 }
 

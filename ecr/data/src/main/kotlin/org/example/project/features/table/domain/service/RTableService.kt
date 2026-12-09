@@ -3,7 +3,6 @@ package org.example.project.features.table.domain.service
 import org.example.project.core.domain.dto.setup.InitialSetupDto
 import org.example.project.core.domain.dto.table.RTableDto
 import org.example.project.core.domain.dto.table.TableSessionDto
-import org.example.project.core.domain.dto.table.TableUtilizationStatsDto
 import org.example.project.core.domain.enums.rTable.TableStatus
 
 /**
@@ -35,9 +34,6 @@ interface RTableService {
     /** Retrieve a specific table by its unique identifier. */
     suspend fun getTableById(id: Long): RTableDto.RTableResponseDto
 
-    /** Retrieve a table by its table number. */
-    suspend fun getTableByNumber(tableNumber: String): RTableDto.RTableResponseDto
-
     /** Create a new restaurant table with business validation. */
     suspend fun createTable(
         employeeId: String,
@@ -60,27 +56,6 @@ interface RTableService {
         id: Long,
     ): String
 
-    /** Change the status of a restaurant table with business logic. */
-    suspend fun updateTableStatus(
-        id: Long,
-        request: RTableDto.UpdateTableStatusRequestDto,
-    ): RTableDto.RTableResponseDto
-
-    /** Get all available (free) tables for seating coordination. */
-    suspend fun getAvailableTables(): List<RTableDto.RTableResponseDto>
-
-    /** Get all tables filtered by current status. */
-    suspend fun getTablesByStatus(status: TableStatus): List<RTableDto.RTableResponseDto>
-
-    /** Get all tables of a specific type. */
-    suspend fun getTablesByTypeId(locationTypeId: Long): List<RTableDto.RTableResponseDto>
-
-    /** Reset a table to free status and end active session. */
-    suspend fun resetTable(id: Long): RTableDto.RTableResponseDto
-
-    /** Get table utilization statistics. */
-    suspend fun getTableUtilizationStats(): TableUtilizationStatsDto.TableUtilizationStatsResponseDto
-
     /** Get tables updated after a specific timestamp for synchronization. */
     suspend fun getTablesUpdatedAfter(lastSyncTime: String): List<RTableDto.RTableResponseDto>
 
@@ -101,13 +76,20 @@ interface RTableService {
         reason: String? = null,
     )
 
-    /** Import tables from CSV file content. */
+    /**
+     * Import tables from CSV file content on behalf of [employeeId], who is named on the one `bulk-import`
+     * entry-log row the import writes.
+     */
     suspend fun importTablesCsv(
         csvContent: ByteArray,
         overwrite: Boolean,
+        employeeId: String,
     ): InitialSetupDto.CsvImportResultDto
 
-    /** Search tables by partial table number match. */
+    /**
+     * Search tables whose number contains [query] (literal and case-sensitive), without virtual tables: exact
+     * match first, then prefix, then the rest; at most [limit].
+     */
     suspend fun searchTables(
         query: String,
         limit: Int = 5,

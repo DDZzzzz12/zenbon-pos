@@ -6,8 +6,8 @@ import org.example.project.core.domain.enums.datev.DatevMappingSide
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchLineKind
 import org.example.project.core.utils.datev.VatRateNormalizer
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.kassenbuch.domain.models.KassenbuchLineItem
+import org.example.project.features.kassenbuch.domain.models.KassenbuchEntryView
+import org.example.project.features.kassenbuch.domain.models.KassenbuchLineItemRecord
 
 /**
  * Resolves the DATEV accounts for a single Kassenbuch line item from the
@@ -125,23 +125,23 @@ object KassenbuchAccountResolver {
     }
 
     /**
-     * [resolve] for one line of [header], deriving every argument the way both exporters must: a
+     * [resolve] for one [line] of [view], deriving every argument the way both exporters must: a
      * Storno through the entry it reverses (F64, [KassenbuchBookingSource]), and a NON-numeric
      * `header.gegenkonto` dropped (spec §3.4 accepted edge — in a mapped shop the cell wins).
      */
     fun resolveLine(
-        header: KassenbuchHeader,
-        line: KassenbuchLineItem,
+        view: KassenbuchEntryView,
+        line: KassenbuchLineItemRecord,
         mapping: DatevAccountMappingDto.MappingDto?,
     ): Resolution {
-        val bookedAs = KassenbuchBookingSource.of(header)
+        val bookedAs = KassenbuchBookingSource.of(view)
         return resolve(
             entryType = bookedAs.entryType,
             headerGegenkonto = bookedAs.gegenkonto?.toIntOrNull(),
             headerBu = bookedAs.bu,
             kind = line.kind,
             ustSatz = line.ustSatz,
-            paymentTypeId = line.paymentType?.id?.value,
+            paymentTypeId = line.paymentTypeId,
             mapping = mapping,
         )
     }

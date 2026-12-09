@@ -20,7 +20,7 @@ import java.util.UUID
  * of it, so a restore must too.
  *
  * The migrations cannot build the old schema themselves — they start at V33 and assume the tables
- * Exposed created at install time — so the v1.0.10 schema is frozen in [BASE_SCHEMA]. The archive
+ * an install of that era had already built — so the v1.0.10 schema is frozen in [BASE_SCHEMA]. The archive
  * is loaded into a throwaway database built from it, the real V77..Vmax chain runs there, and the
  * migrated tables are handed back as CSVs for the ordinary load into the live database.
  *

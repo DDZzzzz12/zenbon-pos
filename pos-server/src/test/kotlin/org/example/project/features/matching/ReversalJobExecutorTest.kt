@@ -5,32 +5,26 @@ import kotlinx.datetime.LocalDateTime
 import kotlinx.serialization.json.Json
 import org.example.project.core.domain.dto.audit.TransactionAuditDto
 import org.example.project.core.domain.enums.scheduler.ScheduledJobType
-import org.example.project.features.allocation.AllocationFixtures
-import org.example.project.features.allocation.data.repository.AllocationRepositoryImpl
+import org.example.project.db.DatabaseEngine
+import org.example.project.db.Transactor
 import org.example.project.features.allocation.data.service.AllocationWriter
 import org.example.project.features.allocation.domain.models.AllocationMatchedBy
 import org.example.project.features.allocation.domain.models.AllocationSourceKind
 import org.example.project.features.allocation.domain.models.AllocationTargetKind
 import org.example.project.features.allocation.domain.models.NewAllocation
-import org.example.project.features.audit.data.repository.TransactionAuditRepositoryImpl
-import org.example.project.features.audit.data.service.TransactionAuditServiceImpl
-import org.example.project.features.audit.database.tables.TransactionAuditLogTable
-import org.example.project.features.bank.database.tables.BankAccountTable
-import org.example.project.features.bank.domain.models.BankAccount
-import org.example.project.features.document.domain.models.BankStatement
-import org.example.project.features.document.domain.models.BankStatementTransaction
-import org.example.project.features.document.domain.models.Invoice
+import org.example.project.features.allocation.domain.repository.AllocationRepository
+import org.example.project.features.document.domain.repository.BankStatementRecordRepository
 import org.example.project.features.matching.data.service.ReversalProcessor
 import org.example.project.features.scheduler.data.service.executors.ReversalJobExecutor
 import org.example.project.features.scheduler.domain.service.ScheduledJobExecutor
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.accounting.AccountingScopeTest
+import org.example.project.testutils.seed.accounting.DbBankAccount
+import org.example.project.testutils.seed.accounting.DbBankTransaction
+import org.example.project.testutils.seed.accounting.OWN_ACCOUNT_IBAN
+import org.example.project.testutils.seed.transactionAuditService
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
@@ -43,14 +37,18 @@ import kotlin.test.assertTrue
  * and a truthful count — including a zero on the second night, once the reversals have been
  * concluded on.
  */
+@Tag("testdb")
 @DisplayName("Reversal sweep job")
-class ReversalJobExecutorTest {
-    private val repository = AllocationRepositoryImpl()
-    private val executor =
+class ReversalJobExecutorTest : AccountingScopeTest() {
+    private val repository by lazy { repository<AllocationRepository>() }
+    private val executor by lazy {
         ReversalJobExecutor(
-            ReversalProcessor(AllocationWriter(repository), repository),
-            TransactionAuditServiceImpl(TransactionAuditRepositoryImpl(), Json),
+            ReversalProcessor(repository<AllocationWriter>(), repository<BankStatementRecordRepository>()),
+            seed.transactionAuditService(Json),
+            repository<Transactor>(),
+            repository<DatabaseEngine>().writeLock,
         )
+    }
 
     @Test
     fun `it is the executor for the reversal sweep job type`() {
@@ -64,7 +62,7 @@ class ReversalJobExecutorTest {
      */
     @Test
     fun `the scheduler engine collects it`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        withApp {
             val collected = GlobalContext.get().getAll<ScheduledJobExecutor>().map { it.type }
             assertTrue(
                 ScheduledJobType.REVERSAL_SWEEP in collected,
@@ -76,28 +74,26 @@ class ReversalJobExecutorTest {
     /** The executor opens its own transaction, so a bare call must not need one around it. */
     @Test
     fun `it opens its own transaction and reports what it voided, then zero on the next night`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            val invoiceId = transaction { AllocationFixtures.newInvoice(BigDecimal("100.0000")).id.value }
-            val originalId = transaction { debit(BigDecimal("100.0000"), day = 10, endToEndId = "E2E-1").id.value }
-            transaction { allocate(originalId, invoiceId, BigDecimal("100.0000")) }
-            val reversalId =
-                transaction {
-                    credit(BigDecimal("100.0000"), day = 12, endToEndId = "E2E-1", reversal = true).id.value
-                }
-
-            val first = runBlocking { executor.execute("{}") }
-            val second = runBlocking { executor.execute("{}") }
-
-            assertTrue(first.contains("1"), "the one allocation of the reversed entry was voided, reported: $first")
-            assertTrue(second.contains("0"), "the reversal has already been concluded on: $second")
-            transaction {
-                assertNotNull(BankStatementTransaction.findById(reversalId)!!.reversalProcessedAt)
-                assertEquals(
-                    0,
-                    BigDecimal("100.0000").compareTo(Invoice.findById(invoiceId)!!.openAmount),
-                    "the invoice is open again",
-                )
+        val invoiceId = tx { alloc.newInvoice(BigDecimal("100.0000")).id }
+        val originalId = tx { debit(BigDecimal("100.0000"), day = 10, endToEndId = "E2E-1").id }
+        tx { allocate(originalId, invoiceId, BigDecimal("100.0000")) }
+        val reversalId =
+            tx {
+                credit(BigDecimal("100.0000"), day = 12, endToEndId = "E2E-1", reversal = true).id
             }
+
+        val first = runBlocking { executor.execute("{}") }
+        val second = runBlocking { executor.execute("{}") }
+
+        assertTrue(first.contains("1"), "the one allocation of the reversed entry was voided, reported: $first")
+        assertTrue(second.contains("0"), "the reversal has already been concluded on: $second")
+        tx {
+            assertNotNull(fx.transactions.findById(reversalId)!!.reversalProcessedAt)
+            assertEquals(
+                0,
+                BigDecimal("100.0000").compareTo(fx.invoices.findById(invoiceId)!!.openAmount),
+                "the invoice is open again",
+            )
         }
     }
 
@@ -108,35 +104,31 @@ class ReversalJobExecutorTest {
      */
     @Test
     fun `every voided allocation leaves one audit row naming the reversal and the re-opened target`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            val invoiceId = transaction { AllocationFixtures.newInvoice(BigDecimal("80.0000")).id.value }
-            val originalId = transaction { debit(BigDecimal("80.0000"), day = 10, endToEndId = "E2E-AUDIT").id.value }
-            val allocationId = transaction { allocate(originalId, invoiceId, BigDecimal("80.0000")).id.value }
-            val reversalId =
-                transaction {
-                    credit(BigDecimal("80.0000"), day = 12, endToEndId = "E2E-AUDIT", reversal = true).id.value
-                }
-
-            runBlocking { executor.execute("{}") }
-            runBlocking { executor.execute("{}") }
-
-            transaction {
-                val rows =
-                    TransactionAuditLogTable
-                        .selectAll()
-                        .where {
-                            TransactionAuditLogTable.operation eq
-                                TransactionAuditDto.TransactionOperation.VOID_RETURNED_DEBIT_ALLOCATION.name
-                        }.toList()
-                assertEquals(1, rows.size, "exactly one row for the one voided allocation, none on the quiet night")
-                val row = rows.single()
-                assertEquals("payment_allocation", row[TransactionAuditLogTable.entityType])
-                assertEquals(allocationId.toString(), row[TransactionAuditLogTable.entityId])
-                assertEquals("SYSTEM", row[TransactionAuditLogTable.employeeId])
-                assertEquals("INVOICE $invoiceId", row[TransactionAuditLogTable.entityName])
-                val reason = requireNotNull(row[TransactionAuditLogTable.reason])
-                assertTrue(reversalId.toString() in reason && originalId.toString() in reason, reason)
+        val invoiceId = tx { alloc.newInvoice(BigDecimal("80.0000")).id }
+        val originalId = tx { debit(BigDecimal("80.0000"), day = 10, endToEndId = "E2E-AUDIT").id }
+        val allocationId = tx { allocate(originalId, invoiceId, BigDecimal("80.0000")).id }
+        val reversalId =
+            tx {
+                credit(BigDecimal("80.0000"), day = 12, endToEndId = "E2E-AUDIT", reversal = true).id
             }
+
+        runBlocking { executor.execute("{}") }
+        runBlocking { executor.execute("{}") }
+
+        tx {
+            val rows =
+                db.sql.rows(
+                    "SELECT * FROM transaction_audit_log WHERE operation = ?",
+                    TransactionAuditDto.TransactionOperation.VOID_RETURNED_DEBIT_ALLOCATION.name,
+                )
+            assertEquals(1, rows.size, "exactly one row for the one voided allocation, none on the quiet night")
+            val row = rows.single()
+            assertEquals("payment_allocation", row["entity_type"] as String?)
+            assertEquals(allocationId.toString(), row["entity_id"] as String?)
+            assertEquals("SYSTEM", row["employee_id"] as String?)
+            assertEquals("INVOICE $invoiceId", row["entity_name"] as String?)
+            val reason = requireNotNull(row["reason"] as String?)
+            assertTrue(reversalId.toString() in reason && originalId.toString() in reason, reason)
         }
     }
 
@@ -144,7 +136,7 @@ class ReversalJobExecutorTest {
         transactionId: Long,
         invoiceId: Long,
         amount: BigDecimal,
-    ) = AllocationWriter(repository).allocate(
+    ) = repository<AllocationWriter>().allocate(
         NewAllocation(
             sourceKind = AllocationSourceKind.BANK_TRANSACTION,
             targetKind = AllocationTargetKind.INVOICE,
@@ -159,14 +151,14 @@ class ReversalJobExecutorTest {
         amount: BigDecimal,
         day: Int,
         endToEndId: String?,
-    ): BankStatementTransaction = entry(amount, day, "DEBIT", endToEndId, reversal = false)
+    ): DbBankTransaction = entry(amount, day, "DEBIT", endToEndId, reversal = false)
 
     private fun credit(
         amount: BigDecimal,
         day: Int,
         endToEndId: String?,
         reversal: Boolean,
-    ): BankStatementTransaction = entry(amount, day, "CREDIT", endToEndId, reversal)
+    ): DbBankTransaction = entry(amount, day, "CREDIT", endToEndId, reversal)
 
     private fun entry(
         amount: BigDecimal,
@@ -174,16 +166,16 @@ class ReversalJobExecutorTest {
         creditDebit: String,
         endToEndId: String?,
         reversal: Boolean,
-    ): BankStatementTransaction {
+    ): DbBankTransaction {
         val statement =
-            BankStatement.new {
+            fx.statements.insert {
                 accountIban = OWN_ACCOUNT_IBAN
-                bankAccount = ownAccount()
+                this.bankAccountId = ownAccount().id
                 createdAt = currentTimeStamp()
             }
         val on = LocalDateTime(2026, 3, day, 0, 0)
-        return BankStatementTransaction.new {
-            this.statement = statement
+        return fx.transactions.insert {
+            this.statementId = statement.id
             bookingDate = on
             valueDate = on
             this.amount = amount
@@ -194,10 +186,10 @@ class ReversalJobExecutorTest {
         }
     }
 
-    private fun ownAccount(): BankAccount =
-        BankAccount.find { BankAccountTable.iban eq OWN_ACCOUNT_IBAN }.firstOrNull()
-            ?: BankAccount.new {
-                shop = ShopInfo.all().first()
+    private fun ownAccount(): DbBankAccount =
+        fx.bankAccounts.find("iban" to OWN_ACCOUNT_IBAN).firstOrNull()
+            ?: fx.bankAccounts.insert {
+                this.shopId = seededShopId
                 iban = OWN_ACCOUNT_IBAN
                 bankName = "Sparkasse"
                 createdAt = currentTimeStamp()

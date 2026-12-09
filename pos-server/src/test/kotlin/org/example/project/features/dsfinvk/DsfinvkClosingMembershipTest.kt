@@ -5,22 +5,15 @@ import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.order.OrderStatus
 import org.example.project.core.domain.enums.tse.TseSigningStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.order.domain.models.Orders
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.adminOrNew
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShopOrNull
+import org.example.project.testutils.seed.tableSession
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -33,25 +26,26 @@ import kotlin.test.assertTrue
  * exported closing's window is exported even if it happened before the range start; a
  * Vorgang after the last closing is excluded (it belongs to the next, not-yet-created one).
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K closing membership (H3/H4)")
 class DsfinvkClosingMembershipTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     private fun admin() =
-        transaction {
-            org.example.project.features.employee.domain.models.Employee
-                .find { org.example.project.features.employee.database.tables.EmployeeTable.username eq "admin" }
-                .firstOrNull() ?: TestData.createAdmin()
+        run {
+            db.seed.adminOrNew()
         }
 
     private fun seedZBon(
@@ -59,71 +53,71 @@ class DsfinvkClosingMembershipTest {
         end: LocalDateTime,
         created: LocalDateTime,
         nummer: Long,
-    ): ZBon =
-        transaction {
+    ): Long =
+        run {
             val admin = admin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
-            ZBon.new {
-                this.shopInfo = shop
-                this.employee = admin
-                this.startTime = start
-                this.endTime = end
-                this.cancelledAmount = BigDecimal.ZERO
-                this.totalDiscounts = BigDecimal.ZERO
-                this.totalPosRevenue = BigDecimal.ZERO
-                this.adminTip = BigDecimal.ZERO
-                this.openingBalance = BigDecimal.ZERO
-                this.expenses = BigDecimal.ZERO
-                this.cashRevenue = BigDecimal.ZERO
-                this.closingBalance = BigDecimal.ZERO
-                this.createdAt = created
-                this.trainingRevenue = BigDecimal.ZERO
-                this.trainingBillCount = 0
-                this.refundAmount = BigDecimal.ZERO
-                this.stornoBillCount = 0
-                this.zbonNummer = nummer
-            }
+            val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = start,
+                endTime = end,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = created,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = nummer,
+            )
         }
 
     private fun seedBillIn(
-        zBon: ZBon,
+        zBon: Long,
         at: LocalDateTime,
-    ): Bill =
-        transaction {
+    ): Long =
+        run {
             val admin = admin()
-            val tws = TestData.createTableWithSession("CM-${at.hour}${at.minute}")
-            val session = TableSession.findById(tws.session.id)!!
-            Bill.new {
-                this.employeeId = admin
-                this.tableSession = session
-                this.billNumber = "CM-${at.hour}${at.minute}"
-                this.billAmount = BigDecimal("10.00")
-                this.paidAmount = BigDecimal("10.00")
-                this.tips = BigDecimal.ZERO
-                this.startTime = at
-                this.endTime = at
-                this.zBon = zBon
-            }
+            val tws = db.seed.tableSession("CM-${at.hour}${at.minute}")
+            val session = tws.sessionId
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "CM-${at.hour}${at.minute}",
+                billAmount = BigDecimal("10.00"),
+                paidAmount = BigDecimal("10.00"),
+                tips = BigDecimal.ZERO,
+                startTime = at,
+                endTime = at,
+                zBonId = zBon,
+            )
         }
 
     private fun seedOrderAt(
         at: LocalDateTime,
         number: String,
-    ): Orders =
-        transaction {
+    ): Long =
+        run {
             val admin = admin()
-            val tws = TestData.createTableWithSession("CMO-$number")
-            val session = TableSession.findById(tws.session.id)!!
-            Orders.new {
-                this.orderNumber = number
-                this.employee = admin
-                this.tableSession = session
-                this.orderStatus = OrderStatus.CONFIRMED
-                this.orderTime = at
-                this.orderTotal = BigDecimal("5.00")
-                this.tseSigningStatus = TseSigningStatus.PENDING
-                this.isTraining = false
-            }
+            val tws = db.seed.tableSession("CMO-$number")
+            val session = tws.sessionId
+            db.fiscal.order(
+                orderNumber = number,
+                employeeId = admin.id,
+                tableSessionId = session,
+                orderStatus = OrderStatus.CONFIRMED,
+                orderTime = at,
+                orderTotal = BigDecimal("5.00"),
+                tseSigningStatus = TseSigningStatus.PENDING,
+                isTraining = false,
+            )
         }
 
     private fun export(
@@ -202,8 +196,8 @@ class DsfinvkClosingMembershipTest {
             val rows = readRows(zip, file)
             assertTrue(rows.none { it["Z_NR"] == "0" }, "$file must not reference Kassenabschluss 0")
             assertTrue(
-                rows.none { it["BON_ID"] == "O-${late.id.value}" },
-                "$file must not contain the uncovered order O-${late.id.value}",
+                rows.none { it["BON_ID"] == "O-$late" },
+                "$file must not contain the uncovered order O-$late",
             )
         }
     }
@@ -224,7 +218,7 @@ class DsfinvkClosingMembershipTest {
 
         val transactions = readRows(zip, "transactions.csv")
         assertTrue(
-            transactions.any { it["BON_ID"] == "O-${mondayOrder.id.value}" },
+            transactions.any { it["BON_ID"] == "O-$mondayOrder" },
             "order inside the exported closing's window must be exported even though it predates the range start",
         )
         assertTrue(transactions.none { it["Z_NR"] == "0" })

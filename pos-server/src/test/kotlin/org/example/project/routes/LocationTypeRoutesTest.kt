@@ -7,14 +7,15 @@ import io.ktor.http.content.*
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 
+@Tag("testdb")
 @DisplayName("LocationType Routes")
 class LocationTypeRoutesTest {
     @Nested
@@ -22,9 +23,9 @@ class LocationTypeRoutesTest {
     inner class GetAll {
         @Test
         fun `returns 200 with location types`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/location-types") {
@@ -35,7 +36,7 @@ class LocationTypeRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/location-types")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -46,9 +47,9 @@ class LocationTypeRoutesTest {
     inner class GetById {
         @Test
         fun `returns 200 for existing location type`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 // Well-known location type INDOOR has id 1
                 val response =
@@ -60,9 +61,9 @@ class LocationTypeRoutesTest {
 
         @Test
         fun `returns 404 for non-existent location type`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/location-types/99999") {
@@ -73,9 +74,9 @@ class LocationTypeRoutesTest {
 
         @Test
         fun `returns 400 for invalid id`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/location-types/invalid") {
@@ -86,7 +87,7 @@ class LocationTypeRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/location-types/1")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -97,9 +98,9 @@ class LocationTypeRoutesTest {
     inner class Create {
         @Test
         fun `returns 201 when manager creates`() =
-            testApp(
-                setupData = { TestData.createManager() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.manager() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val requestBody = """{"name":"Terrasse","englishName":"Terrace","chineseName":"露台","isVirtual":false,"isTakeaway":false,"sortOrder":10}"""
                 val response =
@@ -114,9 +115,9 @@ class LocationTypeRoutesTest {
 
         @Test
         fun `returns 403 when cashier attempts`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val requestBody = """{"name":"Terrasse","englishName":"Terrace","chineseName":"露台","isVirtual":false,"isTakeaway":false,"sortOrder":10}"""
                 val response =
@@ -129,7 +130,7 @@ class LocationTypeRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/location-types") {
                         setBody(TextContent("""{"name":"Test","englishName":"Test","chineseName":"Test"}""", ContentType.Application.Json))
@@ -143,9 +144,9 @@ class LocationTypeRoutesTest {
     inner class Update {
         @Test
         fun `returns 200 when manager updates`() =
-            testApp(
-                setupData = { TestData.createManager() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.manager() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 // Create one first
                 val createBody = """{"name":"Terrasse","englishName":"Terrace","chineseName":"露台","sortOrder":10}"""
@@ -170,9 +171,9 @@ class LocationTypeRoutesTest {
 
         @Test
         fun `returns 403 when cashier attempts`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response =
                     client.put("/api/location-types/1") {
@@ -184,9 +185,9 @@ class LocationTypeRoutesTest {
 
         @Test
         fun `returns 400 for invalid id`() =
-            testApp(
-                setupData = { TestData.createManager() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.manager() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response =
                     client.put("/api/location-types/invalid") {
@@ -198,7 +199,7 @@ class LocationTypeRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.put("/api/location-types/1") {
                         setBody(TextContent("""{"name":"Updated"}""", ContentType.Application.Json))
@@ -212,9 +213,9 @@ class LocationTypeRoutesTest {
     inner class Delete {
         @Test
         fun `returns 204 when manager deletes`() =
-            testApp(
-                setupData = { TestData.createManager() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.manager() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 // Create one to delete
                 val createBody = """{"name":"ToDelete","englishName":"ToDelete","chineseName":"ToDelete","sortOrder":99}"""
@@ -236,9 +237,9 @@ class LocationTypeRoutesTest {
 
         @Test
         fun `returns 403 when cashier attempts`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response =
                     client.delete("/api/location-types/1") {
@@ -249,9 +250,9 @@ class LocationTypeRoutesTest {
 
         @Test
         fun `returns 400 for invalid id`() =
-            testApp(
-                setupData = { TestData.createManager() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.manager() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response =
                     client.delete("/api/location-types/invalid") {
@@ -262,7 +263,7 @@ class LocationTypeRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.delete("/api/location-types/1")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }

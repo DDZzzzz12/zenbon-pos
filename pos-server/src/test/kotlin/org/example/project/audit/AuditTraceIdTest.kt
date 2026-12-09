@@ -1,14 +1,12 @@
 package org.example.project.audit
 
 import kotlinx.coroutines.runBlocking
-import org.example.project.features.audit.database.tables.TransactionAuditLogTable
 import org.example.project.infrastructure.plugins.MAX_TRACE_ID_LENGTH
 import org.example.project.infrastructure.plugins.TRACE_ID_MDC_KEY
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.services.closeAudited
+import org.example.project.testutils.seed.services.openAuditedScope
 import org.example.project.utils.errorHandling.ExceptionConverter
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
@@ -26,8 +24,12 @@ import kotlin.test.assertNull
  */
 @DisplayName("Audit rows carry the request trace id")
 class AuditTraceIdTest {
+    private lateinit var db: TestDbScope
+
     @BeforeEach
-    fun setUp() = TestDatabase.setup()
+    fun setUp() {
+        db = openAuditedScope()
+    }
 
     /**
      * `MDC.remove` is load-bearing, not tidiness. MDC is thread-local and JUnit reuses the thread,
@@ -38,17 +40,11 @@ class AuditTraceIdTest {
     @AfterEach
     fun tearDown() {
         MDC.remove(TRACE_ID_MDC_KEY)
-        TestDatabase.teardown()
+        db.closeAudited()
     }
 
-    private fun lastRow() =
-        transaction {
-            TransactionAuditLogTable
-                .selectAll()
-                .orderBy(TransactionAuditLogTable.id to SortOrder.DESC)
-                .limit(1)
-                .single()
-        }
+    /** The newest `transaction_audit_log` row; fails when there is none. */
+    private fun lastRow(): Map<String, Any?> = db.sql.rows("SELECT * FROM transaction_audit_log ORDER BY id DESC LIMIT 1").single()
 
     @Test
     @DisplayName("the trace id in MDC lands on the row")
@@ -62,7 +58,7 @@ class AuditTraceIdTest {
                 entityType = "BILL",
                 block = { Unit },
             )
-            assertEquals("c6ef2618-4b61-4d53-b4cc-010560a766dc", lastRow()[TransactionAuditLogTable.traceId])
+            assertEquals("c6ef2618-4b61-4d53-b4cc-010560a766dc", lastRow()["trace_id"])
         }
 
     @Test
@@ -76,7 +72,7 @@ class AuditTraceIdTest {
                 entityType = "BILL",
                 block = { Unit },
             )
-            assertNull(lastRow()[TransactionAuditLogTable.traceId])
+            assertNull(lastRow()["trace_id"])
         }
 
     /**
@@ -101,7 +97,7 @@ class AuditTraceIdTest {
                 block = { Unit },
             )
             // .single() inside lastRow() is what notices a row lost to an overflow.
-            assertEquals(widest, lastRow()[TransactionAuditLogTable.traceId])
+            assertEquals(widest, lastRow()["trace_id"])
         }
 
     @Test
@@ -120,7 +116,7 @@ class AuditTraceIdTest {
             }
             val row = lastRow()
             // Pins that this is the ERROR row and not a success one that happened to be written.
-            assertEquals("FAILED", row[TransactionAuditLogTable.entityId])
-            assertEquals("8f2b4a10-77c1-4a9e-9d33-51b0a2c7e004", row[TransactionAuditLogTable.traceId])
+            assertEquals("FAILED", row["entity_id"])
+            assertEquals("8f2b4a10-77c1-4a9e-9d33-51b0a2c7e004", row["trace_id"])
         }
 }

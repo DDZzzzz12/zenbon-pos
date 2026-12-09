@@ -6,8 +6,8 @@ import org.example.project.core.domain.dto.bank.BankAccountDto
  * Our own bank accounts, as the HTTP layer sees them.
  *
  * Returns DTOs and throws `PosException` on error, per the server's service-layer contract. The
- * entity-to-DTO mapping happens inside the service's own `dbQuery`, because the statement counts and
- * balances it reads are lazy Exposed queries that are unavailable once the transaction closes.
+ * mapping happens inside the service's own transaction, because the statement counts and balances it
+ * reads are only available while the transaction is open.
  */
 interface BankAccountService {
     /** Active accounts, each with its statement count and continuity breaks, plus unassigned statements. */

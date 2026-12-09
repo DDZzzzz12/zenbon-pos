@@ -1,0 +1,109 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- The name column is always written quoted, and in expressions qualified: choice_group."name" (NAME is
+-- an SQL:2003 keyword; Exposed creates the column quoted, so on H2 an unquoted reference does not find it).
+--
+-- choice_group_option.price_delta is numeric(19,4): the adapter writes it rounded HALF_UP to four digits
+-- on every engine. No query here sums, compares or orders by it. Group names are not unique, so the
+-- generated id is read back with EngineSql.lastInsertId() in the same transaction. Every caller guards
+-- an empty IN list: it is not valid on every engine.
+
+selectAll:
+SELECT id, choice_group."name", en_name, ch_name, min_selections, max_selections, is_active, updated_at
+FROM choice_group
+ORDER BY id;
+
+selectActive:
+SELECT id, choice_group."name", en_name, ch_name, min_selections, max_selections, is_active, updated_at
+FROM choice_group
+WHERE is_active = TRUE
+ORDER BY id;
+
+selectById:
+SELECT id, choice_group."name", en_name, ch_name, min_selections, max_selections, is_active, updated_at
+FROM choice_group
+WHERE id = ?;
+
+selectByIds:
+SELECT id, choice_group."name", en_name, ch_name, min_selections, max_selections, is_active, updated_at
+FROM choice_group
+WHERE id IN :ids
+ORDER BY id;
+
+-- Strict, active and inactive alike (a soft delete is a change a sync client must see), in the order a
+-- client applies them.
+selectUpdatedAfter:
+SELECT id, choice_group."name", en_name, ch_name, min_selections, max_selections, is_active, updated_at
+FROM choice_group
+WHERE updated_at > :since
+ORDER BY updated_at, id;
+
+insert:
+INSERT INTO choice_group("name", en_name, ch_name, min_selections, max_selections, is_active, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?);
+
+-- Every editable field is written; updated_at is stamped.
+update:
+UPDATE choice_group
+SET "name" = :name,
+    en_name = :enName,
+    ch_name = :chName,
+    min_selections = :minSelections,
+    max_selections = :maxSelections,
+    is_active = :isActive,
+    updated_at = :updatedAt
+WHERE id = :id;
+
+-- Soft delete: the row stays for the order lines whose snapshot names it.
+deactivate:
+UPDATE choice_group SET is_active = FALSE, updated_at = :updatedAt WHERE id = :id;
+
+-- A soft-deleted group is unbound from every product (no ON DELETE CASCADE, and the row is not deleted).
+deleteProductLinks:
+DELETE FROM product_choice_group WHERE group_id = ?;
+
+touch:
+UPDATE choice_group SET updated_at = :updatedAt WHERE id IN :ids;
+
+selectOptions:
+SELECT group_id, option_id, price_delta, sort_position, is_default, updated_at
+FROM choice_group_option
+WHERE group_id = ?
+ORDER BY sort_position, option_id;
+
+selectOptionsOf:
+SELECT group_id, option_id, price_delta, sort_position, is_default, updated_at
+FROM choice_group_option
+WHERE group_id IN :groupIds
+ORDER BY group_id, sort_position, option_id;
+
+deleteOptions:
+DELETE FROM choice_group_option WHERE group_id = ?;
+
+-- updated_at has no DB default (Exposed clientDefault): every insert writes it.
+insertOption:
+INSERT INTO choice_group_option(group_id, option_id, price_delta, sort_position, is_default, updated_at)
+VALUES (?, ?, ?, ?, ?, ?);
+
+selectGroupIdsPlacing:
+SELECT DISTINCT group_id FROM choice_group_option WHERE option_id = ? ORDER BY group_id;
+
+-- Active required groups placing :optionId whose options with an active extra, :optionId not counted,
+-- fall short of min_selections. Ordered by id here; the repository sorts by name in Kotlin, so the
+-- name order is the same code-point order on every engine (PostgreSQL would apply its collation).
+selectBrokenByWithdrawing:
+SELECT id, choice_group."name", en_name, ch_name, min_selections, max_selections, is_active, updated_at
+FROM choice_group
+WHERE is_active = TRUE
+  AND min_selections > 0
+  AND id IN (SELECT placed.group_id FROM choice_group_option placed WHERE placed.option_id = :optionId)
+  AND (
+    SELECT COUNT(*)
+    FROM choice_group_option offered
+    JOIN product_extras offered_extra ON offered_extra.id = offered.option_id
+    WHERE offered.group_id = choice_group.id
+      AND offered.option_id <> :optionId
+      AND offered_extra.is_active = TRUE
+  ) < min_selections
+ORDER BY id;

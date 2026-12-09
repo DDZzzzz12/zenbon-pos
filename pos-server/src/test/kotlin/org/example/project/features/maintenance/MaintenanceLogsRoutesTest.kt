@@ -21,15 +21,14 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.security.JwtConfig
-import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.features.setup.database.tables.ConfigKey
-import org.example.project.features.setup.domain.models.ShopInfo
 import org.example.project.testutils.LogFixtures
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.utils.dbQuery
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.firstShopId
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
 import java.time.Instant
@@ -40,6 +39,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
+@Tag("testdb")
 class MaintenanceLogsRoutesTest {
     @TempDir
     lateinit var logDir: File
@@ -100,35 +100,14 @@ class MaintenanceLogsRoutesTest {
             .sign(JwtConfig.getAlgorithm())
     }
 
-    private suspend fun firstShopId(): Long =
-        dbQuery {
-            ShopInfo
-                .all()
-                .first()
-                .id.value
-        }
-
-    /** ShopConfigurationManager caches process-wide: put the default session policy back, in the DB and the cache. */
-    private suspend fun restoreDefaultSessionPolicy() {
-        val shopId = firstShopId()
-        dbQuery {
-            ConfigurationRepository().setSetting(
-                shopId,
-                ConfigKey.TOKEN_SESSION_POLICY,
-                ConfigKey.TOKEN_SESSION_POLICY.defaultValue,
-            )
-        }
-        ShopConfigurationManager.refreshConfiguration()
-    }
-
-    private fun seedShopWithFreshConfig() {
-        TestData.createShopInfo()
-        runBlocking { restoreDefaultSessionPolicy() }
+    private fun seedShopWithFreshConfig(db: TestDbScope) {
+        db.seed.shop()
+        restoreDefaultSessionPolicy(db)
     }
 
     @Test
     fun `a rejected request is found by its trace id and shows its scrubbed reason`() =
-        testApp { client ->
+        testDbApp { client, db ->
             val response = client.get("/api/maintenance/logs?traceId=trace-xyz") { bearerAuth(client.maintainerToken()) }
             assertEquals(HttpStatusCode.OK, response.status)
             val body = response.bodyAsText()
@@ -149,7 +128,7 @@ class MaintenanceLogsRoutesTest {
 
     @Test
     fun `free text cannot be used to confirm a hidden number`() =
-        testApp { client ->
+        testDbApp { client, db ->
             val token = client.maintainerToken()
             val hit = client.get("/api/maintenance/logs?traceId=trace-xyz&q=1042") { bearerAuth(token) }
             val entries: JsonArray =
@@ -163,7 +142,7 @@ class MaintenanceLogsRoutesTest {
 
     @Test
     fun `a bad filter is a 400`() =
-        testApp { client ->
+        testDbApp { client, db ->
             val response = client.get("/api/maintenance/logs?level=LOUD") { bearerAuth(client.maintainerToken()) }
             assertEquals(HttpStatusCode.BadRequest, response.status)
             assertTrue("VALIDATION_FAILED" in response.bodyAsText())
@@ -171,7 +150,7 @@ class MaintenanceLogsRoutesTest {
 
     @Test
     fun `a missing log directory is a 503`() =
-        testApp { client ->
+        testDbApp { client, db ->
             System.setProperty("LOG_DIR", File(logDir, "gone").absolutePath)
             val response = client.get("/api/maintenance/logs") { bearerAuth(client.maintainerToken()) }
             assertEquals(HttpStatusCode.ServiceUnavailable, response.status)
@@ -180,13 +159,13 @@ class MaintenanceLogsRoutesTest {
 
     @Test
     fun `no token is a 401`() =
-        testApp { client ->
+        testDbApp { client, db ->
             assertEquals(HttpStatusCode.Unauthorized, client.get("/api/maintenance/logs?traceId=trace-xyz").status)
         }
 
     @Test
     fun `a lowercase bearer scheme is accepted`() =
-        testApp { client ->
+        testDbApp { client, db ->
             val token = client.maintainerToken()
             val response = client.get("/api/maintenance/logs?traceId=trace-xyz") { header(HttpHeaders.Authorization, "bearer $token") }
             assertEquals(HttpStatusCode.OK, response.status, response.bodyAsText())
@@ -194,7 +173,7 @@ class MaintenanceLogsRoutesTest {
 
     @Test
     fun `a token issued before a session cutoff is refused with 401`() =
-        testApp(setupData = { seedShopWithFreshConfig() }) { client ->
+        testDbApp(setupData = { db -> seedShopWithFreshConfig(db) }) { client, db ->
             try {
                 val stale = maintainerTokenIssuedSecondsAgo(30)
                 assertEquals(
@@ -218,7 +197,13 @@ class MaintenanceLogsRoutesTest {
                     "a token minted after the cutoff must still work",
                 )
             } finally {
-                restoreDefaultSessionPolicy()
+                restoreDefaultSessionPolicy(db)
             }
         }
+
+    /** ShopConfigurationManager caches process-wide: put the default session policy back, in the DB and the cache. */
+    private fun restoreDefaultSessionPolicy(db: TestDbScope) {
+        db.seed.setting(db.seed.firstShopId(), ConfigKey.TOKEN_SESSION_POLICY, ConfigKey.TOKEN_SESSION_POLICY.defaultValue)
+        runBlocking { ShopConfigurationManager.refreshConfiguration() }
+    }
 }

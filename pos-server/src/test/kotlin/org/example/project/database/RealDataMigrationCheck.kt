@@ -13,12 +13,11 @@ import org.example.project.core.domain.enums.kassenbuch.KassenbuchLineKind
 import org.example.project.export.dsfinvk.builder.KassenbuchDsfinvkMapping
 import org.example.project.export.dsfinvk.builder.KassenbuchTaxClassifier
 import org.example.project.features.backup.data.service.BackupRestoreServiceImpl
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.infrastructure.plugins.initDB
 import org.example.project.testutils.PostgresTestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.testConfigurationRepository
+import org.example.project.testutils.testDsfinvkExportService
+import org.example.project.testutils.testTransactor
 import org.flywaydb.core.Flyway
 import org.junit.jupiter.api.Assumptions
 import org.junit.jupiter.api.DisplayName
@@ -67,8 +66,7 @@ import kotlin.test.assertTrue
  * 1. Read the backup zip (env `POS_TEST_BACKUP`, default `test-data/real-backup.zip`). Skip loudly
  *    if missing.
  * 2. Point [DatabaseFactory] at the chosen PG and create the CURRENT schema via
- *    `initDB(runMigrations = false)` — same schema-without-Flyway-history pattern as the H2
- *    [org.example.project.testutils.TestDatabase], but on real PostgreSQL.
+ *    `initDB(runMigrations = false)` — a schema without Flyway history, on real PostgreSQL.
  * 3. Restore the backup by REUSING [BackupRestoreServiceImpl.restoreBackup] (the `jdbc-copy-csv`
  *    COPY-protocol path) — no reimplementation. The pre-restore safety-backup mechanism is left
  *    intact; it is simply pointed at a temp dir (see [TempPathConfigManager]).
@@ -90,12 +88,12 @@ import kotlin.test.assertTrue
  * own version (V76)** all the way up to Vmax — the existing-DB upgrade path. That FULL replay is
  * **structurally impossible with this restore mechanism**, and the first real run proved it:
  * [BackupRestoreServiceImpl.restoreBackup] TRUNCATEs and COPYs the V76 CSV data into the **current**
- * Exposed schema that `initDB` already built (columns the old backup lacks take their defaults). So
+ * current schema that `initDB` already built (columns the old backup lacks take their defaults). So
  * post-restore `product_extras` already has `linked_product_id` and `zbon` already has the
  * `stamm_kasse_*` columns. A Flyway replay baselined at V76 therefore dies at the **first additive
  * migration, V77** (`ALTER TABLE product_extras ADD COLUMN linked_product_id` → SQLSTATE **42701
  * duplicate_column**). This is a flaw in the CHECK, not the migrations — production upgrades run
- * Flyway BEFORE Exposed on a genuine V76 DB, so the additive DDL applies cleanly there; only this
+ * Flyway on a genuine V76 DB, so the additive DDL applies cleanly there; only this
  * harness pre-materialises the current schema, so the non-idempotent additive DDL (V77, V79) cannot
  * be re-applied on top of it.
  *
@@ -189,17 +187,23 @@ class RealDataMigrationCheck {
                 val configManager = TempPathConfigManager(docDir.absolutePath, safetyDir.absolutePath)
                 val restoreService =
                     BackupRestoreServiceImpl(
-                        ConfigurationRepository(),
+                        testConfigurationRepository(),
+                        testTransactor(),
                         configManager,
-                        org.example.project.database
-                            .LiveDataSourceProvider {
-                                org.example.project.database.DatabaseFactory
-                                    .getDataSource()
-                            },
+                        org.example.project.features.backup.data.service.PostgresBackupEngine(
+                            org.example.project.database
+                                .LiveDataSourceProvider {
+                                    org.example.project.database.DatabaseFactory
+                                        .getDataSource()
+                                },
+                        ),
                         postRestoreHooks =
                             listOf(
                                 org.example.project.features.zBon.domain
-                                    .KassenSwVersionPostRestoreHook(ConfigurationRepository()),
+                                    .KassenSwVersionPostRestoreHook(
+                                        org.example.project.testutils
+                                            .testKassenSwVersionSync(),
+                                    ),
                             ),
                     ) {
                         error("BuiltInJobsSeeder is only used by updateBackupConfig(), never by the restore path")
@@ -223,7 +227,7 @@ class RealDataMigrationCheck {
 
                 // --- 4) Replay the fiscal consolidation V78 over the REAL rows ------------------------
                 // A FULL replay from the backup's V$backupFlywayVersion is structurally impossible here
-                // (the restore reconstitutes the CURRENT Exposed schema, so the first additive DDL — V77
+                // (the restore reconstitutes the CURRENT schema, so the first additive DDL — V77
                 // `ADD COLUMN linked_product_id` — hits SQLSTATE 42701 duplicate_column; see class KDoc
                 // FINDING). What IS reachable is V78: its DDL is all `IF NOT EXISTS` / idempotent (a no-op
                 // against the current schema) and its payload is DML, so baselining at V77 lets Flyway run
@@ -263,7 +267,7 @@ class RealDataMigrationCheck {
                         .dataSource(ds)
                         .locations(migrationLocation)
                         .baselineOnMigrate(true)
-                        .baselineVersion("77") // treat V33..V77 as present (Exposed built the current schema)
+                        .baselineVersion("77") // treat V33..V77 as present (the baseline built the current schema)
                         .baselineDescription("restored real data; replay the fiscal consolidation V78 on top")
                         .target("78")
                         .load()
@@ -319,7 +323,7 @@ class RealDataMigrationCheck {
                 )
 
                 // --- 5) DSFinV-K export over the real closings — must complete without throwing --------
-                val exportService = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+                val exportService = testDsfinvkExportService()
                 val exportBytes =
                     exportService.generateExport(
                         DsfinvkExportDto.ExportRequestDto(startDate = "2000-01-01", endDate = "2099-12-31"),

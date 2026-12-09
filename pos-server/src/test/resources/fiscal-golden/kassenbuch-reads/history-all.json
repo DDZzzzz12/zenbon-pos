@@ -1,0 +1,622 @@
+[
+    {
+        "headerId": 20,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0018",
+        "entryType": "CASH_WITHDRAWAL",
+        "belegtext": "TA:Trinkgeld-Auszahlung gold_anna",
+        "belegDatum": "03.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "-3.0000",
+        "lineItems": [
+            {
+                "id": 30,
+                "vorzBetrag": "-3.00",
+                "ustSatz": null,
+                "belegtext": "TA:Trinkgeld-Auszahlung gold_anna",
+                "kind": "EMPLOYEE_TIP",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "47.0000",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": false,
+        "createdAt": "2026-03-03T09:10",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 19,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0017",
+        "entryType": "CASH_DEPOSIT",
+        "belegtext": "Wechselgeld",
+        "belegDatum": "03.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "50.0000",
+        "lineItems": [
+            {
+                "id": 29,
+                "vorzBetrag": "50.00",
+                "ustSatz": "0",
+                "belegtext": "Wechselgeld",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "50.0000",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": false,
+        "createdAt": "2026-03-03T09:00",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 18,
+        "cashBookId": 1,
+        "belegNr": "2026-03-0002",
+        "entryType": "CASH_TRANSFER_IN",
+        "belegtext": "Tageseinnahmen",
+        "belegDatum": "02.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "335.0500",
+        "lineItems": [
+            {
+                "id": 28,
+                "vorzBetrag": "335.05",
+                "ustSatz": null,
+                "belegtext": "Tageseinnahmen",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "385.0500",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": true,
+        "createdAt": "2026-03-02T22:00",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 17,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0016",
+        "entryType": "CASH_TRANSFER_OUT",
+        "belegtext": "Geldtransit an Tresor",
+        "belegDatum": "02.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "-335.0500",
+        "lineItems": [
+            {
+                "id": 27,
+                "vorzBetrag": "-335.05",
+                "ustSatz": null,
+                "belegtext": "Geldtransit an Tresor",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "0.0000",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": true,
+        "createdAt": "2026-03-02T22:00",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 16,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0015",
+        "entryType": "CASH_SALE",
+        "belegtext": "ZBon Nr. 1",
+        "belegDatum": "02.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "154.6000",
+        "lineItems": [
+            {
+                "id": 18,
+                "vorzBetrag": "148.35",
+                "ustSatz": "19",
+                "belegtext": "ZBon Nr. 1 - TE19%",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            },
+            {
+                "id": 19,
+                "vorzBetrag": "0.25",
+                "ustSatz": "19",
+                "belegtext": "ZBon Nr. 1 - TEPfand19%",
+                "kind": "PFAND",
+                "paymentTypeName": null
+            },
+            {
+                "id": 20,
+                "vorzBetrag": "-0.15",
+                "ustSatz": "19",
+                "belegtext": "ZBon Nr. 1 - TELeergut19%",
+                "kind": "PFAND",
+                "paymentTypeName": null
+            },
+            {
+                "id": 21,
+                "vorzBetrag": "10.91",
+                "ustSatz": "7",
+                "belegtext": "ZBon Nr. 1 - TE7%",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            },
+            {
+                "id": 22,
+                "vorzBetrag": "30.00",
+                "ustSatz": "0",
+                "belegtext": "ZBon Nr. 1 - TE0%",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            },
+            {
+                "id": 23,
+                "vorzBetrag": "6.50",
+                "ustSatz": "0",
+                "belegtext": "ZBon Nr. 1 - TE:Trinkgeld (AN)",
+                "kind": "EMPLOYEE_TIP",
+                "paymentTypeName": null
+            },
+            {
+                "id": 24,
+                "vorzBetrag": "-22.00",
+                "ustSatz": null,
+                "belegtext": "ZBon Nr. 1 - TE:Unbare Zahlung: Card_GOLD",
+                "kind": "NON_CASH_PAYMENT",
+                "paymentTypeName": "Card_GOLD"
+            },
+            {
+                "id": 25,
+                "vorzBetrag": "-9.26",
+                "ustSatz": null,
+                "belegtext": "ZBon Nr. 1 - TE:Unbare Zahlung: EC MIX",
+                "kind": "NON_CASH_PAYMENT",
+                "paymentTypeName": "EC MIX"
+            },
+            {
+                "id": 26,
+                "vorzBetrag": "-10.00",
+                "ustSatz": null,
+                "belegtext": "ZBon Nr. 1 - TE:Unbare Zahlung: Gutschein VOU",
+                "kind": "NON_CASH_PAYMENT",
+                "paymentTypeName": "Gutschein VOU"
+            }
+        ],
+        "currentBalance": "335.0500",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": true,
+        "createdAt": "2026-03-02T22:00",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 15,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0014",
+        "entryType": "CASH_DEPOSIT",
+        "belegtext": "Wechselgeld Abend",
+        "belegDatum": "02.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "20.0000",
+        "lineItems": [
+            {
+                "id": 17,
+                "vorzBetrag": "20.00",
+                "ustSatz": "0",
+                "belegtext": "Wechselgeld Abend",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "180.4500",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": true,
+        "createdAt": "2026-03-02T17:00",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 14,
+        "cashBookId": 1,
+        "belegNr": "2026-03-0001",
+        "entryType": "CASH_TRANSFER_IN",
+        "belegtext": "Geldtransit von Ladenkasse",
+        "belegDatum": "02.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "50.0000",
+        "lineItems": [
+            {
+                "id": 16,
+                "vorzBetrag": "50.00",
+                "ustSatz": null,
+                "belegtext": "Geldtransit von Ladenkasse",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "50.0000",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": true,
+        "createdAt": "2026-03-02T16:40",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 13,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0013",
+        "entryType": "CASH_TRANSFER_OUT",
+        "belegtext": "Geldtransit an Tresor",
+        "belegDatum": "02.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "-50.0000",
+        "lineItems": [
+            {
+                "id": 15,
+                "vorzBetrag": "-50.00",
+                "ustSatz": null,
+                "belegtext": "Geldtransit an Tresor",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "160.4500",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": true,
+        "createdAt": "2026-03-02T16:40",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 12,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0012",
+        "entryType": "CASH_SHORTAGE",
+        "belegtext": "Kassenzählung: Kassendifferenz Minus",
+        "belegDatum": "02.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "-0.4000",
+        "lineItems": [
+            {
+                "id": 14,
+                "vorzBetrag": "-0.40",
+                "ustSatz": "0",
+                "belegtext": "Kassenzählung: Kassendifferenz Minus",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "210.4500",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": true,
+        "createdAt": "2026-03-02T16:20",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 11,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0011",
+        "entryType": "CASH_WITHDRAWAL",
+        "belegtext": "Bankeinzahlung",
+        "belegDatum": "02.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "-25.0000",
+        "lineItems": [
+            {
+                "id": 13,
+                "vorzBetrag": "-25.00",
+                "ustSatz": "0",
+                "belegtext": "Bankeinzahlung",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "210.8500",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": true,
+        "createdAt": "2026-03-02T16:10",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 10,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0010",
+        "entryType": "CORRECTION_IN",
+        "belegtext": "Storno zu 2026-03-0003",
+        "belegDatum": "02.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "20.0000",
+        "lineItems": [
+            {
+                "id": 12,
+                "vorzBetrag": "20.00",
+                "ustSatz": "0",
+                "belegtext": "Storno zu 2026-03-0003",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "235.8500",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": true,
+        "createdAt": "2026-03-02T16:10",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 9,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0009",
+        "entryType": "CASH_DEPOSIT",
+        "belegtext": "Wechselgeld nachgelegt",
+        "belegDatum": "02.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "25.0000",
+        "lineItems": [
+            {
+                "id": 11,
+                "vorzBetrag": "25.00",
+                "ustSatz": "0",
+                "belegtext": "Wechselgeld nachgelegt",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "215.8500",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": true,
+        "createdAt": "2026-03-02T15:45",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 8,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0008",
+        "entryType": "CASH_WITHDRAWAL",
+        "belegtext": "Bankeinzahlung",
+        "belegDatum": "02.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "-15.0000",
+        "lineItems": [
+            {
+                "id": 10,
+                "vorzBetrag": "-15.00",
+                "ustSatz": "0",
+                "belegtext": "Bankeinzahlung",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "190.8500",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": true,
+        "createdAt": "2026-03-02T15:30",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 7,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0007",
+        "entryType": "PRIVATE_DEPOSIT",
+        "belegtext": "Privateinlage Inhaber",
+        "belegDatum": "02.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "40.0000",
+        "lineItems": [
+            {
+                "id": 9,
+                "vorzBetrag": "40.00",
+                "ustSatz": "0",
+                "belegtext": "Privateinlage Inhaber",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "205.8500",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": true,
+        "createdAt": "2026-03-02T15:15",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 6,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0006",
+        "entryType": "CASH_EXPENSE",
+        "belegtext": "Reinigungsmittel und Kaffee",
+        "belegDatum": "02.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "-17.2500",
+        "lineItems": [
+            {
+                "id": 7,
+                "vorzBetrag": "-11.90",
+                "ustSatz": "19",
+                "belegtext": "Reinigungsmittel und Kaffee",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            },
+            {
+                "id": 8,
+                "vorzBetrag": "-5.35",
+                "ustSatz": "7",
+                "belegtext": "Reinigungsmittel und Kaffee",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "165.8500",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": true,
+        "createdAt": "2026-03-02T15:00",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 5,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0005",
+        "entryType": "PRIVATE_WITHDRAWAL",
+        "belegtext": "Privatentnahme Inhaber",
+        "belegDatum": "02.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "-15.0000",
+        "lineItems": [
+            {
+                "id": 5,
+                "vorzBetrag": "-10.00",
+                "ustSatz": "0",
+                "belegtext": "Privatentnahme Inhaber",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            },
+            {
+                "id": 6,
+                "vorzBetrag": "-5.00",
+                "ustSatz": "0",
+                "belegtext": "Privatentnahme Inhaber",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "183.1000",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": true,
+        "createdAt": "2026-03-02T14:45",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 4,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0004",
+        "entryType": "CASH_DEPOSIT",
+        "belegtext": "Wechselgeld nachgelegt",
+        "belegDatum": "02.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "30.0000",
+        "lineItems": [
+            {
+                "id": 4,
+                "vorzBetrag": "30.00",
+                "ustSatz": "0",
+                "belegtext": "Wechselgeld nachgelegt",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "198.1000",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": true,
+        "createdAt": "2026-03-02T14:30",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 3,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0003",
+        "entryType": "CASH_WITHDRAWAL",
+        "belegtext": "Bankeinzahlung",
+        "belegDatum": "02.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "-20.0000",
+        "lineItems": [
+            {
+                "id": 3,
+                "vorzBetrag": "-20.00",
+                "ustSatz": "0",
+                "belegtext": "Bankeinzahlung",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "168.1000",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": true,
+        "createdAt": "2026-03-02T14:15",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 2,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0002",
+        "entryType": "CASH_EXPENSE",
+        "belegtext": "Büromaterial",
+        "belegDatum": "02.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "-11.9000",
+        "lineItems": [
+            {
+                "id": 2,
+                "vorzBetrag": "-11.90",
+                "ustSatz": "19",
+                "belegtext": "Büromaterial",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "188.1000",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": true,
+        "createdAt": "2026-03-02T14:00",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    },
+    {
+        "headerId": 1,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0001",
+        "entryType": "CASH_DEPOSIT",
+        "belegtext": "Wechselgeld",
+        "belegDatum": "02.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "200.0000",
+        "lineItems": [
+            {
+                "id": 1,
+                "vorzBetrag": "200.00",
+                "ustSatz": "0",
+                "belegtext": "Wechselgeld",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "200.0000",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": true,
+        "createdAt": "2026-03-02T09:00",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    }
+]

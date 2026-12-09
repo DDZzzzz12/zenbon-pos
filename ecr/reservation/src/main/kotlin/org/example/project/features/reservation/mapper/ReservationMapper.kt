@@ -1,17 +1,19 @@
 package org.example.project.features.reservation.mapper
 
 import org.example.project.core.domain.dto.reservation.ReservationDto
-import org.example.project.features.reservation.domain.models.Reservation
+import org.example.project.features.customer.domain.models.CustomerRecord
+import org.example.project.features.reservation.domain.models.ReservationRecord
 
-fun Reservation.toResponse(): ReservationDto.ResponseDto =
+/** The response of [this] reservation; [customer], [createdByName] and [tableAssignments] are loaded by the caller. */
+fun ReservationRecord.toResponse(
+    customer: CustomerRecord?,
+    createdByName: String,
+    tableAssignments: List<ReservationDto.AssignmentDto>,
+): ReservationDto.ResponseDto =
     ReservationDto.ResponseDto(
-        id = this.id.value,
-        customerId =
-            this.customer
-                ?.id
-                ?.value
-                ?.toString(),
-        customerName = this.customer?.let { "${it.firstName} ${it.lastName}".trim() },
+        id = this.id,
+        customerId = this.customerId?.toString(),
+        customerName = customer?.let { "${it.firstName} ${it.lastName}".trim() },
         guestName = this.guestName,
         guestPhone = this.guestPhone,
         partySize = this.partySize,
@@ -20,19 +22,13 @@ fun Reservation.toResponse(): ReservationDto.ResponseDto =
         durationMinutes = this.durationMinutes,
         status = this.status,
         notes = this.notes,
-        createdBy =
-            this.createdByEmployee.id.value
-                .toString(),
-        createdByName = this.createdByEmployee.fullName,
-        updatedBy =
-            this.updatedByEmployee
-                ?.id
-                ?.value
-                ?.toString(),
+        createdBy = this.createdBy.toString(),
+        createdByName = createdByName,
+        updatedBy = this.updatedBy?.toString(),
         createdAt = this.createdAt.toString(),
         updatedAt = this.updatedAt.toString(),
         tableGroups = this.tableGroups,
         maxTablesPerGroup = this.maxTablesPerGroup,
         locationPreference = this.locationPreference,
-        tableAssignments = this.tableAssignments.map { it.toAssignmentDto() },
+        tableAssignments = tableAssignments,
     )

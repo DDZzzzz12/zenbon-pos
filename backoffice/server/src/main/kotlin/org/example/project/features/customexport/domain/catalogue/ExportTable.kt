@@ -1,9 +1,6 @@
 package org.example.project.features.customexport.domain.catalogue
 
-import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.enums.auth.Capability
-import org.jetbrains.exposed.v1.core.Column
-import org.jetbrains.exposed.v1.core.Table
 
 /**
  * One table an export may read, and everything about it a machine cannot work out.
@@ -11,23 +8,28 @@ import org.jetbrains.exposed.v1.core.Table
  * The capability sits here rather than on each column: it is one decision about one kind of data, and
  * repeating it per column only creates the chance of two columns of one table disagreeing.
  *
+ * @property table the table's SQL name.
+ * @property idColumn the table's single-column primary key. A subject rooted here orders its rows by it
+ *   last, so rows sharing a date still come out in one stable order. Checked against the fresh-install
+ *   schema by `ExportIdentifierQuotingTest`.
  * @property label the group heading the picker shows over this table's columns.
  * @property columns what an operator may tick when this table is reached by a to-one relation, or is
  *   the subject's own root.
  * @property aggregates what an operator may tick when this table is reached by a **to-many** relation,
  *   which cannot contribute ordinary columns without multiplying the export's rows. Declared here,
  *   next to the columns, so one table states everything about itself in one place.
- * @property periodColumn the column the export's Zeitraum applies to when this table is aggregated;
+ * @property periodColumn the column (of this table) the export's Zeitraum applies to when this table is aggregated;
  *   null means this table's aggregates have no meaningful period and are offered once rather than
  *   twinned.
  */
 data class ExportTable(
-    val table: Table,
+    val table: String,
+    val idColumn: String = "id",
     val label: String,
     val capability: Capability,
     val columns: List<ExportColumn>,
     val aggregates: List<ExportAggregate> = emptyList(),
-    val periodColumn: Column<LocalDateTime>? = null,
+    val periodColumn: String? = null,
     /**
      * Whether a figure summarised **per row of this table** is performance monitoring.
      *
@@ -57,19 +59,12 @@ data class ExportTable(
         // a bad entry should fail at class initialisation rather than on some later export run.
         val duplicate = aggregates.groupBy { it.key }.entries.firstOrNull { it.value.size > 1 }
         require(duplicate == null) {
-            "Table '${table.tableName}' declares the aggregate key '${duplicate?.key}' twice; a stored " +
+            "Table '$table' declares the aggregate key '${duplicate?.key}' twice; a stored " +
                 "definition naming it could not say which one it meant."
         }
 
-        // An aggregate reading another table's column would still compile and still produce SQL — a
-        // correlated subquery over the wrong table, silently answering a question nobody asked.
-        val foreign =
-            aggregates.firstOrNull { aggregate ->
-                listOfNotNull(aggregate.column, aggregate.orderColumn).any { it.table != table }
-            }
-        require(foreign == null) {
-            "Aggregate '${foreign?.key}' on table '${table.tableName}' reads a column of another table; " +
-                "its subquery would aggregate the wrong rows with nothing in the output to say so."
-        }
+        // An aggregate's columns are named without a table: they are this table's by construction, so
+        // an aggregate can no longer read another table's column. That every named column exists on
+        // this table is checked against the live schema by `ExportForeignKeysPostgresTest`.
     }
 }

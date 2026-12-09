@@ -1,20 +1,16 @@
 package org.example.project.features.order
 
 import kotlinx.coroutines.runBlocking
-import org.example.project.core.domain.enums.order.ItemStatus
-import org.example.project.features.audit.domain.models.TransactionAuditLog
-import org.example.project.features.order.domain.models.OrderItem
 import org.example.project.features.order.domain.service.OrderItemService
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.sales.orderLine
+import org.example.project.testutils.seed.terminal
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
-import java.math.BigDecimal
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
@@ -31,16 +27,22 @@ import kotlin.test.assertTrue
  *
  * The `operation` string at `OrderItemRoutes.kt:166` is the *approval-request* name passed to
  * `requirePermissionOrDefer`, not an audit write — easy to mistake for one.
+ *
+ * On TestDb (step 5 S4e): the audit rows are read with plain SQL.
  */
+@Tag("testdb")
 @DisplayName("Order-item cancel and transfer are audited")
 class OrderItemAuditTest {
     private val deviceId = "order-audit-device"
 
+    private fun TestDbScope.auditEmployees(operation: String): List<String?> =
+        sql.strings("SELECT employee_id FROM transaction_audit_log WHERE operation = ? ORDER BY id", operation)
+
     @Test
     fun `cancelling ordered items writes a CANCEL_ORDER_ITEMS audit row`() =
-        testApp(
-            setupData = {
-                val f = fixture("OAUD1")
+        testDbApp(
+            setupData = { db ->
+                val f = db.seed.fixture("OAUD1")
                 runBlocking {
                     GlobalContext.get().get<OrderItemService>().cancelOrderItems(
                         item = f.itemIds,
@@ -51,43 +53,38 @@ class OrderItemAuditTest {
                     )
                 }
 
-                transaction {
-                    val rows = TransactionAuditLog.all().filter { it.operation == "CANCEL_ORDER_ITEMS" }
-                    assertTrue(
-                        rows.isNotEmpty(),
-                        "a Storno must leave an audit row — the route's KDoc promises one",
-                    )
-                    assertEquals(
-                        f.employeeId,
-                        rows.single().employeeId,
-                        "the audit row names the employee who cancelled",
-                    )
-                }
+                val rows = db.auditEmployees("CANCEL_ORDER_ITEMS")
+                assertTrue(
+                    rows.isNotEmpty(),
+                    "a Storno must leave an audit row — the route's KDoc promises one",
+                )
+                assertEquals(
+                    f.employeeId,
+                    rows.single(),
+                    "the audit row names the employee who cancelled",
+                )
             },
-        ) { }
+        ) { _, _ -> }
 
     @Test
     fun `transferring ordered items writes a TRANSFER_ORDER_ITEMS audit row`() =
-        testApp(
-            setupData = {
-                val f = fixture("OAUD2")
-                val target = TestData.createTable(tableNumber = "OAUD2T")
+        testDbApp(
+            setupData = { db ->
+                val f = db.seed.fixture("OAUD2")
+                val target = db.seed.table("OAUD2T")
                 runBlocking {
                     GlobalContext.get().get<OrderItemService>().transferOrderItems(
                         item = f.itemIds,
                         employeeId = f.employeeId,
                         deviceId = deviceId,
-                        targetTableId = target.id.value,
+                        targetTableId = target.id,
                         currentTableId = f.tableId,
                     )
                 }
 
-                transaction {
-                    val rows = TransactionAuditLog.all().filter { it.operation == "TRANSFER_ORDER_ITEMS" }
-                    assertTrue(rows.isNotEmpty(), "an item transfer must leave an audit row")
-                }
+                assertTrue(db.auditEmployees("TRANSFER_ORDER_ITEMS").isNotEmpty(), "an item transfer must leave an audit row")
             },
-        ) { }
+        ) { _, _ -> }
 
     private class Fixture(
         val itemIds: List<Long>,
@@ -96,49 +93,15 @@ class OrderItemAuditTest {
     )
 
     /** One open 4,00 € line on a fresh table, owned by a manager, with this device registered. */
-    private fun fixture(tag: String): Fixture {
-        val manager = TestData.createManager(employeeNumber = "${tag}_MGR", username = "${tag.lowercase()}_mgr")
-        TestData.createShopInfo()
-        val vats = TestData.createDefaultVatRates()
-        val tws = TestData.createTableWithSession(tag)
-        val category = TestData.createCategory("$tag Cat")
-        val product =
-            TestData.createProduct(
-                categoryId = category.id.value,
-                productName = "$tag Product",
-                productNumber = tag,
-                price = BigDecimal("4.0000"),
-            )
-        transaction {
-            val now = currentTimeStamp()
-            Terminal.new {
-                this.deviceId = this@OrderItemAuditTest.deviceId
-                this.clientId = "TERM-$tag"
-                this.registeredAt = now
-                this.lastSeenAt = now
-            }
-        }
-        val itemIds =
-            transaction {
-                val session = TableSession.findById(tws.session.id)!!
-                session.employeeId = manager
-                listOf(
-                    OrderItem
-                        .new {
-                            this.session = session
-                            this.product = product
-                            this.unitPrice = BigDecimal("4.00")
-                            this.finalPrice = BigDecimal("4.00")
-                            this.itemStatus = ItemStatus.OPEN
-                            this.vat = vats.first()
-                            this.discount = BigDecimal.ONE
-                            this.customPrice = false
-                            this.takeAway = false
-                            this.transferred = false
-                            this.sideNotes = null
-                        }.id.value,
-                )
-            }
-        return Fixture(itemIds, manager.id.value.toString(), tws.table.id.value)
+    private fun TestSeed.fixture(tag: String): Fixture {
+        val manager = manager(employeeNumber = "${tag}_MGR", username = "${tag.lowercase()}_mgr")
+        shop()
+        val vats = defaultVatRates()
+        val tws = tableWithSession(tag, owner = manager.id)
+        val category = category("$tag Cat")
+        val product = product(category.id, "$tag Product", tag, "4.0000")
+        terminal(deviceId, "TERM-$tag")
+        val itemIds = listOf(orderLine(tws.sessionId, product.id, vats.first(), "4.00"))
+        return Fixture(itemIds, manager.id.toString(), tws.tableId)
     }
 }

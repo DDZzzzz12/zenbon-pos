@@ -2,12 +2,11 @@ package org.example.project.features.customexport.domain.catalogue.subjects
 
 import org.example.project.core.domain.enums.auth.Capability
 import org.example.project.features.customexport.domain.catalogue.ExportSubject
-import org.example.project.features.kassenbuch.database.tables.KassenbuchHeaderTable
 
 /**
  * Kassenbuch — the cash-book entries, one row per logical receipt.
  *
- * The root is [KassenbuchHeaderTable] and not the line items, because the header is what an operator
+ * The root is `kassenbuch_header` and not the line items, because the header is what an operator
  * means by "an entry": the `belegNr` is unique to it, a linked PDF hangs off it, and the running
  * balance is stated on it. The line items are to-many from the header — one per VAT rate within one
  * receipt — so they arrive as **aggregates** (`Anzahl Positionen`, `Positionssumme`) and never as
@@ -54,9 +53,8 @@ object KassenbuchSubject {
         ExportSubject(
             key = "kassenbuch",
             label = "Kassenbuch",
-            root = KassenbuchHeaderTable,
-            // No cast: `kassenbuch_header.created_at` is NOT NULL.
-            dateColumn = KassenbuchHeaderTable.createdAt,
-            shopColumn = KassenbuchHeaderTable.shopId,
+            root = "kassenbuch_header",
+            dateColumn = "created_at",
+            shopColumn = "shop_id",
         )
 }

@@ -1,5 +1,6 @@
 package org.example.project.features.zBon.domain
 
+import org.example.project.features.kassenbuch.domain.models.CashBookRecord
 import java.math.BigDecimal
 
 /**
@@ -46,6 +47,18 @@ object ClosingCashTransfer {
         val topUp: BigDecimal = BigDecimal.ZERO,
         val drawerBalance: BigDecimal,
     )
+
+    /** The Geldtransit target leg's `belegtext`: it is not an operator-initiated Geldtransit. */
+    const val TARGET_LEG_BELEGTEXT = "Tageseinnahmen"
+
+    /** The Geldtransit legs' `nachricht` and Eigenbeleg note in closing [zbonNummer]. */
+    fun noteOf(zbonNummer: Long): String = "Tageseinnahmen Z-Bon $zbonNummer"
+
+    /**
+     * Whether [target] may receive the daily Geldtransit: it exists, is active (a deactivated book must not receive
+     * cash) and is not fiscal (a mis-set key must not make the Ladenkasse transfer to itself).
+     */
+    fun isUsableTarget(target: CashBookRecord?): Boolean = target != null && target.isActive && !target.isFiscal
 
     fun amount(inputs: Inputs): BigDecimal {
         require(inputs.cashTipPayouts.signum() >= 0) { "in-closing tip payouts must not be negative" }

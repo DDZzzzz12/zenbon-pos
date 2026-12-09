@@ -286,7 +286,7 @@ def find_unmapped(files: dict[str, str], table: dict[str, str]) -> dict[str, lis
 
 CAVEATS = """> **Read before using the counts**
 >
-> - **`host/wiring`** is every file with no `features/<name>/` or `dto/<name>/` path segment (DI modules, `SchemaManager`, plugins, `core/data`, utilities). It is reported as its own group and is NOT part of `platform`. A composition root legitimately sees every area, so `host/wiring` rows are informational, not layering defects by themselves. Only `platform` rows (files inside a mapped platform package such as `features/auth`) are candidate defects.
+> - **`host/wiring`** is every file with no `features/<name>/` or `dto/<name>/` path segment (DI modules, `BootSeeds`, plugins, `core/data`, utilities). It is reported as its own group and is NOT part of `platform`. A composition root legitimately sees every area, so `host/wiring` rows are informational, not layering defects by themselves. Only `platform` rows (files inside a mapped platform package such as `features/auth`) are candidate defects.
 > - Packages listed under **Unmapped** (settings, reports, websocket, admin, csv, extensions, rotation, sync, ...) are **EXCLUDED** from every count: as sources they are skipped and as import targets they are ignored.
 > - composeApp, adminApp and androidApp were not scanned, and test sources were not scanned."""
 

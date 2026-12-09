@@ -1,0 +1,46 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- A bill's applied promotions carry the promotion's name (JOIN promotion; "name" is quoted, see Promotion.sq) and
+-- come by id. deducted_amount is numeric(19,4); no query sums it. An empty IN list is guarded in Kotlin.
+
+selectByBill:
+SELECT bill_promotion.id, bill_promotion.bill_id, bill_promotion.promotion_id, promotion."name",
+       bill_promotion.order_item_id, bill_promotion.deducted_amount, bill_promotion.applied_by, bill_promotion.applied_at
+FROM bill_promotion
+JOIN promotion ON promotion.id = bill_promotion.promotion_id
+WHERE bill_promotion.bill_id = ?
+ORDER BY bill_promotion.id;
+
+selectByBills:
+SELECT bill_promotion.id, bill_promotion.bill_id, bill_promotion.promotion_id, promotion."name",
+       bill_promotion.order_item_id, bill_promotion.deducted_amount, bill_promotion.applied_by, bill_promotion.applied_at
+FROM bill_promotion
+JOIN promotion ON promotion.id = bill_promotion.promotion_id
+WHERE bill_promotion.bill_id IN ?
+ORDER BY bill_promotion.id;
+
+-- The promotions a Z-Bon closing counts (ZBonServiceImpl's promotion totals): on the closing's bills that are not
+-- training, not a cancelled original (deleting_reason) and not a Storno (deleted_bill_id), with the promotion's name
+-- and discount type; by id. One row per applied promotion, nothing summed: the caller reduces deducted_amount.
+selectOfClosing:
+SELECT bill_promotion.id, bill_promotion.promotion_id, promotion."name", promotion.discount_type, bill_promotion.deducted_amount
+FROM bill_promotion
+JOIN promotion ON promotion.id = bill_promotion.promotion_id
+JOIN bill ON bill.id = bill_promotion.bill_id
+WHERE bill.zbon_id = :zBonId
+  AND bill.is_training = FALSE
+  AND bill.deleting_reason IS NULL
+  AND bill.deleted_bill_id IS NULL
+ORDER BY bill_promotion.id;
+
+-- One applied promotion. The generated id is read back with EngineSql.lastInsertId().
+insert:
+INSERT INTO bill_promotion(bill_id, promotion_id, order_item_id, deducted_amount, applied_by, applied_at)
+VALUES (:billId, :promotionId, :orderItemId, :deductedAmount, :appliedBy, :appliedAt);
+
+-- The deduction of one applied promotion, rewritten when the bill caps its promotions at its amount.
+setDeducted:
+UPDATE bill_promotion
+SET deducted_amount = :deductedAmount
+WHERE bill_promotion.id = :id;

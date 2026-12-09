@@ -1,28 +1,38 @@
 package org.example.project.features.salesinvoice.data.repository
 
-import org.example.project.features.salesinvoice.database.tables.ArNumberSequenceTable
+import org.example.project.accounting.db.AccountingDatabases
+import org.example.project.core.locks.AccountingLocks
+import org.example.project.db.DatabaseEngine
+import org.example.project.db.UniqueKey
 import org.example.project.features.salesinvoice.domain.repository.ArNumberSequenceRepository
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.jdbc.insertIgnore
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.update
+
+/** The one (prefix, year) counter row; a violation means two first issuances of a year both inserted it. */
+val AR_NUMBER_SEQUENCE_KEY = UniqueKey("ar_number_sequence", listOf("prefix", "year"), "ar_number_sequence_prefix_year_unique")
+
+/** A §14 number on two invoices; the last line of defence behind the counter. */
+val SALES_INVOICE_NUMBER_KEY = UniqueKey("sales_invoice", listOf("invoice_number"), "sales_invoice_invoice_number_unique")
 
 /**
- * Exposed implementation of [ArNumberSequenceRepository]. Requires an ambient transaction.
+ * [ArNumberSequenceRepository] on any [DatabaseEngine] (SQLite or PostgreSQL) through the shared queries
+ * (`ArNumber.sq`), on the caller's write transaction. Never opens one.
  *
- * The `forUpdate()` is the whole mechanism: it serialises two concurrent issuances on the counter
- * row so they cannot read the same value. Without it both would read `n` and write `n + 1`, and two
- * invoices would carry the same §14 number.
+ * **Increment first.** The `UPDATE` comes before any read and takes the counter row's lock itself (the lock `SELECT … FOR UPDATE`
+ * used to take), so two concurrent issuances serialise on the row across
+ * transactions and processes and cannot read the same value; the issued number is the value read back minus one.
+ * SQLite serialises all writers (`BEGIN IMMEDIATE`).
  *
- * A year's row is created by its first issuance, and two first issuances of a year used to race:
- * neither found a row to lock, both INSERTed, and the loser died on
- * `ar_number_sequence_prefix_year_unique` with a 500. They now meet in `INSERT … ON CONFLICT DO
- * NOTHING` (`insertIgnore`): the loser waits for the winner's insert to commit, inserts nothing,
- * and then locks and reads the winner's row like any later issuance. Under READ COMMITTED (the
- * default `dbQuery` isolation) that is race-free; under REPEATABLE_READ the loser gets a
- * serialization failure instead, which the service maps to 409 `SALES_INVOICE_NUMBER_COLLISION`.
+ * **A year's first issuance seeds the row** when the increment changed nothing: it takes
+ * [AccountingLocks.AR_NUMBER_SEED], increments again (a concurrent seeder that committed while it waited is visible
+ * under READ COMMITTED, the issuing transaction's isolation) and only on a second miss inserts the row with
+ * `startAt + 1` and issues `startAt`. The seed is part of the issuing transaction, so a rolled-back first issuance
+ * leaves no row behind. The loser of a first-issuance insert race fails
+ * on [AR_NUMBER_SEQUENCE_KEY], which the service maps to 409.
  */
-class ArNumberSequenceRepositoryImpl : ArNumberSequenceRepository {
+class ArNumberSequenceRepositoryImpl(
+    private val engine: DatabaseEngine,
+) : ArNumberSequenceRepository {
+    private val queries = AccountingDatabases.create(engine.driver).arNumberQueries
+
     override fun nextNumber(
         prefix: String,
         year: Int,
@@ -32,33 +42,35 @@ class ArNumberSequenceRepositoryImpl : ArNumberSequenceRepository {
         require(prefix.isNotBlank()) { "AR number prefix must not be blank" }
         require(startAt >= 1L) { "AR number startAt must be at least 1, was $startAt" }
 
-        val issued =
-            lockedNextValue(prefix, year) ?: run {
-                ArNumberSequenceTable.insertIgnore {
-                    it[ArNumberSequenceTable.prefix] = prefix
-                    it[ArNumberSequenceTable.year] = year
-                    it[nextValue] = startAt
-                }
-                checkNotNull(lockedNextValue(prefix, year)) { "ar_number_sequence row for $prefix/$year vanished after insert" }
-            }
-        ArNumberSequenceTable.update(
-            { (ArNumberSequenceTable.prefix eq prefix) and (ArNumberSequenceTable.year eq year) },
-        ) {
-            it[nextValue] = issued + 1
-        }
-
+        val issued = if (increment(prefix, year)) readBackIssued(prefix, year) else seededIssued(prefix, year, startAt)
         return "$prefix-$year-${issued.toString().padStart(padding, '0')}"
     }
 
-    /** The year's next value, row-locked until the transaction ends; null before its first issuance. */
-    private fun lockedNextValue(
+    /** The year's first number, seeding its row under [AccountingLocks.AR_NUMBER_SEED] unless a concurrent seeder did. */
+    private fun seededIssued(
         prefix: String,
         year: Int,
-    ): Long? =
-        ArNumberSequenceTable
-            .selectAll()
-            .where { (ArNumberSequenceTable.prefix eq prefix) and (ArNumberSequenceTable.year eq year) }
-            .forUpdate()
-            .singleOrNull()
-            ?.get(ArNumberSequenceTable.nextValue)
+        startAt: Long,
+    ): Long {
+        engine.writeLock.lock(AccountingLocks.AR_NUMBER_SEED)
+        if (increment(prefix, year)) return readBackIssued(prefix, year)
+        queries.insert(prefix, year.toLong(), startAt + 1)
+        return startAt
+    }
+
+    private fun increment(
+        prefix: String,
+        year: Int,
+    ): Boolean = queries.increment(prefix, year.toLong()).value == 1L
+
+    private fun readBackIssued(
+        prefix: String,
+        year: Int,
+    ): Long {
+        val nextValue =
+            checkNotNull(queries.find(prefix, year.toLong()).executeAsOneOrNull()) {
+                "ar_number_sequence row for $prefix/$year vanished after its increment"
+            }
+        return nextValue - 1
+    }
 }

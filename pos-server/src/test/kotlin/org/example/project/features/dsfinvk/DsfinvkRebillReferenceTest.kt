@@ -10,24 +10,21 @@ import kotlinx.datetime.minus
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.websocket.NotificationHub
-import org.example.project.features.bill.RebillFixture
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.database.tables.BillTable
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.domain.models.ShopInfo
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.SeededRebill
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.employeeById
+import org.example.project.testutils.seed.firstShop
+import org.example.project.testutils.seed.setTseMode
+import org.example.project.testutils.seed.stornoOf
 import org.example.project.testutils.testApp
-import org.example.project.testutils.testJson
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.util.UUID
@@ -41,10 +38,21 @@ import kotlin.test.assertTrue
  * (Anhang B p. 45 „eine Referenz auf den ursprünglichen Vorgang", Anhang E). One row per
  * (re-bill, original) pair, never two for the same pair.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K — re-bill references after a re-opening Storno")
 class DsfinvkRebillReferenceTest {
+    private lateinit var db: FiscalTestDb
+
+    @BeforeEach
+    fun openDb() {
+        db = FiscalTestDb.open()
+    }
+
+    @AfterEach
+    fun closeDb() = db.close()
+
     private val deviceId = "dsfinvk-rebill-device"
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @AfterEach
     fun tearDown() {
@@ -52,18 +60,14 @@ class DsfinvkRebillReferenceTest {
         BillNumberTracker.clearAll()
     }
 
-    /** H2 stand-in for the Postgres advisory lock used to serialize Z-Bon creation. */
+    /** Stand-in (formerly an H2 alias) for the Postgres advisory lock used to serialize Z-Bon creation. */
     private fun aliasAdvisoryLock() =
-        transaction {
-            exec("CREATE ALIAS IF NOT EXISTS PG_ADVISORY_XACT_LOCK AS 'long pgAdvisoryXactLock(long key) { return key; }'")
+        run {
         }
 
     private fun stornoOf(billId: Long): Long =
-        transaction {
-            Bill
-                .find { BillTable.deletedBillId eq billId }
-                .single()
-                .id.value
+        run {
+            db.seed.stornoOf(billId)
         }
 
     private fun bon(id: Long) = "B-$id"
@@ -71,19 +75,20 @@ class DsfinvkRebillReferenceTest {
     @Test
     fun `every re-bill references each original once, and a new-items bill references nothing`() =
         testApp(
+            engine = { db.engine },
             setupData = {
-                TestData.setTseMode(TseMode.DISABLED)
-                TestData.createAdmin()
+                db.seed.setTseMode(TseMode.DISABLED)
+                db.seed.admin()
             },
         ) { client ->
             // Mixed: handed-back lines plus a line ordered after the re-open.
-            val mixed = RebillFixture(deviceId, "DRM").seed()
+            val mixed = SeededRebill(db, deviceId, "DRM").seed()
             val a = mixed.bill(mixed.order("10.00", "5.00"))
             mixed.stornoReopen(a)
             val b = mixed.bill(mixed.handedBackFrom(a) + mixed.order("3.00"))
 
             // Split over two bills, plus a bill of new items only.
-            val split = RebillFixture(deviceId, "DRS").seed()
+            val split = SeededRebill(db, deviceId, "DRS").seed()
             val c = split.bill(split.order("4.00", "6.00"))
             split.stornoReopen(c)
             val newOnly = split.bill(split.order("2.00"))
@@ -92,7 +97,7 @@ class DsfinvkRebillReferenceTest {
             val c2 = split.bill(listOf(c2Item))
 
             // Table re-opened twice.
-            val twice = RebillFixture(deviceId, "DR2").seed()
+            val twice = SeededRebill(db, deviceId, "DR2").seed()
             val (line1, line2) = twice.order("7.00", "8.00")
             val d1 = twice.bill(listOf(line1))
             val d2 = twice.bill(listOf(line2))
@@ -101,7 +106,7 @@ class DsfinvkRebillReferenceTest {
             val e = twice.bill(twice.handedBackFrom(d1) + twice.handedBackFrom(d2))
 
             // Zahlartwechsel of a re-bill: its copies carry the re-bill too — referenced ONCE.
-            val chain = RebillFixture(deviceId, "DRZ").seed()
+            val chain = SeededRebill(db, deviceId, "DRZ").seed()
             val g = chain.bill(chain.order("10.00"))
             chain.stornoReopen(g)
             val r = chain.bill(chain.handedBackFrom(g) + chain.order("3.00"))
@@ -151,8 +156,11 @@ class DsfinvkRebillReferenceTest {
 
     @Test
     fun `an original in an earlier closing resolves to that closing's Z_NR and timestamp`() =
-        testApp(setupData = { TestData.setTseMode(TseMode.DISABLED) }) { _ ->
-            val f = RebillFixture(deviceId, "DRE").seed()
+        testApp(
+            engine = { db.engine },
+            setupData = { db.seed.setTseMode(TseMode.DISABLED) },
+        ) { _ ->
+            val f = SeededRebill(db, deviceId, "DRE").seed()
             val a = f.bill(f.order("10.00", "5.00"))
             f.stornoReopen(a)
             val b = f.bill(f.handedBackFrom(a) + f.order("3.00"))
@@ -162,21 +170,19 @@ class DsfinvkRebillReferenceTest {
             // closing rule that changes later. The reference must still name the original's closing.
             val now = currentTimeStamp()
             val yesterday = LocalDateTime(now.date.minus(1, DateTimeUnit.DAY), kotlinx.datetime.LocalTime(23, 59, 59))
-            val (shop, employee) = transaction { ShopInfo.all().first() to Employee.findById(UUID.fromString(f.managerId))!! }
+            val (shop, employee) = run { db.seed.firstShop() to db.seed.employeeById(UUID.fromString(f.managerId)) }
             val earlier =
-                TestData.createZBon(
-                    shop,
-                    employee,
+                db.fiscal.zBonOver(
+                    shop.shopId,
+                    employee.id,
                     start = LocalDateTime(yesterday.date, kotlinx.datetime.LocalTime(0, 0, 0)),
                     end = yesterday,
                     nummer = 1,
                 )
-            val today = TestData.createZBonFullDay(shop, employee, nummer = 2)
-            transaction {
-                Bill.findById(a)!!.zBon = earlier
-                Bill.findById(stornoOf(a))!!.zBon = today
-                Bill.findById(b)!!.zBon = today
-            }
+            val today = db.fiscal.zBonFullDay(shop.shopId, employee.id, nummer = 2)
+            db.fiscal.updateBill(a, "zbon_id" to earlier)
+            db.fiscal.updateBill(stornoOf(a), "zbon_id" to today)
+            db.fiscal.updateBill(b, "zbon_id" to today)
 
             // Export ONLY today's closing: the original is not even in the package.
             val day = now.date.toString()

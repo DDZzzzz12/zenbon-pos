@@ -1,38 +1,99 @@
-/**
- * Implementation of TransactionAuditRepository.
- *
- * Provides database operations for transaction audit logging with
- * comprehensive querying capabilities. Exceptions propagate to service layer.
- *
- * @since 1.0.0
- * @author Generated with Claude Code
- */
 package org.example.project.features.audit.data.repository
 
 import org.example.project.core.domain.dto.audit.TransactionAuditDto
-import org.example.project.features.audit.database.tables.TransactionAuditLogTable
-import org.example.project.features.audit.domain.models.TransactionAuditLog
+import org.example.project.db.DatabaseEngine
+import org.example.project.features.audit.domain.models.TransactionAuditRecord
 import org.example.project.features.audit.domain.repository.TransactionAuditRepository
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.jdbc.*
-import org.jetbrains.exposed.v1.jdbc.andWhere
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import kotlin.time.ExperimentalTime
+import org.example.project.money.Decimal
+import org.example.project.platform.db.PlatformDatabases
 
 /**
- * Transaction audit repository implementation using Exposed ORM.
+ * [TransactionAuditRepository] on any [DatabaseEngine] (SQLite or PostgreSQL). Plain
+ * data access: never opens a transaction. Rows are written by `AuditWriteRepository`.
  *
- * Provides efficient database operations for audit log persistence and querying.
+ * Optional filters are bound as nullable parameters (null means "no filter"); [findPaginated] counts with
+ * the same WHERE as the page. A blank `authorizationType` and a non-numeric amount bound are dropped here.
  */
-@OptIn(ExperimentalTime::class)
-class TransactionAuditRepositoryImpl : TransactionAuditRepository {
-    override fun create(
+class TransactionAuditRepositoryImpl(
+    engine: DatabaseEngine,
+) : TransactionAuditRepository {
+    private val queries = PlatformDatabases.create(engine.driver).transactionAuditQueries
+
+    override fun findByTransactionId(transactionId: String): TransactionAuditRecord? = queries.byTransactionId(transactionId, ::toRecord).executeAsOneOrNull()
+
+    override fun findByQuery(query: TransactionAuditDto.TransactionAuditQueryDto): List<TransactionAuditRecord> =
+        queries
+            .byQuery(
+                query.employeeId,
+                query.authorizingManagerId,
+                query.operation,
+                query.entityType,
+                query.entityId,
+                query.fromDate,
+                query.toDate,
+                query.limit.toLong(),
+                ::toRecord,
+            ).executeAsList()
+
+    override fun findByEmployee(
+        employeeId: String,
+        limit: Int,
+    ): List<TransactionAuditRecord> = queries.byEmployee(employeeId, limit.toLong(), ::toRecord).executeAsList()
+
+    override fun findByEntity(
+        entityType: String,
+        entityId: String,
+    ): List<TransactionAuditRecord> = queries.byEntity(entityType, entityId, ::toRecord).executeAsList()
+
+    override fun findPaginated(query: TransactionAuditDto.PaginatedTransactionAuditQueryDto): Pair<Long, List<TransactionAuditRecord>> {
+        val filter = Filter.of(query)
+        val total =
+            with(filter) {
+                queries
+                    .countFiltered(
+                        employeeId,
+                        employeeNumber,
+                        operation,
+                        entityType,
+                        entityId,
+                        entityNamePattern,
+                        fromDate,
+                        toDate,
+                        searchPattern,
+                        amountMin,
+                        amountMax,
+                        authorizationType,
+                    ).executeAsOne()
+            }
+        val rows =
+            with(filter) {
+                queries
+                    .pageFiltered(
+                        employeeId,
+                        employeeNumber,
+                        operation,
+                        entityType,
+                        entityId,
+                        entityNamePattern,
+                        fromDate,
+                        toDate,
+                        searchPattern,
+                        amountMin,
+                        amountMax,
+                        authorizationType,
+                        query.pageSize.toLong(),
+                        (query.page * query.pageSize).toLong(),
+                        ::toRecord,
+                    ).executeAsList()
+            }
+        return total to rows
+    }
+
+    @Suppress("LongParameterList")
+    private fun toRecord(
+        id: Long,
         transactionId: String,
         employeeId: String,
-        employeeName: String?,
         employeeNumber: String,
         authorizationType: String,
         authorizingManagerId: String?,
@@ -47,185 +108,75 @@ class TransactionAuditRepositoryImpl : TransactionAuditRepository {
         deviceId: String?,
         ipAddress: String?,
         reason: String?,
-        amountImpact: Double?,
+        amountImpact: Decimal?,
         currencyCode: String,
         metadata: String?,
         timestamp: String,
         fiscalRecordId: String?,
         traceId: String?,
-    ): TransactionAuditLog =
-        TransactionAuditLog.new {
-            this.transactionId = transactionId
-            this.employeeId = employeeId
-            this.employeeNumber = employeeNumber
-            this.authorizationType = authorizationType
-            this.authorizingManagerId = authorizingManagerId
-            this.authorizingManagerName = authorizingManagerName
-            this.operation = operation
-            this.entityType = entityType
-            this.entityId = entityId
-            this.entityName = entityName
-            this.beforeState = beforeState
-            this.afterState = afterState
-            this.changesSummary = changesSummary
-            this.deviceId = deviceId
-            this.ipAddress = ipAddress
-            this.reason = reason
-            this.amountImpact = amountImpact?.toBigDecimal()
-            this.currencyCode = currencyCode
-            this.metadata = metadata
-            this.timestamp = timestamp
-            this.fiscalRecordId = fiscalRecordId
-            this.traceId = traceId
-            // Same clock as the `timestamp` the service hands in — see
-            // TransactionAuditServiceImpl. A row whose two time columns disagree is harder to
-            // spot than one that is wrong in both (E2E-2026-09-22 R3-5).
-            this.createdAt = currentTimeStamp().toString()
+        createdAt: String,
+    ) = TransactionAuditRecord(
+        id,
+        transactionId,
+        employeeId,
+        employeeNumber,
+        authorizationType,
+        authorizingManagerId,
+        authorizingManagerName,
+        operation,
+        entityType,
+        entityId,
+        entityName,
+        beforeState,
+        afterState,
+        changesSummary,
+        deviceId,
+        ipAddress,
+        reason,
+        amountImpact,
+        currencyCode,
+        metadata,
+        timestamp,
+        fiscalRecordId,
+        traceId,
+        createdAt,
+    )
+
+    /**
+     * The query DTO as bound parameters: null means "no filter". The amount bounds are query *bounds*, not
+     * stored money: SQLDelight types them REAL (see TransactionAudit.sq), and a Double carries a 2-decimal bound exactly
+     * enough for the comparison.
+     */
+    private class Filter(
+        val employeeId: String?,
+        val employeeNumber: String?,
+        val operation: String?,
+        val entityType: String?,
+        val entityId: String?,
+        val entityNamePattern: String?,
+        val fromDate: String?,
+        val toDate: String?,
+        val searchPattern: String?,
+        val amountMin: Double?,
+        val amountMax: Double?,
+        val authorizationType: String?,
+    ) {
+        companion object {
+            fun of(query: TransactionAuditDto.PaginatedTransactionAuditQueryDto) =
+                Filter(
+                    employeeId = query.employeeId,
+                    employeeNumber = query.employeeNumber,
+                    operation = query.operation,
+                    entityType = query.entityType,
+                    entityId = query.entityId,
+                    entityNamePattern = query.entityName?.let { "%$it%" },
+                    fromDate = query.fromDate,
+                    toDate = query.toDate,
+                    searchPattern = query.search?.takeIf { it.isNotBlank() }?.let { "%${it.lowercase()}%" },
+                    amountMin = query.amountMin?.toBigDecimalOrNull()?.toDouble(),
+                    amountMax = query.amountMax?.toBigDecimalOrNull()?.toDouble(),
+                    authorizationType = query.authorizationType?.takeIf { it.isNotBlank() },
+                )
         }
-
-    override fun findByTransactionId(transactionId: String): TransactionAuditLog? =
-        TransactionAuditLog
-            .find {
-                TransactionAuditLogTable.transactionId eq transactionId
-            }.firstOrNull()
-
-    override fun findByQuery(query: TransactionAuditDto.TransactionAuditQueryDto): List<TransactionAuditLog> {
-        var queryBuilder = TransactionAuditLogTable.selectAll()
-
-        // Apply filters
-        query.employeeId?.let { employeeId ->
-            queryBuilder = queryBuilder.andWhere { TransactionAuditLogTable.employeeId eq employeeId }
-        }
-
-        query.authorizingManagerId?.let { managerId ->
-            queryBuilder = queryBuilder.andWhere { TransactionAuditLogTable.authorizingManagerId eq managerId }
-        }
-
-        query.operation?.let { operation ->
-            queryBuilder = queryBuilder.andWhere { TransactionAuditLogTable.operation eq operation }
-        }
-
-        query.entityType?.let { entityType ->
-            queryBuilder = queryBuilder.andWhere { TransactionAuditLogTable.entityType eq entityType }
-        }
-
-        query.entityId?.let { entityId ->
-            queryBuilder = queryBuilder.andWhere { TransactionAuditLogTable.entityId eq entityId }
-        }
-
-        query.fromDate?.let { fromDate ->
-            queryBuilder = queryBuilder.andWhere { TransactionAuditLogTable.timestamp greaterEq fromDate }
-        }
-
-        query.toDate?.let { toDate ->
-            queryBuilder = queryBuilder.andWhere { TransactionAuditLogTable.timestamp lessEq toDate }
-        }
-
-        // Order by timestamp descending (most recent first)
-        queryBuilder = queryBuilder.orderBy(TransactionAuditLogTable.timestamp, SortOrder.DESC)
-
-        // Apply limit
-        queryBuilder = queryBuilder.limit(query.limit)
-
-        // Execute query and map to entities
-        return TransactionAuditLog.wrapRows(queryBuilder).toList()
-    }
-
-    override fun findByEmployee(
-        employeeId: String,
-        limit: Int,
-    ): List<TransactionAuditLog> =
-        TransactionAuditLog
-            .find {
-                TransactionAuditLogTable.employeeId eq employeeId
-            }.orderBy(TransactionAuditLogTable.timestamp to SortOrder.DESC)
-            .limit(limit)
-            .toList()
-
-    override fun findByEntity(
-        entityType: String,
-        entityId: String,
-    ): List<TransactionAuditLog> =
-        TransactionAuditLog
-            .find {
-                (TransactionAuditLogTable.entityType eq entityType) and
-                    (TransactionAuditLogTable.entityId eq entityId)
-            }.orderBy(TransactionAuditLogTable.timestamp to SortOrder.DESC)
-            .toList()
-
-    override fun findPaginated(query: TransactionAuditDto.PaginatedTransactionAuditQueryDto): Pair<Long, List<TransactionAuditLog>> {
-        var queryBuilder = TransactionAuditLogTable.selectAll()
-
-        // Apply filters
-        query.employeeId?.let { employeeId ->
-            queryBuilder = queryBuilder.andWhere { TransactionAuditLogTable.employeeId eq employeeId }
-        }
-
-        query.employeeNumber?.let { empNumber ->
-            queryBuilder = queryBuilder.andWhere { TransactionAuditLogTable.employeeNumber eq empNumber }
-        }
-
-        query.operation?.let { operation ->
-            queryBuilder = queryBuilder.andWhere { TransactionAuditLogTable.operation eq operation }
-        }
-
-        query.entityType?.let { entityType ->
-            queryBuilder = queryBuilder.andWhere { TransactionAuditLogTable.entityType eq entityType }
-        }
-
-        query.entityId?.let { entityId ->
-            queryBuilder = queryBuilder.andWhere { TransactionAuditLogTable.entityId eq entityId }
-        }
-
-        query.entityName?.let { entityName ->
-            queryBuilder = queryBuilder.andWhere { TransactionAuditLogTable.entityName like "%$entityName%" }
-        }
-
-        query.fromDate?.let { fromDate ->
-            queryBuilder = queryBuilder.andWhere { TransactionAuditLogTable.timestamp greaterEq fromDate }
-        }
-
-        query.toDate?.let { toDate ->
-            queryBuilder = queryBuilder.andWhere { TransactionAuditLogTable.timestamp lessEq toDate }
-        }
-
-        query.search?.takeIf { it.isNotBlank() }?.let { term ->
-            val pattern = "%${term.lowercase()}%"
-            queryBuilder =
-                queryBuilder.andWhere {
-                    (TransactionAuditLogTable.entityName.lowerCase() like pattern) or
-                        (TransactionAuditLogTable.entityId.lowerCase() like pattern) or
-                        (TransactionAuditLogTable.transactionId.lowerCase() like pattern) or
-                        (TransactionAuditLogTable.reason.lowerCase() like pattern) or
-                        (TransactionAuditLogTable.changesSummary.lowerCase() like pattern) or
-                        (TransactionAuditLogTable.employeeNumber.lowerCase() like pattern)
-                }
-        }
-
-        query.amountMin?.toBigDecimalOrNull()?.let { min ->
-            queryBuilder = queryBuilder.andWhere { TransactionAuditLogTable.amountImpact greaterEq min }
-        }
-
-        query.amountMax?.toBigDecimalOrNull()?.let { max ->
-            queryBuilder = queryBuilder.andWhere { TransactionAuditLogTable.amountImpact lessEq max }
-        }
-
-        query.authorizationType?.takeIf { it.isNotBlank() }?.let { authType ->
-            queryBuilder = queryBuilder.andWhere { TransactionAuditLogTable.authorizationType eq authType }
-        }
-
-        // Count total items
-        val totalItems = queryBuilder.count()
-
-        // Apply pagination and ordering
-        queryBuilder =
-            queryBuilder
-                .orderBy(TransactionAuditLogTable.timestamp, SortOrder.DESC)
-                .limit(query.pageSize)
-                .offset((query.page * query.pageSize).toLong())
-
-        val logs = TransactionAuditLog.wrapRows(queryBuilder).toList()
-
-        return Pair(totalItems, logs)
     }
 }

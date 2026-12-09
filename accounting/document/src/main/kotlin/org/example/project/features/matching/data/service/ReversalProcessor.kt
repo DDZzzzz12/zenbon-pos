@@ -6,15 +6,10 @@ import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.atTime
 import kotlinx.datetime.minus
 import org.example.project.features.allocation.data.service.AllocationWriter
-import org.example.project.features.allocation.database.tables.PaymentAllocationTable
-import org.example.project.features.allocation.domain.models.PaymentAllocation
-import org.example.project.features.allocation.domain.repository.AllocationRepository
-import org.example.project.features.document.database.tables.BankStatementTable
-import org.example.project.features.document.database.tables.BankStatementTransactionTable
+import org.example.project.features.document.domain.models.BankTransactionOnAccount
+import org.example.project.features.document.domain.models.TransactionAllocationRecord
+import org.example.project.features.document.domain.repository.BankStatementRecordRepository
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.update
 
 /**
  * Un-allocates what a returned direct debit undid.
@@ -34,7 +29,7 @@ import org.jetbrains.exposed.v1.jdbc.update
  * The sweep has looked and found nothing, which is a conclusion rather than a failure — re-deciding
  * it every night would never reach a different answer. The marker also carries the case it exists
  * for: an operator may decide the *return* was itself the error and re-allocate the original by
- * hand, and without [BankStatementTransactionTable.reversalProcessedAt] the next sweep would undo
+ * hand, and without the `reversal_processed_at` stamp the next sweep would undo
  * their work again, silently, forever.
  *
  * A reversal on a statement with no bank account is skipped **without** being stamped, so it is
@@ -42,13 +37,20 @@ import org.jetbrains.exposed.v1.jdbc.update
  * itself cannot be called here, because it rejects every reversal by definition — that a reversal
  * settles no invoice is exactly why this class exists.
  *
- * **Requires an ambient transaction** and never opens its own: the voids, the residuals they restore
- * and the markers that stop them repeating must commit together. Four queries whatever the row
- * counts — the reversals, the candidate window, the allocations, and one batched stamp.
+ * **Runs in the caller's write transaction** and never opens its own: the voids, the residuals they
+ * restore and the markers that stop them repeating must commit together. The caller takes
+ * `AccountingLocks.ALLOCATION_LEDGER` first (`ReversalJobExecutor`, the sweep's one lock owner). The reads
+ * and the stamp go through [BankStatementRecordRepository] (the reversals, the candidate window, the
+ * allocations, and the stamp, each chunked at 500 ids); the voids go through [AllocationWriter.remove],
+ * on records too, so the processor runs on any engine.
+ *
+ * **Order: the stamp is last.** The writer rewrites only the *reversed* entries
+ * (`reversal_indicator = FALSE`) and the stamp updates only the *reversals*
+ * (`reversal_indicator = TRUE`), so the two row sets are disjoint; the stamp concludes the sweep.
  */
 class ReversalProcessor(
     private val writer: AllocationWriter,
-    private val repository: AllocationRepository,
+    private val statements: BankStatementRecordRepository,
 ) {
     /**
      * Sweeps every reversal not yet concluded on, and returns **how many allocations were voided** —
@@ -87,61 +89,44 @@ class ReversalProcessor(
         return voided
     }
 
+    /**
+     * Voids each allocation on a reversed entry, in allocation id order, through the writer. The read
+     * runs in the same transaction, so an allocation made earlier in it is still found.
+     */
     private fun voidAllocationsOf(reversalOf: Map<Long, Long>): List<VoidedAllocation> =
-        repository.allocationIdsForBankTransactions(reversalOf.keys.toList()).mapNotNull { allocationId ->
-            val record = repository.findById(allocationId)?.toVoided(reversalOf) ?: return@mapNotNull null
-            writer.remove(allocationId)
+        statements.allocationsOn(reversalOf.keys).map { allocation ->
+            val record = allocation.toVoided(reversalOf)
+            writer.remove(allocation.id)
             record
         }
 
-    /**
-     * What the audit record needs, read off the row before it is deleted. Ids come from `readValues`
-     * so no referenced entity is loaded just to learn its key.
-     */
-    private fun PaymentAllocation.toVoided(reversalOf: Map<Long, Long>): VoidedAllocation? {
-        val reversedId = readValues[PaymentAllocationTable.bankTransactionId]?.value ?: return null
-        val targetId =
-            readValues[PaymentAllocationTable.invoiceId]?.value
-                ?: readValues[PaymentAllocationTable.salesInvoiceId]?.value
-                ?: readValues[PaymentAllocationTable.contractInstalmentId]?.value
-        return VoidedAllocation(
-            allocationId = id.value,
-            reversedTransactionId = reversedId,
-            reversalTransactionId = reversalOf.getValue(reversedId),
+    /** What the audit record needs, read off the row before it is deleted. */
+    private fun TransactionAllocationRecord.toVoided(reversalOf: Map<Long, Long>): VoidedAllocation =
+        VoidedAllocation(
+            allocationId = id,
+            reversedTransactionId = bankTransactionId,
+            reversalTransactionId = reversalOf.getValue(bankTransactionId),
             targetKind = targetKind,
-            targetId = targetId,
+            targetId = invoiceId ?: salesInvoiceId ?: contractInstalmentId,
             amount = amount,
         )
-    }
 
     /**
-     * Marks the reversals as concluded on in one statement rather than one per row. Written with the
-     * DSL, not the entity: nothing else in this transaction reads the column back, and the stamp is
-     * a bookkeeping fact about the sweep rather than part of the money it moved.
+     * Marks the reversals as concluded on. A bookkeeping fact about the sweep rather than part of the
+     * money it moved, and the last write of the sweep (see the class KDoc).
      */
     private fun stamp(
         reversalIds: List<Long>,
         now: LocalDateTime,
     ) {
-        BankStatementTransactionTable.update({ BankStatementTransactionTable.id inList reversalIds }) {
-            it[reversalProcessedAt] = now
-        }
+        statements.markReversalsProcessed(reversalIds, now)
     }
 
-    /** The reversals no sweep has drawn a conclusion about yet, joined to the statement for its account. */
+    /** The reversals no sweep has drawn a conclusion about yet, with their statement's account. */
     private fun unsweptReversals(): List<SweepCandidate> =
-        BankStatementTransactionTable
-            .innerJoin(BankStatementTable)
-            .selectAll()
-            .where {
-                (BankStatementTransactionTable.reversalIndicator eq true) and
-                    BankStatementTransactionTable.reversalProcessedAt.isNull()
-            }.map { row ->
-                SweepCandidate(
-                    facts = row.toReversalFacts(),
-                    bankAccountId = row[BankStatementTable.bankAccountId]?.value,
-                )
-            }
+        statements.unsweptReversals().map { entry ->
+            SweepCandidate(facts = entry.toReversalFacts(), bankAccountId = entry.bankAccountId)
+        }
 
     /**
      * Everything that could be the entry a reversal reverses, grouped by **which of our accounts it
@@ -158,31 +143,23 @@ class ReversalProcessor(
     private fun candidatesAround(reversalDates: List<LocalDate>): Map<Long?, List<TransactionFacts>> {
         val earliest = reversalDates.min().minus(REVERSAL_WINDOW_DAYS, DateTimeUnit.DAY).atTime(0, 0)
         val latest = reversalDates.max().atTime(END_OF_DAY_HOUR, END_OF_DAY_MINUTE)
-        return BankStatementTransactionTable
-            .innerJoin(BankStatementTable)
-            .selectAll()
-            .where {
-                (BankStatementTransactionTable.reversalIndicator eq false) and
-                    (BankStatementTransactionTable.valueDate greaterEq earliest) and
-                    (BankStatementTransactionTable.valueDate lessEq latest)
-            }.groupBy({ it[BankStatementTable.bankAccountId]?.value }, { it.toReversalFacts() })
+        return statements
+            .nonReversalsBetween(earliest, latest)
+            .groupBy({ it.bankAccountId }, { it.toReversalFacts() })
     }
 
-    /**
-     * Only the fields [findReversedEntry] reads. `hasBankAccount` comes off the joined statement
-     * rather than through the `bankAccount` accessor, which would load the whole account row.
-     */
-    private fun ResultRow.toReversalFacts(): TransactionFacts =
+    /** Only the fields [findReversedEntry] reads; `hasBankAccount` is the statement's assignment. */
+    private fun BankTransactionOnAccount.toReversalFacts(): TransactionFacts =
         TransactionFacts(
-            id = this[BankStatementTransactionTable.id].value,
-            valueDate = this[BankStatementTransactionTable.valueDate].date,
-            amount = this[BankStatementTransactionTable.amount],
-            creditDebit = this[BankStatementTransactionTable.creditDebit],
-            counterpartyIban = this[BankStatementTransactionTable.counterpartyIban],
-            endToEndId = this[BankStatementTransactionTable.endToEndId],
-            accountServicerReference = this[BankStatementTransactionTable.accountServicerReference],
-            reversalIndicator = this[BankStatementTransactionTable.reversalIndicator],
-            hasBankAccount = this[BankStatementTable.bankAccountId] != null,
+            id = transaction.id,
+            valueDate = transaction.valueDate.date,
+            amount = transaction.amount,
+            creditDebit = transaction.creditDebit,
+            counterpartyIban = transaction.counterpartyIban,
+            endToEndId = transaction.endToEndId,
+            accountServicerReference = transaction.accountServicerReference,
+            reversalIndicator = transaction.reversalIndicator,
+            hasBankAccount = bankAccountId != null,
         )
 
     /** A reversal and the account it arrived on — the two things the sweep pairs it by. */

@@ -17,20 +17,15 @@ import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.domain.enums.tse.TseSigningStatus
 import org.example.project.core.network.ExportWarningHeaders
 import org.example.project.core.utils.datev.DatevAccountMappingDefaults
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.kassenbuch.domain.models.KassenbuchLineItem
 import org.example.project.features.kassenbuch.domain.service.DatevBuchungsstapelBelegeExportService
 import org.example.project.features.kassenbuch.domain.service.DatevBuchungsstapelExportService
 import org.example.project.features.setup.database.tables.ConfigKey
-import org.example.project.features.setup.database.tables.ShopConfigurationTable
-import org.example.project.features.setup.domain.models.ShopInfo
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
-import org.jetbrains.exposed.v1.jdbc.upsert
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.fiscalRows
+import org.example.project.testutils.seed.firstShop
+import org.example.project.testutils.seed.testDbApp
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
@@ -46,9 +41,12 @@ import kotlin.test.assertTrue
  * E2E-2026-09-22 finding R3-1: the header stated `Datum vom 20260922 bis 20260922` over a row dated
  * `21092026`, and nothing said so.
  */
+@Tag("testdb")
 class BuchungsstapelLateReceiptPeriodTest {
+    private lateinit var db: TestDbScope
+
     private fun seedDatevConfig(shopId: Long) {
-        transaction {
+        run {
             val configJson =
                 buildJsonObject {
                     put("enabled", true)
@@ -58,21 +56,9 @@ class BuchungsstapelLateReceiptPeriodTest {
                     put("clientNumber", "67890")
                     put("datevExportCadence", "MONTHLY")
                 }
-            ShopConfigurationTable.upsert {
-                it[ShopConfigurationTable.shopId] = shopId
-                it[ShopConfigurationTable.key] = ConfigKey.DATEV_XML_CONFIG.key
-                it[ShopConfigurationTable.value] = configJson
-                it[ShopConfigurationTable.description] = "test"
-                it[ShopConfigurationTable.updatedAt] = null
-            }
+            db.seed.setting(shopId, ConfigKey.DATEV_XML_CONFIG, configJson, "test")
             val mapping = DatevAccountMappingDefaults.seed(Kontenrahmen.SKR03, nonCashPaymentTypes = emptyList())
-            ShopConfigurationTable.upsert {
-                it[ShopConfigurationTable.shopId] = shopId
-                it[ShopConfigurationTable.key] = ConfigKey.DATEV_ACCOUNT_MAPPING.key
-                it[ShopConfigurationTable.value] = Json.encodeToJsonElement(mapping).jsonObject
-                it[ShopConfigurationTable.description] = "test"
-                it[ShopConfigurationTable.updatedAt] = null
-            }
+            db.seed.setting(shopId, ConfigKey.DATEV_ACCOUNT_MAPPING, Json.encodeToJsonElement(mapping).jsonObject, "test")
         }
         runBlocking { ShopConfigurationManager.refreshConfiguration() }
     }
@@ -82,54 +68,40 @@ class BuchungsstapelLateReceiptPeriodTest {
      * from the month before (15.03.) — the late receipt this finding is about.
      */
     private fun seedLateReceipt() {
-        transaction {
-            val shop = ShopInfo.all().first()
-            val employee = Employee.all().first()
-            val header =
-                KassenbuchHeader.new {
-                    this.shop = shop
-                    this.cashBook = CashBookRepositoryImpl().fiscalBookFor(shop)
-                    this.employee = employee
-                    this.entryType = KassenbuchEntryType.CASH_EXPENSE
-                    this.belegNr = "2026-04-0001"
-                    this.belegDatum = "15.03.2026"
-                    this.belegtext = "Lieferantenrechnung, spät eingereicht"
-                    this.waehrung = "EUR"
-                    this.bu = null
-                    this.gegenkonto = null
-                    this.kost1 = null
-                    this.kost2 = null
-                    this.nachricht = null
-                    this.totalAmount = BigDecimal("-10.0000")
-                    this.currentBalance = BigDecimal("-10.0000")
-                    this.tseSigningStatus = TseSigningStatus.SIGNED
-                    this.linkedDocumentId = null
-                    this.isLocked = false
-                    this.createdAt = LocalDateTime(2026, 4, 15, 12, 0)
-                }
-            KassenbuchLineItem.new {
-                this.header = header
-                this.lineNumber = 0
-                this.vorzBetrag = BigDecimal("-10.00")
-                this.ustSatz = "19"
-                this.belegtext = null
-                this.kostmenge = null
-                this.skonto = null
-                this.subBalance = BigDecimal("-10.0000")
-            }
-        }
+        // A signed entry with a chosen Beleg date and booking time: no writer stores that shape, so the row builder does.
+        val shop = db.seed.firstShop()
+        val header =
+            db.fiscalRows.kassenbuchHeader(
+                shopId = shop.shopId,
+                cashBookId = db.seed.fiscalBook(shop.shopId).id,
+                employeeId = db.seed.employeeByUsername("admin").id,
+                entryType = KassenbuchEntryType.CASH_EXPENSE,
+                belegNr = "2026-04-0001",
+                belegDatum = "15.03.2026",
+                belegtext = "Lieferantenrechnung, spät eingereicht",
+                waehrung = "EUR",
+                totalAmount = BigDecimal("-10.0000"),
+                currentBalance = BigDecimal("-10.0000"),
+                tseSigningStatus = TseSigningStatus.SIGNED,
+                isLocked = false,
+                createdAt = LocalDateTime(2026, 4, 15, 12, 0),
+            )
+        db.fiscalRows.kassenbuchLineItem(header, 0, BigDecimal("-10.00"), BigDecimal("-10.0000"), ustSatz = "19")
     }
 
     private fun setUp() {
-        val shop = TestData.createShopInfo()
-        TestData.createAdmin()
-        seedDatevConfig(shop.id.value)
+        val shop = db.seed.shop()
+        db.seed.admin()
+        seedDatevConfig(shop.shopId)
         seedLateReceipt()
     }
 
     @Test
     fun `the header period covers a row whose Beleg date precedes the exported period`() =
-        testApp(setupData = { setUp() }) { client ->
+        testDbApp(setupData = {
+            db = it
+            setUp()
+        }) { client, _ ->
             val token = TestAuthHelper.loginAsAdmin(client)
 
             val csv =
@@ -147,7 +119,10 @@ class BuchungsstapelLateReceiptPeriodTest {
 
     @Test
     fun `the export reports the late receipt as a warning`() =
-        testApp(setupData = { setUp() }) { client ->
+        testDbApp(setupData = {
+            db = it
+            setUp()
+        }) { client, _ ->
             TestAuthHelper.loginAsAdmin(client)
 
             val service = GlobalContext.get().get<DatevBuchungsstapelExportService>()
@@ -166,7 +141,10 @@ class BuchungsstapelLateReceiptPeriodTest {
      */
     @Test
     fun `the export with attached receipts reports the late receipt too`() =
-        testApp(setupData = { setUp() }) { client ->
+        testDbApp(setupData = {
+            db = it
+            setUp()
+        }) { client, _ ->
             TestAuthHelper.loginAsAdmin(client)
 
             val service = GlobalContext.get().get<DatevBuchungsstapelBelegeExportService>()
@@ -185,7 +163,10 @@ class BuchungsstapelLateReceiptPeriodTest {
      */
     @Test
     fun `the ad-hoc download carries the warning, for both variants`() =
-        testApp(setupData = { setUp() }) { client ->
+        testDbApp(setupData = {
+            db = it
+            setUp()
+        }) { client, _ ->
             val token = TestAuthHelper.loginAsAdmin(client)
 
             for (type in listOf("BUCHUNGSSTAPEL", "BUCHUNGSSTAPEL_MIT_BELEGEN")) {

@@ -13,6 +13,7 @@ package org.example.project.printer.core.formatter
 import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.dto.report.ZBonDto
 import org.example.project.core.domain.enums.setup.Language
+import org.example.project.core.utils.GermanCountryName
 import org.example.project.core.utils.formatLocalDateTime
 import org.example.project.core.utils.partitionZBonKassenbuch
 import org.example.project.core.utils.printedRate
@@ -60,7 +61,7 @@ class ZBonFormatter : BaseDocumentFormatter() {
             textLine(zBon.shopName)
             bold(false)
             textLine("${zBon.shopAddress}, ${zBon.shopZipCode} ${zBon.shopCity}")
-            textLine(zBon.shopCountry)
+            textLine(GermanCountryName.of(zBon.shopCountry))
             if (zBon.shopTaxNumber.isNotBlank()) {
                 textLine("St.-Nr.: ${zBon.shopTaxNumber}")
             }

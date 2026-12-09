@@ -8,14 +8,13 @@ import io.ktor.server.response.*
 import io.ktor.server.routing.*
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
-import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.domain.dto.setup.ShopConfigurationDto
-import org.example.project.features.order.data.service.RotationNextNotifier
-import org.example.project.features.setup.data.repository.ConfigurationRepository
+import org.example.project.core.error.PosErrorCode
 import org.example.project.features.setup.database.tables.ConfigKey
+import org.example.project.features.setup.domain.service.EcrConfigurationService
+import org.example.project.infrastructure.errors.PosException
 import org.example.project.utils.config.VatMappingUtil
 import org.example.project.utils.config.VoucherConfigUtil
-import org.example.project.utils.dbQuery
 import org.koin.ktor.ext.inject
 import org.slf4j.LoggerFactory
 
@@ -26,8 +25,7 @@ private val logger = LoggerFactory.getLogger("EcrConfigurationRoutes")
  * order rules and billing rules. Same paths and handlers as before the split of `ConfigurationRoutes`.
  */
 fun Route.ecrConfigurationRoutes() {
-    val configRepository by inject<ConfigurationRepository>()
-    val configManager by inject<IShopConfigurationManager>()
+    val configService by inject<EcrConfigurationService>()
 
     authenticate("auth-jwt") {
         route("/api/v1/config") {
@@ -76,17 +74,7 @@ fun Route.ecrConfigurationRoutes() {
                     val vatMappingJson = VatMappingUtil.toJson(request.vatMapping)
 
                     // Save the validated configuration
-                    dbQuery {
-                        configRepository.setSetting(
-                            shopId = shopId,
-                            configKey = ConfigKey.VAT_MAPPING,
-                            value = vatMappingJson,
-                            description = "VAT mapping configuration: Maps ProductType to VAT class based on conditions",
-                        )
-                    }
-
-                    // Force refresh of configuration cache
-                    configManager.refreshConfiguration()
+                    configService.saveVatMapping(shopId, vatMappingJson)
 
                     logger.info("Successfully updated VAT mapping for shopId: $shopId")
 
@@ -140,9 +128,7 @@ fun Route.ecrConfigurationRoutes() {
 
                     // Get VAT mapping from repository as JSON
                     val vatMappingJson =
-                        dbQuery {
-                            configRepository.getStringSetting(shopId, ConfigKey.VAT_MAPPING)
-                        }
+                        configService.vatMappingJson(shopId)
 
                     // Parse to type-safe data class
                     val vatMapping = VatMappingUtil.parseVatMapping(vatMappingJson)
@@ -217,17 +203,7 @@ fun Route.ecrConfigurationRoutes() {
                     val voucherConfigJson = VoucherConfigUtil.toJson(request.voucherConfig)
 
                     // Save the validated configuration
-                    dbQuery {
-                        configRepository.setSetting(
-                            shopId = shopId,
-                            configKey = ConfigKey.VOUCHER_CONFIG,
-                            value = voucherConfigJson,
-                            description = "Voucher system configuration: Defines supported voucher sources and validation rules",
-                        )
-                    }
-
-                    // Force refresh of configuration cache
-                    configManager.refreshConfiguration()
+                    configService.saveVoucherConfig(shopId, Json.parseToJsonElement(voucherConfigJson))
 
                     logger.info("Successfully updated voucher configuration for shopId: $shopId")
 
@@ -270,9 +246,7 @@ fun Route.ecrConfigurationRoutes() {
 
                     // Get voucher configuration from repository as JSON
                     val voucherConfigJson =
-                        dbQuery {
-                            configRepository.getSetting(shopId, ConfigKey.VOUCHER_CONFIG.key)
-                        } ?: Json.parseToJsonElement(ConfigKey.VOUCHER_CONFIG.defaultValue)
+                        configService.voucherConfig(shopId) ?: Json.parseToJsonElement(ConfigKey.VOUCHER_CONFIG.defaultValue)
 
                     // Parse to type-safe data class
                     val voucherConfig = VoucherConfigUtil.toVoucherConfig(voucherConfigJson)
@@ -329,9 +303,7 @@ fun Route.ecrConfigurationRoutes() {
 
                     // Get print settings from repository as JSON
                     val printSettingsJson =
-                        dbQuery {
-                            configRepository.getSetting(shopId, ConfigKey.PRINT_SETTINGS.key)
-                        } ?: Json.parseToJsonElement(ConfigKey.PRINT_SETTINGS.defaultValue)
+                        configService.printSettings(shopId) ?: Json.parseToJsonElement(ConfigKey.PRINT_SETTINGS.defaultValue)
 
                     // Extract enabled status
                     val enabled = printSettingsJson.jsonObject["enabled"]?.toString()?.toBoolean() ?: false
@@ -386,17 +358,7 @@ fun Route.ecrConfigurationRoutes() {
                     val printSettingsJson = """{"enabled":${request.enabled}}"""
 
                     // Save the configuration
-                    dbQuery {
-                        configRepository.setSetting(
-                            shopId = shopId,
-                            configKey = ConfigKey.PRINT_SETTINGS,
-                            value = Json.parseToJsonElement(printSettingsJson),
-                            description = "Printer configuration enabled",
-                        )
-                    }
-
-                    // Force refresh of configuration cache
-                    configManager.refreshConfiguration()
+                    configService.savePrintSettings(shopId, Json.parseToJsonElement(printSettingsJson))
 
                     logger.info("Successfully updated print settings for shopId: $shopId")
 
@@ -442,9 +404,7 @@ fun Route.ecrConfigurationRoutes() {
 
                 try {
                     val orderRulesJson =
-                        dbQuery {
-                            configRepository.getSetting(shopId, ConfigKey.ORDER_RULES.key)
-                        } ?: Json.parseToJsonElement(ConfigKey.ORDER_RULES.defaultValue)
+                        configService.orderRules(shopId) ?: Json.parseToJsonElement(ConfigKey.ORDER_RULES.defaultValue)
 
                     val employeeSelectionOnFreeTable =
                         orderRulesJson.jsonObject["employeeSelectionOnFreeTable"]
@@ -509,19 +469,7 @@ fun Route.ecrConfigurationRoutes() {
                     val orderRulesJson =
                         """{"employeeSelectionOnFreeTable":${request.employeeSelectionOnFreeTable},"roundRobinAssignment":${request.roundRobinAssignment}}"""
 
-                    dbQuery {
-                        configRepository.setSetting(
-                            shopId = shopId,
-                            configKey = ConfigKey.ORDER_RULES,
-                            value = Json.parseToJsonElement(orderRulesJson),
-                            description = "Order processing rules configuration",
-                        )
-                    }
-
-                    configManager.refreshConfiguration()
-                    // The round-robin toggle decides whether there is a "next" at all. Published only now: the
-                    // save has committed and the config cache is refreshed, so peekNext sees the new rule.
-                    RotationNextNotifier.publishCurrent()
+                    configService.saveOrderRules(shopId, Json.parseToJsonElement(orderRulesJson))
 
                     logger.info("Successfully updated order rules for shopId: $shopId")
 
@@ -568,9 +516,7 @@ fun Route.ecrConfigurationRoutes() {
 
                 try {
                     val billingRulesJson =
-                        dbQuery {
-                            configRepository.getSetting(shopId, ConfigKey.BILLING_RULES.key)
-                        } ?: Json.parseToJsonElement(ConfigKey.BILLING_RULES.defaultValue)
+                        configService.billingRules(shopId) ?: Json.parseToJsonElement(ConfigKey.BILLING_RULES.defaultValue)
 
                     val allowCrossEmployeeBilling =
                         billingRulesJson.jsonObject["allowCrossEmployeeBilling"]
@@ -609,54 +555,28 @@ fun Route.ecrConfigurationRoutes() {
              * Response: 500 The configuration could not be saved.
              */
             put("/{shopId}/billing-rules") {
-                val shopId = call.parameters["shopId"]?.toLongOrNull()
-                if (shopId == null) {
-                    call.respond(
-                        HttpStatusCode.BadRequest,
-                        mapOf("error" to "Invalid shop ID"),
-                    )
-                    return@put
-                }
-
-                try {
-                    val request = call.receive<ShopConfigurationDto.UpdateBillingRulesRequestDto>()
-
-                    logger.info(
-                        "Updating billing rules for shopId: $shopId - allowCrossEmployeeBilling: ${request.allowCrossEmployeeBilling}",
-                    )
-
-                    val billingRulesJson = """{"allowCrossEmployeeBilling":${request.allowCrossEmployeeBilling}}"""
-
-                    dbQuery {
-                        configRepository.setSetting(
-                            shopId = shopId,
-                            configKey = ConfigKey.BILLING_RULES,
-                            value = Json.parseToJsonElement(billingRulesJson),
-                            description = "Billing rules configuration",
-                        )
+                val shopId =
+                    call.parameters["shopId"]?.toLongOrNull()
+                        ?: throw PosException(PosErrorCode.INVALID_REQUEST, HttpStatusCode.BadRequest, "Invalid shop ID")
+                val request =
+                    try {
+                        call.receive<ShopConfigurationDto.UpdateBillingRulesRequestDto>()
+                    } catch (e: Exception) {
+                        throw PosException(PosErrorCode.INVALID_REQUEST, HttpStatusCode.BadRequest, "Invalid billing rules body")
                     }
 
-                    configManager.refreshConfiguration()
+                logger.info("Updating billing rules for shopId: $shopId - allowCrossEmployeeBilling: ${request.allowCrossEmployeeBilling}")
+                val billingRulesJson = """{"allowCrossEmployeeBilling":${request.allowCrossEmployeeBilling}}"""
+                configService.saveBillingRules(shopId, Json.parseToJsonElement(billingRulesJson))
+                logger.info("Successfully updated billing rules for shopId: $shopId")
 
-                    logger.info("Successfully updated billing rules for shopId: $shopId")
-
-                    call.respond(
-                        HttpStatusCode.OK,
-                        ShopConfigurationDto.BillingRulesResponseDto(
-                            shopId = shopId,
-                            allowCrossEmployeeBilling = request.allowCrossEmployeeBilling,
-                        ),
-                    )
-                } catch (e: Exception) {
-                    logger.error("Failed to update billing rules for shopId: $shopId", e)
-                    call.respond(
-                        HttpStatusCode.InternalServerError,
-                        mapOf(
-                            "error" to "Failed to update billing rules",
-                            "message" to (e.message ?: "Unknown error"),
-                        ),
-                    )
-                }
+                call.respond(
+                    HttpStatusCode.OK,
+                    ShopConfigurationDto.BillingRulesResponseDto(
+                        shopId = shopId,
+                        allowCrossEmployeeBilling = request.allowCrossEmployeeBilling,
+                    ),
+                )
             }
         }
     }

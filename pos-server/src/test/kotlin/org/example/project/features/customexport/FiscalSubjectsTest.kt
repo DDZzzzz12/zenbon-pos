@@ -2,17 +2,13 @@ package org.example.project.features.customexport
 
 import io.ktor.http.HttpMethod
 import org.example.project.core.domain.enums.auth.Capability
-import org.example.project.features.bill.database.tables.BillTable
-import org.example.project.features.bill.database.tables.BillVatDetailTable
+import org.example.project.db.testing.BaselineColumns
 import org.example.project.features.customexport.domain.catalogue.Cardinality
 import org.example.project.features.customexport.domain.catalogue.ExportCatalogue
 import org.example.project.features.customexport.domain.catalogue.ExportFieldType
 import org.example.project.features.customexport.domain.catalogue.ExportTableRegistry
 import org.example.project.features.customexport.domain.catalogue.ForbiddenExportTargets
 import org.example.project.features.customexport.domain.catalogue.SchemaGraph
-import org.example.project.features.kassenbuch.database.tables.CashBookTable
-import org.example.project.features.kassenbuch.database.tables.KassenbuchHeaderTable
-import org.example.project.features.kassenbuch.database.tables.KassenbuchLineItemTable
 import org.example.project.infrastructure.security.AccessLevel
 import org.example.project.infrastructure.security.rules.BillRules
 import org.example.project.infrastructure.security.rules.CashBookRules
@@ -47,8 +43,8 @@ class FiscalSubjectsTest {
         val subject = assertNotNull(ExportCatalogue.subject("bill"))
 
         assertEquals("Kassenbelege", subject.label)
-        assertEquals(BillTable, subject.root)
-        assertEquals(BillTable.endTime, subject.dateColumn)
+        assertEquals("bill", subject.root)
+        assertEquals(baseline("bill", "end_time"), subject.dateColumn)
         assertEquals(
             null,
             subject.shopColumn,
@@ -64,7 +60,7 @@ class FiscalSubjectsTest {
      */
     @Test
     fun `the bill table is gated by the capability its own list route requires`() {
-        val entry = assertNotNull(ExportTableRegistry.entryFor(BillTable))
+        val entry = assertNotNull(ExportTableRegistry.entryFor("bill"))
 
         assertEquals(
             AccessLevel.Cap(entry.capability),
@@ -81,9 +77,10 @@ class FiscalSubjectsTest {
      */
     @Test
     fun `the cash-book tables are gated by CASHBOOK_READ`() {
-        listOf(CashBookTable, KassenbuchHeaderTable, KassenbuchLineItemTable).forEach { table ->
-            val entry = assertNotNull(ExportTableRegistry.entryFor(table), "unregistered: ${table.tableName}")
-            assertEquals(Capability.CASHBOOK_READ, entry.capability, "on ${table.tableName}")
+        listOf("cash_book", "kassenbuch_header", "kassenbuch_line_item").forEach { table ->
+            assertTrue(table in BaselineColumns.tables(), "not a table of the baseline schema: $table")
+            val entry = assertNotNull(ExportTableRegistry.entryFor(table), "unregistered: $table")
+            assertEquals(Capability.CASHBOOK_READ, entry.capability, "on $table")
         }
         assertEquals(
             AccessLevel.Cap(Capability.CASHBOOK_READ),
@@ -97,9 +94,9 @@ class FiscalSubjectsTest {
         val subject = assertNotNull(ExportCatalogue.subject("kassenbuch"))
 
         assertEquals("Kassenbuch", subject.label)
-        assertEquals(KassenbuchHeaderTable, subject.root)
-        assertEquals(KassenbuchHeaderTable.createdAt, subject.dateColumn)
-        assertEquals(KassenbuchHeaderTable.shopId, subject.shopColumn)
+        assertEquals("kassenbuch_header", subject.root)
+        assertEquals(baseline("kassenbuch_header", "created_at"), subject.dateColumn)
+        assertEquals(baseline("kassenbuch_header", "shop_id"), subject.shopColumn)
     }
 
     /**
@@ -119,7 +116,7 @@ class FiscalSubjectsTest {
             belegDatum.type,
             "it is a German date string in a varchar, and declaring it DATE would misstate the column",
         )
-        assertEquals(KassenbuchHeaderTable.createdAt, subject.dateColumn)
+        assertEquals(baseline("kassenbuch_header", "created_at"), subject.dateColumn)
     }
 
     /**
@@ -135,13 +132,14 @@ class FiscalSubjectsTest {
      */
     @Test
     fun `every declared TSE column of bill and kassenbuch_header is denied by prefix`() {
-        listOf(BillTable, KassenbuchHeaderTable).forEach { table ->
+        listOf("bill", "kassenbuch_header").forEach { table ->
             val tse =
-                table.columns
-                    .map { "${it.table.tableName.lowercase()}.${it.name.lowercase()}" }
+                BaselineColumns
+                    .columnsOf(table)
+                    .map { "$table.$it" }
                     .filter { it.substringAfter('.').startsWith("tse_") }
 
-            assertTrue(tse.isNotEmpty(), "${table.tableName} declares no tse_ column; has the table moved?")
+            assertTrue(tse.isNotEmpty(), "$table declares no tse_ column; has the table moved?")
             tse.forEach { assertTrue(ForbiddenExportTargets.deniesColumn(it), "not denied: $it") }
         }
         assertTrue(ForbiddenExportTargets.deniesColumn("bill.tse_transaction_id"))
@@ -159,8 +157,8 @@ class FiscalSubjectsTest {
      */
     @Test
     fun `the Kassenbuch entry offers no DATEV posting field`() {
-        val entry = assertNotNull(ExportTableRegistry.entryFor(KassenbuchHeaderTable))
-        val registered = entry.columns.map { it.column.name }
+        val entry = assertNotNull(ExportTableRegistry.entryFor("kassenbuch_header"))
+        val registered = entry.columns.map { it.name }
 
         listOf("bu", "gegenkonto", "kost1", "kost2", "waehrung", "nachricht").forEach {
             assertTrue(it !in registered, "'$it' is a DATEV posting field and must not be a custom-export column")
@@ -179,14 +177,14 @@ class FiscalSubjectsTest {
         val kassenbuch = assertNotNull(ExportCatalogue.subject("kassenbuch"))
 
         assertTrue(
-            bill.allFields.none { it.column.table == BillVatDetailTable },
+            bill.allFields.none { it.table == "bill_vat_detail" },
             "bill_vat_detail must contribute no joinable column: ${bill.allFields.map { it.key }}",
         )
         assertTrue(
             bill.allAggregates.any { it.key == "bill_vat_detail:by:bill_id~count" },
             "but it must be reachable as an aggregate, or the assertion above passes by absence",
         )
-        assertTrue(kassenbuch.allFields.none { it.column.table == KassenbuchLineItemTable })
+        assertTrue(kassenbuch.allFields.none { it.table == "kassenbuch_line_item" })
         assertEquals(
             listOf("kassenbuch_line_item:by:header_id~count", "kassenbuch_line_item:by:header_id~sum"),
             kassenbuch.allAggregates.filter { it.key.startsWith("kassenbuch_line_item") }.map { it.key },
@@ -271,7 +269,7 @@ class FiscalSubjectsTest {
      */
     @Test
     fun `the cash book is reachable by two distinct to-one routes`() {
-        val paths = SchemaGraph.pathsFrom(KassenbuchHeaderTable).filter { it.target == CashBookTable }
+        val paths = SchemaGraph.pathsFrom("kassenbuch_header").filter { it.target == "cash_book" }
 
         assertEquals(
             listOf("cash_book:via:cash_book_id", "cash_book:via:counterparty_book_id"),
@@ -285,5 +283,17 @@ class FiscalSubjectsTest {
             "two routes to one table must not share a picker heading, or the operator ticks a column " +
                 "from each and the run is refused for a choice that looked unambiguous",
         )
+    }
+
+    /**
+     * [column], checked to be a column of [table] in the fresh-install baseline schema, so a rename
+     * cannot leave a test here naming a column that no longer exists.
+     */
+    private fun baseline(
+        table: String,
+        column: String,
+    ): String {
+        assertTrue(column in BaselineColumns.columnsOf(table), "$table.$column is not a column of the baseline schema")
+        return column
     }
 }

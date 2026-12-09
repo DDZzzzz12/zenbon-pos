@@ -2,24 +2,22 @@ package org.example.project.utils.builder
 
 import org.example.project.core.domain.dto.order.OrderItemDto
 import org.example.project.core.domain.dto.product.ProductDto
-import org.example.project.core.domain.enums.bill.PaymentStatus
-import org.example.project.core.domain.enums.tse.BonType
 import org.example.project.core.domain.enums.tse.ProcessType
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.bill.domain.models.BillVatDetail
+import org.example.project.features.bill.mapper.forSale
 import org.example.project.features.order.mapper.negativeItemQuantity
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscal.billRow
+import org.example.project.testutils.seed.fiscal.paymentRow
+import org.example.project.testutils.seed.sales.billRepositories
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 /**
@@ -29,17 +27,24 @@ import kotlin.test.assertTrue
  * - Amounts: exactly two decimals, further places TRUNCATED (not rounded).
  * - MZ-voucher redemption: negative 0%-bucket line, never a payment entry.
  * - VAT buckets accept current AND historical §12/§24 rates.
+ *
+ * On TestDb since step 5 S4j: the Kassenbeleg cases write their bill, payments and VAT rows as rows (chosen shapes no
+ * service writes) and build the Beleg as production does, `buildKassenbeleg(KassenbelegInput.forSale(records))`,
+ * instead of through the entity overload of `ProcessDataBuilder.build`. Every expected payload is unchanged.
  */
+@Tag("testdb")
 @DisplayName("ProcessDataBuilder — Anhang I conventions")
 class ProcessDataBuilderComplianceTest {
+    private lateinit var db: TestDbScope
+
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     // ---------- Bestellung-V1 ----------
@@ -211,81 +216,76 @@ class ProcessDataBuilderComplianceTest {
     // ---------- Kassenbeleg-V1 ----------
 
     private class Seed(
-        val bill: Bill,
-        val cash: (String) -> Payment,
-        val unbar: (String) -> Payment,
-        val voucher: (String) -> Payment,
-        val vat: (String, String) -> BillVatDetail,
+        val bill: Long,
+        val cash: (String) -> Long,
+        val unbar: (String) -> Long,
+        val voucher: (String) -> Long,
+        val vat: (String, String) -> Unit,
+        /** The Kassenbeleg of [bill] with its VAT rows (when [withVat]) and the payments [paymentIds], in that order. */
+        val kassenbeleg: (withVat: Boolean, paymentIds: List<Long>) -> String,
     )
 
-    private fun <T> seeded(block: Seed.() -> T): T =
-        transaction {
-            val admin = TestData.createAdmin()
-            TestData.createShopInfo()
-            val cashType = TestData.createPaymentType("Cash", isCash = true)
-            val cardType = TestData.createPaymentType("Card", isCash = false)
-            val voucherType = TestData.createPaymentType("Voucher", isCash = false, isVoucher = true)
-            val vats = TestData.createDefaultVatRates()
-            val tws = TestData.createTableWithSession("PDB1")
-            val session = TableSession.findById(tws.session.id)!!
-            val now = currentTimeStamp()
-            val bill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "PDB-1"
-                    this.billAmount = BigDecimal("100.00")
-                    this.paidAmount = BigDecimal("100.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                }
+    private fun <T> seeded(block: Seed.() -> T): T {
+        val seed = db.seed
+        val admin = seed.admin()
+        seed.shop()
+        val cashType = seed.paymentType("Cash", isCash = true)
+        val cardType = seed.paymentType("Card", isCash = false)
+        val voucherType = seed.paymentType("Voucher", isCash = false, isVoucher = true)
+        val vats = seed.defaultVatRates().zip(listOf("0.19", "0.07"))
+        val tws = seed.tableWithSession("PDB1")
+        val now = currentTimeStamp()
+        val bill = seed.billRow(employeeId = admin.id, sessionId = tws.sessionId, billNumber = "PDB-1", billAmount = "100.00", startTime = now)
 
-            fun pay(
-                type: org.example.project.features.payment.domain.models.PaymentType,
-                amount: String,
-            ) = Payment.new {
-                this.bill = bill
-                this.paymentType = type
-                this.amount = BigDecimal(amount)
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
+        fun pay(
+            typeId: Long,
+            amount: String,
+        ): Long = seed.paymentRow(billId = bill, paymentTypeId = typeId, amount = amount, paymentTime = now)
 
-            fun vatDetail(
-                rate: String,
-                gross: String,
-            ): BillVatDetail {
-                val vat =
-                    vats.firstOrNull { it.vatRate.compareTo(BigDecimal(rate)) == 0 }
-                        ?: run {
-                            val id = "H" + rate.replace("0.", "").take(4)
-                            org.example.project.features.payment.domain.models.Vat
-                                .findById(id)
-                                ?: org.example.project.features.payment.domain.models.Vat.new(id) {
-                                    this.vatClass = "Hist-$rate"
-                                    this.vatRate = BigDecimal(rate)
-                                }
-                        }
-                val grossBd = BigDecimal(gross)
-                val net = grossBd.divide(BigDecimal.ONE + BigDecimal(rate), 4, java.math.RoundingMode.HALF_UP)
-                return BillVatDetail.new {
-                    this.bill = bill
-                    this.vat = vat
-                    this.totalAmount = grossBd
-                    this.netAmount = net
-                    this.vatAmount = grossBd - net
-                }
-            }
-            Seed(
-                bill = bill,
-                cash = { pay(cashType, it) },
-                unbar = { pay(cardType, it) },
-                voucher = { pay(voucherType, it) },
-                vat = { rate, gross -> vatDetail(rate, gross) },
-            ).block()
+        fun vatDetail(
+            rate: String,
+            gross: String,
+        ) {
+            val vat =
+                vats.firstOrNull { BigDecimal(it.second).compareTo(BigDecimal(rate)) == 0 }?.first
+                    ?: seed.vat("H" + rate.replace("0.", "").take(4), "Hist-$rate", rate)
+            val grossBd = BigDecimal(gross)
+            val net = grossBd.divide(BigDecimal.ONE + BigDecimal(rate), 4, java.math.RoundingMode.HALF_UP)
+            seed.rows.insert(
+                "bill_vat_detail",
+                "bill_id" to bill,
+                "vat_id" to vat,
+                "total_amount" to grossBd,
+                "net_amount" to net,
+                "vat_amount" to grossBd - net,
+            )
         }
+
+        val repositories = seed.billRepositories()
+
+        fun kassenbeleg(
+            withVat: Boolean,
+            paymentIds: List<Long>,
+        ): String =
+            seed.read {
+                val payments = repositories.payments.byBill(bill).associateBy { it.id }
+                ProcessDataBuilder.buildKassenbeleg(
+                    KassenbelegInput.forSale(
+                        repositories.bills.findRecord(bill)!!,
+                        if (withVat) repositories.vatDetails.byBill(bill) else emptyList(),
+                        paymentIds.map { payments.getValue(it) },
+                    ),
+                )
+            }
+        return Seed(
+            bill = bill,
+            cash = { pay(cashType.id, it) },
+            unbar = { pay(cardType.id, it) },
+            voucher = { pay(voucherType.id, it) },
+            vat = { rate, gross -> vatDetail(rate, gross) },
+            kassenbeleg = ::kassenbeleg,
+        ).block()
+    }
 
     @Test
     fun `same-kind payments accumulate and zero entries are omitted`() {
@@ -293,12 +293,7 @@ class ProcessDataBuilderComplianceTest {
             seeded {
                 // Zahlartwechsel Bar → Bar+Unbar: −100 Bar, +60 Bar, +40 Unbar
                 val payments = listOf(cash("-100.00"), cash("60.00"), unbar("40.00"))
-                ProcessDataBuilder.build(
-                    processType = ProcessType.KASSENBELEG_V1,
-                    bonType = BonType.BELEG,
-                    vatDetail = emptyList(),
-                    payments = payments,
-                )
+                kassenbeleg(false, payments)
             }
         assertEquals("Beleg^0.00_0.00_0.00_0.00_0.00^-40.00:Bar_40.00:Unbar", pd)
     }
@@ -308,12 +303,7 @@ class ProcessDataBuilderComplianceTest {
         val pd =
             seeded {
                 val payments = listOf(unbar("-100.00"), unbar("100.00"))
-                ProcessDataBuilder.build(
-                    processType = ProcessType.KASSENBELEG_V1,
-                    bonType = BonType.BELEG,
-                    vatDetail = emptyList(),
-                    payments = payments,
-                )
+                kassenbeleg(false, payments)
             }
         assertEquals("Beleg^0.00_0.00_0.00_0.00_0.00^", pd)
     }
@@ -323,12 +313,7 @@ class ProcessDataBuilderComplianceTest {
         val pd =
             seeded {
                 vat("0.19", "3.4950")
-                ProcessDataBuilder.build(
-                    processType = ProcessType.KASSENBELEG_V1,
-                    bonType = BonType.BELEG,
-                    vatDetail = bill.vatDetails.toList(),
-                    payments = listOf(cash("3.49")),
-                )
+                kassenbeleg(true, listOf(cash("3.49")))
             }
         assertTrue(pd.startsWith("Beleg^3.49_"), "3.4950 must truncate to 3.49, got $pd")
     }
@@ -339,12 +324,7 @@ class ProcessDataBuilderComplianceTest {
             seeded {
                 vat("0.19", "60.00")
                 vat("0.07", "60.00")
-                ProcessDataBuilder.build(
-                    processType = ProcessType.KASSENBELEG_V1,
-                    bonType = BonType.BELEG,
-                    vatDetail = bill.vatDetails.toList(),
-                    payments = listOf(cash("20.00"), voucher("100.00")),
-                )
+                kassenbeleg(true, listOf(cash("20.00"), voucher("100.00")))
             }
         assertEquals("Beleg^60.00_60.00_0.00_0.00_-100.00^20.00:Bar", pd)
     }
@@ -356,12 +336,7 @@ class ProcessDataBuilderComplianceTest {
                 vat("0.16", "10.00") // historical general → bucket 1
                 vat("0.05", "20.00") // historical reduced → bucket 2
                 vat("0.084", "30.00") // §24(1) Nr.3 → bucket 3
-                ProcessDataBuilder.build(
-                    processType = ProcessType.KASSENBELEG_V1,
-                    bonType = BonType.BELEG,
-                    vatDetail = bill.vatDetails.toList(),
-                    payments = listOf(cash("60.00")),
-                )
+                kassenbeleg(true, listOf(cash("60.00")))
             }
         assertEquals("Beleg^10.00_20.00_30.00_0.00_0.00^60.00:Bar", pd)
     }
@@ -379,5 +354,29 @@ class ProcessDataBuilderComplianceTest {
     @Test
     fun `buildBelegabbruch emits the Anhang I p120 payload with an empty payment section`() {
         assertEquals("AVBelegabbruch^0.00_0.00_0.00_0.00_0.00^", ProcessDataBuilder.buildBelegabbruch())
+    }
+
+    /**
+     * The signed bytes of [ProcessDataBuilder.buildBelegabbruch], as UTF-8 hex. Recorded on the entity build (step 5
+     * S7 T7) before `buildBelegabbruch` moved onto `buildKassenbeleg(KassenbelegInput)`: the move must not change one
+     * byte a TSE would sign.
+     */
+    @Test
+    fun `belegabbruch bytes are unchanged`() {
+        val hex = ProcessDataBuilder.buildBelegabbruch().toByteArray(Charsets.UTF_8).joinToString("") { "%02x".format(it) }
+        assertEquals(BELEGABBRUCH_UTF8_HEX, hex)
+    }
+
+    /** A Kassenbeleg goes only through `buildKassenbeleg(KassenbelegInput)`; `build` refuses the type loudly. */
+    @Test
+    fun `build refuses a Kassenbeleg`() {
+        val error = assertFailsWith<IllegalArgumentException> { ProcessDataBuilder.build(processType = ProcessType.KASSENBELEG_V1) }
+        assertTrue("buildKassenbeleg" in error.message.orEmpty(), error.message)
+    }
+
+    private companion object {
+        /** `AVBelegabbruch^0.00_0.00_0.00_0.00_0.00^` in UTF-8, recorded before S7 T7. */
+        const val BELEGABBRUCH_UTF8_HEX =
+            "415642656c6567616262727563685e302e30305f302e30305f302e30305f302e30305f302e30305e"
     }
 }

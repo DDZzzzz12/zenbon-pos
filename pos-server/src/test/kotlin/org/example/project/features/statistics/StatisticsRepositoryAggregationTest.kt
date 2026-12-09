@@ -6,17 +6,16 @@ import kotlinx.datetime.minus
 import kotlinx.datetime.plus
 import org.example.project.core.domain.enums.bill.TipRecipient
 import org.example.project.core.domain.enums.order.ItemStatus
-import org.example.project.features.bill.data.service.MapperBillSummaries
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.order.domain.models.Cancellation
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
 import org.example.project.features.statistics.data.repository.StatisticsRepositoryImpl
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.billRow
+import org.example.project.testutils.seed.platform.row
+import org.example.project.testutils.seed.platform.statisticsRepository
+import org.example.project.testutils.seed.platform.tableWithSessionRef
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -29,9 +28,12 @@ import kotlin.test.assertEquals
  * single-join fetch in [StatisticsRepositoryImpl.getCanceledItems] produce the same
  * results as the previous multi-query implementations.
  */
+@Tag("testdb")
 @DisplayName("Statistics repository aggregation queries")
 class StatisticsRepositoryAggregationTest {
-    private val repo = StatisticsRepositoryImpl(MapperBillSummaries(SalesInvoiceBillInvoiceLink()))
+    private lateinit var db: TestDbScope
+
+    private val repo by lazy { db.statisticsRepository() }
 
     private val today = currentTimeStamp().date
     private val rangeStart = today.minus(1, DateTimeUnit.DAY).atTime(0, 0, 0)
@@ -39,14 +41,16 @@ class StatisticsRepositoryAggregationTest {
 
     @Test
     fun `getSalesOverviewSummary classifies active, storno, cancelled and training bills and sums active-only discounts`() {
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                val normal = TestData.createTableWithSession("AGG1")
-                val trainingTws = TestData.createTableWithSession("AGG2")
+        testDbApp(
+            setupData = { scope ->
+                db = scope
+
+                db.seed.admin()
+                val normal = db.seed.tableWithSessionRef("AGG1")
+                val trainingTws = db.seed.tableWithSessionRef("AGG2")
                 val billTime = today.atTime(12, 0, 0)
 
-                transaction {
+                run {
                     val session = normal.session
                     val employee = session.employeeId
 
@@ -56,66 +60,66 @@ class StatisticsRepositoryAggregationTest {
                     // also what production would derive here — this session's closer is the CASHIER
                     // TestData.createTableWithSession makes, and BillRepositoryImpl gives every
                     // non-ADMIN closer TrinkgeldAN.
-                    Bill.new {
-                        this.employeeId = employee
-                        this.tableSession = session
-                        this.billNumber = "AGG-ACTIVE"
-                        this.billAmount = BigDecimal("20.0000")
-                        this.paidAmount = BigDecimal("22.0000")
-                        this.tips = BigDecimal("2.0000")
-                        this.tipRecipient = TipRecipient.EMPLOYEE
-                        this.discountAmount = BigDecimal("5.0000")
-                        this.startTime = billTime
-                        this.endTime = billTime
-                        this.isTraining = false
-                    }
+                    db.seed.billRow(
+                        "employee_id" to employee,
+                        "table_session" to session.id,
+                        "bill_number" to "AGG-ACTIVE",
+                        "bill_amount" to BigDecimal("20.0000"),
+                        "paid_amount" to BigDecimal("22.0000"),
+                        "tips" to BigDecimal("2.0000"),
+                        "tip_recipient" to TipRecipient.EMPLOYEE,
+                        "discount_amount" to BigDecimal("5.0000"),
+                        "start_time" to billTime,
+                        "end_time" to billTime,
+                        "is_training" to false,
+                    )
 
                     // Cancelled original (deletingReason set): excluded from revenue + discounts
                     val cancelled =
-                        Bill.new {
-                            this.employeeId = employee
-                            this.tableSession = session
-                            this.billNumber = "AGG-CANCELLED"
-                            this.billAmount = BigDecimal("10.0000")
-                            this.paidAmount = BigDecimal("10.0000")
-                            this.discountAmount = BigDecimal("3.0000")
-                            this.startTime = billTime
-                            this.endTime = billTime
-                            this.isTraining = false
-                        }
+                        db.seed.billRow(
+                            "employee_id" to employee,
+                            "table_session" to session.id,
+                            "bill_number" to "AGG-CANCELLED",
+                            "bill_amount" to BigDecimal("10.0000"),
+                            "paid_amount" to BigDecimal("10.0000"),
+                            "discount_amount" to BigDecimal("3.0000"),
+                            "start_time" to billTime,
+                            "end_time" to billTime,
+                            "is_training" to false,
+                        )
 
                     // Storno / reverse bill (deletedBillId set): negative amounts, feeds refundRevenue
-                    Bill.new {
-                        this.employeeId = employee
-                        this.tableSession = session
-                        this.billNumber = "AGG-STORNO"
-                        this.billAmount = BigDecimal("-10.0000")
-                        this.paidAmount = BigDecimal("-10.0000")
-                        this.discountAmount = BigDecimal("3.0000")
-                        this.startTime = billTime
-                        this.endTime = billTime
-                        this.deletedBill = cancelled
-                        this.isTraining = false
-                    }
+                    db.seed.billRow(
+                        "employee_id" to employee,
+                        "table_session" to session.id,
+                        "bill_number" to "AGG-STORNO",
+                        "bill_amount" to BigDecimal("-10.0000"),
+                        "paid_amount" to BigDecimal("-10.0000"),
+                        "discount_amount" to BigDecimal("3.0000"),
+                        "start_time" to billTime,
+                        "end_time" to billTime,
+                        "deleted_bill_id" to cancelled.id,
+                        "is_training" to false,
+                    )
                     cancelled.deletingReason = "wrong order"
 
                     // Training bill on a training session: excluded everywhere
                     val trainingSession = trainingTws.session
                     trainingSession.isTraining = true
-                    Bill.new {
-                        this.employeeId = trainingSession.employeeId
-                        this.tableSession = trainingSession
-                        this.billNumber = "AGG-TRAINING"
-                        this.billAmount = BigDecimal("99.0000")
-                        this.paidAmount = BigDecimal("99.0000")
-                        this.discountAmount = BigDecimal("7.0000")
-                        this.startTime = billTime
-                        this.endTime = billTime
-                        this.isTraining = true
-                    }
+                    db.seed.billRow(
+                        "employee_id" to trainingSession.employeeId,
+                        "table_session" to trainingSession.id,
+                        "bill_number" to "AGG-TRAINING",
+                        "bill_amount" to BigDecimal("99.0000"),
+                        "paid_amount" to BigDecimal("99.0000"),
+                        "discount_amount" to BigDecimal("7.0000"),
+                        "start_time" to billTime,
+                        "end_time" to billTime,
+                        "is_training" to true,
+                    )
                 }
 
-                transaction {
+                db.seed.read {
                     val overview = repo.getSalesOverviewSummary(rangeStart, rangeEnd, "EUR", null, false)
 
                     // Active bill only. This expectation was 22.00 — the bill's whole paidAmount —
@@ -146,95 +150,103 @@ class StatisticsRepositoryAggregationTest {
                     assertEquals("0.00", overview.openItemAmount)
                 }
             },
-        ) { _ -> }
+        ) { _, _ -> }
     }
 
     @Test
     fun `getCanceledItems returns joined item, bill, product and employee data in one query`() {
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                val category = TestData.createCategory(name = "AggCat")
+        testDbApp(
+            setupData = { scope ->
+                db = scope
+
+                db.seed.admin()
+                val category = db.seed.category(name = "AggCat")
                 val product =
-                    TestData.createProduct(
-                        categoryId = category.id.value,
-                        productName = "Schnitzel",
+                    db.seed.product(
+                        categoryId = category.id,
+                        name = "Schnitzel",
                         productNumber = "AGG-P1",
                     )
-                val vat = TestData.createDefaultVatRates().first()
-                val tws = TestData.createTableWithSession("AGG3")
+                val vat = db.seed.defaultVatRates().first()
+                val tws = db.seed.tableWithSessionRef("AGG3")
                 val earlier = today.atTime(10, 0, 0)
                 val later = today.atTime(11, 0, 0)
 
-                transaction {
+                run {
                     val session = tws.session
                     val employee = session.employeeId
 
                     val bill =
-                        Bill.new {
-                            this.employeeId = employee
-                            this.tableSession = session
-                            this.billNumber = "AGG-BILL-1"
-                            this.billAmount = BigDecimal("4.5000")
-                            this.paidAmount = BigDecimal("4.5000")
-                            this.startTime = earlier
-                            this.endTime = earlier
-                            this.isTraining = false
-                        }
+                        db.seed.billRow(
+                            "employee_id" to employee,
+                            "table_session" to session.id,
+                            "bill_number" to "AGG-BILL-1",
+                            "bill_amount" to BigDecimal("4.5000"),
+                            "paid_amount" to BigDecimal("4.5000"),
+                            "start_time" to earlier,
+                            "end_time" to earlier,
+                            "is_training" to false,
+                        )
 
                     val itemWithBill =
-                        OrderItem.new {
-                            this.session = session
-                            this.bill = bill
-                            this.product = product
-                            this.unitPrice = BigDecimal("4.5000")
-                            this.finalPrice = BigDecimal("4.5000")
-                            this.itemStatus = ItemStatus.CANCELLED
-                            this.vat = vat
-                            this.takeAway = false
-                        }
+                        db.seed.row(
+                            "t_order_item",
+                            "table_session_id" to session.id,
+                            "bill_id" to bill.id,
+                            "product_id" to product.id,
+                            "unit_price" to BigDecimal("4.5000"),
+                            "final_price" to BigDecimal("4.5000"),
+                            "item_status" to ItemStatus.CANCELLED,
+                            "vat_id" to vat,
+                            "take_away" to false,
+                        )
                     val itemWithoutBill =
-                        OrderItem.new {
-                            this.session = session
-                            this.product = product
-                            this.unitPrice = BigDecimal("3.2500")
-                            this.finalPrice = BigDecimal("3.2500")
-                            this.itemStatus = ItemStatus.CANCELLED
-                            this.vat = vat
-                            this.takeAway = false
-                        }
+                        db.seed.row(
+                            "t_order_item",
+                            "table_session_id" to session.id,
+                            "product_id" to product.id,
+                            "unit_price" to BigDecimal("3.2500"),
+                            "final_price" to BigDecimal("3.2500"),
+                            "item_status" to ItemStatus.CANCELLED,
+                            "vat_id" to vat,
+                            "take_away" to false,
+                        )
                     val trainingItem =
-                        OrderItem.new {
-                            this.session = session
-                            this.product = product
-                            this.unitPrice = BigDecimal("50.0000")
-                            this.finalPrice = BigDecimal("50.0000")
-                            this.itemStatus = ItemStatus.CANCELLED
-                            this.vat = vat
-                            this.takeAway = false
-                        }
+                        db.seed.row(
+                            "t_order_item",
+                            "table_session_id" to session.id,
+                            "product_id" to product.id,
+                            "unit_price" to BigDecimal("50.0000"),
+                            "final_price" to BigDecimal("50.0000"),
+                            "item_status" to ItemStatus.CANCELLED,
+                            "vat_id" to vat,
+                            "take_away" to false,
+                        )
 
-                    Cancellation.new {
-                        this.orderItem = itemWithBill
-                        this.employeeId = employee
-                        this.createdAt = earlier
-                        this.reason = "dropped"
-                    }
-                    Cancellation.new {
-                        this.orderItem = itemWithoutBill
-                        this.employeeId = employee
-                        this.createdAt = later
-                    }
+                    db.seed.row(
+                        "cancellation",
+                        "order_item_id" to itemWithBill.id,
+                        "user_mapping_id" to employee,
+                        "created_at" to earlier,
+                        "reason" to "dropped",
+                    )
+                    db.seed.row(
+                        "cancellation",
+                        "order_item_id" to itemWithoutBill.id,
+                        "user_mapping_id" to employee,
+                        "created_at" to later,
+                    )
                     // Training cancellation must be filtered out
-                    Cancellation.new {
-                        this.orderItem = trainingItem
-                        this.employeeId = employee
-                        this.createdAt = later
-                        this.isTraining = true
-                    }
+                    db.seed.row(
+                        "cancellation",
+                        "order_item_id" to trainingItem.id,
+                        "user_mapping_id" to employee,
+                        "created_at" to later,
+                        "is_training" to true,
+                    )
                 }
 
-                transaction {
+                db.seed.read {
                     val result = repo.getCanceledItems(rangeStart, rangeEnd, null, false)
 
                     assertEquals(2, result.totalCount, "training cancellation excluded")
@@ -257,6 +269,6 @@ class StatisticsRepositoryAggregationTest {
                     assertEquals("dropped", second.reason)
                 }
             },
-        ) { _ -> }
+        ) { _, _ -> }
     }
 }

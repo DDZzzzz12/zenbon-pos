@@ -4,21 +4,15 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.tse.TseSigningStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.order.domain.models.Cancellation
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -35,81 +29,82 @@ import kotlin.test.assertTrue
  * This branch is unreachable through the service guards (a billed item can't hold a
  * cancellation), so the fixture seeds the raw entities directly.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K item-cancellation reference (round-3 BKOPF-3/BPOS-1/CONT-4)")
 class DsfinvkItemCancellationReferenceTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
     fun `reference row uses POS_ZEILE 1 and never Z_NR 0`() {
         var cancellationBonId = ""
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            val zBon = TestData.createZBonFullDay(shop, admin, nummer = 1L)
-            val tws = TestData.createTableWithSession("ICR1")
-            val session = TableSession.findById(tws.session.id)!!
-            val now = currentTimeStamp()
-            val bill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "ICR-1"
-                    this.billAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
-            val cat = TestData.createCategory("ICR Cat").id.value
-            val vat = TestData.createDefaultVatRates()[0]
-            // A first billed item so the cancelled one is NOT at Bonpos line 1 — this makes
-            // POS_ZEILE="1" discriminate the referencing-Vorgang rule from the old behavior
-            // (which stamped the ORIGINAL line's number, here 2).
-            OrderItem.new {
-                this.session = session
-                this.product = TestData.createProduct(cat, "Wasser", "WASSER")
-                this.unitPrice = BigDecimal("5.00")
-                this.finalPrice = BigDecimal("5.00")
-                this.vat = vat
-                this.itemStatus = ItemStatus.PAID
-                this.takeAway = false
-                this.bill = bill
-            }
-            // A BILLED item that (contrary to the service guards) also holds a cancellation.
-            val item =
-                OrderItem.new {
-                    this.session = session
-                    this.product = TestData.createProduct(cat, "Cola", "COLA")
-                    this.unitPrice = BigDecimal("10.00")
-                    this.finalPrice = BigDecimal("10.00")
-                    this.vat = vat
-                    this.itemStatus = ItemStatus.PAID
-                    this.takeAway = false
-                    this.bill = bill
-                }
-            val cancellation =
-                Cancellation.new {
-                    this.orderItem = item
-                    this.reason = "seeded"
-                    this.employeeId = admin
-                    this.createdAt = now
-                    this.zBon = zBon
-                    this.tseSigningStatus = TseSigningStatus.PENDING
-                    this.isTraining = false
-                }
-            cancellationBonId = "C-${cancellation.id.value}"
-        }
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val zBon = db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
+        val tws = db.seed.tableSession("ICR1")
+        val session = tws.sessionId
+        val now = currentTimeStamp()
+        val bill =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "ICR-1",
+                billAmount = BigDecimal("10.00"),
+                paidAmount = BigDecimal("10.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
+        val cat = db.seed.category("ICR Cat").id
+        val vat = db.seed.defaultVatRates()[0]
+        // A first billed item so the cancelled one is NOT at Bonpos line 1 — this makes
+        // POS_ZEILE="1" discriminate the referencing-Vorgang rule from the old behavior
+        // (which stamped the ORIGINAL line's number, here 2).
+        db.fiscal.orderItem(
+            sessionId = session,
+            productId = db.seed.createProduct(cat, "Wasser", "WASSER").id,
+            unitPrice = BigDecimal("5.00"),
+            finalPrice = BigDecimal("5.00"),
+            vatId = vat,
+            itemStatus = ItemStatus.PAID,
+            takeAway = false,
+            billId = bill,
+        )
+        // A BILLED item that (contrary to the service guards) also holds a cancellation.
+        val item =
+            db.fiscal.orderItem(
+                sessionId = session,
+                productId = db.seed.createProduct(cat, "Cola", "COLA").id,
+                unitPrice = BigDecimal("10.00"),
+                finalPrice = BigDecimal("10.00"),
+                vatId = vat,
+                itemStatus = ItemStatus.PAID,
+                takeAway = false,
+                billId = bill,
+            )
+        val cancellation =
+            db.fiscal.cancellation(
+                orderItemId = item,
+                reason = "seeded",
+                employeeId = admin.id,
+                createdAt = now,
+                zBonId = zBon,
+                tseSigningStatus = TseSigningStatus.PENDING,
+                isTraining = false,
+            )
+        cancellationBonId = "C-$cancellation"
 
         val refs = readRows(export(), "references.csv").filter { it["BON_ID"] == cancellationBonId }
         assertTrue(refs.isNotEmpty(), "the item-cancellation reference row must be emitted")

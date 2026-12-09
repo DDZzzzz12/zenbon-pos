@@ -721,6 +721,12 @@ object AdminStringKeys {
     val SettingsSectionShopData = StringKey("admin.settings.section.shopData")
     val SettingsSectionVatRates = StringKey("admin.settings.section.vatRates")
     val SettingsVatHistoricalNote = StringKey("admin.settings.vat.historicalNote")
+
+    /** A rate order items, bills or closings reference: not deletable, rate frozen (the server refuses both with 409). */
+    val SettingsVatReferencedNote = StringKey("admin.settings.vat.referencedNote")
+
+    /** Field error when the rate of a referenced VAT rate is changed in the edit form. */
+    val SettingsVatRateReferenced = StringKey("admin.settings.vat.rateReferenced")
     val SettingsSectionVatMapping = StringKey("admin.settings.section.vatMapping")
     val SettingsVatMappingDescription = StringKey("admin.settings.vatMapping.description")
     val SettingsVatMappingEdit = StringKey("admin.settings.vatMapping.edit")
@@ -1012,6 +1018,8 @@ object AdminStringKeys {
     val CashBookSigningTerminalSaved = StringKey("admin.cashbook.signingTerminal.saved")
     val CashBookSigningTerminalProposal = StringKey("admin.cashbook.signingTerminal.proposal")
     val CashBookSigningTerminalNone = StringKey("admin.cashbook.signingTerminal.none")
+    val CashBookSigningTerminalStale = StringKey("admin.cashbook.signingTerminal.stale")
+    val CashBookSigningTerminalStaleNote = StringKey("admin.cashbook.signingTerminal.staleNote")
     val CashBookSigningTerminalUnset = StringKey("admin.cashbook.signingTerminal.unset")
     val KassenbuchBelegAge = StringKey("admin.kassenbuch.belegAge")
     val KassenbuchBelegAgeExplainer = StringKey("admin.kassenbuch.belegAge.explainer")

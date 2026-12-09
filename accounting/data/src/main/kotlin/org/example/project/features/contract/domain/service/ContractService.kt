@@ -6,10 +6,9 @@ import org.example.project.core.domain.dto.contract.ContractDto
 /**
  * Recurring obligations, as the HTTP layer sees it.
  *
- * Returns DTOs and throws `PosException` on error, per the server's service-layer contract. The
- * entity-to-DTO mapping happens inside the service's own `dbQuery`, because the supplier and invoice
- * references it renders are lazily-loaded Exposed relations that are unavailable once the
- * transaction closes.
+ * Returns DTOs and throws `PosException` on error, per the server's service-layer contract. Every
+ * reference a response renders (supplier name, invoice number) comes from a batched repository read,
+ * never from navigating a relation.
  *
  * Every method is **shop-implicit** — the system is single-shop and adminApp has no shopId to send,
  * so the shop is resolved server-side.

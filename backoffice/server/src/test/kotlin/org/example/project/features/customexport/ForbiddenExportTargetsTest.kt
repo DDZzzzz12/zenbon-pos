@@ -1,10 +1,8 @@
 package org.example.project.features.customexport
 
+import org.example.project.db.testing.BaselineColumns
 import org.example.project.features.customexport.domain.catalogue.ExportCatalogue
 import org.example.project.features.customexport.domain.catalogue.ForbiddenExportTargets
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.salesinvoice.database.tables.SalesInvoiceTable
-import org.example.project.features.terminal.database.tables.TerminalTable
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
@@ -25,10 +23,8 @@ class ForbiddenExportTargetsTest {
         val violations =
             ExportCatalogue.subjects.flatMap { subject ->
                 subject.allFields.mapNotNull { field ->
-                    val table =
-                        field.column.table.tableName
-                            .lowercase()
-                    val qualified = "$table.${field.column.name.lowercase()}"
+                    val table = field.table.lowercase()
+                    val qualified = "$table.${field.column.lowercase()}"
                     when {
                         table in ForbiddenExportTargets.TABLES ->
                             "${subject.key}/${field.key} reads denied table '$table'"
@@ -76,19 +72,50 @@ class ForbiddenExportTargetsTest {
     }
 
     /**
-     * The prefix must be the name Exposed actually reports, exactly as the enumerated entries must.
+     * The same for aggregates, which `allFields` does not include: an aggregate reads its table's value
+     * column and, for a LIST, its order column, and a denied column summed or listed in a cell leaks as
+     * surely as one selected.
+     */
+    @Test
+    fun `no catalogue aggregate reads a denied table or column`() {
+        val violations =
+            ExportCatalogue.subjects.flatMap { subject ->
+                (subject.allAggregates + subject.suppressedAggregates).flatMap { offering ->
+                    val table = offering.table.lowercase()
+                    val tableViolation =
+                        listOfNotNull(
+                            "${subject.key}/${offering.key} reads denied table '$table'".takeIf { table in ForbiddenExportTargets.TABLES },
+                        )
+                    tableViolation +
+                        listOfNotNull(offering.aggregate.column, offering.aggregate.orderColumn)
+                            .map { "$table.${it.lowercase()}" }
+                            .filter { ForbiddenExportTargets.deniesColumn(it) }
+                            .map { "${subject.key}/${offering.key} reads denied column '$it'" }
+                }
+            }
+        assertTrue(violations.isEmpty(), violations.joinToString("\n"))
+        assertTrue(
+            ExportCatalogue.subjects.any { subject -> subject.allAggregates.any { it.aggregate.column != null } },
+            "the catalogue offers no aggregate reading a column, so this check proves nothing",
+        )
+    }
+
+    /**
+     * The prefix must match the column names the schema actually has, exactly as the enumerated
+     * entries must.
      *
      * A prefix spelled the Kotlin way (`sales_invoice.tse`) or against the wrong table would never
-     * match, so resolve two real TSE columns through the same accessors the walk uses and assert the
-     * denial fires on the resolved strings. This is also what will catch a *thirteenth* TSE column:
-     * the loop below denies every one the table declares, so a future one is covered by construction
-     * rather than by somebody remembering.
+     * match, so read the real TSE columns from the fresh-install baseline schema and assert the
+     * denial fires on each. This is also what will catch a *thirteenth* TSE column: the loop below
+     * denies every one the table has, so a future one is covered by construction rather than by
+     * somebody remembering.
      */
     @Test
     fun `every declared TSE column of sales_invoice is denied by the prefix`() {
         val tseColumns =
-            SalesInvoiceTable.columns
-                .map { "${it.table.tableName.lowercase()}.${it.name.lowercase()}" }
+            BaselineColumns
+                .columnsOf("sales_invoice")
+                .map { "sales_invoice.$it" }
                 .filter { it.substringAfter('.').startsWith("tse_") }
 
         assertTrue(tseColumns.isNotEmpty(), "sales_invoice declares no tse_ column; has the table moved?")
@@ -98,31 +125,34 @@ class ForbiddenExportTargetsTest {
     }
 
     /**
-     * The denylist strings must be the names Exposed actually reports.
+     * The denylist strings must be column names the schema actually has.
      *
-     * The check above compares `tableName` and `column.name`; if a denied entry were spelled the
-     * Kotlin way (`passwordHash`) or with the wrong table (`terminal` for `terminals`) it would never
-     * match anything and the guard would pass forever while protecting nothing. So resolve two real
-     * denied columns through the same accessors the check uses, and assert the strings agree.
+     * The check above compares table and column names; if a denied entry were spelled the Kotlin way
+     * (`passwordHash`) or with the wrong table (`terminal` for `terminals`) it would never match
+     * anything and the guard would pass forever while protecting nothing. So check three real denied
+     * columns against the fresh-install baseline schema, and assert the denylist holds them.
      */
     @Test
-    fun `denied column names are the ones Exposed reports`() {
-        assertEquals(
-            "employees.password_hash",
-            "${EmployeeTable.passwordHash.table.tableName}.${EmployeeTable.passwordHash.name}",
-        )
-        assertEquals(
-            "terminals.device_token_hash",
-            "${TerminalTable.deviceTokenHash.table.tableName}.${TerminalTable.deviceTokenHash.name}",
-        )
+    fun `denied column names are columns of the baseline schema`() {
+        assertEquals("employees.password_hash", "employees.${baseline("employees", "password_hash")}")
+        assertEquals("terminals.device_token_hash", "terminals.${baseline("terminals", "device_token_hash")}")
         assertTrue(
             ForbiddenExportTargets.COLUMNS.containsAll(
                 setOf("employees.password_hash", "terminals.device_token_hash"),
             ),
         )
-        assertEquals(
-            "sales_invoice.tse_signature",
-            "${SalesInvoiceTable.tseSignature.table.tableName}.${SalesInvoiceTable.tseSignature.name}",
-        )
+        assertEquals("sales_invoice.tse_signature", "sales_invoice.${baseline("sales_invoice", "tse_signature")}")
+    }
+
+    /**
+     * [column], checked to be a column of [table] in the fresh-install baseline schema, so a rename
+     * cannot leave a test here naming a column that no longer exists.
+     */
+    private fun baseline(
+        table: String,
+        column: String,
+    ): String {
+        assertTrue(column in BaselineColumns.columnsOf(table), "$table.$column is not a column of the baseline schema")
+        return column
     }
 }

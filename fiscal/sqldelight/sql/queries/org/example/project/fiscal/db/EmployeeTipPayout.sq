@@ -1,0 +1,55 @@
+-- Employee-tip payouts, settlements and their reversal rows (employee_tip_payout). Shared queries: valid on SQLite,
+-- PostgreSQL and H2 (PostgreSQL mode); no RETURNING, FOR UPDATE, ON CONFLICT or SELECT *.
+--
+-- Append-only: inserted, never updated or deleted. "method" is quoted (H2 keeps it lower-case); employee_id and
+-- created_by_employee_id are the lower-case canonical uuid text (UUID on PostgreSQL), parsed by the repository;
+-- kassenbuch_header_id and reverses_payout_id are each unique, so the lookups by them find at most one row.
+
+-- Every row of a closing, in EmployeeTipPayoutRecord's column order; id order (the entity read's order).
+selectOfClosing:
+SELECT employee_tip_payout.id, employee_tip_payout.zbon_id, employee_tip_payout.employee_id,
+       employee_tip_payout.kassenbuch_header_id, employee_tip_payout."method", employee_tip_payout.amount,
+       employee_tip_payout.created_by_employee_id, employee_tip_payout.created_at, employee_tip_payout.reverses_payout_id
+FROM employee_tip_payout
+WHERE employee_tip_payout.zbon_id = :zBonId
+ORDER BY employee_tip_payout.id;
+
+selectIdOfHeader:
+SELECT employee_tip_payout.id
+FROM employee_tip_payout
+WHERE employee_tip_payout.kassenbuch_header_id = :headerId;
+
+-- The closing's non-reversal row linked to a Kassenbuch entry (a reversed payout included).
+selectOpenCashPayout:
+SELECT employee_tip_payout.id, employee_tip_payout.zbon_id, employee_tip_payout.employee_id,
+       employee_tip_payout.kassenbuch_header_id, employee_tip_payout."method", employee_tip_payout.amount,
+       employee_tip_payout.created_by_employee_id, employee_tip_payout.created_at, employee_tip_payout.reverses_payout_id
+FROM employee_tip_payout
+WHERE employee_tip_payout.zbon_id = :zBonId
+  AND employee_tip_payout.kassenbuch_header_id = :headerId
+  AND employee_tip_payout.reverses_payout_id IS NULL;
+
+-- A BANK_PAYROLL row of the closing that is not itself a reversal row (a reversed settlement included).
+selectOpenSettlement:
+SELECT employee_tip_payout.id, employee_tip_payout.zbon_id, employee_tip_payout.employee_id,
+       employee_tip_payout.kassenbuch_header_id, employee_tip_payout."method", employee_tip_payout.amount,
+       employee_tip_payout.created_by_employee_id, employee_tip_payout.created_at, employee_tip_payout.reverses_payout_id
+FROM employee_tip_payout
+WHERE employee_tip_payout.id = :payoutId
+  AND employee_tip_payout.zbon_id = :zBonId
+  AND employee_tip_payout."method" = 'BANK_PAYROLL'
+  AND employee_tip_payout.reverses_payout_id IS NULL;
+
+selectReversalOf:
+SELECT employee_tip_payout.id, employee_tip_payout.zbon_id, employee_tip_payout.employee_id,
+       employee_tip_payout.kassenbuch_header_id, employee_tip_payout."method", employee_tip_payout.amount,
+       employee_tip_payout.created_by_employee_id, employee_tip_payout.created_at, employee_tip_payout.reverses_payout_id
+FROM employee_tip_payout
+WHERE employee_tip_payout.reverses_payout_id = :payoutId;
+
+-- One row; every column written, "method" included (its column default is never relied on). created_at is the
+-- caller's clock. The id is read back with lastInsertId().
+insert:
+INSERT INTO employee_tip_payout (zbon_id, employee_id, kassenbuch_header_id, "method", amount, created_by_employee_id,
+                                 created_at, reverses_payout_id)
+VALUES (:zBonId, :employeeId, :kassenbuchHeaderId, :method, :amount, :createdBy, :createdAt, :reversesPayoutId);

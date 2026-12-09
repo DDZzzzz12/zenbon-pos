@@ -8,20 +8,18 @@ import org.example.project.core.error.PosErrorCode
 import org.example.project.core.utils.datev.DatevAccountMappingDefaults
 import org.example.project.export.datevbuchungsstapel.DatevBuchungsstapelCsvWriter.Cell
 import org.example.project.export.datevbuchungsstapel.DatevBuchungsstapelRowGenerator
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
+import org.example.project.features.employee.domain.models.EmployeeRecord
 import org.example.project.features.kassenbuch.data.service.DatevBuchungsstapelMappingGate
 import org.example.project.features.kassenbuch.data.service.KassenbuchBuchungsstapelRowMapper
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.setup.domain.models.ShopInfo
+import org.example.project.features.setup.domain.models.ShopInfoRecord
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testKassenbuchDocuments
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.header
+import org.example.project.testutils.seed.closing.view
+import org.example.project.testutils.seed.kassenbuchEntry
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -29,28 +27,28 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
+@Tag("testdb")
 class KassenbuchBuchungsstapelMappingTest {
-    private lateinit var repository: KassenbuchRepositoryImpl
-    private lateinit var shop: ShopInfo
-    private lateinit var employee: Employee
+    private lateinit var db: TestDbScope
+    private lateinit var shop: ShopInfoRecord
+    private lateinit var employee: EmployeeRecord
     private val mapping = DatevAccountMappingDefaults.seed(Kontenrahmen.SKR03, emptyList())
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
-        repository = KassenbuchRepositoryImpl(testKassenbuchDocuments())
-        shop = TestData.createShopInfo()
-        employee = TestData.createAdmin()
+        db = TestDbScope.open()
+        shop = db.seed.shop()
+        employee = db.seed.admin()
     }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
     /** docs/datev/metro.pdf: goods 19/7 % positive, Warengutschein 19/7 % negative, cash 30,56. */
-    private fun metroHeader(): KassenbuchHeader =
-        repository.createEntry(
-            shop = shop,
-            employee = employee,
+    private fun metroHeader(): Long =
+        db.seed.kassenbuchEntry(
+            shopId = shop.shopId,
+            employeeId = employee.id,
             headerData =
                 KassenbuchDto.KassenbuchData(
                     entryType = KassenbuchEntryType.CASH_EXPENSE,
@@ -70,8 +68,8 @@ class KassenbuchBuchungsstapelMappingTest {
 
     @Test
     fun `metro invoice exports 4 mapped rows with S-H flip and Kasse netting to cash total`() {
-        transaction {
-            val rows = KassenbuchBuchungsstapelRowMapper.mapHeader(metroHeader(), mapping = mapping)
+        run {
+            val rows = KassenbuchBuchungsstapelRowMapper.mapHeader(db.seed.view(metroHeader()), mapping = mapping)
             assertEquals(4, rows.size)
             rows.forEach {
                 assertEquals(1000, it.konto, "Kasse is the Konto on every mapped line")
@@ -105,17 +103,16 @@ class KassenbuchBuchungsstapelMappingTest {
      */
     @Test
     fun `a Geldtransit books each leg on its own cash book's DATEV account`() {
-        transaction {
-            val books = CashBookRepositoryImpl()
-            val ladenkasse = books.fiscalBookFor(shop)
-            val tresor = books.create(shop, "Tresor", isFiscal = false, datevAccount = "1010")
+        run {
+            val ladenkasse = db.seed.fiscalBook(shop.shopId)
+            val tresor = db.seed.cashBook(shop.shopId, "Tresor", isFiscal = false, datevAccount = "1010")
             val outLeg =
-                transferLeg(KassenbuchEntryType.CASH_TRANSFER_OUT, "2026-09-0003", "-50.00", ladenkasse.id.value, tresor.id.value)
+                transferLeg(KassenbuchEntryType.CASH_TRANSFER_OUT, "2026-09-0003", "-50.00", ladenkasse.id, tresor.id)
             val inLeg =
-                transferLeg(KassenbuchEntryType.CASH_TRANSFER_IN, "2026-09-0001", "50.00", tresor.id.value, ladenkasse.id.value)
+                transferLeg(KassenbuchEntryType.CASH_TRANSFER_IN, "2026-09-0001", "50.00", tresor.id, ladenkasse.id)
 
-            val out = KassenbuchBuchungsstapelRowMapper.mapHeader(outLeg, mapping = mapping).single()
-            val into = KassenbuchBuchungsstapelRowMapper.mapHeader(inLeg, mapping = mapping).single()
+            val out = KassenbuchBuchungsstapelRowMapper.mapHeader(db.seed.view(outLeg), mapping = mapping).single()
+            val into = KassenbuchBuchungsstapelRowMapper.mapHeader(db.seed.view(inLeg), mapping = mapping).single()
 
             assertEquals(1000, out.konto, "the fiscal Ladenkasse keeps the mapping's Kasse account")
             assertEquals(1360, out.gegenkonto)
@@ -132,25 +129,24 @@ class KassenbuchBuchungsstapelMappingTest {
      */
     @Test
     fun `two books with the same entry number export distinct Belegfeld 1 values`() {
-        transaction {
-            val books = CashBookRepositoryImpl()
-            val ladenkasse = books.fiscalBookFor(shop)
-            val tresor = books.create(shop, "Tresor", isFiscal = false, datevAccount = "1010")
+        run {
+            val ladenkasse = db.seed.fiscalBook(shop.shopId)
+            val tresor = db.seed.cashBook(shop.shopId, "Tresor", isFiscal = false, datevAccount = "1010")
             val outLeg =
-                transferLeg(KassenbuchEntryType.CASH_TRANSFER_OUT, "2026-09-0001", "-50.00", ladenkasse.id.value, tresor.id.value)
+                transferLeg(KassenbuchEntryType.CASH_TRANSFER_OUT, "2026-09-0001", "-50.00", ladenkasse.id, tresor.id)
             val inLeg =
-                transferLeg(KassenbuchEntryType.CASH_TRANSFER_IN, "2026-09-0001", "50.00", tresor.id.value, ladenkasse.id.value)
+                transferLeg(KassenbuchEntryType.CASH_TRANSFER_IN, "2026-09-0001", "50.00", tresor.id, ladenkasse.id)
 
-            val fiscalRow = KassenbuchBuchungsstapelRowMapper.mapHeader(outLeg, mapping = mapping).single()
-            val tresorRow = KassenbuchBuchungsstapelRowMapper.mapHeader(inLeg, mapping = mapping).single()
+            val fiscalRow = KassenbuchBuchungsstapelRowMapper.mapHeader(db.seed.view(outLeg), mapping = mapping).single()
+            val tresorRow = KassenbuchBuchungsstapelRowMapper.mapHeader(db.seed.view(inLeg), mapping = mapping).single()
 
             assertEquals("2026-09-0001", fiscalRow.belegNr, "the fiscal Ladenkasse keeps its plain number")
-            assertEquals("T${tresor.id.value}-2026-09-0001", tresorRow.belegNr)
+            assertEquals("T${tresor.id}-2026-09-0001", tresorRow.belegNr)
 
             val fiscalCell = DatevBuchungsstapelRowGenerator.generate(fiscalRow, sachkontenlaenge = 4)[10]
             val tresorCell = DatevBuchungsstapelRowGenerator.generate(tresorRow, sachkontenlaenge = 4)[10]
             assertTrue(fiscalCell != tresorCell, "Belegfeld 1 must differ across books: $fiscalCell vs $tresorCell")
-            assertEquals("2026-09-0001", inLeg.belegNr, "the stored Kassenbuch number is not rewritten")
+            assertEquals("2026-09-0001", db.seed.header(inLeg).belegNr, "the stored Kassenbuch number is not rewritten")
         }
     }
 
@@ -160,10 +156,10 @@ class KassenbuchBuchungsstapelMappingTest {
         amount: String,
         bookId: Long,
         counterpartyId: Long,
-    ): KassenbuchHeader =
-        repository.createEntry(
-            shop = shop,
-            employee = employee,
+    ): Long =
+        db.seed.kassenbuchEntry(
+            shopId = shop.shopId,
+            employeeId = employee.id,
             headerData =
                 KassenbuchDto.KassenbuchData(
                     entryType = type,
@@ -180,17 +176,17 @@ class KassenbuchBuchungsstapelMappingTest {
 
     @Test
     fun `non-cash payment lines resolve via the payment type mapping`() {
-        val pt = TestData.createPaymentType(name = "CARD", isCash = false)
+        val pt = db.seed.paymentType(name = "CARD", isCash = false)
         val cardMapping =
             DatevAccountMappingDefaults.seed(
                 Kontenrahmen.SKR03,
-                listOf(DatevAccountMappingDefaults.PaymentTypeSeed(id = pt.id.value, isVoucher = false)),
+                listOf(DatevAccountMappingDefaults.PaymentTypeSeed(id = pt.id, isVoucher = false)),
             )
-        transaction {
+        run {
             val header =
-                repository.createEntry(
-                    shop = shop,
-                    employee = employee,
+                db.seed.kassenbuchEntry(
+                    shopId = shop.shopId,
+                    employeeId = employee.id,
                     headerData =
                         KassenbuchDto.KassenbuchData(
                             entryType = KassenbuchEntryType.CASH_SALE,
@@ -206,11 +202,11 @@ class KassenbuchBuchungsstapelMappingTest {
                                 vorzBetrag = "-20.0",
                                 belegtext = "TE:Unbare Zahlung: CARD",
                                 kind = KassenbuchLineKind.NON_CASH_PAYMENT,
-                                paymentTypeId = pt.id.value,
+                                paymentTypeId = pt.id,
                             ),
                         ),
                 )
-            val rows = KassenbuchBuchungsstapelRowMapper.mapHeader(header, mapping = cardMapping)
+            val rows = KassenbuchBuchungsstapelRowMapper.mapHeader(db.seed.view(header), mapping = cardMapping)
             assertEquals(2, rows.size)
 
             val standardRow = rows.single { it.umsatz.compareTo(BigDecimal("100.00")) == 0 }
@@ -228,17 +224,17 @@ class KassenbuchBuchungsstapelMappingTest {
         // i.e. an unmapped card tender was booked straight against revenue. That is the C4 defect:
         // cashless takings subtracted from turnover. There is no safe default for "which clearing
         // account does this tender settle to", so the export refuses and names the line.
-        val pt = TestData.createPaymentType(name = "CARD", isCash = false)
+        val pt = db.seed.paymentType(name = "CARD", isCash = false)
         val cardMapping =
             DatevAccountMappingDefaults.seed(
                 Kontenrahmen.SKR03,
-                listOf(DatevAccountMappingDefaults.PaymentTypeSeed(id = pt.id.value, isVoucher = false)),
+                listOf(DatevAccountMappingDefaults.PaymentTypeSeed(id = pt.id, isVoucher = false)),
             )
-        transaction {
+        run {
             val header =
-                repository.createEntry(
-                    shop = shop,
-                    employee = employee,
+                db.seed.kassenbuchEntry(
+                    shopId = shop.shopId,
+                    employeeId = employee.id,
                     headerData =
                         KassenbuchDto.KassenbuchData(
                             entryType = KassenbuchEntryType.CASH_SALE,
@@ -259,7 +255,7 @@ class KassenbuchBuchungsstapelMappingTest {
                 )
             val ex =
                 assertFailsWith<PosException> {
-                    KassenbuchBuchungsstapelRowMapper.mapHeader(header, mapping = cardMapping)
+                    KassenbuchBuchungsstapelRowMapper.mapHeader(db.seed.view(header), mapping = cardMapping)
                 }
             assertEquals(PosErrorCode.DATEV_ACCOUNT_MAPPING_REQUIRED, ex.code)
             assertTrue(ex.message!!.contains("2026-07-0102"), "the error must name the Beleg: ${ex.message}")
@@ -273,10 +269,10 @@ class KassenbuchBuchungsstapelMappingTest {
         // constants were a fixed SKR03/SKR04 mix AND put the contra account in Konto for five entry
         // types, which the exporter's cash-flow sign then inverted — a cash purchase raised the till
         // (32,94;"H";4000;1000;"Rewe Einkauf" in a real shipped export). The constants are gone.
-        transaction {
+        run {
             val ex =
                 assertFailsWith<PosException> {
-                    KassenbuchBuchungsstapelRowMapper.mapHeader(metroHeader(), mapping = null)
+                    KassenbuchBuchungsstapelRowMapper.mapHeader(db.seed.view(metroHeader()), mapping = null)
                 }
             assertEquals(PosErrorCode.DATEV_ACCOUNT_MAPPING_REQUIRED, ex.code)
             assertNamesTheRealMappingScreen(ex)

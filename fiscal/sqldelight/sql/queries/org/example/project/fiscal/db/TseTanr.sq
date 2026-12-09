@@ -1,0 +1,9 @@
+-- The TANR read model over tse_transaction: every NORMAL-mode row with a transaction number. tse_mode is bound
+-- as the TseMode name. Ordered by id so the result is deterministic; TanrContinuityAnalyzer sorts anyway.
+
+selectNormalTanrs:
+SELECT tse_transaction.tse_serial_hex, tse_transaction.tse_serial_number, tse_transaction.transaction_number,
+       tse_transaction.start_time, tse_transaction.client_id
+FROM tse_transaction
+WHERE tse_transaction.tse_mode = 'NORMAL' AND tse_transaction.transaction_number IS NOT NULL
+ORDER BY tse_transaction.id;

@@ -10,7 +10,7 @@ import java.math.BigDecimal
  * two rows — the instalment's own [dueDate], [expectedAmount] and [openAmount], and the contract's
  * [supplierId], [sepaMandateId] and tolerance band — because a matcher asking "could this direct
  * debit be this instalment?" needs both, and flattening them here keeps the ranker a pure function
- * over values rather than something that walks Exposed relations.
+ * over values rather than something that walks database relations.
  *
  * [sepaMandateId] is null on almost every contract today, and signal 3 is silent while it is. That
  * is the correct behaviour: it is the identifier that makes the signal `EXACT`, and guessing in its

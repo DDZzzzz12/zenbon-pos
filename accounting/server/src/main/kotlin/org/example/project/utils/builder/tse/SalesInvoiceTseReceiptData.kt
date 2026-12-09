@@ -2,11 +2,11 @@ package org.example.project.utils.builder.tse
 
 import org.example.project.core.domain.dto.tse.TseReceiptDataDto
 import org.example.project.export.dsfinvk.qrcode.DsfinvkQrCodeGenerator
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
+import org.example.project.features.salesinvoice.domain.models.SalesInvoiceRecord
 import org.example.project.utils.formatter.TseSerialFormat
 
 /**
- * The readable TSE data of a from-bill invoice, read off the invoice's own snapshot.
+ * The readable TSE data of a from-bill invoice, read off the invoice's own snapshot ([SalesInvoiceRecord.tse]).
  *
  * Every value comes from the snapshot's structured columns except the ClientID, which the snapshot
  * has no column for: that one is the `kassen-seriennummer` field of the stored QR payload
@@ -18,14 +18,15 @@ import org.example.project.utils.formatter.TseSerialFormat
  * receipt's QR used, and the serial through [TseSerialFormat.normalizeToHex], the fallback
  * [org.example.project.utils.formatter.serialHex] uses.
  */
-fun SalesInvoice.toTseReceiptData(): TseReceiptDataDto? {
-    val clientId = clientIdFromQrPayload(this.tseQrCodePayload) ?: return null
-    val transactionNumber = this.tseTransactionNumber ?: return null
-    val signatureCounter = this.tseSignatureCounter ?: return null
-    val signature = this.tseSignature?.takeIf { it.isNotEmpty() } ?: return null
-    val serial = TseSerialFormat.normalizeToHex(this.tseSerialNumber)?.takeIf { it.isNotEmpty() } ?: return null
-    val start = resolveStartLogTimeSeconds(this.tseStartTimestamp, this.tseTimestamp, this.tseStartTime) ?: return null
-    val end = resolveEndLogTimeSeconds(this.tseTimestamp, this.tseEndTime) ?: return null
+fun SalesInvoiceRecord.toTseReceiptData(): TseReceiptDataDto? {
+    val snapshot = this.tse
+    val clientId = clientIdFromQrPayload(snapshot.qrCodePayload) ?: return null
+    val transactionNumber = snapshot.transactionNumber ?: return null
+    val signatureCounter = snapshot.signatureCounter ?: return null
+    val signature = snapshot.signature?.takeIf { it.isNotEmpty() } ?: return null
+    val serial = TseSerialFormat.normalizeToHex(snapshot.serialNumber)?.takeIf { it.isNotEmpty() } ?: return null
+    val start = resolveStartLogTimeSeconds(snapshot.startTimestamp, snapshot.timestamp, snapshot.startTime) ?: return null
+    val end = resolveEndLogTimeSeconds(snapshot.timestamp, snapshot.endTime) ?: return null
     return TseReceiptDataDto(
         transactionNumber = transactionNumber,
         startTime = DsfinvkQrCodeGenerator.formatTimestamp(start),

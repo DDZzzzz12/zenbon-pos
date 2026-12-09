@@ -1,0 +1,62 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- reservations has no natural unique key, so a create reads its id back with EngineSql.lastInsertId().
+-- status is the enum name (VARCHAR(20)). Pages are LIMIT :limit OFFSET :offset; an unbounded page passes
+-- Int.MAX_VALUE. The optional status filter is (CAST(:status AS TEXT) IS NULL OR ...): SQLDelight rewrites a
+-- bare `= :x` to `IS ?` for a nullable parameter, which PostgreSQL rejects.
+
+selectById:
+SELECT id, customer_id, guest_name, guest_phone, party_size, reservation_date, reservation_time, duration_minutes,
+       status, notes, created_by, updated_by, created_at, updated_at, table_groups, max_tables_per_group,
+       location_preference
+FROM reservations
+WHERE id = ?;
+
+selectByDate:
+SELECT id, customer_id, guest_name, guest_phone, party_size, reservation_date, reservation_time, duration_minutes,
+       status, notes, created_by, updated_by, created_at, updated_at, table_groups, max_tables_per_group,
+       location_preference
+FROM reservations
+WHERE reservation_date = :date
+  AND (CAST(:status AS TEXT) IS NULL OR status = CAST(:status AS TEXT))
+ORDER BY reservation_time, id
+LIMIT :limit OFFSET :offset;
+
+-- :pattern is "%" + lower(term) + "%".
+search:
+SELECT id, customer_id, guest_name, guest_phone, party_size, reservation_date, reservation_time, duration_minutes,
+       status, notes, created_by, updated_by, created_at, updated_at, table_groups, max_tables_per_group,
+       location_preference
+FROM reservations
+WHERE lower(guest_name) LIKE :pattern OR lower(guest_phone) LIKE :pattern
+ORDER BY reservation_date DESC, reservation_time, id
+LIMIT :limit OFFSET :offset;
+
+insert:
+INSERT INTO reservations(customer_id, guest_name, guest_phone, party_size, reservation_date, reservation_time,
+                         duration_minutes, status, notes, created_by, updated_by, created_at, updated_at,
+                         table_groups, max_tables_per_group, location_preference)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+-- Writes the merged values whole (null clears a column); created_by and created_at stay.
+update:
+UPDATE reservations
+SET customer_id = :customerId,
+    guest_name = :guestName,
+    guest_phone = :guestPhone,
+    party_size = :partySize,
+    reservation_date = :reservationDate,
+    reservation_time = :reservationTime,
+    duration_minutes = :durationMinutes,
+    status = :status,
+    notes = :notes,
+    updated_by = :updatedBy,
+    updated_at = :updatedAt,
+    table_groups = :tableGroups,
+    max_tables_per_group = :maxTablesPerGroup,
+    location_preference = :locationPreference
+WHERE id = :id;
+
+deleteById:
+DELETE FROM reservations WHERE id = ?;

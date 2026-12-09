@@ -16,24 +16,22 @@ import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.dto.report.ZBonDto
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.domain.enums.tse.TseSigningStatus
-import org.example.project.features.audit.database.tables.TransactionAuditLogTable
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
 import org.example.project.features.terminal.domain.TSE_DISABLED_CLIENT_ID
-import org.example.project.features.tse.database.tables.TseSigningQueueTable
-import org.example.project.features.tse.database.tables.TseTransactionTable
 import org.example.project.features.zBon.domain.ClosingSigner
-import org.example.project.features.zBon.domain.models.ZBon
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TippedDayFixture
-import org.example.project.testutils.TippedDayFixture.Sale
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.SeededTippedDay.Sale
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.ClosingTippedDay
+import org.example.project.testutils.seed.closing.headers
+import org.example.project.testutils.seed.fiscal.count
+import org.example.project.testutils.seed.fiscal.transactionAuditRows
+import org.example.project.testutils.seed.testDbApp
+import org.example.project.testutils.seed.zbon.cashBookById
 import org.example.project.testutils.testJson
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -47,9 +45,11 @@ import kotlin.test.assertTrue
  * is consumed once. (testApp's TSE mode is DISABLED; this suite never mutates the singleton.)
  */
 @DisplayName("Z-Bon close from the adminApp with the TSE disabled")
+@Tag("testdb")
 class ZBonCloseTseDisabledTest {
+    private lateinit var db: TestDbScope
     private val adminWeb = "admin-web-9c2e"
-    private val fixture = TippedDayFixture("tse-disabled-till", "TDI")
+    private val fixture by lazy { ClosingTippedDay(db.seed, "tse-disabled-till", "TDI") }
     private val day = listOf(Sale("anna", "3.00"), Sale("anna", "2.00", byCard = true), Sale("bert", "4.00"))
 
     @AfterEach
@@ -66,10 +66,11 @@ class ZBonCloseTseDisabledTest {
 
     @Test
     fun `a counted closing with a cash tip payout and a daily Geldtransit succeeds and signs nothing`() =
-        testApp(setupData = {
+        testDbApp(setupData = {
+            db = it
             fixture.seed(day)
             fixture.routeTakingsToSafe()
-        }) { client ->
+        }) { client, _ ->
             try {
                 assertEquals(TseMode.DISABLED, ShopConfigurationManager.getTseMode())
                 val response =
@@ -82,30 +83,26 @@ class ZBonCloseTseDisabledTest {
                 assertEquals(HttpStatusCode.Created, response.status, response.bodyAsText())
                 val zBon = testJson.decodeFromString(ZBonDto.ZBonResponseDto.serializer(), response.bodyAsText())
                 assertEquals(1, zBon.zbonNummer, "the Z-number is consumed exactly once")
-                transaction {
-                    assertEquals(1L, ZBon.all().count())
-                    val headers = KassenbuchHeader.all().toList()
+                run {
+                    assertEquals(1L, db.count("zbon"))
+                    val headers = db.headers()
                     val aggregate = headers.single { it.isZbonAggregate }
                     assertEquals(TseSigningStatus.NOT_APPLICABLE, aggregate.tseSigningStatus)
                     val movements = headers.filterNot { it.isZbonAggregate }
                     assertTrue(movements.size >= 3, "payout, difference and Geldtransit legs were booked: ${movements.size}")
                     movements
-                        .filter { it.cashBook.isFiscal }
+                        .filter { db.seed.cashBookById(it.cashBookId).isFiscal }
                         .forEach {
                             assertEquals(TseSigningStatus.DISABLED, it.tseSigningStatus, "${it.entryType}")
-                            assertNull(it.tseTransaction)
+                            assertNull(it.tseTransactionId)
                         }
-                    assertEquals(0L, TseTransactionTable.selectAll().count(), "no TSE transaction")
-                    assertEquals(0L, TseSigningQueueTable.selectAll().count(), "nothing queued under the placeholder id")
+                    assertEquals(0L, db.count("tse_transaction"), "no TSE transaction")
+                    assertEquals(0L, db.count("tse_signing_queue"), "nothing queued under the placeholder id")
 
                     // The closing's audit row says so: the placeholder, stated as such — not a till.
-                    val audit =
-                        TransactionAuditLogTable
-                            .selectAll()
-                            .where { TransactionAuditLogTable.operation eq "CREATE_REPORT" }
-                            .single()
-                    assertEquals(adminWeb, audit[TransactionAuditLogTable.deviceId])
-                    val state = Json.parseToJsonElement(audit[TransactionAuditLogTable.afterState]!!).jsonObject
+                    val audit = db.transactionAuditRows().single { it.operation == "CREATE_REPORT" }
+                    assertEquals(adminWeb, audit.deviceId)
+                    val state = Json.parseToJsonElement(audit.afterState!!).jsonObject
                     assertEquals(TSE_DISABLED_CLIENT_ID, state["signingClientId"]!!.jsonPrimitive.content)
                     assertEquals(
                         ClosingSigner.Source.TSE_DISABLED_PLACEHOLDER.name,
@@ -119,7 +116,10 @@ class ZBonCloseTseDisabledTest {
 
     @Test
     fun `readiness reports tseDisabled with no problem for the adminApp`() =
-        testApp(setupData = { fixture.seed(day) }) { client ->
+        testDbApp(setupData = {
+            db = it
+            fixture.seed(day)
+        }) { client, _ ->
             val token = TestAuthHelper.loginAs(client, "admin", deviceId = adminWeb)
             val response = client.get("/api/z-bon/closing-readiness") { bearerAuth(token) }
             assertEquals(HttpStatusCode.OK, response.status, response.bodyAsText())

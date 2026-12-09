@@ -135,7 +135,7 @@
 
 <h3>1.2 Architektur-&Uuml;berblick</h3>
 
-<pre><code>&#x250C;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2510;     HTTP/JSON      &#x250C;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2510;     Exposed ORM     &#x250C;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2510;
+<pre><code>&#x250C;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2510;     HTTP/JSON      &#x250C;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2510;     SQL / JDBC      &#x250C;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2510;
 &#x2502;   Client     &#x2502; &#x25C4;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x25BA; &#x2502;   Server     &#x2502; &#x25C4;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x2500;&#x25BA; &#x2502;  PostgreSQL  &#x2502;
 &#x2502;  (Android/   &#x2502;                     &#x2502;   (Ktor)     &#x2502;                      &#x2502;   Datenbank  &#x2502;
 &#x2502;   Desktop)   &#x2502;                     &#x2502;              &#x2502;                      &#x2502;              &#x2502;
@@ -165,7 +165,7 @@
 
 <ul>
 <li><strong>Fehler als <code>PosException</code></strong>: Services signalisieren erwartete Fehler per <code>throw PosException(PosErrorCode, HttpStatusCode, &hellip;)</code>; der Server antwortet einheitlich im Format RFC&nbsp;7807 (<code>ProblemDetail</code> mit <code>code</code> und <code>traceId</code>). Das alte <code>Result&lt;T, DataError&gt;</code>-Muster ist in den Server-Features abgel&ouml;st und lebt nur noch in einigen Randmodulen.</li>
-<li><strong>dbQuery-Transaktionen</strong>: Services steuern die Transaktionsgrenzen via <code>dbQuery {}</code>. Repositories haben <strong>keine</strong> eigenen Transaktionen.</li>
+<li><strong>Transaktionen &uuml;ber den Transactor</strong>: Services steuern die Transaktionsgrenzen &uuml;ber den <code>Transactor</code> der Datenbank-Engine: <code>run(write = false)</code> f&uuml;r Lesezugriffe, <code>run(write = true)</code> f&uuml;r Schreibvorg&auml;nge und <code>runIndependent {}</code> f&uuml;r eine eigene, immer festgeschriebene Transaktion (etwa die Audit-Zeile eines fehlgeschlagenen Vorgangs). Repositories haben <strong>keine</strong> eigenen Transaktionen, sie laufen in der Transaktion des Aufrufers.</li>
 <li><strong>Service-Repository-Trennung</strong>: Repositories liefern Entities, Services liefern DTOs.</li>
 <li><strong>Zwei Phasen bei fiskalischen Vorg&auml;ngen</strong>: Phase&nbsp;1 schreibt Bestellung/Rechnung in einer Datenbanktransaktion (<code>REPEATABLE_READ</code>, bei Konflikt wiederholt), Phase&nbsp;2 signiert nach dem Commit mit der TSE. Die Signierpr&uuml;fung (Terminal, TSE-Modus) l&auml;uft <em>vor</em> Phase&nbsp;1, damit ein abgelehnter Vorgang nichts schreibt.</li>
 <li><strong>Geld exakt dezimal</strong>: Betr&auml;ge sind <code>BigDecimal</code> in der Datenbank (<code>DECIMAL(19,4)</code>) und Strings auf der Leitung &mdash; nie <code>Double</code>. Die Clients rechnen mit dem <code>:platform-money</code>-Modul und zeigen z.&nbsp;B. <code>16,90&nbsp;&euro;</code> an.</li>
@@ -463,14 +463,19 @@ payment (Zahlungen)
 
 <h3>4.2 Rechnungsnummern: Monatsz&auml;hler <code>bill_number_sequence</code></h3>
 
-<p><strong>Dateipfad</strong>: <code>server/.../bill/data/repository/BillRepositoryImpl.kt</code> (<code>generatedBillNumber</code>), Tabelle <code>bill_number_sequence</code> (V82)</p>
+<p><strong>Dateipfad</strong>: <code>ecr/server/.../bill/data/service/BillNumberAllocator.kt</code> (<code>ensureSeeded</code>, <code>next</code>; <code>BillRepositoryImpl.generatedBillNumber</code> delegiert dorthin), Tabelle <code>bill_number_sequence</code> (V82)</p>
 
 <p><strong>Format</strong>: <code>RE-YYMMDD-N</code> (z.B. <code>RE-260506-39</code>); <code>N</code> z&auml;hlt je Monat ab 0.</p>
 
-<pre><code>1. Zeile des Monats (period = 'YYMM') lesen: SELECT &hellip; FOR UPDATE
-   &#x2514;&#x2500; fehlt sie: anlegen (INSERT &hellip; ON CONFLICT DO NOTHING), Startwert = h&ouml;chstes
-      bereits vergebenes N des Monats + 1, sonst 0
-2. N = next_value, dann next_value = N + 1  &mdash; in der Transaktion des Belegs
+<pre><code>0. Vor der Transaktion des Belegs (ensureSeeded, eigene Transaktion):
+   fehlt die Zeile des Monats (period = 'YYMM'), wird sie unter der Sperre
+   BILL_NUMBER_SEED (3001) angelegt, Startwert = h&ouml;chstes bereits vergebenes N
+   des Monats + 1, sonst 0
+1. In der Transaktion des Belegs: UPDATE &hellip; SET next_value = next_value + 1
+   (Zeilensperre); trifft das UPDATE keine Zeile (Monatswechsel w&auml;hrend der
+   Transaktion, Forderungsausgleich der Buchhaltung), wird die Zeile dort wie in
+   Schritt 0 angelegt und erneut erh&ouml;ht
+2. Zeile lesen: N = next_value &minus; 1
 3. Commit: Nummer und Beleg sind gemeinsam gespeichert
    Rollback: auch der Z&auml;hler wird zur&uuml;ckgesetzt &rarr; keine L&uuml;cke</code></pre>
 
@@ -494,9 +499,15 @@ Commit freigegeben: f&uuml;nf parallele Belege einer Kasse ergaben im Praxistest
 
 <p><strong>Warum:</strong> Fr&uuml;her war <code>N</code> die h&ouml;chste Bestell-ID + 1, in der Bestell-Transaktion gelesen. Zwei Kellner, die im selben Moment bestellten, zogen dieselbe Nummer, und der Verlierer endete mit 500 (<code>t_order_order_number_unique</code>); der In-Process-<code>OrderNumberTracker</code> gab die Reservierung vor dem Commit frei und ist entfallen.</p>
 
-<h3>4.3 BillServiceImpl.createBillInternal() &mdash; Schritt f&uuml;r Schritt</h3>
+<h3>4.3 BillServiceImpl.writeSale() &mdash; Schritt f&uuml;r Schritt</h3>
 
-<p><strong>Dateipfad</strong>: <code>server/.../bill/data/service/BillServiceImpl.kt</code></p>
+<p><strong>Dateipfad</strong>: <code>ecr/server/.../bill/data/service/BillServiceImpl.kt</code></p>
+
+<p><strong>Ablauf von <code>createBill</code></strong>: <code>prepareBill</code> liest vor der Transaktion TSE-Modus,
+Abrechnungsrecht und W&auml;hrung und legt die Z&auml;hlerzeile des Monats an (4.2); <code>writeSale</code> schreibt den Beleg in
+einer Transaktion; nach dem Commit wird die Tischkarte gesendet, danach signiert (<code>BillSigner</code>). Die Schritte
+unten zeigen die geschriebenen Werte; geschrieben wird &uuml;ber die Repositories (<code>bills.insert</code>,
+<code>payments.insert</code>, <code>vatDetails.insertAll</code>, &hellip;), nicht &uuml;ber ORM-Entities (es gibt keine mehr).</p>
 
 <p><strong>Transaktionsisolation</strong>: <code>TRANSACTION_REPEATABLE_READ</code> (Phase&nbsp;1, bei Konflikt wiederholt)</p>
 
@@ -583,23 +594,24 @@ Schritt 8: MwSt-Validierung
   paidAmount = billAmount &minus; promotionAmount + tips
   Bei Abweichung &rarr; Validierungsfehler, die Rechnung wird nicht angelegt
 
-Schritt 9: TSE-Signierung (Kassenbeleg-V1) &mdash; Phase 2, nach dem Commit
-  bonType = AV_TRAINING (Training) oder BELEG (Normal)
-  processData = ProcessDataBuilder.build(KASSENBELEG_V1, bonType, vatDetails, payments)
-  clientId = terminalRepository.findByDeviceId(deviceId)
-  tseService.signTransaction(...)
-    &#x251C;&#x2500; Erfolg &rarr; tseSigningStatus = SIGNED
-    &#x2514;&#x2500; Fehler:
-       &#x251C;&#x2500; FAIL-Modus  &rarr; Exception &rarr; Rollback
-       &#x2514;&#x2500; QUEUE-Modus &rarr; tseSigningStatus = QUEUED, in Queue einreihen
-
-Schritt 10: Session-Pr&uuml;fung
+Schritt 9: Session-Pr&uuml;fung (in der Transaktion)
   Wenn keine OPEN-Items mehr in Session:
-    &#x251C;&#x2500; tableSessionRepository.completeSession(...)
-    &#x2514;&#x2500; NotificationService.notifyTableStatusUpdate(...)</code></pre>
+    &#x2514;&#x2500; TableSessionLifecycle.complete(...)
+  Tischkarte bauen (TableStatusCards); gesendet wird sie erst nach dem Commit
+
+Schritt 10: TSE-Signierung (Kassenbeleg-V1) &mdash; Phase 2, nach dem Commit
+  bonType = AV_TRAINING (Training) oder BELEG (Normal)
+  processData = ProcessDataBuilder.buildKassenbeleg(KassenbelegInput.forSale(...))
+    aus den in der Transaktion neu gelesenen Zeilen (bill, bill_vat_detail, payment)
+  BillSigner.signOrQueue(...): Signierung ohne offene Transaktion, danach das
+  Ergebnis in eigener Transaktion unter NonCancellable speichern
+    &#x251C;&#x2500; Erfolg &rarr; TSE-Transaktion verkn&uuml;pft, tseSigningStatus = SIGNED
+    &#x2514;&#x2500; Fehler:
+       &#x251C;&#x2500; FAIL-Modus  &rarr; 503 TSE_SIGNING_FAILED; der Beleg bleibt gespeichert
+       &#x2514;&#x2500; QUEUE-Modus &rarr; in die Nachsignier-Warteschlange einreihen</code></pre>
 
 <p><strong>Sperrung &amp; Schutz vor abgeschlossenen Sessions</strong>: <code>createBill</code>
-sperrt die Session-Zeile per <code>FOR UPDATE</code> und lehnt eine bereits
+sperrt Tisch- und Session-Zeile (wertneutrales <code>UPDATE</code>, Tisch vor Session) und lehnt eine bereits
 abgeschlossene Session mit <code>409 SESSION_ALREADY_CLOSED</code> ab &mdash; ebenso
 die Bestellerstellung und der Storno von Positionen. Damit kann keine neue
 Bestellung an eine soeben abgerechnete Session angeh&auml;ngt werden.</p>
@@ -804,10 +816,12 @@ Schritt 6: Gutscheine r&uuml;ckg&auml;ngig machen
     redeemVoucher(reverseBill, negierter Betrag)
     &rarr; Erh&ouml;ht voucher.remainingValue wieder
 
-Schritt 7: TSE-Signierung
+Schritt 7: TSE-Signierung (nach dem Commit)
   bonType = AV_TRAINING (Training) oder AV_BELEGSTORNO (Normal)
-  processData = ProcessDataBuilder.build(KASSENBELEG_V1, bonType, reversed vatDetails, original payments)
-  &rarr; Signierung mit FAIL- oder QUEUE-Modus
+  processData = ProcessDataBuilder.buildKassenbeleg(KassenbelegInput.forStorno(...))
+    (negierte MwSt-Zeilen der Storno-Rechnung, erstattete Zahlungen)
+  &rarr; Signierung mit FAIL- oder QUEUE-Modus; Signierversuch und gespeichertes
+    Ergebnis laufen unter NonCancellable (ein abgebrochener Aufruf bricht sie nicht ab)
 
 Schritt 8: Session wieder&ouml;ffnen (falls n&ouml;tig)
   Wenn session.completed == true:
@@ -855,7 +869,8 @@ Schritt 4: Neubuchung &uuml;ber den normalen Abrechnungsweg
   &#x2514;&#x2500; rebooksBill = Original
 
 Schritt 5 (nach dem Commit): TSE-Signierung, Storno zuerst, dann Neubuchung
-  (jeweils signiert oder in die Warteschlange, je nach TSE-Modus)</code></pre>
+  (jeweils signiert oder in die Warteschlange, je nach TSE-Modus; beide Versuche
+  und ihre gespeicherten Ergebnisse laufen unter NonCancellable)</code></pre>
 
 <p>Tisch und Sitzung bleiben unber&uuml;hrt. Die Antwort ist die Neubuchung.</p>
 
@@ -1044,7 +1059,7 @@ employee_zbon_payment_breakdown (Zahlungsart je Mitarbeiter)
 <p><strong>Dateipfad</strong>: <code>server/.../zBon/data/service/ZBonServiceImpl.kt</code></p>
 
 <p><strong>Transaktionsisolation</strong>: <code>TRANSACTION_REPEATABLE_READ</code>, serialisiert &uuml;ber eine Postgres-Advisory-Lock
-(<code>pg_advisory_xact_lock(1)</code>), damit nie zwei Abschl&uuml;sse gleichzeitig entstehen.</p>
+(<code>FiscalLocks.CASH_LEDGER</code>, Lock-ID 5000, <code>fiscal.cash-ledger</code>), damit nie zwei Abschl&uuml;sse gleichzeitig entstehen.</p>
 
 <pre><code>Schritt 1: Validierung
   &#x251C;&#x2500; Employee per JWT-Token laden
@@ -1298,7 +1313,7 @@ kassenbuch_line_item (Kassenbuch-Einzelposten)
 
 <h3>10.3 Saldo-Berechnung</h3>
 
-<p><strong>Dateipfad</strong>: <code>server/.../kassenbuch/data/repository/KassenbuchRepositoryImpl.kt</code></p>
+<p><strong>Dateipfad</strong>: <code>server/.../kassenbuch/data/service/KassenbuchEntryWriter.kt</code></p>
 
 <pre><code>Eingabe:
   lastBalance    = current_balance des vorherigen Headers (oder 0 bei erstem Eintrag)
@@ -1334,15 +1349,17 @@ Rechenbeispiel:
 
 <h3>10.4 belegNr-Generierung</h3>
 
-<pre><code>Algorithmus (KassenbuchRepositoryImpl.nextBelegNrBlocking):
+<pre><code>Algorithmus (KassenbuchEntryWriter.nextBelegNr):
   1. Pr&auml;fix = JJJJ-MM des aktuellen Monats
-  2. MAX(belegNr) mit diesem Pr&auml;fix im selben Kassenbuch ermitteln
-  3. N&auml;chste Nummer = laufende Nummer + 1 (vierstellig), sonst 0001
+  2. Alle belegNr mit diesem Pr&auml;fix im selben Kassenbuch lesen
+  3. N&auml;chste Nummer = numerisch h&ouml;chste laufende Nummer + 1, sonst 0001
+     (vierstellig bis 9999, danach ohne f&uuml;hrende Nullen: 10000, 10001, ...;
+     eine laufende Nummer, die keine Zahl ist, wird ignoriert)
      &rarr; z.B. "2026-09-0024"
 
 &rarr; Monatlicher Reset: Jeden Monat beginnt die Nummerierung bei 0001
 &rarr; Z&auml;hlung je Kassenbuch (Kasse und Tresor getrennt)
-&rarr; Storno eines Eintrags: belegNr "STORNO-&lt;Original&gt;"</code></pre>
+&rarr; Storno eines Eintrags: Die Storno-Buchung erh&auml;lt die n&auml;chste laufende Belegnummer; nur ihr Eigenbeleg tr&auml;gt die Nummer &bdquo;STORNO-&lt;Original-Belegnummer&gt;&ldquo;</code></pre>
 
 <h3>10.5 vorzBetrag-Formatierung</h3>
 
@@ -1415,7 +1432,7 @@ Mal deklariert. Details siehe <code>manual/tse-dokumentation.html</code>, Nachtr
 
 <h3>11.1 Einl&ouml;sung bei Rechnungserstellung</h3>
 
-<p>In <code>BillServiceImpl.createBillInternal()</code> werden Gutscheine wie folgt eingel&ouml;st:</p>
+<p>In <code>BillServiceImpl.writeSale()</code> werden Gutscheine wie folgt eingel&ouml;st:</p>
 
 <pre><code>F&uuml;r jede VoucherRedeemRequest:
   1. Gutschein per voucherNumber laden (nur INTERNAL-Quelle)
@@ -1564,7 +1581,7 @@ VoucherRedeem.find { zBonId == null AND reversedByBill == null
 <tr><td><strong>MwSt-Summe = Validierung</strong></td><td><code>&Sigma;(vatDetails.totalAmount)</code> muss <code>paidAmount</code> (OWNER) oder <code>paidAmount &minus; tips</code> (EMPLOYEE, Trinkgeld nicht steuerbar) entsprechen</td></tr>
 <tr><td><strong>Auf Rechnung</strong></td><td>Zahlungen mit <code>creates_receivable</code> sind Forderungen, keine Einnahme; der Ausgleich an der Kasse ist ein eigener Beleg ohne Umsatz, ohne &Uuml;berzahlung</td></tr>
 <tr><td><strong>Storno / Zahlartwechsel</strong></td><td>Nicht nach dem Z-Bon des Tages, nicht auf einem Storno-Beleg, nicht bei ausgestellter Ausgangsrechnung; Zahlartwechsel = Storno + Neubuchung (nicht f&uuml;r Gutscheinverk&auml;ufe und Forderungsausgleiche); Berechtigung <code>BILL_VOID</code> bzw. <code>BILL_CHANGE_PAYMENT</code> (per Manager-PIN leihbar)</td></tr>
-<tr><td><strong>L&uuml;ckenlose Nummernvergabe</strong></td><td>Monatsz&auml;hler <code>bill_number_sequence</code> (FOR UPDATE) verhindert doppelte Rechnungsnummern bei Nebenl&auml;ufigkeit; Restkonflikt = 409</td></tr>
+<tr><td><strong>L&uuml;ckenlose Nummernvergabe</strong></td><td>Monatsz&auml;hler <code>bill_number_sequence</code> (Zeilensperre per <code>UPDATE</code>) verhindert doppelte Rechnungsnummern bei Nebenl&auml;ufigkeit; Restkonflikt = 409</td></tr>
 <tr><td><strong>REPEATABLE_READ + Wiederholung</strong></td><td>Rechnungserstellung, -storno und Zahlartwechsel in <code>REPEATABLE_READ</code>, bei Konflikt automatisch wiederholt</td></tr>
 </table>
 
@@ -1635,14 +1652,14 @@ VoucherRedeem.find { zBonId == null AND reversedByBill == null
 <tr><td>ProcessDataBuilder</td><td><code>server/.../utils/builder/ProcessDataBuilder.kt</code></td></tr>
 <tr><td>DecimalFormatter</td><td><code>server/.../utils/formatter/DecimalFormatter.kt</code></td></tr>
 <tr><td>ZBonServiceImpl</td><td><code>server/.../zBon/data/service/ZBonServiceImpl.kt</code></td></tr>
-<tr><td>ZBonRepositoryImpl</td><td><code>server/.../zBon/data/repository/ZBonRepositoryImpl.kt</code></td></tr>
+<tr><td>ZBonRecordRepositoryImpl</td><td><code>server/.../zBon/data/repository/ZBonRecordRepositoryImpl.kt</code></td></tr>
 <tr><td>ZBonTable</td><td><code>server/.../zBon/database/tables/ZBonTable.kt</code></td></tr>
 <tr><td>VatGroupTable</td><td><code>server/.../zBon/database/tables/VatGroupTable.kt</code></td></tr>
 <tr><td>ZBonPaymentSummaryTable</td><td><code>server/.../zBon/database/tables/ZBonPaymentSummaryTable.kt</code></td></tr>
 <tr><td>EmployeeZBonSummaryTable</td><td><code>server/.../zBon/database/tables/EmployeeZBonSummaryTable.kt</code></td></tr>
 <tr><td>EmployeeZBonPaymentBreakdownTable</td><td><code>server/.../zBon/database/tables/EmployeeZBonPaymentBreakdownTable.kt</code></td></tr>
 <tr><td>KassenbuchServiceImpl</td><td><code>server/.../kassenbuch/data/service/KassenbuchServiceImpl.kt</code></td></tr>
-<tr><td>KassenbuchRepositoryImpl</td><td><code>server/.../kassenbuch/data/repository/KassenbuchRepositoryImpl.kt</code></td></tr>
+<tr><td>KassenbuchEntryWriter</td><td><code>server/.../kassenbuch/data/service/KassenbuchEntryWriter.kt</code></td></tr>
 <tr><td>KassenbuchHeaderTable</td><td><code>server/.../kassenbuch/database/tables/KassenbuchHeaderTable.kt</code></td></tr>
 <tr><td>KassenbuchLineItemTable</td><td><code>server/.../kassenbuch/database/tables/KassenbuchLineItemTable.kt</code></td></tr>
 <tr><td>KassenbuchEntryType</td><td><code>ecr/api/.../core/domain/enums/kassenbuch/KassenbuchEntryType.kt</code></td></tr>

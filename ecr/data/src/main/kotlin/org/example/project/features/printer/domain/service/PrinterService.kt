@@ -20,7 +20,6 @@ import org.example.project.core.domain.dto.order.OrderItemDto
 import org.example.project.core.domain.dto.printer.PrinterDto
 import org.example.project.core.domain.dto.setup.ShopHeaderData
 import org.example.project.core.domain.enums.setup.Language
-import org.example.project.features.employee.domain.models.Employee
 
 /**
  * Printer service for high-level print operations.
@@ -31,17 +30,22 @@ import org.example.project.features.employee.domain.models.Employee
  * - Printer selection (USB/Network)
  * - Print execution
  * - Audit trail logging
+ *
+ * Every method reads the printer configuration in one transaction, prints with none open and
+ * records the job in another, so a printer that blocks pins no connection. Callers must not
+ * wrap a call in a transaction of their own: the print would then run inside it.
  */
 interface PrinterService {
     /**
      * Print a bill to a thermal printer.
      *
      * Returns a PrintResponseDto. Hardware-I/O failures populate `success=false` with the
-     * failure message; configuration / not-found errors throw PosException.
+     * failure message; configuration / not-found errors throw PosException. [printedBy] is the
+     * employee number recorded on the print job.
      */
     suspend fun printBill(
         bill: BillDto.BillResponseDto,
-        employee: Employee,
+        printedBy: String,
         printerId: Long? = null,
         bewirtungsbeleg: Boolean = false,
     ): PrinterDto.PrintResponseDto

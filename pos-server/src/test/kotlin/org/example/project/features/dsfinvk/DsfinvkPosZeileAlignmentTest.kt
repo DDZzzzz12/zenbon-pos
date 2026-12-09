@@ -4,21 +4,15 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.bill.TipRecipient
 import org.example.project.core.domain.enums.order.ItemStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.order.domain.models.ItemExtras
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -32,79 +26,80 @@ import kotlin.test.assertTrue
  * Rabatt line, an item-specific promotion folded inline, or a multi-rate owner tip
  * consumed extra numbers.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K POS_ZEILE alignment across child files (H11)")
 class DsfinvkPosZeileAlignmentTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
     fun `child rows point at the correct lines csv positions despite an interleaved Rabatt line`() {
         var bonId = ""
         var item2Id = 0L
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            val zBon = TestData.createZBonFullDay(shop, admin, nummer = 1L)
-            val tws = TestData.createTableWithSession("ALGN1")
-            val session = TableSession.findById(tws.session.id)!!
-            val now = currentTimeStamp()
-            val bill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "9001"
-                    this.billAmount = BigDecimal("14.00")
-                    this.paidAmount = BigDecimal("16.00")
-                    this.tips = BigDecimal("2.00")
-                    this.tipRecipient = TipRecipient.EMPLOYEE
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
-            bonId = "B-${bill.id.value}"
-            val cat = TestData.createCategory("Algn Cat").id.value
-            // item1: discounted (10 → 9) → lines.csv: item1=1, Rabatt=2
-            OrderItem.new {
-                this.session = session
-                this.product = TestData.createProduct(cat, "Pizza", "PIZ")
-                this.unitPrice = BigDecimal("10.00")
-                this.finalPrice = BigDecimal("9.00")
-                this.discount = BigDecimal("0.90")
-                this.vat = TestData.createDefaultVatRates()[0]
-                this.itemStatus = ItemStatus.PAID
-                this.takeAway = false
-                this.bill = bill
-            }
-            // item2 with a priced extra → lines.csv: item2=3; tip=4
-            val item2 =
-                OrderItem.new {
-                    this.session = session
-                    this.product = TestData.createProduct(cat, "Pasta", "PAS")
-                    this.unitPrice = BigDecimal("4.00")
-                    this.finalPrice = BigDecimal("5.00")
-                    this.vat = TestData.createDefaultVatRates()[0]
-                    this.itemStatus = ItemStatus.PAID
-                    this.takeAway = false
-                    this.bill = bill
-                }
-            item2Id = item2.id.value
-            ItemExtras.new {
-                this.orderItem = item2
-                this.optionNameSnapshot = "Extra Käse"
-                this.priceDeltaSnapshot = BigDecimal("1.00")
-                this.groupNameSnapshot = "Extras"
-                this.quantity = 1
-            }
-        }
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val zBon = db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
+        val tws = db.seed.tableSession("ALGN1")
+        val session = tws.sessionId
+        val now = currentTimeStamp()
+        val bill =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "9001",
+                billAmount = BigDecimal("14.00"),
+                paidAmount = BigDecimal("16.00"),
+                tips = BigDecimal("2.00"),
+                tipRecipient = TipRecipient.EMPLOYEE,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
+        bonId = "B-$bill"
+        val cat = db.seed.category("Algn Cat").id
+        // item1: discounted (10 → 9) → lines.csv: item1=1, Rabatt=2
+        db.fiscal.orderItem(
+            sessionId = session,
+            productId = db.seed.createProduct(cat, "Pizza", "PIZ").id,
+            unitPrice = BigDecimal("10.00"),
+            finalPrice = BigDecimal("9.00"),
+            discount = BigDecimal("0.90"),
+            vatId = db.seed.defaultVatRates()[0],
+            itemStatus = ItemStatus.PAID,
+            takeAway = false,
+            billId = bill,
+        )
+        // item2 with a priced extra → lines.csv: item2=3; tip=4
+        val item2 =
+            db.fiscal.orderItem(
+                sessionId = session,
+                productId = db.seed.createProduct(cat, "Pasta", "PAS").id,
+                unitPrice = BigDecimal("4.00"),
+                finalPrice = BigDecimal("5.00"),
+                vatId = db.seed.defaultVatRates()[0],
+                itemStatus = ItemStatus.PAID,
+                takeAway = false,
+                billId = bill,
+            )
+        item2Id = item2
+        db.fiscal.itemExtra(
+            orderItemId = item2,
+            optionNameSnapshot = "Extra Käse",
+            priceDeltaSnapshot = BigDecimal("1.00"),
+            groupNameSnapshot = "Extras",
+            quantity = 1,
+        )
 
         val zip =
             runBlocking {

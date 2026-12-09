@@ -20,16 +20,6 @@ import org.example.project.core.domain.enums.auth.Capability
  * Service interface for Voucher business operations.
  */
 interface VoucherService {
-    suspend fun getAllVouchers(
-        limit: Int? = null,
-        offset: Int = 0,
-        includeRedeemed: Boolean = true,
-    ): List<VoucherDto.VoucherResponseDto>
-
-    suspend fun getVoucherById(id: Long): VoucherDto.VoucherResponseDto
-
-    suspend fun getVoucherByNumber(voucherNumber: String): VoucherDto.VoucherResponseDto
-
     suspend fun getActiveVouchers(
         limit: Int? = null,
         offset: Int = 0,
@@ -56,11 +46,6 @@ interface VoucherService {
         request: VoucherDto.CreateVoucherRequestDto,
         actorCapabilities: Set<Capability>,
     ): VoucherDto.VoucherResponseDto
-
-    suspend fun voucherNumberExists(
-        voucherNumber: String,
-        excludeId: Long? = null,
-    ): Boolean
 
     suspend fun getVoucherStatistics(employeeId: String?): VoucherDto.VoucherStatisticsDto
 

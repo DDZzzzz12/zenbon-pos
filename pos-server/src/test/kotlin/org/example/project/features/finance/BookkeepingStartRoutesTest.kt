@@ -11,10 +11,11 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import org.example.project.core.domain.dto.finance.BookkeepingStartDto
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -31,28 +32,29 @@ import kotlin.test.assertTrue
  * banner the operator has to be able to come back to, and be cleared only by an explicit
  * acknowledgement or by choosing a date.
  */
+@Tag("testdb")
 @DisplayName("Buchungsbeginn Routes")
 class BookkeepingStartRoutesTest {
     private val path = "/api/finance/bookkeeping-start"
 
-    private fun setup() {
-        TestData.createShopInfo()
-        TestData.createManager()
-        TestData.createCashier()
+    private fun setup(db: TestDbScope) {
+        db.seed.shop()
+        db.seed.manager()
+        db.seed.cashier()
     }
 
     private fun body(text: String): BookkeepingStartDto.ResponseDto = testJson.decodeFromString(text)
 
     @Test
     fun `reading it without a token is 401`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             assertEquals(HttpStatusCode.Unauthorized, client.get(path).status)
         }
     }
 
     @Test
     fun `reading it as a cashier is 403`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsCashier(client)
             assertEquals(HttpStatusCode.Forbidden, client.get(path) { bearerAuth(token) }.status)
         }
@@ -60,7 +62,7 @@ class BookkeepingStartRoutesTest {
 
     @Test
     fun `acknowledging it as a cashier is 403`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsCashier(client)
             assertEquals(
                 HttpStatusCode.Forbidden,
@@ -71,7 +73,7 @@ class BookkeepingStartRoutesTest {
 
     @Test
     fun `repeated reads report the same unacknowledged date`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
 
             val first = client.get(path) { bearerAuth(token) }
@@ -89,7 +91,7 @@ class BookkeepingStartRoutesTest {
 
     @Test
     fun `acknowledging it clears the flag for good`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
 
             val response = client.post("$path/acknowledge") { bearerAuth(token) }
@@ -103,7 +105,7 @@ class BookkeepingStartRoutesTest {
 
     @Test
     fun `a manager can replace it`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
 
             val response =
@@ -125,7 +127,7 @@ class BookkeepingStartRoutesTest {
 
     @Test
     fun `a German-formatted date is 400`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
 
             val response =

@@ -11,8 +11,9 @@ import io.ktor.http.contentType
 import kotlinx.serialization.json.Json
 import org.example.project.core.domain.dto.bank.BankAccountDto
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.testDbApp
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -22,6 +23,9 @@ import kotlin.test.assertTrue
  * suppliers: the seeder and an operator can both produce the same IBAN, and an unguarded
  * unique-index violation surfaces as a bare 500.
  */
+@Tag("testdb")
+@Tag("testdb")
+@Tag("testdb")
 class BankAccountRoutesTest {
     private val json =
         Json {
@@ -29,21 +33,21 @@ class BankAccountRoutesTest {
             isLenient = true
         }
 
-    private fun baseData() {
-        TestData.createShopInfo()
-        TestData.createAdmin()
-        TestData.createManager()
+    private fun baseData(db: TestDbScope) {
+        db.seed.shop()
+        db.seed.admin()
+        db.seed.manager()
     }
 
     @Test
     fun `listing accounts requires authentication`() =
-        testApp(setupData = { baseData() }) { client ->
+        testDbApp(setupData = { baseData(it) }) { client, _ ->
             assertEquals(HttpStatusCode.Unauthorized, client.get("/api/bank-accounts").status)
         }
 
     @Test
     fun `a manager can create and list an account`() =
-        testApp(setupData = { baseData() }) { client ->
+        testDbApp(setupData = { baseData(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             val created =
                 client.post("/api/bank-accounts") {
@@ -63,7 +67,7 @@ class BankAccountRoutesTest {
             val listed = client.get("/api/bank-accounts") { bearerAuth(token) }
             assertEquals(HttpStatusCode.OK, listed.status)
             val body = json.decodeFromString<BankAccountDto.ListResponseDto>(listed.bodyAsText())
-            // The shop seeded by TestData may carry an IBAN of its own, so match rather than count.
+            // The seeded shop may carry an IBAN of its own, so match rather than count.
             val account = body.items.first { it.bankName == "DKB" }
             // Stored canonically: the spacing a bank prints must not create a second account.
             assertEquals("DE02120300000000202051", account.iban)
@@ -73,7 +77,7 @@ class BankAccountRoutesTest {
 
     @Test
     fun `a duplicate IBAN is rejected with 409`() =
-        testApp(setupData = { baseData() }) { client ->
+        testDbApp(setupData = { baseData(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             val body =
                 json.encodeToString(
@@ -110,7 +114,7 @@ class BankAccountRoutesTest {
 
     @Test
     fun `a blank IBAN is rejected with 400`() =
-        testApp(setupData = { baseData() }) { client ->
+        testDbApp(setupData = { baseData(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
             val response =
                 client.post("/api/bank-accounts") {

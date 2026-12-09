@@ -1,0 +1,89 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- redeem_amount is numeric(10,2) (adapter scale 2). The employee of a redemption is the employee of the
+-- bill its payment belongs to, cast to text so the uuid column reads the same on every engine.
+
+-- Newest first; redemptions at one instant newest id first.
+selectHistory:
+SELECT voucher_redeem.id, voucher_redeem.redeem_amount, voucher_redeem.redeemed_at, bill.bill_number,
+       CAST(bill.employee_id AS TEXT) AS employee_id
+FROM voucher_redeem
+JOIN payment ON payment.id = voucher_redeem.payment_id
+JOIN bill ON bill.id = payment.bill_id
+WHERE voucher_redeem.voucher_id = ?
+ORDER BY voucher_redeem.redeemed_at DESC, voucher_redeem.id DESC;
+
+-- Both bounds inclusive. A legacy redemption has no voucher row (voucher_id NULL), so its values are NULL.
+-- rb is the Storno bill that reversed the redemption, if any.
+selectRedeemedBetween:
+SELECT voucher_redeem.id, voucher_redeem.voucher_number, voucher_redeem.redeem_amount, voucher_redeem.redeemed_at,
+       voucher.original_value, voucher.remaining_value, bill.bill_number,
+       CAST(bill.employee_id AS TEXT) AS employee_id,
+       rb.bill_number AS reversed_by_bill_number, rb.storno_reason AS reversal_reason
+FROM voucher_redeem
+JOIN payment ON payment.id = voucher_redeem.payment_id
+JOIN bill ON bill.id = payment.bill_id
+LEFT JOIN voucher ON voucher.id = voucher_redeem.voucher_id
+LEFT JOIN bill rb ON rb.id = voucher_redeem.reversed_by_bill_id
+WHERE voucher_redeem.redeemed_at >= :start
+  AND voucher_redeem.redeemed_at <= :end
+ORDER BY voucher_redeem.redeemed_at, voucher_redeem.id;
+
+-- A new redemption: not in a Z-Bon yet, not reversed. The id is read back with EngineSql.lastInsertId().
+insert:
+INSERT INTO voucher_redeem(voucher_id, payment_id, redeem_amount, redeemed_at, voucher_type, voucher_number)
+VALUES (?, ?, ?, ?, ?, ?);
+
+selectById:
+SELECT id, voucher_id, payment_id, redeem_amount, redeemed_at, voucher_type, voucher_number, zbon_id,
+       reversed_by_bill_id
+FROM voucher_redeem
+WHERE id = ?;
+
+-- The redemptions of the given payments; the repository keeps the lowest id per payment.
+selectByPaymentIds:
+SELECT id, voucher_id, payment_id, redeem_amount, redeemed_at, voucher_type, voucher_number, zbon_id,
+       reversed_by_bill_id
+FROM voucher_redeem
+WHERE payment_id IN :paymentIds
+ORDER BY payment_id, id;
+
+-- Stamps the given redemptions as reversed by a Storno bill (what the Z-Bon and DSFinV-K read).
+markReversed:
+UPDATE voucher_redeem
+SET reversed_by_bill_id = :reversedByBillId
+WHERE id IN :ids;
+
+-- The Z-Bon closing's redemptions: standing (not reversed by a Storno), in no closing yet, redeemed strictly inside
+-- (:start, :end); by id. A reversed redemption never matches, so it keeps zbon_id NULL for good.
+selectStandingUnclosedIdsIn:
+SELECT voucher_redeem.id
+FROM voucher_redeem
+WHERE voucher_redeem.zbon_id IS NULL
+  AND voucher_redeem.reversed_by_bill_id IS NULL
+  AND voucher_redeem.redeemed_at > :start
+  AND voucher_redeem.redeemed_at < :end
+ORDER BY voucher_redeem.id;
+
+-- The closing's stamp: writes zbon_id of exactly the given redemptions and nothing else.
+stampZBon:
+UPDATE voucher_redeem
+SET zbon_id = :zBonId
+WHERE voucher_redeem.id IN :ids;
+
+-- The redemptions of one closing, by id.
+selectByZBon:
+SELECT id, voucher_id, payment_id, redeem_amount, redeemed_at, voucher_type, voucher_number, zbon_id,
+       reversed_by_bill_id
+FROM voucher_redeem
+WHERE voucher_redeem.zbon_id = :zBonId
+ORDER BY voucher_redeem.id;
+
+-- The redemptions the given Storno bills reversed (reversed_by_bill_id), by id.
+selectReversedByBills:
+SELECT id, voucher_id, payment_id, redeem_amount, redeemed_at, voucher_type, voucher_number, zbon_id,
+       reversed_by_bill_id
+FROM voucher_redeem
+WHERE voucher_redeem.reversed_by_bill_id IN :billIds
+ORDER BY voucher_redeem.id;

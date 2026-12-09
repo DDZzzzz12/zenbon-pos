@@ -1,0 +1,152 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<archive xmlns="http://xml.datev.de/bedi/tps/document/v06.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://xml.datev.de/bedi/tps/document/v06.0 Document_v060.xsd" version="6.0" generatingSystem="POS-KMP">
+  <header>
+    <date><export-created></date>
+    <description>DATEV XML Kassenbuch Export 2026-03-01 bis 2026-03-31</description>
+    <consultantNumber>12345</consultantNumber>
+    <clientNumber>67890</clientNumber>
+    <clientName>Test Shop</clientName>
+  </header>
+  <content>
+    <document>
+      <extension xsi:type="cashLedger" datafile="Kasse_20260302_1.xml">
+        <property key="1" value="2026-03"/>
+        <property key="3" value="Kasse"/>
+      </extension>
+      <extension xsi:type="File" name="beleg-1.pdf"/>
+    </document>
+    <document>
+      <extension xsi:type="cashLedger" datafile="Kasse_20260302_10.xml">
+        <property key="1" value="2026-03"/>
+        <property key="3" value="Kasse"/>
+      </extension>
+      <extension xsi:type="File" name="Eigenbeleg_NrSTORNO-2026-03-0003_<rundate>_<pdfhash4>.pdf"/>
+    </document>
+    <document>
+      <extension xsi:type="cashLedger" datafile="Kasse_20260302_11.xml">
+        <property key="1" value="2026-03"/>
+        <property key="3" value="Kasse"/>
+      </extension>
+      <extension xsi:type="File" name="copy-of-beleg-3.pdf"/>
+    </document>
+    <document>
+      <extension xsi:type="cashLedger" datafile="Kasse_20260302_12.xml">
+        <property key="1" value="2026-03"/>
+        <property key="3" value="Kasse"/>
+      </extension>
+      <extension xsi:type="File" name="Eigenbeleg_Nr2026-03-0012_<rundate>_<pdfhash4>.pdf"/>
+    </document>
+    <document>
+      <extension xsi:type="cashLedger" datafile="Kasse_20260302_13.xml">
+        <property key="1" value="2026-03"/>
+        <property key="3" value="Kasse"/>
+      </extension>
+      <extension xsi:type="File" name="Eigenbeleg_Nr2026-03-0013_<rundate>_<pdfhash4>.pdf"/>
+    </document>
+    <document>
+      <extension xsi:type="cashLedger" datafile="Kasse_20260302_14.xml">
+        <property key="1" value="2026-03"/>
+        <property key="3" value="Kasse"/>
+      </extension>
+      <extension xsi:type="File" name="Eigenbeleg_Nr2026-03-0001_<rundate>_<pdfhash4>.pdf"/>
+    </document>
+    <document>
+      <extension xsi:type="cashLedger" datafile="Kasse_20260302_15.xml">
+        <property key="1" value="2026-03"/>
+        <property key="3" value="Kasse"/>
+      </extension>
+      <extension xsi:type="File" name="beleg-11.pdf"/>
+    </document>
+    <document>
+      <extension xsi:type="cashLedger" datafile="Kasse_20260302_16.xml">
+        <property key="1" value="2026-03"/>
+        <property key="3" value="Kasse"/>
+      </extension>
+      <extension xsi:type="File" name="ZBon_Nr1_<rundate>_<pdfhash4>.pdf"/>
+    </document>
+    <document>
+      <extension xsi:type="cashLedger" datafile="Kasse_20260302_17.xml">
+        <property key="1" value="2026-03"/>
+        <property key="3" value="Kasse"/>
+      </extension>
+      <extension xsi:type="File" name="Eigenbeleg_Nr2026-03-0016_<rundate>_<pdfhash4>.pdf"/>
+    </document>
+    <document>
+      <extension xsi:type="cashLedger" datafile="Kasse_20260302_18.xml">
+        <property key="1" value="2026-03"/>
+        <property key="3" value="Kasse"/>
+      </extension>
+      <extension xsi:type="File" name="Eigenbeleg_Nr2026-03-0002_<rundate>_<pdfhash4>.pdf"/>
+    </document>
+    <document>
+      <extension xsi:type="cashLedger" datafile="Kasse_20260302_2.xml">
+        <property key="1" value="2026-03"/>
+        <property key="3" value="Kasse"/>
+      </extension>
+      <extension xsi:type="File" name="beleg-2.pdf"/>
+    </document>
+    <document>
+      <extension xsi:type="cashLedger" datafile="Kasse_20260302_3.xml">
+        <property key="1" value="2026-03"/>
+        <property key="3" value="Kasse"/>
+      </extension>
+      <extension xsi:type="File" name="beleg-3.pdf"/>
+    </document>
+    <document>
+      <extension xsi:type="cashLedger" datafile="Kasse_20260302_4.xml">
+        <property key="1" value="2026-03"/>
+        <property key="3" value="Kasse"/>
+      </extension>
+      <extension xsi:type="File" name="beleg-4.pdf"/>
+    </document>
+    <document>
+      <extension xsi:type="cashLedger" datafile="Kasse_20260302_5.xml">
+        <property key="1" value="2026-03"/>
+        <property key="3" value="Kasse"/>
+      </extension>
+      <extension xsi:type="File" name="beleg-5.pdf"/>
+    </document>
+    <document>
+      <extension xsi:type="cashLedger" datafile="Kasse_20260302_6.xml">
+        <property key="1" value="2026-03"/>
+        <property key="3" value="Kasse"/>
+      </extension>
+      <extension xsi:type="File" name="beleg-6.pdf"/>
+    </document>
+    <document>
+      <extension xsi:type="cashLedger" datafile="Kasse_20260302_7.xml">
+        <property key="1" value="2026-03"/>
+        <property key="3" value="Kasse"/>
+      </extension>
+      <extension xsi:type="File" name="beleg-7.pdf"/>
+    </document>
+    <document>
+      <extension xsi:type="cashLedger" datafile="Kasse_20260302_8.xml">
+        <property key="1" value="2026-03"/>
+        <property key="3" value="Kasse"/>
+      </extension>
+      <extension xsi:type="File" name="beleg-8.pdf"/>
+    </document>
+    <document>
+      <extension xsi:type="cashLedger" datafile="Kasse_20260302_9.xml">
+        <property key="1" value="2026-03"/>
+        <property key="3" value="Kasse"/>
+      </extension>
+      <extension xsi:type="File" name="beleg-9.pdf"/>
+    </document>
+    <document>
+      <extension xsi:type="cashLedger" datafile="Kasse_20260303_1.xml">
+        <property key="1" value="2026-03"/>
+        <property key="3" value="Kasse"/>
+      </extension>
+      <extension xsi:type="File" name="beleg-12.pdf"/>
+    </document>
+    <document>
+      <extension xsi:type="cashLedger" datafile="Kasse_20260303_2.xml">
+        <property key="1" value="2026-03"/>
+        <property key="3" value="Kasse"/>
+      </extension>
+      <extension xsi:type="File" name="Eigenbeleg_Nr2026-03-0018_<rundate>_<pdfhash4>.pdf"/>
+    </document>
+  </content>
+</archive>

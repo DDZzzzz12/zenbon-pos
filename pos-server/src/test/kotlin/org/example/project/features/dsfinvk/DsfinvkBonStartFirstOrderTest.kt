@@ -4,22 +4,17 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.order.OrderStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.order.domain.models.Orders
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.features.employee.domain.models.EmployeeRecord
+import org.example.project.features.setup.domain.models.ShopInfoRecord
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShopOrNull
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -50,15 +45,20 @@ import kotlin.test.assertEquals
  * exists precisely to produce past periods on demand. `bill.startTime` keeps its own honest
  * meaning (when the table was occupied), which Statistics reads as the revenue date.
  */
+@Tag("testdb")
 @DisplayName("BON_START is the first order's capture time (M9 / Anhang E p. 85)")
 class DsfinvkBonStartFirstOrderTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
-    fun setup() = TestDatabase.setup()
+    fun setup() {
+        db = FiscalTestDb.open()
+    }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
     @Test
     fun `BON_START is the first order, not the moment the table was opened`() {
@@ -68,35 +68,32 @@ class DsfinvkBonStartFirstOrderTest {
         val paid = LocalDateTime(2026, 7, 15, 20, 30, 0)
 
         var billId = 0L
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
-            val now = currentTimeStamp()
-            val zBon = zBon(shop, admin, now)
+        val admin = db.seed.admin()
+        val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
+        val now = currentTimeStamp()
+        val zBon = zBon(shop, admin, now)
 
-            val tws = TestData.createTableWithSession("BST1")
-            val session = TableSession.findById(tws.session.id)!!
-            session.startTime = tableOpened
+        val tws = db.seed.tableSession("BST1")
+        val session = tws.sessionId
+        db.seed.rows.update("table_session", mapOf("start_time" to tableOpened), mapOf("table_session_id" to session))
 
-            // Deliberately inserted out of order: the export must pick the EARLIEST capture,
-            // not whichever row the database happens to return first.
-            order(session, admin, secondOrder, "O-2")
-            order(session, admin, firstOrder, "O-1")
+        // Deliberately inserted out of order: the export must pick the EARLIEST capture,
+        // not whichever row the database happens to return first.
+        order(session, admin, secondOrder, "O-2")
+        order(session, admin, firstOrder, "O-1")
 
-            billId =
-                Bill
-                    .new {
-                        this.employeeId = admin
-                        this.tableSession = session
-                        this.billNumber = "BST-1"
-                        this.billAmount = BigDecimal("10.00")
-                        this.paidAmount = BigDecimal("10.00")
-                        this.tips = BigDecimal.ZERO
-                        this.startTime = session.startTime
-                        this.endTime = paid
-                        this.zBon = zBon
-                    }.id.value
-        }
+        billId =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "BST-1",
+                billAmount = BigDecimal("10.00"),
+                paidAmount = BigDecimal("10.00"),
+                tips = BigDecimal.ZERO,
+                startTime = tableOpened,
+                endTime = paid,
+                zBonId = zBon,
+            )
 
         val row = exportRow(billId)
 
@@ -123,28 +120,25 @@ class DsfinvkBonStartFirstOrderTest {
         val start = LocalDateTime(2026, 7, 16, 9, 0, 0)
 
         var billId = 0L
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
-            val now = currentTimeStamp()
-            val zBon = zBon(shop, admin, now)
-            val tws = TestData.createTableWithSession("BST2")
-            val session = TableSession.findById(tws.session.id)!!
+        val admin = db.seed.admin()
+        val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
+        val now = currentTimeStamp()
+        val zBon = zBon(shop, admin, now)
+        val tws = db.seed.tableSession("BST2")
+        val session = tws.sessionId
 
-            billId =
-                Bill
-                    .new {
-                        this.employeeId = admin
-                        this.tableSession = session
-                        this.billNumber = "BST-2"
-                        this.billAmount = BigDecimal("5.00")
-                        this.paidAmount = BigDecimal("5.00")
-                        this.tips = BigDecimal.ZERO
-                        this.startTime = start
-                        this.endTime = start
-                        this.zBon = zBon
-                    }.id.value
-        }
+        billId =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "BST-2",
+                billAmount = BigDecimal("5.00"),
+                paidAmount = BigDecimal("5.00"),
+                tips = BigDecimal.ZERO,
+                startTime = start,
+                endTime = start,
+                zBonId = zBon,
+            )
 
         assertEquals(
             "2026-07-16T09:00:00",
@@ -155,43 +149,43 @@ class DsfinvkBonStartFirstOrderTest {
     }
 
     private fun order(
-        session: TableSession,
-        employee: org.example.project.features.employee.domain.models.Employee,
+        session: Long,
+        employee: EmployeeRecord,
         at: LocalDateTime,
         number: String,
-    ) = Orders.new {
-        this.orderNumber = number
-        this.employee = employee
-        this.tableSession = session
-        this.orderTime = at
-        this.orderTotal = BigDecimal("5.00")
-        this.orderStatus = OrderStatus.COMPLETED
-    }
+    ) = db.fiscal.order(
+        orderNumber = number,
+        employeeId = employee.id,
+        tableSessionId = session,
+        orderTime = at,
+        orderTotal = BigDecimal("5.00"),
+        orderStatus = OrderStatus.COMPLETED,
+    )
 
     private fun zBon(
-        shop: ShopInfo,
-        admin: org.example.project.features.employee.domain.models.Employee,
+        shop: ShopInfoRecord,
+        admin: EmployeeRecord,
         now: LocalDateTime,
-    ) = ZBon.new {
-        this.shopInfo = shop
-        this.employee = admin
-        this.startTime = now
-        this.endTime = now
-        this.cancelledAmount = BigDecimal.ZERO
-        this.totalDiscounts = BigDecimal.ZERO
-        this.totalPosRevenue = BigDecimal.ZERO
-        this.adminTip = BigDecimal.ZERO
-        this.openingBalance = BigDecimal.ZERO
-        this.expenses = BigDecimal.ZERO
-        this.cashRevenue = BigDecimal.ZERO
-        this.closingBalance = BigDecimal.ZERO
-        this.createdAt = now
-        this.trainingRevenue = BigDecimal.ZERO
-        this.trainingBillCount = 0
-        this.refundAmount = BigDecimal.ZERO
-        this.stornoBillCount = 0
-        this.zbonNummer = 1L
-    }
+    ) = db.fiscal.zBon(
+        shopId = shop.shopId,
+        employeeId = admin.id,
+        startTime = now,
+        endTime = now,
+        cancelledAmount = BigDecimal.ZERO,
+        totalDiscounts = BigDecimal.ZERO,
+        totalPosRevenue = BigDecimal.ZERO,
+        adminTip = BigDecimal.ZERO,
+        openingBalance = BigDecimal.ZERO,
+        expenses = BigDecimal.ZERO,
+        cashRevenue = BigDecimal.ZERO,
+        closingBalance = BigDecimal.ZERO,
+        createdAt = now,
+        trainingRevenue = BigDecimal.ZERO,
+        trainingBillCount = 0,
+        refundAmount = BigDecimal.ZERO,
+        stornoBillCount = 0,
+        zbonNummer = 1L,
+    )
 
     private fun exportRow(billId: Long): Map<String, String> {
         val zip =

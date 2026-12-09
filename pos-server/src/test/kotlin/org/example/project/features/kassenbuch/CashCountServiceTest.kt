@@ -10,17 +10,16 @@ import io.ktor.http.content.TextContent
 import kotlinx.serialization.json.Json
 import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
-import org.example.project.features.kassenbuch.database.tables.KassenbuchHeaderTable
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.testutils.testKassenbuchDocuments
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.SeededTippedDay
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.header
+import org.example.project.testutils.seed.fiscalTerminal
+import org.example.project.testutils.seed.kassenbuchEntry
+import org.example.project.testutils.seed.nextBelegNr
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -34,47 +33,42 @@ import kotlin.test.assertNull
  * an auto-generated Eigenbeleg.
  */
 @DisplayName("POST /api/v1/kassenbuch/cash-count")
+@Tag("testdb")
 class CashCountServiceTest {
+    private lateinit var db: TestDbScope
+
     private val deviceId = "cash-count-device"
 
     /** Seeds an admin, a signing terminal, and a fiscal Ladenkasse holding exactly 100.00. */
     private fun seedTillWith100() {
-        val employee = TestData.createAdmin()
-        val shop = TestData.createShopInfo()
-        TestData.createFiscalRegisteredTerminal(deviceId = deviceId, clientId = "TERM-TEST-CC")
+        val employee = db.seed.admin()
+        val shop = db.seed.shop()
+        SeededTippedDay.fiscalTerminal(db.seed, deviceId, "TERM-TEST-CC")
 
-        val repo = KassenbuchRepositoryImpl(testKassenbuchDocuments())
-        val books = CashBookRepositoryImpl()
-        transaction {
-            val bookId = books.fiscalBookFor(shop).id.value
-            repo.createEntry(
-                shop = shop,
-                employee = employee,
+        run {
+            val bookId = db.seed.fiscalBook(shop.shopId).id
+            db.seed.kassenbuchEntry(
+                shopId = shop.shopId,
+                employeeId = employee.id,
                 headerData =
                     KassenbuchDto.KassenbuchData(
                         entryType = KassenbuchEntryType.CASH_DEPOSIT,
-                        belegNr = repo.nextBelegNrBlocking(bookId),
+                        belegNr = db.seed.nextBelegNr(shop.shopId, bookId),
                         vorzBetrag = "100.00",
                         belegDatum = "01.08.2026",
                         belegtext = "Anfangsbestand",
                         cashBookId = bookId,
                     ),
                 lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = "100.00", ustSatz = null)),
-                tseTransaction = null,
             )
         }
     }
 
-    private fun countHeaders(): Long = transaction { KassenbuchHeaderTable.selectAll().count() }
+    private fun countHeaders(): Long = db.sql.long("SELECT count(*) FROM kassenbuch_header")
 
-    private fun entryTypeOf(headerId: Long): KassenbuchEntryType = transaction { KassenbuchHeader.findById(headerId)!!.entryType }
+    private fun entryTypeOf(headerId: Long): KassenbuchEntryType = db.seed.header(headerId).entryType
 
-    private fun documentIdOf(headerId: Long): Long? =
-        transaction {
-            KassenbuchHeader
-                .findById(headerId)!!
-                .linkedDocumentId
-        }
+    private fun documentIdOf(headerId: Long): Long? = db.seed.header(headerId).linkedDocumentId
 
     private fun countBody(amount: String) =
         TextContent(
@@ -87,7 +81,10 @@ class CashCountServiceTest {
 
     @Test
     fun `a count matching the book writes nothing`() =
-        testApp(setupData = { seedTillWith100() }) { client ->
+        testDbApp(setupData = {
+            db = it
+            seedTillWith100()
+        }) { client, _ ->
             val before = countHeaders()
             val token = TestAuthHelper.loginAs(client, "admin", deviceId = deviceId)
 
@@ -107,7 +104,10 @@ class CashCountServiceTest {
 
     @Test
     fun `counting more than the book books a signed CASH_SURPLUS with an Eigenbeleg`() =
-        testApp(setupData = { seedTillWith100() }) { client ->
+        testDbApp(setupData = {
+            db = it
+            seedTillWith100()
+        }) { client, _ ->
             val token = TestAuthHelper.loginAs(client, "admin", deviceId = deviceId)
 
             val response =
@@ -127,7 +127,10 @@ class CashCountServiceTest {
 
     @Test
     fun `counting less than the book books a CASH_SHORTAGE`() =
-        testApp(setupData = { seedTillWith100() }) { client ->
+        testDbApp(setupData = {
+            db = it
+            seedTillWith100()
+        }) { client, _ ->
             val token = TestAuthHelper.loginAs(client, "admin", deviceId = deviceId)
 
             val response =
@@ -146,7 +149,10 @@ class CashCountServiceTest {
 
     @Test
     fun `a negative count is rejected and writes nothing`() =
-        testApp(setupData = { seedTillWith100() }) { client ->
+        testDbApp(setupData = {
+            db = it
+            seedTillWith100()
+        }) { client, _ ->
             val before = countHeaders()
             val token = TestAuthHelper.loginAs(client, "admin", deviceId = deviceId)
 
@@ -162,7 +168,10 @@ class CashCountServiceTest {
 
     @Test
     fun `an unparseable count is rejected`() =
-        testApp(setupData = { seedTillWith100() }) { client ->
+        testDbApp(setupData = {
+            db = it
+            seedTillWith100()
+        }) { client, _ ->
             val token = TestAuthHelper.loginAs(client, "admin", deviceId = deviceId)
 
             val response =

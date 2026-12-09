@@ -39,6 +39,20 @@ class UpdatePreflightTest {
             assertEquals(PreflightVerdict.Clear, preflight().evaluate())
         }
 
+    @Test fun `evaluate does not look at the engine and keeps the five reasons in order`() =
+        runTest {
+            // No engine probe exists: a SQLite server is cleared like any other when nothing else blocks.
+            assertEquals(PreflightVerdict.Clear, preflight().evaluate())
+            assertEquals(
+                blocked(PreflightVerdict.Reason.OPEN_BUSINESS),
+                preflight(hasOpenBusiness = true, openSessions = 3, runningJobs = 2).evaluate(),
+            )
+            assertEquals(
+                listOf("OPEN_BUSINESS", "OPEN_TABLE_SESSION", "OPEN_TSE_WORK", "JOB_RUNNING", "INSUFFICIENT_DISK"),
+                PreflightVerdict.Reason.entries.map { it.name },
+            )
+        }
+
     @Test fun `blocks on open business`() =
         runTest {
             assertEquals(

@@ -3,26 +3,27 @@ package org.example.project.routes
 import io.ktor.client.request.*
 import io.ktor.http.*
 import io.ktor.http.content.*
-import org.example.project.features.table.domain.models.TableSession
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.fiscalTerminal
+import org.example.project.testutils.seed.routes.endTableSession
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 
 @DisplayName("Bill Routes")
+@Tag("testdb")
 class BillRoutesTest {
     @Nested
     @DisplayName("GET /api/v1/bills")
     inner class GetAllBills {
         @Test
         fun `returns 200 with empty list`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/bills") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -30,7 +31,7 @@ class BillRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/v1/bills")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -41,7 +42,7 @@ class BillRoutesTest {
     inner class GetBillById {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/v1/bills/1")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -52,7 +53,7 @@ class BillRoutesTest {
     inner class GetBillByNumber {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/v1/bills/number/B001")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -63,9 +64,9 @@ class BillRoutesTest {
     inner class GetBillByTseTransaction {
         @Test
         fun `returns 400 for invalid transaction number`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/bills/tse-transaction/invalid") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -73,7 +74,7 @@ class BillRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/v1/bills/tse-transaction/1")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -84,9 +85,9 @@ class BillRoutesTest {
     inner class GetBillsByTableSession {
         @Test
         fun `returns 400 for invalid session ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/bills/table-session/invalid") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -94,12 +95,12 @@ class BillRoutesTest {
 
         @Test
         fun `returns 200 for valid session ID`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createTableWithSession()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.tableWithSession("T1")
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/bills/table-session/1") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -107,7 +108,7 @@ class BillRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/v1/bills/table-session/1")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -118,9 +119,9 @@ class BillRoutesTest {
     inner class SearchBills {
         @Test
         fun `returns 200 with no params`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/bills/search") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -128,9 +129,9 @@ class BillRoutesTest {
 
         @Test
         fun `returns 400 for invalid date format`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/bills/search?startDate=not-a-date") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -138,7 +139,7 @@ class BillRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/v1/bills/search")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -149,9 +150,9 @@ class BillRoutesTest {
     inner class GetBillSummaries {
         @Test
         fun `returns 200`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/bills/summaries") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -159,7 +160,7 @@ class BillRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/v1/bills/summaries")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -170,9 +171,9 @@ class BillRoutesTest {
     inner class GetBillStatistics {
         @Test
         fun `returns 400 when dates missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/bills/statistics") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -180,9 +181,9 @@ class BillRoutesTest {
 
         @Test
         fun `returns 200 with valid dates`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get(
@@ -193,9 +194,9 @@ class BillRoutesTest {
 
         @Test
         fun `returns 400 for invalid date format`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/bills/statistics?startDate=bad&endDate=bad") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -203,7 +204,7 @@ class BillRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/v1/bills/statistics?startDate=2026-01-01T00:00:00&endDate=2026-12-31T23:59:59")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -221,7 +222,7 @@ class BillRoutesTest {
         // (401). This is the new, intended ordering for this exact route.
         @Test
         fun `returns 409 without auth (ceiling runs before authentication)`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response =
                     client.post("/api/v1/bills") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -231,12 +232,12 @@ class BillRoutesTest {
 
         @Test
         fun `returns 400 for invalid request body`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createFiscalRegisteredTerminal(deviceId = deviceId, clientId = "TER-BILL-CREATE")
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.fiscalTerminal(deviceId = deviceId, clientId = "TER-BILL-CREATE")
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAs(client, "admin", deviceId = deviceId)
                 val response =
                     client.post("/api/v1/bills") {
@@ -254,14 +255,14 @@ class BillRoutesTest {
 
         @Test
         fun `returns 409 when creating a bill for a completed session`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    val tws = TestData.createTableWithSession()
-                    TestData.createFiscalRegisteredTerminal(deviceId = deviceId, clientId = "TER-BILL-COMPLETED")
-                    transaction { TableSession.findById(tws.session.id.value)!!.end() }
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    val tws = db.seed.tableWithSession("T1")
+                    db.seed.fiscalTerminal(deviceId = deviceId, clientId = "TER-BILL-COMPLETED")
+                    db.seed.endTableSession(tws.sessionId)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAs(client, "admin", deviceId = deviceId)
                 val billJson =
                     """{"tableSessionId":1,"orderItems":[],"billAmount":"0.00","payments":[]}"""
@@ -282,7 +283,7 @@ class BillRoutesTest {
         // "unpaired" (409) rather than reaching the JWT check (401).
         @Test
         fun `returns 409 without auth (ceiling runs before authentication)`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.delete("/api/v1/bills/1")
                 assertEquals(HttpStatusCode.Conflict, response.status)
             }

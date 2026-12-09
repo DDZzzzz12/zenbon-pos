@@ -11,6 +11,16 @@
 package org.example.project.features.kassenbuch.data.service
 
 import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlinx.datetime.DateTimeUnit
+import kotlinx.datetime.LocalDate
+import kotlinx.datetime.atTime
+import kotlinx.datetime.plus
+import kotlinx.serialization.json.Json
 import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
@@ -23,46 +33,49 @@ import org.example.project.core.domain.enums.tse.TseFailureBehavior
 import org.example.project.core.domain.enums.tse.TseSigningStatus
 import org.example.project.core.domain.enums.zBon.TipPayoutMethod
 import org.example.project.core.error.PosErrorCode
+import org.example.project.core.locks.FiscalLocks
 import org.example.project.core.utils.KassenbuchBelegDateRule
+import org.example.project.db.DatabaseEngine
+import org.example.project.db.DbErrorKind
+import org.example.project.db.Transactor
 import org.example.project.export.dsfinvk.builder.KassenbuchDsfinvkMapping
 import org.example.project.export.dsfinvk.builder.KassenbuchTaxClassifier
-import org.example.project.features.employee.domain.models.Employee
 import org.example.project.features.employee.domain.repository.EmployeeRepository
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.domain.models.CashBook
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.kassenbuch.domain.repository.KassenbuchRepository
+import org.example.project.features.kassenbuch.domain.KassenbuchEntryDrafts
+import org.example.project.features.kassenbuch.domain.models.CashBookRecord
+import org.example.project.features.kassenbuch.domain.models.EigenbelegContent
+import org.example.project.features.kassenbuch.domain.models.KassenbuchEntryFilter
+import org.example.project.features.kassenbuch.domain.models.KassenbuchEntryView
+import org.example.project.features.kassenbuch.domain.models.KassenbuchHeaderRecord
+import org.example.project.features.kassenbuch.domain.repository.CashBookRecordRepository
+import org.example.project.features.kassenbuch.domain.repository.KassenbuchRecordRepository
+import org.example.project.features.kassenbuch.domain.repository.ZBonCloseReader
 import org.example.project.features.kassenbuch.domain.service.KassenbuchDocuments
+import org.example.project.features.kassenbuch.domain.service.KassenbuchEntryViewLoader
 import org.example.project.features.kassenbuch.domain.service.KassenbuchService
 import org.example.project.features.kassenbuch.mapper.toGroupedDetailDto
 import org.example.project.features.kassenbuch.mapper.toGroupedSummaryDto
 import org.example.project.features.kassenbuch.mapper.toKassenbuchEntryData
 import org.example.project.features.kassenbuch.mapper.toKassenbuchEntryResponseDto
 import org.example.project.features.kassenbuch.mapper.toLineItemData
-import org.example.project.features.setup.domain.models.ShopInfo
 import org.example.project.features.setup.domain.repository.ShopInfoRepository
 import org.example.project.features.terminal.domain.repository.TerminalRepository
 import org.example.project.features.terminal.domain.resolveSigningClientId
-import org.example.project.features.tse.data.repository.TseLateSigningRepositoryImpl
-import org.example.project.features.tse.domain.factory.TseServiceFactory
 import org.example.project.features.tse.domain.repository.TseLateSigningRepository
-import org.example.project.features.tse.domain.service.TseSigningQueueService
-import org.example.project.features.zBon.database.tables.EmployeeTipPayoutTable
 import org.example.project.features.zBon.domain.DrawerCashDerivation
-import org.example.project.features.zBon.domain.repository.ZBonRepository
+import org.example.project.features.zBon.domain.EmployeeTipPayoutLedger
+import org.example.project.features.zBon.domain.repository.EmployeeTipPayoutRepository
+import org.example.project.features.zBon.domain.repository.ZBonRecordRepository
 import org.example.project.features.zBon.mapper.zBonDisplayName
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
-import org.example.project.utils.errorHandling.ExceptionConverter
+import org.example.project.utils.errorHandling.AuditSpec
+import org.example.project.utils.errorHandling.OperationAuditor
 import org.example.project.utils.errorHandling.RetryConfig
 import org.example.project.utils.errorHandling.withRetryThrows
 import org.example.project.utils.formatter.currentTimeStamp
 import org.example.project.utils.formatter.formatGerman
 import org.example.project.utils.formatter.toDecimalString
 import org.example.project.utils.log.AuditEntityRef
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
 import org.slf4j.LoggerFactory
 import java.math.BigDecimal
 import java.util.UUID
@@ -73,33 +86,37 @@ import kotlin.time.ExperimentalTime
  * Implementation of KassenbuchService with business logic.
  */
 class KassenbuchServiceImpl(
-    private val kassenbuchRepository: KassenbuchRepository,
-    private val zBonRepository: ZBonRepository,
-    private val employeeRepository: EmployeeRepository,
-    private val shopInfoRepository: ShopInfoRepository,
-    private val tseServiceFactory: TseServiceFactory,
-    private val tseSigningQueueService: TseSigningQueueService,
     private val terminalRepository: TerminalRepository,
     private val documents: KassenbuchDocuments,
     private val configManager: IShopConfigurationManager,
-    private val lateSigningRepository: TseLateSigningRepository = TseLateSigningRepositoryImpl(),
+    private val lateSigningRepository: TseLateSigningRepository,
+    private val engine: DatabaseEngine,
+    private val records: KassenbuchRecordRepository,
+    private val books: CashBookRecordRepository,
+    private val shops: ShopInfoRepository,
+    private val views: KassenbuchEntryViewLoader,
+    private val tx: Transactor,
+    private val employees: EmployeeRepository,
+    /** Whether any Z-Bon closing exists: the Anfangsbestand guard. */
+    private val zBons: ZBonCloseReader,
+    /** The one Kassenbuch row writer and Beleg-Nr source. */
+    private val writer: KassenbuchEntryWriter,
+    private val links: KassenbuchDocumentLinks,
+    private val payouts: EmployeeTipPayoutRepository,
+    /** The shared TSE-signing path, also used by [CashBookTransferServiceImpl]. */
+    private val signer: KassenbuchTseSigner,
+    private val auditor: OperationAuditor,
+    /** The fiscal drawer's not-yet-closed cash takings: the Kassenminus guard and the cash count. */
+    private val drawer: DrawerCashDerivation,
+    /** The closings a tip payout is booked against. */
+    private val zBonRecords: ZBonRecordRepository,
+    /** What each employee may still be paid out of a closing's tips. */
+    private val tipLedger: EmployeeTipPayoutLedger,
 ) : KassenbuchService {
     private val logger = LoggerFactory.getLogger(KassenbuchServiceImpl::class.java)
 
-    /**
-     * Resolves "no cash book given" to the shop's fiscal Ladenkasse for the operator guards.
-     * Stateless, so a field rather than a constructor arg — same rationale as [tseSigner].
-     */
-    private val cashBookRepository = CashBookRepositoryImpl()
-
-    /**
-     * The shared TSE-signing path, also used by [CashBookTransferServiceImpl].
-     *
-     * Built here from this service's own collaborators rather than taken as a constructor
-     * parameter, so the ~10 call sites that construct this service by named argument stay
-     * untouched by the extraction.
-     */
-    private val tseSigner = KassenbuchTseSigner(configManager, tseServiceFactory, tseSigningQueueService)
+    /** What a tip payout after the closing reads and writes. */
+    private val tipPayoutSources = EmployeeTipPayoutBooking.Sources(payouts, employees, zBonRecords, tipLedger)
 
     override suspend fun createEntry(
         employee: String,
@@ -131,22 +148,24 @@ class KassenbuchServiceImpl(
         request: KassenbuchDto.CreateKassenbuchEntryRequestDto,
         approvedLateBookingReason: String?,
     ): KassenbuchDto.CreateKassenbuchEntryGroupResponseDto =
-        ExceptionConverter.catchingThrows(
-            context = "createCashBookEntry(employee=$employee)",
-            employeeId = employee,
-            operation = "CREATE_CASH_BOOK_ENTRY",
-            entityType = "KASSENBUCH",
-            deviceId = deviceId,
-            // `entries` is the single header projection createSignedEntry builds, and its `id` IS the
-            // kassenbuch_header primary key — the same identifier the three document-link sites below
-            // write, so a create and the later link/replace/unlink of the same entry share one
-            // entity_id. `belegNr` is the Beleg number an auditor reads off the DATEV export; it also
-            // stands in as the id if that projection is ever empty, because it names the SAME entry by
-            // its other key rather than naming some other entity.
-            auditEntity = { group ->
-                val projection = group.entries.firstOrNull()
-                AuditEntityRef(id = projection?.id?.toString() ?: group.belegNr, name = group.belegNr)
-            },
+        auditor.audited(
+            AuditSpec(
+                context = "createCashBookEntry(employee=$employee)",
+                employeeId = employee,
+                operation = "CREATE_CASH_BOOK_ENTRY",
+                entityType = "KASSENBUCH",
+                deviceId = deviceId,
+                // `entries` is the single header projection createSignedEntry builds, and its `id` IS the
+                // kassenbuch_header primary key — the same identifier the three document-link sites below
+                // write, so a create and the later link/replace/unlink of the same entry share one
+                // entity_id. `belegNr` is the Beleg number an auditor reads off the DATEV export; it also
+                // stands in as the id if that projection is ever empty, because it names the SAME entry by
+                // its other key rather than naming some other entity.
+                auditEntity = { group ->
+                    val projection = group.entries.firstOrNull()
+                    AuditEntityRef(id = projection?.id?.toString() ?: group.belegNr, name = group.belegNr)
+                },
+            ),
         ) {
             createSignedEntry(
                 employee,
@@ -160,12 +179,24 @@ class KassenbuchServiceImpl(
     /**
      * Shared two-phase create + TSE-sign path used by [createEntry] and `createCorrection`.
      *
-     * Phase 1 (retryable, committed in a single [dbQuery]): validates the request, creates the
-     * header + line items, links the mandatory document, and collects the TSE signing data.
-     * The optional [correctsHeaderId] / [correctionRole] are stamped onto the created entry.
+     * Phase 1 (one locked write transaction, retried on a serialization failure or deadlock — the only Kassenbuch
+     * write that retries; it renders nothing, calls no device and writes no audit row, so a retry repeats nothing
+     * outside the database): validates the request, creates the header + line items, links the mandatory document,
+     * and collects the TSE signing data. The optional [correctsHeaderId] / [correctionRole] are stamped onto the
+     * created entry.
+     *
+     * [eigenbeleg], when given, is the entry's Eigenbeleg rendered before this call: phase 1 checks its forecast number
+     * against the entry's under the lock (a moved one throws [PrerenderedEntryEigenbeleg.ForecastMoved] before any
+     * insert) and records its `documents` row as the entry's document, so a refused entry leaves no row (follow-up 12).
+     * [linkRefusal], when given, replaces the link's refusal of a document already linked to another entry.
      *
      * Phase 2 (not retried — prevents orphaned TSE records on rollback): signs with the TSE via
      * [KassenbuchTseSigner.sign].
+     *
+     * From the phase-1 commit to the recorded TSE outcome the call runs under [NonCancellable] (fiscal slice 4,
+     * lead ruling 4): a request cancelled after its entry committed still gets the entry signed or queued, instead
+     * of leaving it `PENDING` with no TSE call. A request cancelled before an attempt or during the wait between
+     * two attempts writes nothing.
      *
      * @return the created header id paired with the grouped create response.
      */
@@ -181,6 +212,8 @@ class KassenbuchServiceImpl(
         systemLineKinds: Set<KassenbuchLineKind> = emptySet(),
         bookingHook: KassenbuchBookingHook? = null,
         recordsCountedCash: Boolean = false,
+        eigenbeleg: PrerenderedEntryEigenbeleg? = null,
+        linkRefusal: ((documentId: Long, linkedTo: Long) -> PosException)? = null,
     ): Pair<Long, KassenbuchDto.CreateKassenbuchEntryGroupResponseDto> {
         // Data needed for TSE signing after the DB transaction commits
         data class TseSigningData(
@@ -200,7 +233,7 @@ class KassenbuchServiceImpl(
         )
 
         // Read the TSE mode the signing guard needs BEFORE opening the transaction: on a cache
-        // miss getTseMode falls through to its own dbQuery, and nesting one inside Phase 1 would be
+        // miss getTseMode falls through to its own transaction, and nesting one inside Phase 1 would be
         // a nested transaction. It also takes `configMutex` on a cache miss, and this transaction
         // holds the shared advisory lock. Hoisting it above the retry also means a retried
         // transaction sees one consistent value rather than re-reading mid-flight.
@@ -210,287 +243,380 @@ class KassenbuchServiceImpl(
         // because corrections and the Z-Bon sweep are exempt from the date guards. Null = no check.
         val belegAgeLimit = if (enforceOperatorGuards) configManager.getKassenbuchMaxBelegAgeDays() else null
 
-        // Phase 1: DB transaction (retryable) — create entry, link document, collect TSE signing data
+        // Only the span from the commit to the recorded outcome is non-cancellable (ruling 4). A request
+        // cancelled before an attempt, or during the wait between two attempts, writes nothing: each attempt
+        // checks first, and the retry wait stays cancellable. The attempt itself runs under NonCancellable,
+        // because the commit happens inside tx.run and a cancellation observed on its way back would
+        // otherwise skip the signing of a committed entry; `committed` is set once tx.run has returned.
+        var committed: CreationResult? = null
+        // Phase 1: one locked write transaction (retryable) — create entry, link document, collect TSE signing data
         val phase1: CreationResult =
-            withRetryThrows(
-                operationName = "createSignedEntry",
-                config = RetryConfig.AGGRESSIVE,
-            ) {
-                dbQuery {
-                    // Round-8 R7-D9: serialize Kassenbuch creation against ZBonServiceImpl.createReport,
-                    // which holds pg_advisory_xact_lock(1) for the whole of its closing transaction.
-                    // Taking the SAME lock as the FIRST statement here makes a KB booking either commit
-                    // fully BEFORE a concurrent closing pins its REPEATABLE_READ snapshot (so the closing
-                    // sweeps it) or serialize AFTER that closing commits (so it is correctly fresh open
-                    // business) — never commit invisibly INSIDE the snapshot, which is what left the entry
-                    // stranded is_locked=false. The heal-forward sweep recovers a stranded row; this stops
-                    // it being stranded at all, and keeps the entry in its own period's closing. Held until
-                    // this transaction commits. Postgres-only: H2 aliases the function to a no-op (see
-                    // TestDatabase), and the lock is re-acquired on each AGGRESSIVE retry (released on
-                    // rollback), so a retry cannot bypass the serialization.
-                    TransactionManager.current().exec("SELECT pg_advisory_xact_lock(1)")
-                    logger.info(
-                        "KassenbuchServiceImpl.createSignedEntry: creating kassenbuch entry for default shop, employee={}, lines={}",
-                        employee,
-                        request.lines.size,
-                    )
-
-                    // Validate the request data. `systemLineKinds` is non-empty only on a server-
-                    // internal booking (the tip payout); every client request arrives with none.
-                    val validationErrors = request.validate(systemLineKinds)
-                    if (validationErrors.isNotEmpty()) {
-                        logger.warn(
-                            "KassenbuchServiceImpl.createSignedEntry: validation failed for kassenbuch entry: {}",
-                            validationErrors.joinToString(", "),
-                        )
-                        throw validationFailed("Request validation failed: ${validationErrors.first()}")
-                    }
-
-                    val shop =
-                        shopInfoRepository.findById(1L)
-                            ?: throw PosException(
-                                PosErrorCode.RESOURCE_NOT_FOUND,
-                                HttpStatusCode.NotFound,
-                                "Default shop not found",
-                            )
-
-                    // Round-3 KABS-3 (Anhang C p. 56): balance-snapshot entry types are guarded at
-                    // creation. CLOSING_BALANCE is rejected outright — a count snapshot is the
-                    // Kassensturz/DifferenzSollIst flow's job, and letting it chain into currentBalance
-                    // as if cash moved breaks Kassensturzfähigkeit. OPENING_BALANCE is only a genuine
-                    // Anfangsbestand (BON_TYP „Beleg"/Bar) when the book is virgin: running balance is
-                    // zero AND no prior ZBon closing exists for the shop.
-                    guardBalanceSnapshotEntry(request.entryType, shop)
-
-                    // Round-7 C1: a CORRECTION_*'s GV_TYP — and therefore its USt container — is the
-                    // CORRECTED entry's. Nothing nets across containers (Anhang I p. 118), so a
-                    // reversal landing anywhere else could never „die Beträge des ersten Datensatzes
-                    // rechnerisch wieder ausgleichen" (BON_STORNO p. 85). Resolved once here, inside
-                    // the same transaction, exactly as the DSFinV-K exporter resolves `correctsHeader`.
-                    val correctedEntryType =
-                        correctsHeaderId
-                            ?.let { KassenbuchHeader.findById(it)?.entryType }
-
-                    // Round-7 D1 (CLAUDE.md rule 8 — guard at BOTH levels; the client filters the VAT
-                    // control by entry type). `getGvTyp`'s per-line PFAND/GUTSCHEIN override is gated
-                    // on the header GV_TYP being „Umsatz", so a GUTSCHEIN line inside e.g. a Barausgabe
-                    // is NOT a voucher redemption at all — it is part of that `Auszahlung` and takes
-                    // the declared rate. Anhang I has no voucher-inside-payout example and Anhang C
-                    // p. 54/55 defines the Gutschein GV_TYPs as customer-facing, so the combination is
-                    // meaningless rather than merely unusual. The shared classifier stays TOTAL (it
-                    // returns the Auszahlung rule with no special-casing — an undefined cell on a
-                    // SIGNING path is strictly worse than a determinate one); this guard makes the
-                    // cell unreachable so the question never has to be answered in production data.
-                    if (request.lines.any { it.kind == KassenbuchLineKind.GUTSCHEIN }) {
-                        val headerGvTyp =
-                            KassenbuchDsfinvkMapping.getGvTyp(request.entryType, correctedEntryType)
-                        if (headerGvTyp != DsfinvkExportDto.BusinessCaseTypes.UMSATZ) {
-                            throw validationFailed(
-                                "Gutschein lines are only valid on an Umsatz Vorgang " +
-                                    "(Barverkauf/Barzahlung/Rückerstattung); ${request.entryType.name} " +
-                                    "maps to GV_TYP $headerGvTyp",
-                            )
-                        }
-                    }
-
-                    // Under the advisory lock taken above, so a guard re-read here sees every
-                    // booking committed before this one (KassenbuchBookingHook).
-                    bookingHook?.beforeCreate()
-
-                    val employeeUuid = UUID.fromString(employee)
-                    val employeeEntity =
-                        employeeRepository.getEmployeeById(employeeUuid)
-                            ?: throw PosException(
-                                PosErrorCode.EMPLOYEE_NOT_FOUND,
-                                HttpStatusCode.NotFound,
-                                "Employee not found: $employee",
-                            )
-
-                    // The number must come from the TARGET book's own series. `request.cashBookId`
-                    // is null for the overwhelmingly common fiscal case, and the repository
-                    // resolves that to the shop's Ladenkasse — passing it through to a global max
-                    // would gap every book's Belegnummernkreis.
-                    val belegNr = kassenbuchRepository.getNextBelegNr(shop, request.cashBookId)
-
-                    // Only a FISCAL entry is TSE-signed, and only signing needs a terminal. Demanding
-                    // one unconditionally locked adminApp out of the non-fiscal books entirely — its
-                    // synthetic `admin-web-*` id can never be a terminal by design — over a clientId
-                    // those NOT_APPLICABLE entries never use.
-                    //
-                    // The resolution mirrors KassenbuchRepositoryImpl.createEntry exactly (same
-                    // `request.cashBookId`, same "null means the shop's fiscal Ladenkasse" rule), so
-                    // it can only agree with the authoritative `header.cashBook.isFiscal` read below;
-                    // the fiscal branch there re-asserts that agreement rather than trusting it. An
-                    // id resolving to no book stays on the GUARDED path — createEntry rejects it
-                    // moments later, and "unknown book" must never become the cheap way past a
-                    // fiscal guard.
-                    val targetBookIsFiscal = request.cashBookId?.let { CashBook.findById(it)?.isFiscal } ?: true
-                    //
-                    // Stage 4b: the fiscal branch signs under the CALLING station's own TSE client,
-                    // so it must pass the same guard as an order or a bill — `requireSigningTerminal`
-                    // now asserts that itself. The NON-fiscal branch stays entirely ungated, and
-                    // deliberately: a Tresor or Nebenkasse is not an elektronisches
-                    // Aufzeichnungssystem, §146a AO does not reach it, and nothing is signed.
-                    //
-                    // This is the third gate kind the parent spec §2.1 names — a FISCAL PRECONDITION,
-                    // decided by the ROW being written (`targetBookIsFiscal`) rather than by the
-                    // route. It is why this route cannot live in `TransactionalRoutes`: a static
-                    // route set cannot express "gated only when the target cash book is fiscal".
-                    val clientId =
-                        if (targetBookIsFiscal) {
-                            resolveSigningClientId(terminalRepository, deviceId, tseMode)
-                        } else {
-                            null
-                        }
-
-                    // Rule 8, server leg: a GV_TYP DSFinV-K pins to the non-taxable class discards the
-                    // declared rate in the signed payload and the CSV; persist the effective rate too, so
-                    // a client that still sends the "19" default (or an older build) cannot leave a 19 %
-                    // line on a Geldtransit/Privateinlage/… behind. Normalised, not rejected: the value is
-                    // meaningless for these types, not malicious, and rejecting would break old clients.
-                    val headerGvTyp = KassenbuchDsfinvkMapping.getGvTyp(request.entryType, correctedEntryType)
-                    val headerData =
-                        request
-                            .toKassenbuchEntryData(request.lines.first(), belegNr)
-                            .let { it.copy(uStSatz = KassenbuchTaxClassifier.storedRate(headerGvTyp, it.uStSatz)) }
-                            .copy(correctsHeaderId = correctsHeaderId, correctionRole = correctionRole)
-                    val lineItemsData =
-                        request.lines.map { line ->
-                            request.toLineItemData(line).let { it.copy(ustSatz = KassenbuchTaxClassifier.storedRate(headerGvTyp, it.ustSatz)) }
-                        }
-
-                    // Round-4 TSER-1 (Anhang I p.119/120): the Bar tender is the SIGNED cash flow, not
-                    // the document magnitude. `request.lines` is unsigned by construction —
-                    // KassenbuchDto.validate() forces the Beleg total positive because the entry type
-                    // carries the direction — while the buckets come from lineItemsData, whose
-                    // vorzBetrag toLineItemData() has already sign-corrected. KassenbuchSigningPayload
-                    // sums the SAME signed line data the buckets use:
-                    //   Barausgabe 50 € @19 % -> Beleg^-50.00_0.00_0.00_0.00_0.00^-50.00:Bar
-                    //   Privatentnahme 100 €  -> Beleg^0.00_0.00_0.00_0.00_-100.00^-100.00:Bar
-                    // NON_CASH_PAYMENT lines are unreachable here (allowedInManualEntry = false).
-
-                    // Operator-facing guards only — see KassenbuchEntryGuards for why corrections,
-                    // the Z-Bon sweep and transfers are exempt. The Beleg date no longer decides the
-                    // period (the booking time does), so the check needs neither the target book
-                    // nor its last close.
-                    val lateBookingReason =
-                        if (belegAgeLimit == null) {
-                            null
-                        } else {
-                            KassenbuchEntryGuards.parseBelegDatum(headerData.belegDatum)?.let { belegDate ->
-                                KassenbuchEntryGuards.requireAcceptableBelegDatum(belegDate, belegAgeLimit, approvedLateBookingReason)
-                            }
-                        }
-
-                    // F59 — the Kassenminus guard, under the advisory lock taken above, so the balance
-                    // it reads includes every booking committed before this one and two concurrent
-                    // withdrawals cannot both pass on it. Exempt: a Storno (REVERSAL) and the cash
-                    // count's Kassendifferenz — see KassenminusGuard for why.
-                    if (correctionRole != CorrectionRole.REVERSAL && !recordsCountedCash) {
-                        requireCashCovers(shop, request.cashBookId, lineItemsData)
-                    }
-
-                    val header =
-                        kassenbuchRepository.createEntry(
-                            shop,
-                            employeeEntity,
-                            headerData.copy(lateBookingReason = lateBookingReason),
-                            lineItemsData,
-                        )
-                    bookingHook?.afterCreate(header.id.value)
-                    // A non-fiscal book (Tresor, Nebenkasse) is not an elektronisches
-                    // Aufzeichnungssystem, so §146a does not reach it: no signature, and the
-                    // row says so rather than sitting at PENDING forever.
-                    val isFiscal = header.cashBook.isFiscal
-                    header.tseSigningStatus =
-                        if (isFiscal) TseSigningStatus.PENDING else TseSigningStatus.NOT_APPLICABLE
-
-                    // Round-3 TSER-2 / round-7 C1 / D4: Kassenbeleg-V1 for a cash-moving entry,
-                    // SonstigerVorgang for a balance snapshot — one definition, shared with the
-                    // in-closing tip payout (F58) so both sign byte-identically.
-                    val payload = KassenbuchSigningPayload.of(headerData, correctedEntryType, lineItemsData)
-
-                    logger.info(
-                        "KassenbuchServiceImpl.createSignedEntry: successfully created kassenbuch header {} with {} line items",
-                        header.id.value,
-                        header.lineItems.count(),
-                    )
-
-                    val responseDto = header.toKassenbuchEntryResponseDto()
-                    val totalAmount = request.calculateTotalAmount()
-
-                    // Mandatory: link the already-uploaded document to this header
-                    val documentId =
-                        request.documentId
-                            ?: throw validationFailed("documentId is required")
-                    if (!documents.documentExists(documentId)) {
-                        throw PosException(
-                            PosErrorCode.RESOURCE_NOT_FOUND,
-                            HttpStatusCode.NotFound,
-                            "Document not found: $documentId",
-                        )
-                    }
-                    kassenbuchRepository.linkDocument(header.id.value, documentId)
-                    logger.info(
-                        "KassenbuchServiceImpl.createSignedEntry: linked uploaded document {} to KB header {}",
-                        documentId,
-                        header.id.value,
-                    )
-
-                    CreationResult(
-                        headerId = header.id.value,
-                        response =
-                            KassenbuchDto.CreateKassenbuchEntryGroupResponseDto(
-                                belegNr = belegNr,
-                                totalGrossAmount = totalAmount,
-                                entries = listOf(responseDto),
-                                createdAt = Clock.System.now().toString(),
-                            ),
-                        tseSigningData =
-                            if (isFiscal) {
-                                TseSigningData(
-                                    processData = payload.processData,
-                                    processType = payload.processType,
-                                    // Assert, never default: the terminal guard was skipped only
-                                    // because the target book resolved non-fiscal. If the book the
-                                    // repository actually wrote to is fiscal, the two resolutions
-                                    // disagree and this entry would sign with no terminal behind it
-                                    // — fail inside the transaction so nothing is committed.
-                                    clientId =
-                                        checkNotNull(clientId) {
-                                            "Fiscal entry has no signing terminal clientId — cash book " +
-                                                "${header.cashBook.id.value} resolved fiscal after the " +
-                                                "terminal guard was skipped for it"
-                                        },
-                                    headerId = header.id.value,
-                                    belegNr = belegNr,
+            try {
+                withRetryThrows(
+                    operationName = "createSignedEntry",
+                    config = RetryConfig.AGGRESSIVE,
+                ) {
+                    currentCoroutineContext().ensureActive()
+                    withContext(NonCancellable) {
+                        tx
+                            .run(write = true) {
+                                // Round-8 R7-D9: serialize Kassenbuch creation against ZBonServiceImpl.createReport,
+                                // which holds FiscalLocks.CASH_LEDGER for the whole of its closing transaction.
+                                // Taking the SAME lock as the FIRST statement here makes a KB booking either commit
+                                // fully BEFORE a concurrent closing pins its REPEATABLE_READ snapshot (so the closing
+                                // sweeps it) or serialize AFTER that closing commits (so it is correctly fresh open
+                                // business) — never commit invisibly INSIDE the snapshot, which is what left the entry
+                                // stranded is_locked=false. The heal-forward sweep recovers a stranded row; this stops
+                                // it being stranded at all, and keeps the entry in its own period's closing. Held until
+                                // this transaction commits. Postgres-only, and the lock is re-acquired on each AGGRESSIVE retry (released on
+                                // rollback), so a retry cannot bypass the serialization.
+                                engine.writeLock.lock(FiscalLocks.CASH_LEDGER)
+                                logger.info(
+                                    "KassenbuchServiceImpl.createSignedEntry: creating kassenbuch entry for default shop, employee={}, lines={}",
+                                    employee,
+                                    request.lines.size,
                                 )
-                            } else {
-                                null
-                            },
-                    )
+
+                                // A prerendered Eigenbeleg is checked against the number this entry gets under the
+                                // lock, before anything is inserted, and recorded here, so it commits or rolls back
+                                // with the entry (follow-up 12). Recorded before the guards, where its row was
+                                // committed before them until now, so a refused entry consumes the same document id.
+                                val prerenderedDocumentId = eigenbeleg?.let { recordPrerendered(it, request.cashBookId) }
+
+                                // Validate the request data. `systemLineKinds` is non-empty only on a server-
+                                // internal booking (the tip payout); every client request arrives with none.
+                                val validationErrors =
+                                    request.copy(documentId = prerenderedDocumentId ?: request.documentId).validate(systemLineKinds)
+                                if (validationErrors.isNotEmpty()) {
+                                    logger.warn(
+                                        "KassenbuchServiceImpl.createSignedEntry: validation failed for kassenbuch entry: {}",
+                                        validationErrors.joinToString(", "),
+                                    )
+                                    throw validationFailed("Request validation failed: ${validationErrors.first()}")
+                                }
+
+                                val shopId = defaultShopId()
+
+                                // Round-3 KABS-3 (Anhang C p. 56): balance-snapshot entry types are guarded at
+                                // creation. CLOSING_BALANCE is rejected outright — a count snapshot is the
+                                // Kassensturz/DifferenzSollIst flow's job, and letting it chain into currentBalance
+                                // as if cash moved breaks Kassensturzfähigkeit. OPENING_BALANCE is only a genuine
+                                // Anfangsbestand (BON_TYP „Beleg"/Bar) when the book is virgin: running balance is
+                                // zero AND no prior ZBon closing exists for the shop.
+                                guardBalanceSnapshotEntry(request.entryType, shopId)
+
+                                // Round-7 C1: a CORRECTION_*'s GV_TYP — and therefore its USt container — is the
+                                // CORRECTED entry's. Nothing nets across containers (Anhang I p. 118), so a
+                                // reversal landing anywhere else could never „die Beträge des ersten Datensatzes
+                                // rechnerisch wieder ausgleichen" (BON_STORNO p. 85). Resolved once here, inside
+                                // the same transaction, exactly as the DSFinV-K exporter resolves `correctsHeader`.
+                                val correctedEntryType =
+                                    correctsHeaderId
+                                        ?.let { records.findHeader(it)?.entryType }
+
+                                // Round-7 D1 (CLAUDE.md rule 8 — guard at BOTH levels; the client filters the VAT
+                                // control by entry type). `getGvTyp`'s per-line PFAND/GUTSCHEIN override is gated
+                                // on the header GV_TYP being „Umsatz", so a GUTSCHEIN line inside e.g. a Barausgabe
+                                // is NOT a voucher redemption at all — it is part of that `Auszahlung` and takes
+                                // the declared rate. Anhang I has no voucher-inside-payout example and Anhang C
+                                // p. 54/55 defines the Gutschein GV_TYPs as customer-facing, so the combination is
+                                // meaningless rather than merely unusual. The shared classifier stays TOTAL (it
+                                // returns the Auszahlung rule with no special-casing — an undefined cell on a
+                                // SIGNING path is strictly worse than a determinate one); this guard makes the
+                                // cell unreachable so the question never has to be answered in production data.
+                                if (request.lines.any { it.kind == KassenbuchLineKind.GUTSCHEIN }) {
+                                    val headerGvTyp =
+                                        KassenbuchDsfinvkMapping.getGvTyp(request.entryType, correctedEntryType)
+                                    if (headerGvTyp != DsfinvkExportDto.BusinessCaseTypes.UMSATZ) {
+                                        throw validationFailed(
+                                            "Gutschein lines are only valid on an Umsatz Vorgang " +
+                                                "(Barverkauf/Barzahlung/Rückerstattung); ${request.entryType.name} " +
+                                                "maps to GV_TYP $headerGvTyp",
+                                        )
+                                    }
+                                }
+
+                                // Under the advisory lock taken above, so a guard re-read here sees every
+                                // booking committed before this one (KassenbuchBookingHook).
+                                bookingHook?.beforeCreate()
+
+                                val employeeUuid = UUID.fromString(employee)
+                                val employeeRecord =
+                                    employees.getEmployeeById(employeeUuid)
+                                        ?: throw PosException(
+                                            PosErrorCode.EMPLOYEE_NOT_FOUND,
+                                            HttpStatusCode.NotFound,
+                                            "Employee not found: $employee",
+                                        )
+
+                                // The number must come from the TARGET book's own series. `request.cashBookId`
+                                // is null for the overwhelmingly common fiscal case, and the repository
+                                // resolves that to the shop's Ladenkasse — passing it through to a global max
+                                // would gap every book's Belegnummernkreis.
+                                val belegNr = writer.nextBelegNr(request.cashBookId ?: books.fiscalBookFor(shopId).id)
+
+                                // Only a FISCAL entry is TSE-signed, and only signing needs a terminal. Demanding
+                                // one unconditionally locked adminApp out of the non-fiscal books entirely — its
+                                // synthetic `admin-web-*` id can never be a terminal by design — over a clientId
+                                // those NOT_APPLICABLE entries never use.
+                                //
+                                // The resolution mirrors KassenbuchEntryWriter.create exactly (same
+                                // `request.cashBookId`, same "null means the shop's fiscal Ladenkasse" rule), so
+                                // it can only agree with the book the writer resolves; the fiscal branch below
+                                // re-asserts that agreement rather than trusting it. An id resolving to no book
+                                // stays on the GUARDED path — the writer rejects it moments later, and "unknown
+                                // book" must never become the cheap way past a fiscal guard.
+                                val targetBookIsFiscal = request.cashBookId?.let { books.findById(it)?.isFiscal } ?: true
+                                //
+                                // Stage 4b: the fiscal branch signs under the CALLING station's own TSE client,
+                                // so it must pass the same guard as an order or a bill — `requireSigningTerminal`
+                                // now asserts that itself. The NON-fiscal branch stays entirely ungated, and
+                                // deliberately: a Tresor or Nebenkasse is not an elektronisches
+                                // Aufzeichnungssystem, §146a AO does not reach it, and nothing is signed.
+                                //
+                                // This is the third gate kind the parent spec §2.1 names — a FISCAL PRECONDITION,
+                                // decided by the ROW being written (`targetBookIsFiscal`) rather than by the
+                                // route. It is why this route cannot live in `TransactionalRoutes`: a static
+                                // route set cannot express "gated only when the target cash book is fiscal".
+                                val clientId =
+                                    if (targetBookIsFiscal) {
+                                        resolveSigningClientId(terminalRepository, deviceId, tseMode)
+                                    } else {
+                                        null
+                                    }
+
+                                // Rule 8, server leg: a GV_TYP DSFinV-K pins to the non-taxable class discards the
+                                // declared rate in the signed payload and the CSV; persist the effective rate too, so
+                                // a client that still sends the "19" default (or an older build) cannot leave a 19 %
+                                // line on a Geldtransit/Privateinlage/… behind. Normalised, not rejected: the value is
+                                // meaningless for these types, not malicious, and rejecting would break old clients.
+                                val headerGvTyp = KassenbuchDsfinvkMapping.getGvTyp(request.entryType, correctedEntryType)
+                                val headerData =
+                                    request
+                                        .toKassenbuchEntryData(request.lines.first(), belegNr)
+                                        .let { it.copy(uStSatz = KassenbuchTaxClassifier.storedRate(headerGvTyp, it.uStSatz)) }
+                                        .copy(correctsHeaderId = correctsHeaderId, correctionRole = correctionRole)
+                                val lineItemsData =
+                                    request.lines.map { line ->
+                                        request.toLineItemData(line).let { it.copy(ustSatz = KassenbuchTaxClassifier.storedRate(headerGvTyp, it.ustSatz)) }
+                                    }
+
+                                // Round-4 TSER-1 (Anhang I p.119/120): the Bar tender is the SIGNED cash flow, not
+                                // the document magnitude. `request.lines` is unsigned by construction —
+                                // KassenbuchDto.validate() forces the Beleg total positive because the entry type
+                                // carries the direction — while the buckets come from lineItemsData, whose
+                                // vorzBetrag toLineItemData() has already sign-corrected. KassenbuchSigningPayload
+                                // sums the SAME signed line data the buckets use:
+                                //   Barausgabe 50 € @19 % -> Beleg^-50.00_0.00_0.00_0.00_0.00^-50.00:Bar
+                                //   Privatentnahme 100 €  -> Beleg^0.00_0.00_0.00_0.00_-100.00^-100.00:Bar
+                                // NON_CASH_PAYMENT lines are unreachable here (allowedInManualEntry = false).
+
+                                // Operator-facing guards only — see KassenbuchEntryGuards for why corrections,
+                                // the Z-Bon sweep and transfers are exempt. The Beleg date no longer decides the
+                                // period (the booking time does), so the check needs neither the target book
+                                // nor its last close.
+                                val lateBookingReason =
+                                    if (belegAgeLimit == null) {
+                                        null
+                                    } else {
+                                        KassenbuchEntryGuards.parseBelegDatum(headerData.belegDatum)?.let { belegDate ->
+                                            KassenbuchEntryGuards.requireAcceptableBelegDatum(belegDate, belegAgeLimit, approvedLateBookingReason)
+                                        }
+                                    }
+
+                                // F59 — the Kassenminus guard, under the advisory lock taken above, so the balance
+                                // it reads includes every booking committed before this one and two concurrent
+                                // withdrawals cannot both pass on it. Exempt: a Storno (REVERSAL) and the cash
+                                // count's Kassendifferenz — see KassenminusGuard for why.
+                                if (correctionRole != CorrectionRole.REVERSAL && !recordsCountedCash) {
+                                    requireCashCovers(shopId, request.cashBookId, lineItemsData)
+                                }
+
+                                // A non-fiscal book (Tresor, Nebenkasse) is not an elektronisches
+                                // Aufzeichnungssystem, so §146a does not reach it: no signature, and the
+                                // row says so rather than sitting at PENDING forever. Stamped at the insert.
+                                val header =
+                                    writer.create(
+                                        KassenbuchEntryDrafts.of(
+                                            shopId,
+                                            employeeRecord.id,
+                                            headerData.copy(lateBookingReason = lateBookingReason),
+                                            lineItemsData,
+                                            status = if (targetBookIsFiscal) TseSigningStatus.PENDING else TseSigningStatus.NOT_APPLICABLE,
+                                        ),
+                                    )
+                                bookingHook?.afterCreate(header.id)
+                                // The book the writer actually wrote to; it resolves the same way as targetBookIsFiscal.
+                                val isFiscal = checkNotNull(books.findById(header.cashBookId)) { "Cash book ${header.cashBookId} vanished" }.isFiscal
+
+                                // Round-3 TSER-2 / round-7 C1 / D4: Kassenbeleg-V1 for a cash-moving entry,
+                                // SonstigerVorgang for a balance snapshot — one definition, shared with the
+                                // in-closing tip payout (F58) so both sign byte-identically.
+                                val payload = KassenbuchSigningPayload.of(headerData, correctedEntryType, lineItemsData)
+
+                                logger.info(
+                                    "KassenbuchServiceImpl.createSignedEntry: successfully created kassenbuch header {} with {} line items",
+                                    header.id,
+                                    lineItemsData.size,
+                                )
+
+                                val responseDto = views.load(header.id)!!.toKassenbuchEntryResponseDto()
+                                val totalAmount = request.calculateTotalAmount()
+
+                                // Mandatory: link the already-uploaded document to this header
+                                val documentId =
+                                    prerenderedDocumentId
+                                        ?: request.documentId
+                                        ?: throw validationFailed("documentId is required")
+                                if (!documents.documentExists(documentId)) {
+                                    throw PosException(
+                                        PosErrorCode.RESOURCE_NOT_FOUND,
+                                        HttpStatusCode.NotFound,
+                                        "Document not found: $documentId",
+                                    )
+                                }
+                                linkDocumentOf(header.id, documentId, linkRefusal)
+                                logger.info(
+                                    "KassenbuchServiceImpl.createSignedEntry: linked uploaded document {} to KB header {}",
+                                    documentId,
+                                    header.id,
+                                )
+
+                                CreationResult(
+                                    headerId = header.id,
+                                    response =
+                                        KassenbuchDto.CreateKassenbuchEntryGroupResponseDto(
+                                            belegNr = belegNr,
+                                            totalGrossAmount = totalAmount,
+                                            entries = listOf(responseDto),
+                                            createdAt = Clock.System.now().toString(),
+                                        ),
+                                    tseSigningData =
+                                        if (isFiscal) {
+                                            TseSigningData(
+                                                processData = payload.processData,
+                                                processType = payload.processType,
+                                                // Assert, never default: the terminal guard was skipped only
+                                                // because the target book resolved non-fiscal. If the book the
+                                                // repository actually wrote to is fiscal, the two resolutions
+                                                // disagree and this entry would sign with no terminal behind it
+                                                // — fail inside the transaction so nothing is committed.
+                                                clientId =
+                                                    checkNotNull(clientId) {
+                                                        "Fiscal entry has no signing terminal clientId — cash book " +
+                                                            "${header.cashBookId} resolved fiscal after the " +
+                                                            "terminal guard was skipped for it"
+                                                    },
+                                                headerId = header.id,
+                                                belegNr = belegNr,
+                                            )
+                                        } else {
+                                            null
+                                        },
+                                )
+                            }.also { committed = it }
+                    }
                 }
+            } catch (e: CancellationException) {
+                // Cancelled after the commit: the entry exists, so it is signed (or queued) all the same.
+                committed ?: throw e
             }
 
-        // Phase 2: TSE signing (not retried — prevents orphaned TSE records on rollback).
-        // Skipped entirely for a non-fiscal book's entry — tseSigningData is null and the
-        // header was already stamped NOT_APPLICABLE in Phase 1.
-        val signingData = phase1.tseSigningData
-        if (signingData != null) {
-            logger.info(
-                "KassenbuchServiceImpl.createSignedEntry: signing Kassenbuch entry with TSE, headerId={}, belegNr={}",
-                signingData.headerId,
-                signingData.belegNr,
-            )
-            tseSigner.sign(
-                headerId = signingData.headerId,
-                belegNr = signingData.belegNr,
-                processData = signingData.processData,
-                processType = signingData.processType,
-                clientId = signingData.clientId,
-            )
+        return withContext(NonCancellable) {
+            // Phase 2: TSE signing (not retried — prevents orphaned TSE records on rollback).
+            // Skipped entirely for a non-fiscal book's entry — tseSigningData is null and the
+            // header was already stamped NOT_APPLICABLE in Phase 1.
+            val signingData = phase1.tseSigningData
+            if (signingData != null) {
+                logger.info(
+                    "KassenbuchServiceImpl.createSignedEntry: signing Kassenbuch entry with TSE, headerId={}, belegNr={}",
+                    signingData.headerId,
+                    signingData.belegNr,
+                )
+                signer.sign(
+                    headerId = signingData.headerId,
+                    belegNr = signingData.belegNr,
+                    processData = signingData.processData,
+                    processType = signingData.processType,
+                    clientId = signingData.clientId,
+                )
+            }
+            phase1.headerId to phase1.response
         }
-        return phase1.headerId to phase1.response
+    }
+
+    /**
+     * Checks a prerendered Eigenbeleg's forecast number against the number the entry gets now, under the lock, and
+     * records its `documents` row; returns the row's id. Runs before the entry's first insert, so a moved forecast
+     * ([PrerenderedEntryEigenbeleg.ForecastMoved]) rolls back nothing but reads. [cashBookId] resolves as the entry's own
+     * book does (null = the shop's fiscal Ladenkasse). Needs the entry's locked transaction.
+     */
+    private fun recordPrerendered(
+        eigenbeleg: PrerenderedEntryEigenbeleg,
+        cashBookId: Long?,
+    ): Long {
+        eigenbeleg.forecastBelegNr?.let { forecast ->
+            val locked = writer.nextBelegNr(cashBookId ?: books.fiscalBookFor(defaultShopId()).id)
+            if (locked != forecast) throw PrerenderedEntryEigenbeleg.ForecastMoved(locked, forecast)
+        }
+        return documents.recordEigenbeleg(eigenbeleg.rendered)
+    }
+
+    /**
+     * Links document [documentId] to the new entry [headerId]. When [linkRefusal] is given and the link is refused
+     * because the document is already linked to another entry, that refusal is thrown instead of the link's
+     * [IllegalArgumentException]: the correction's re-entry, whose Storno is already booked (follow-up 16). Needs the
+     * entry's transaction; the refusal rolls it back.
+     */
+    private fun linkDocumentOf(
+        headerId: Long,
+        documentId: Long,
+        linkRefusal: ((documentId: Long, linkedTo: Long) -> PosException)?,
+    ) {
+        try {
+            links.link(headerId, documentId)
+        } catch (e: IllegalArgumentException) {
+            val refusal = linkRefusal ?: throw e
+            val linkedTo = records.headerLinkedTo(documentId)?.takeIf { it != headerId } ?: throw e
+            throw refusal(documentId, linkedTo).also { it.addSuppressed(e) }
+        }
+    }
+
+    /**
+     * Renders the Eigenbeleg [contentFor] gives for the forecast Beleg-Nr [forecastBelegNr] and books the entry with it
+     * through [book], which hands the prerendered Eigenbeleg to [createSignedEntry]. When another booking of the same
+     * book took that number meanwhile, the entry's locked transaction rolls back before its first insert, and the
+     * Eigenbeleg is rendered again with the number seen under the lock: the PDF always prints the entry's own number, and
+     * the operator never meets the unique index on (`cash_book_id`, `beleg_nr`). After [EIGENBELEG_ATTEMPTS] moved
+     * forecasts the call is refused 409, naming the book [bookName]. The files of superseded renders stay, unrecorded.
+     */
+    private suspend fun <T> withNumberedEigenbeleg(
+        forecastBelegNr: String,
+        bookName: String,
+        contentFor: (belegNr: String) -> EigenbelegContent,
+        book: suspend (PrerenderedEntryEigenbeleg) -> T,
+    ): T {
+        var forecast = forecastBelegNr
+        repeat(EIGENBELEG_ATTEMPTS) { attempt ->
+            val rendered = documents.renderEigenbeleg(contentFor(forecast))
+            try {
+                return book(PrerenderedEntryEigenbeleg(rendered, forecast))
+            } catch (moved: PrerenderedEntryEigenbeleg.ForecastMoved) {
+                logger.info(
+                    "KassenbuchServiceImpl.withNumberedEigenbeleg: attempt {} of {} superseded, Beleg-Nr {} taken during the render, now {}",
+                    attempt + 1,
+                    EIGENBELEG_ATTEMPTS,
+                    forecast,
+                    moved.lockedBelegNr,
+                )
+                forecast = moved.lockedBelegNr
+            }
+        }
+        throw PosException(
+            PosErrorCode.VALIDATION_FAILED,
+            HttpStatusCode.Conflict,
+            "Cash book '$bookName' changed while its Eigenbeleg was rendered; please try again",
+        )
     }
 
     /**
@@ -506,17 +632,22 @@ class KassenbuchServiceImpl(
      * queue-failure fallback.
      */
     override suspend fun getCurrentBalance(cashBookId: Long?): String =
-        dbQuery {
-            val shop =
-                shopInfoRepository.findById(1L)
-                    ?: throw PosException(
-                        PosErrorCode.RESOURCE_NOT_FOUND,
-                        HttpStatusCode.NotFound,
-                        "Default shop not found",
-                    )
-            requireBookOfShop(shop, cashBookId)
-            kassenbuchRepository.getCurrentBalance(shop, cashBookId).toDecimalString()
+        // A write transaction when no book is named: the fiscal book is created on first use.
+        tx.run(write = cashBookId == null) {
+            val shopId = defaultShopId()
+            requireBookOfShop(shopId, cashBookId)
+            val bookId = cashBookId ?: books.fiscalBookFor(shopId).id
+            records.currentBalance(shopId, bookId).toDecimalString()
         }
+
+    /** The id of the default shop (id 1); 404 when it does not exist. Needs an ambient transaction. */
+    private fun defaultShopId(): Long =
+        shops.findById(1L)?.shopId
+            ?: throw PosException(
+                PosErrorCode.RESOURCE_NOT_FOUND,
+                HttpStatusCode.NotFound,
+                "Default shop not found",
+            )
 
     /**
      * The Kassenminus guard of an ordinary booking: when the signed cash flow of [lineItems] is an
@@ -525,23 +656,25 @@ class KassenbuchServiceImpl(
      * left to `createEntry`, which rejects it moments later with its own message.
      */
     private fun requireCashCovers(
-        shop: ShopInfo,
+        shopId: Long,
         cashBookId: Long?,
         lineItems: List<KassenbuchDto.LineItemData>,
     ) {
         val outflow = signedCashFlow(lineItems).negate()
         if (outflow.signum() <= 0) return
-        val book = (if (cashBookId == null) cashBookRepository.fiscalBookFor(shop) else CashBook.findById(cashBookId)) ?: return
-        KassenminusGuard.requireCovered(kassenbuchRepository, book, outflow, KassenminusGuard.Takings.UNBOOKED_IN_DRAWER)
+        val book = (if (cashBookId == null) books.fiscalBookFor(shopId) else books.findById(cashBookId)) ?: return
+        KassenminusGuard.requireCovered(records, book, outflow, KassenminusGuard.Takings.UNBOOKED_IN_DRAWER, drawer::unbookedCashTakings)
     }
 
     /**
      * Pre-check of a correction against the Kassenminus guard: after the Storno of [original] gives
-     * back (or takes away) its cash flow, the re-entry's outflow must still be covered. Read-only, no
-     * lock — the binding check runs when the re-entry is created. Needs an ambient transaction.
+     * back (or takes away) its cash flow in [book], the book [original] sits in, the re-entry's outflow
+     * must still be covered. Read-only, no lock — the binding check runs when the re-entry is created.
+     * Needs an ambient transaction.
      */
     private fun requireCorrectionCovers(
-        original: KassenbuchHeader,
+        original: KassenbuchHeaderRecord,
+        book: CashBookRecord,
         correctedEntry: KassenbuchDto.CreateKassenbuchEntryRequestDto,
     ) {
         val documentTotal =
@@ -550,9 +683,8 @@ class KassenbuchServiceImpl(
                 .fold(BigDecimal.ZERO, BigDecimal::add)
         val reEntryFlow = if (correctedEntry.entryType.isIncoming) documentTotal else documentTotal.negate()
         if (reEntryFlow.signum() >= 0) return
-        val book = original.cashBook
         val afterStorno =
-            KassenminusGuard.available(kassenbuchRepository, book, KassenminusGuard.Takings.UNBOOKED_IN_DRAWER).total -
+            KassenminusGuard.available(records, book, KassenminusGuard.Takings.UNBOOKED_IN_DRAWER, drawer::unbookedCashTakings).total -
                 original.totalAmount
         if (afterStorno + reEntryFlow < BigDecimal.ZERO) {
             throw KassenminusGuard.insufficient(book, afterStorno, reEntryFlow.negate())
@@ -564,15 +696,14 @@ class KassenbuchServiceImpl(
         lineItems.fold(BigDecimal.ZERO) { acc, line -> acc + BigDecimal(line.vorzBetrag) }
 
     override suspend fun getAvailableCash(cashBookId: Long?): KassenbuchDto.AvailableCashDto =
-        dbQuery {
-            val shop =
-                shopInfoRepository.findById(1L)
-                    ?: throw PosException(PosErrorCode.RESOURCE_NOT_FOUND, HttpStatusCode.NotFound, "Default shop not found")
-            requireBookOfShop(shop, cashBookId)
-            val book = if (cashBookId == null) cashBookRepository.fiscalBookFor(shop) else cashBookRepository.findById(cashBookId)!!
-            val available = KassenminusGuard.available(kassenbuchRepository, book, KassenminusGuard.Takings.UNBOOKED_IN_DRAWER)
+        // A write transaction when no book is named: the fiscal book is created on first use.
+        tx.run(write = cashBookId == null) {
+            val shopId = defaultShopId()
+            requireBookOfShop(shopId, cashBookId)
+            val book = if (cashBookId == null) books.fiscalBookFor(shopId) else books.findById(cashBookId)!!
+            val available = KassenminusGuard.available(records, book, KassenminusGuard.Takings.UNBOOKED_IN_DRAWER, drawer::unbookedCashTakings)
             KassenbuchDto.AvailableCashDto(
-                cashBookId = book.id.value,
+                cashBookId = book.id,
                 bookBalance = available.bookBalance.toDecimalString(),
                 unbookedCashTakings = available.unbookedCashTakings.toDecimalString(),
                 availableCash = available.total.toDecimalString(),
@@ -580,7 +711,7 @@ class KassenbuchServiceImpl(
         }
 
     /**
-     * Refuses a [cashBookId] that names no cash book of [shop] (404). `null` is the fiscal-book
+     * Refuses a [cashBookId] that names no cash book of shop [shopId] (404). `null` is the fiscal-book
      * default and always passes.
      *
      * Without it an unknown id read as a real, empty book: the repository filters by shop + book,
@@ -589,12 +720,12 @@ class KassenbuchServiceImpl(
      * no longer probe which books exist elsewhere.
      */
     private fun requireBookOfShop(
-        shop: ShopInfo,
+        shopId: Long,
         cashBookId: Long?,
     ) {
         if (cashBookId == null) return
-        val book = cashBookRepository.findById(cashBookId)
-        if (book == null || book.shop.id.value != shop.id.value) {
+        val book = books.findById(cashBookId)
+        if (book == null || book.shopId != shopId) {
             throw PosException(
                 PosErrorCode.RESOURCE_NOT_FOUND,
                 HttpStatusCode.NotFound,
@@ -610,25 +741,20 @@ class KassenbuchServiceImpl(
         cashBookId: Long?,
     ): List<KassenbuchDto.KassenbuchGroupedSummaryDto> {
         val currency = configManager.getDefaultCurrency()
-        return dbQuery {
-            val shop =
-                shopInfoRepository.findById(1L)
-                    ?: throw PosException(
-                        PosErrorCode.RESOURCE_NOT_FOUND,
-                        HttpStatusCode.NotFound,
-                        "Default shop not found",
-                    )
-            val headers =
-                kassenbuchRepository.getEntriesByDateRange(
-                    shop,
-                    startDate,
-                    endDate,
-                    unlinkedOnly,
+        return tx.run {
+            // Filter by created_at (the TSE-attested time), never the typed beleg_datum; see KassenbuchEntryFilter.
+            // The days [startDate]..[endDate] are the range [startDate 00:00, endDate + 1 day 00:00).
+            val filter =
+                KassenbuchEntryFilter(
+                    shopId = defaultShopId(),
                     cashBookIds = cashBookId?.let { listOf(it) },
+                    fromInclusive = LocalDate.parse(startDate).atTime(0, 0),
+                    toExclusive = LocalDate.parse(endDate).plus(1, DateTimeUnit.DAY).atTime(0, 0),
+                    unlinkedOnly = unlinkedOnly,
                 )
             // Keep the repository's order (created_at DESC): Beleg-Nr repeat per cash book, so
             // sorting by it scrambled the date order whenever two books were listed together (FO-43).
-            headers.map { it.toGroupedSummaryDto(currency) }
+            views.load(records.entriesCreatedBetween(filter)).map { it.toGroupedSummaryDto(currency) }
         }
     }
 
@@ -637,17 +763,8 @@ class KassenbuchServiceImpl(
         cashBookId: Long?,
     ): List<KassenbuchDto.KassenbuchGroupedSummaryDto> {
         val currency = configManager.getDefaultCurrency()
-        return dbQuery {
-            val shop =
-                shopInfoRepository.findById(1L)
-                    ?: throw PosException(
-                        PosErrorCode.RESOURCE_NOT_FOUND,
-                        HttpStatusCode.NotFound,
-                        "Default shop not found",
-                    )
-            kassenbuchRepository
-                .getRecentEntries(shop, limit, cashBookId)
-                .map { it.toGroupedSummaryDto(currency) }
+        return tx.run {
+            views.load(records.recent(defaultShopId(), cashBookId, limit)).map { it.toGroupedSummaryDto(currency) }
         }
     }
 
@@ -657,37 +774,41 @@ class KassenbuchServiceImpl(
         limit: Int,
     ): List<KassenbuchDto.KassenbuchGroupedSummaryDto> {
         val currency = configManager.getDefaultCurrency()
-        return dbQuery {
-            val shop =
-                shopInfoRepository.findById(1L)
-                    ?: throw PosException(
-                        PosErrorCode.RESOURCE_NOT_FOUND,
-                        HttpStatusCode.NotFound,
-                        "Default shop not found",
-                    )
-            kassenbuchRepository
-                .searchEntries(shop, query, cashBookIds, limit)
-                .map { it.toGroupedSummaryDto(currency) }
+        return tx.run {
+            // The repository lower-cases the term and adds the wildcards.
+            views.load(records.search(defaultShopId(), query, cashBookIds, limit)).map { it.toGroupedSummaryDto(currency) }
         }
     }
 
     override suspend fun getEntryById(entryId: Long): KassenbuchDto.KassenbuchEntryResponseDto =
-        dbQuery {
-            val header = kassenbuchRepository.getEntryById(entryId) ?: throw entryNotFound(entryId)
-            header.toKassenbuchEntryResponseDto()
+        tx.run {
+            val view = views.load(entryId) ?: throw entryNotFound(entryId)
+            view.toKassenbuchEntryResponseDto()
         }
 
     override suspend fun getGroupedEntryDetail(headerId: Long): KassenbuchDto.KassenbuchGroupedDetailDto {
         val currency = configManager.getDefaultCurrency()
-        return dbQuery {
-            val header = kassenbuchRepository.getEntryById(headerId) ?: throw entryNotFound(headerId)
-            header
+        return tx.run {
+            val view = views.load(headerId) ?: throw entryNotFound(headerId)
+            view
                 .toGroupedDetailDto(
                     currency = currency,
-                    linkedDocument = documents.linkedDocumentOf(header),
-                    alreadyReversed = kassenbuchRepository.hasReversal(headerId),
+                    linkedDocument = documents.linkedDocumentOf(view.header.linkedDocumentId),
+                    alreadyReversed = records.hasReversal(headerId),
                 ).copy(tseSigningNote = lateSigningRepository.noteFor(TseEntityType.KASSENBUCH, headerId.toString()))
         }
+    }
+
+    /**
+     * The grouped detail of entry [headerId] as a slice-4 write path returns it, read in the caller's open
+     * transaction right after its writes, so it shows what the path wrote.
+     */
+    private fun writtenEntryDetail(
+        headerId: Long,
+        currency: String,
+    ): KassenbuchDto.KassenbuchGroupedDetailDto {
+        val view = views.load(headerId)!!
+        return view.toGroupedDetailDto(currency, documents.linkedDocumentOf(view.header.linkedDocumentId))
     }
 
     override suspend fun linkDocument(
@@ -696,19 +817,22 @@ class KassenbuchServiceImpl(
         headerId: Long,
         documentId: Long,
     ): KassenbuchDto.KassenbuchGroupedDetailDto =
-        ExceptionConverter.catchingThrows(
-            context = "linkDocument(headerId=$headerId, documentId=$documentId, employeeId=$employeeId)",
-            employeeId = employeeId,
-            operation = "LINK_CASH_BOOK_DOCUMENT",
-            entityType = "KASSENBUCH",
-            deviceId = deviceId,
-            auditEntity = ::namesTheEntry,
+        auditor.audited(
+            AuditSpec(
+                context = "linkDocument(headerId=$headerId, documentId=$documentId, employeeId=$employeeId)",
+                employeeId = employeeId,
+                operation = "LINK_CASH_BOOK_DOCUMENT",
+                entityType = "KASSENBUCH",
+                deviceId = deviceId,
+                auditEntity = ::namesTheEntry,
+            ),
         ) {
             val currency = configManager.getDefaultCurrency()
-            dbQuery {
-                val header =
+            // No lock, as before; not retried (fiscal slice 4, lead ruling 5).
+            refusingDuplicateLink(headerId, documentId, notFound = true) {
+                tx.run(write = true) {
                     try {
-                        kassenbuchRepository.linkDocument(headerId, documentId)
+                        links.link(headerId, documentId)
                     } catch (e: IllegalArgumentException) {
                         throw PosException(
                             PosErrorCode.RESOURCE_NOT_FOUND,
@@ -716,12 +840,13 @@ class KassenbuchServiceImpl(
                             e.message ?: "Entity not found while linking document",
                         )
                     }
-                logger.info(
-                    "KassenbuchServiceImpl.linkDocument: successfully linked document {} to kassenbuch header {}",
-                    documentId,
-                    headerId,
-                )
-                header.toGroupedDetailDto(currency, documents.linkedDocumentOf(header))
+                    logger.info(
+                        "KassenbuchServiceImpl.linkDocument: successfully linked document {} to kassenbuch header {}",
+                        documentId,
+                        headerId,
+                    )
+                    writtenEntryDetail(headerId, currency)
+                }
             }
         }
 
@@ -731,35 +856,36 @@ class KassenbuchServiceImpl(
         headerId: Long,
         newDocumentId: Long,
     ): KassenbuchDto.KassenbuchGroupedDetailDto =
-        ExceptionConverter.catchingThrows(
-            context = "replaceDocument(headerId=$headerId, newDocumentId=$newDocumentId, employeeId=$employeeId)",
-            employeeId = employeeId,
-            operation = "REPLACE_CASH_BOOK_DOCUMENT",
-            entityType = "KASSENBUCH",
-            deviceId = deviceId,
-            auditEntity = ::namesTheEntry,
+        auditor.audited(
+            AuditSpec(
+                context = "replaceDocument(headerId=$headerId, newDocumentId=$newDocumentId, employeeId=$employeeId)",
+                employeeId = employeeId,
+                operation = "REPLACE_CASH_BOOK_DOCUMENT",
+                entityType = "KASSENBUCH",
+                deviceId = deviceId,
+                auditEntity = ::namesTheEntry,
+            ),
         ) {
             val currency = configManager.getDefaultCurrency()
-            dbQuery {
-                val existingHeader =
-                    kassenbuchRepository.getEntryById(headerId)
-                        ?: throw entryNotFound(headerId)
+            // No lock, as before; not retried (fiscal slice 4, lead ruling 5).
+            refusingDuplicateLink(headerId, newDocumentId, notFound = false) {
+                tx.run(write = true) {
+                    val existingHeader = records.findHeader(headerId) ?: throw entryNotFound(headerId)
 
-                if (existingHeader.isLocked) {
-                    throw PosException(
-                        PosErrorCode.VALIDATION_FAILED,
-                        HttpStatusCode.UnprocessableEntity,
-                        "Cannot replace document on locked kassenbuch entry $headerId",
-                    )
-                }
+                    if (existingHeader.isLocked) {
+                        throw PosException(
+                            PosErrorCode.VALIDATION_FAILED,
+                            HttpStatusCode.UnprocessableEntity,
+                            "Cannot replace document on locked kassenbuch entry $headerId",
+                        )
+                    }
 
-                if (existingHeader.correctionRole != null) {
-                    throw correctionDocumentImmutable(headerId)
-                }
+                    if (existingHeader.correctionRole != null) {
+                        throw correctionDocumentImmutable(headerId)
+                    }
 
-                val updatedHeader =
                     try {
-                        kassenbuchRepository.replaceDocument(headerId, newDocumentId)
+                        links.replace(headerId, newDocumentId)
                     } catch (e: IllegalStateException) {
                         throw PosException(
                             PosErrorCode.VALIDATION_FAILED,
@@ -773,12 +899,55 @@ class KassenbuchServiceImpl(
                             e.message ?: "Document not found",
                         )
                     }
-                logger.info(
-                    "KassenbuchServiceImpl.replaceDocument: replaced document on header {} with document {}",
-                    headerId,
-                    newDocumentId,
-                )
-                updatedHeader.toGroupedDetailDto(currency, documents.linkedDocumentOf(updatedHeader))
+                    logger.info(
+                        "KassenbuchServiceImpl.replaceDocument: replaced document on header {} with document {}",
+                        headerId,
+                        newDocumentId,
+                    )
+                    writtenEntryDetail(headerId, currency)
+                }
+            }
+        }
+
+    /**
+     * Runs the link or replace [write] of document [documentId] to entry [headerId], refusing a lost race as the guard
+     * would have refused it.
+     *
+     * Two requests linking one document to two entries can both pass the "linked to another entry" guard before
+     * either commits; the loser's `UPDATE` then hits the unique index on `linked_document_id`. Its transaction has
+     * rolled back when [write] throws, so this catch is outside any transaction. A fresh read of the one guard query
+     * confirms the race: when it names another entry, the loser gets the guard's own refusal (link 404, [notFound];
+     * replace 422), exactly what the start code's implicit retry of the whole transaction answered. The write itself
+     * is not retried (fiscal slice 4, lead ruling 5); matched by the error kind and the read, never by the index name. Any other failure is rethrown unchanged; when the
+     * confirming read itself fails, the unique violation is rethrown with the read's failure suppressed on it.
+     */
+    private suspend fun <T> refusingDuplicateLink(
+        headerId: Long,
+        documentId: Long,
+        notFound: Boolean,
+        write: suspend () -> T,
+    ): T =
+        try {
+            write()
+        } catch (e: Exception) {
+            if (engine.errors.kindOf(e) != DbErrorKind.UNIQUE_VIOLATION) throw e
+            val other =
+                try {
+                    tx.run { records.headerLinkedTo(documentId) }
+                } catch (readFailure: CancellationException) {
+                    readFailure.addSuppressed(e)
+                    throw readFailure
+                } catch (readFailure: Exception) {
+                    // The unique violation stays the failure the caller, the log and the audit row see.
+                    e.addSuppressed(readFailure)
+                    throw e
+                }
+            if (other == null || other == headerId) throw e
+            val detail = KassenbuchDocumentLinks.alreadyLinkedTo(documentId, other)
+            throw if (notFound) {
+                PosException(PosErrorCode.RESOURCE_NOT_FOUND, HttpStatusCode.NotFound, detail)
+            } else {
+                PosException(PosErrorCode.VALIDATION_FAILED, HttpStatusCode.UnprocessableEntity, detail)
             }
         }
 
@@ -789,13 +958,15 @@ class KassenbuchServiceImpl(
         headerId: Long,
         request: KassenbuchDto.CorrectEntryRequestDto,
     ): KassenbuchDto.KassenbuchGroupedDetailDto =
-        ExceptionConverter.catchingThrows(
-            context = "createCorrection(headerId=$headerId, employeeId=$employeeId)",
-            employeeId = employeeId,
-            operation = "CORRECT_CASH_BOOK_ENTRY",
-            entityType = "KASSENBUCH",
-            deviceId = deviceId,
-            auditEntity = ::namesTheEntry,
+        auditor.audited(
+            AuditSpec(
+                context = "createCorrection(headerId=$headerId, employeeId=$employeeId)",
+                employeeId = employeeId,
+                operation = "CORRECT_CASH_BOOK_ENTRY",
+                entityType = "KASSENBUCH",
+                deviceId = deviceId,
+                auditEntity = ::namesTheEntry,
+            ),
         ) {
             if (request.reason.isBlank()) {
                 throw validationFailed("A reason is required for a correction")
@@ -820,8 +991,8 @@ class KassenbuchServiceImpl(
                 val cashBookId: Long,
             )
             val original =
-                dbQuery {
-                    val h = kassenbuchRepository.getEntryById(headerId) ?: throw entryNotFound(headerId)
+                tx.run {
+                    val h = records.findHeader(headerId) ?: throw entryNotFound(headerId)
                     // A transfer is ONE physical cash movement recorded in two books. Stornoing a
                     // single leg would leave the two books permanently disagreeing about cash that
                     // actually moved, with no repair path — the whole pair must be reversed together
@@ -844,14 +1015,15 @@ class KassenbuchServiceImpl(
                             "Entry $headerId is a Storno (reversal) and cannot be corrected",
                         )
                     }
-                    if (kassenbuchRepository.hasReversal(headerId)) {
+                    if (records.hasReversal(headerId)) {
                         throw PosException(
                             PosErrorCode.VALIDATION_FAILED,
                             HttpStatusCode.UnprocessableEntity,
                             "Entry $headerId has already been reversed",
                         )
                     }
-                    if (h.isZbonAggregate || h.lineItems.any { it.kind == KassenbuchLineKind.NON_CASH_PAYMENT }) {
+                    val lines = records.linesOf(listOf(headerId))[headerId].orEmpty()
+                    if (h.isZbonAggregate || lines.any { it.kind == KassenbuchLineKind.NON_CASH_PAYMENT }) {
                         throw PosException(
                             PosErrorCode.VALIDATION_FAILED,
                             HttpStatusCode.UnprocessableEntity,
@@ -866,7 +1038,7 @@ class KassenbuchServiceImpl(
                     // action books the SAME mechanism (CORRECTION_IN, correctsHeader, REVERSAL) and
                     // the operator pays again through the payout. Refused up front, before an
                     // Eigenbeleg is generated, rather than half-done.
-                    if (h.lineItems.any { it.kind == KassenbuchLineKind.EMPLOYEE_TIP }) {
+                    if (lines.any { it.kind == KassenbuchLineKind.EMPLOYEE_TIP }) {
                         throw PosException(
                             PosErrorCode.VALIDATION_FAILED,
                             HttpStatusCode.UnprocessableEntity,
@@ -878,7 +1050,8 @@ class KassenbuchServiceImpl(
                     // itself is exempt, but the re-entry is an ordinary booking and is guarded under the
                     // lock when it is created; refusing it only then would leave the Storno booked and
                     // the correction half-done. The binding check stays the one under the lock.
-                    requireCorrectionCovers(h, request.correctedEntry)
+                    val book = checkNotNull(books.findById(h.cashBookId)) { "Cash book ${h.cashBookId} of entry $headerId vanished" }
+                    requireCorrectionCovers(h, book, request.correctedEntry)
                     // Reconstruct DOCUMENT-sign lines (spec §1.3): the reversal request goes
                     // back through createSignedEntry, whose opposite entry type flips them
                     // to inverted cash-flow signs — amounts are never negated here.
@@ -888,7 +1061,7 @@ class KassenbuchServiceImpl(
                         entryTypeIsIncoming = h.entryType.isIncoming,
                         waehrung = h.waehrung,
                         lines =
-                            h.lineItems.sortedBy { it.lineNumber }.map { li ->
+                            lines.sortedBy { it.lineNumber }.map { li ->
                                 KassenbuchDto.EntryLineDto(
                                     kind = li.kind,
                                     vatRate = li.ustSatz,
@@ -898,13 +1071,13 @@ class KassenbuchServiceImpl(
                                 )
                             },
                         linkedDocumentId = h.linkedDocumentId,
-                        cashBookId = h.cashBook.id.value,
+                        cashBookId = h.cashBookId,
                     )
                 }
 
             val employeeUuid = UUID.fromString(employeeId)
 
-            // 1) Generate + persist the Storno-Eigenbeleg, get its documentId.
+            // 1) Render the Storno-Eigenbeleg; its row is recorded in the Storno's locked transaction.
             val reversalType =
                 if (original.entryTypeIsIncoming) {
                     KassenbuchEntryType.CORRECTION_OUT
@@ -916,11 +1089,9 @@ class KassenbuchServiceImpl(
                     .mapNotNull { it.amount.toBigDecimalOrNull() }
                     .fold(BigDecimal.ZERO, BigDecimal::add)
             val signPrefix = if (original.entryTypeIsIncoming) "-" else "+"
-            // createEigenbeleg persists a Document row + maps it to a DTO, so it must run
-            // inside a transaction (the caller provides it, same convention as the Z-Bon PDF path).
-            val eigenbeleg =
-                dbQuery {
-                    documents.createEigenbeleg(
+            val stornoEigenbeleg =
+                renderStornoEigenbeleg(
+                    EigenbelegContent(
                         belegNr = "STORNO-${original.belegNr}",
                         date = original.belegDatum,
                         entryType = reversalType.displayName,
@@ -930,8 +1101,8 @@ class KassenbuchServiceImpl(
                         correctsBelegNr = original.belegNr,
                         correctsDate = original.belegDatum,
                         reason = request.reason,
-                    )
-                }
+                    ),
+                )
 
             // 2) Create the reversal entry (REVERSAL) linked to the Storno-Eigenbeleg.
             val reversalRequest =
@@ -941,13 +1112,15 @@ class KassenbuchServiceImpl(
                     waehrung = original.waehrung,
                     belegtext = "Storno zu ${original.belegNr}".take(60),
                     nachricht = request.reason.take(120),
-                    documentId = eigenbeleg,
+                    // The Storno-Eigenbeleg, recorded under the lock (follow-up 12).
+                    documentId = null,
                     // The book the original sits in, never the default. `createSignedEntry` reads a
                     // null cashBookId as the shop's fiscal Ladenkasse, so leaving it out sent the
                     // reversal of a Tresor entry into the fiscal book.
                     cashBookId = original.cashBookId,
                 )
-            createSignedEntry(employeeId, deviceId, reversalRequest, headerId, CorrectionRole.REVERSAL)
+            val (_, storno) =
+                createSignedEntry(employeeId, deviceId, reversalRequest, headerId, CorrectionRole.REVERSAL, eigenbeleg = stornoEigenbeleg)
 
             // 3) Resolve the corrected entry's document: replacement or a copy of the original's.
             val correctedDocumentId =
@@ -966,6 +1139,8 @@ class KassenbuchServiceImpl(
                     documentId = correctedDocumentId,
                     cashBookId = original.cashBookId,
                 )
+            // A re-entry refused because its document is linked to another entry leaves the Storno booked and signed:
+            // a 409 that says so, not the link's bare IllegalArgumentException (follow-up 16).
             val (correctedHeaderId, _) =
                 createSignedEntry(
                     employeeId,
@@ -973,15 +1148,39 @@ class KassenbuchServiceImpl(
                     correctedRequest,
                     headerId,
                     CorrectionRole.RE_ENTRY,
+                    linkRefusal = { documentId, linkedTo -> reEntryDocumentLinked(original.belegNr, storno.belegNr, documentId, linkedTo) },
                 )
 
             val currency = configManager.getDefaultCurrency()
-            dbQuery {
-                kassenbuchRepository.getEntryById(correctedHeaderId)!!.let { corrected ->
-                    corrected.toGroupedDetailDto(currency, documents.linkedDocumentOf(corrected))
-                }
+            tx.run {
+                writtenEntryDetail(correctedHeaderId, currency)
             }
         }
+
+    /**
+     * A Storno-Eigenbeleg (correction, tip-payout storno), rendered with no transaction open; [createSignedEntry]
+     * records its row in the Storno's locked transaction (follow-up 12). Its content prints `STORNO-<original>`, never
+     * the Storno's own number, so it has no forecast to check.
+     */
+    private suspend fun renderStornoEigenbeleg(content: EigenbelegContent): PrerenderedEntryEigenbeleg =
+        PrerenderedEntryEigenbeleg(documents.renderEigenbeleg(content), forecastBelegNr = null)
+
+    /**
+     * The refusal of a correction's re-entry whose document [documentId] is already linked to entry [linkedTo]: the
+     * Storno [stornoBelegNr] of [originalBelegNr] stays booked and signed (follow-up 16).
+     */
+    private fun reEntryDocumentLinked(
+        originalBelegNr: String,
+        stornoBelegNr: String,
+        documentId: Long,
+        linkedTo: Long,
+    ) = PosException(
+        PosErrorCode.VALIDATION_FAILED,
+        HttpStatusCode.Conflict,
+        "The Storno $stornoBelegNr of Beleg-Nr. $originalBelegNr is booked and signed, but the corrected entry was refused: " +
+            "document $documentId is already linked to kassenbuch entry $linkedTo. " +
+            "Book the corrected entry as a new entry with a document of its own.",
+    )
 
     override suspend fun recordCashCount(
         employeeId: String,
@@ -993,13 +1192,6 @@ class KassenbuchServiceImpl(
         // cashBookId = null means the shop's fiscal Ladenkasse throughout: getCurrentBalance,
         // getNextBelegNr and createSignedEntry all resolve null the same way, so the balance, the
         // Beleg number and the entry can only ever refer to the same book.
-        val shop =
-            dbQuery { shopInfoRepository.findById(1L) }
-                ?: throw PosException(
-                    PosErrorCode.RESOURCE_NOT_FOUND,
-                    HttpStatusCode.NotFound,
-                    "Default shop not found",
-                )
         // The drawer holds the book balance PLUS the cash of every bill the book does not show
         // yet — cash sales reach the Kassenbuch only as the closing's CASH_SALE aggregate, booked
         // AFTER this count. Comparing against the bare book signed the day's takings as a phantom
@@ -1008,7 +1200,13 @@ class KassenbuchServiceImpl(
         // — DrawerCashDerivation — so count and closing cannot disagree about the drawer.
         // (The count taken IN the closing dialog is booked inside the closing instead — see
         // ClosingCashCountBooker.)
-        val expectation = dbQuery { cashCountExpectation(shop) }
+        // A write transaction: the fiscal book is created on first use.
+        val (fiscalBook, expectation) =
+            tx.run(write = true) {
+                val shopId = defaultShopId()
+                val expectation = cashCountExpectation(shopId)
+                books.fiscalBookFor(shopId) to expectation
+            }
         val bookBalance = expectation.bookBalance
         val expectedCash = expectation.expectedCash
         val difference = counted.subtract(expectedCash)
@@ -1024,31 +1222,34 @@ class KassenbuchServiceImpl(
             )
         }
 
-        // Non-consuming max+1 read, so createSignedEntry derives the same number moments later and
-        // the Eigenbeleg carries the Beleg number the entry actually gets.
-        val belegNr = dbQuery { kassenbuchRepository.getNextBelegNr(shop, null) }
+        // Non-consuming max+1 read, the forecast the Eigenbeleg prints; createSignedEntry derives the number again
+        // under the lock and, when another booking took it meanwhile, the Eigenbeleg is rendered again (follow-up 12).
+        val forecast = tx.run { writer.nextBelegNr(fiscalBook.id) }
         val belegDatum = formatBelegDatum(currentTimeStamp().date)
         val description =
             "Kassenzählung zum $belegDatum: gezählt ${formatGerman(counted)} EUR, " +
                 "Soll ${formatGerman(expectedCash)} EUR (Buch ${formatGerman(bookBalance)} + " +
                 "unverbuchte Bareinnahmen ${formatGerman(expectation.unbookedCashTakings)})"
 
-        // createEigenbeleg persists a Document row, so it needs an ambient transaction —
-        // same convention as createCorrection.
-        val eigenbeleg =
-            dbQuery {
-                CashCountDifference.eigenbeleg(
-                    documents = documents,
-                    belegNr = belegNr,
-                    belegDatum = belegDatum,
-                    difference = difference,
-                    description = description,
-                    operatorId = UUID.fromString(employeeId),
-                )
+        // Its row is recorded in the entry's locked transaction (documentId set there).
+        val entryRequest = CashCountDifference.request(difference, belegDatum, description, documentId = null)
+        val (headerId, response) =
+            withNumberedEigenbeleg(
+                forecastBelegNr = forecast,
+                bookName = fiscalBook.name,
+                contentFor = { belegNr ->
+                    CashCountDifference.eigenbeleg(
+                        belegNr = belegNr,
+                        belegDatum = belegDatum,
+                        difference = difference,
+                        description = description,
+                        operatorId = UUID.fromString(employeeId),
+                    )
+                },
+            ) { eigenbeleg ->
+                // A Kassendifferenz records what was counted — reality — so it is exempt from the Kassenminus guard.
+                createSignedEntry(employeeId, deviceId, entryRequest, recordsCountedCash = true, eigenbeleg = eigenbeleg)
             }
-        val entryRequest = CashCountDifference.request(difference, belegDatum, description, eigenbeleg)
-        // A Kassendifferenz records what was counted — reality — so it is exempt from the Kassenminus guard.
-        val (headerId, response) = createSignedEntry(employeeId, deviceId, entryRequest, recordsCountedCash = true)
 
         return KassenbuchDto.CashCountResponseDto(
             bookBalance = bookBalance.toDecimalString(),
@@ -1076,7 +1277,7 @@ class KassenbuchServiceImpl(
      * F59, option C: the tip was paid by bank transfer or with the payroll. Only the
      * `employee_tip_payout` row is written — no Kassenbuch entry, so no Eigenbeleg, no TSE signature,
      * no DSFinV-K row and no DATEV booking (the tax adviser books the bank/payroll payment against
-     * the transit account the closing credited). Taken under `pg_advisory_xact_lock(1)`, the lock a
+     * the transit account the closing credited). Taken under `FiscalLocks.CASH_LEDGER`, the lock a
      * cash payout takes, so the two methods cannot both consume the same remainder. Audited.
      */
     private suspend fun settleEmployeeTipViaBankPayroll(
@@ -1085,18 +1286,21 @@ class KassenbuchServiceImpl(
         zBonId: Long,
         request: ZBonDto.CreateTipPayoutRequestDto,
     ): ZBonDto.TipPayoutResponseDto =
-        ExceptionConverter.catchingThrows(
-            context = "settleEmployeeTipViaBankPayroll(zBonId=$zBonId, employeeId=$employeeId)",
-            employeeId = employeeId,
-            operation = "SETTLE_EMPLOYEE_TIP_BANK_PAYROLL",
-            entityType = "EMPLOYEE_TIP_PAYOUT",
-            deviceId = deviceId,
-            auditEntity = ::tipSettlementAuditEntity,
-            auditState = { it.toString() },
+        auditor.audited(
+            AuditSpec(
+                context = "settleEmployeeTipViaBankPayroll(zBonId=$zBonId, employeeId=$employeeId)",
+                employeeId = employeeId,
+                operation = "SETTLE_EMPLOYEE_TIP_BANK_PAYROLL",
+                entityType = "EMPLOYEE_TIP_PAYOUT",
+                deviceId = deviceId,
+                auditEntity = ::tipSettlementAuditEntity,
+                auditState = { Json.encodeToString(it) },
+            ),
         ) {
-            val payout = EmployeeTipPayoutBooking.parse(zBonId, request)
-            dbQuery {
-                TransactionManager.current().exec("SELECT pg_advisory_xact_lock(1)")
+            val payout = EmployeeTipPayoutBooking.parse(zBonId, request, tipPayoutSources)
+            // Not retried (fiscal slice 4, lead ruling 5).
+            tx.run(write = true) {
+                engine.writeLock.lock(FiscalLocks.CASH_LEDGER)
                 val payoutId = payout.recordBankPayrollSettlement(createdBy = UUID.fromString(employeeId))
                 ZBonDto.TipPayoutResponseDto(
                     kassenbuchHeaderId = null,
@@ -1115,20 +1319,23 @@ class KassenbuchServiceImpl(
         payoutId: Long,
         request: ZBonDto.ReverseTipPayoutRequestDto,
     ): ZBonDto.TipPayoutResponseDto =
-        ExceptionConverter.catchingThrows(
-            context = "reverseEmployeeTipSettlement(zBonId=$zBonId, payoutId=$payoutId, employeeId=$employeeId)",
-            employeeId = employeeId,
-            operation = "REVERSE_EMPLOYEE_TIP_SETTLEMENT",
-            entityType = "EMPLOYEE_TIP_PAYOUT",
-            deviceId = deviceId,
-            auditEntity = ::tipSettlementAuditEntity,
-            failedEntityId = payoutId.toString(),
-            auditState = { it.toString() },
+        auditor.audited(
+            AuditSpec(
+                context = "reverseEmployeeTipSettlement(zBonId=$zBonId, payoutId=$payoutId, employeeId=$employeeId)",
+                employeeId = employeeId,
+                operation = "REVERSE_EMPLOYEE_TIP_SETTLEMENT",
+                entityType = "EMPLOYEE_TIP_PAYOUT",
+                deviceId = deviceId,
+                auditEntity = ::tipSettlementAuditEntity,
+                failedEntityId = payoutId.toString(),
+                auditState = { Json.encodeToString(it) },
+            ),
         ) {
             if (request.reason.isBlank()) throw validationFailed("A reason is required to storno a tip settlement")
-            val reversal = EmployeeTipSettlementReversal(zBonId, payoutId)
-            dbQuery {
-                TransactionManager.current().exec("SELECT pg_advisory_xact_lock(1)")
+            val reversal = EmployeeTipSettlementReversal(zBonId, payoutId, payouts, zBonRecords, tipLedger)
+            // Not retried (fiscal slice 4, lead ruling 5).
+            tx.run(write = true) {
+                engine.writeLock.lock(FiscalLocks.CASH_LEDGER)
                 val (reversalId, settlement) = reversal.reverse(createdBy = UUID.fromString(employeeId))
                 ZBonDto.TipPayoutResponseDto(
                     kassenbuchHeaderId = null,
@@ -1153,67 +1360,81 @@ class KassenbuchServiceImpl(
         zBonId: Long,
         request: ZBonDto.CreateTipPayoutRequestDto,
     ): ZBonDto.TipPayoutResponseDto =
-        ExceptionConverter
-            .catchingThrows(
-                context = "payOutEmployeeTip(zBonId=$zBonId, employeeId=$employeeId)",
-                employeeId = employeeId,
-                operation = "PAY_OUT_EMPLOYEE_TIP",
-                entityType = "KASSENBUCH",
-                deviceId = deviceId,
-                auditEntity = ::tipPayoutAuditEntity,
-                auditState = { (response, _) -> response.toString() },
+        auditor
+            .audited(
+                AuditSpec(
+                    context = "payOutEmployeeTip(zBonId=$zBonId, employeeId=$employeeId)",
+                    employeeId = employeeId,
+                    operation = "PAY_OUT_EMPLOYEE_TIP",
+                    entityType = "KASSENBUCH",
+                    deviceId = deviceId,
+                    auditEntity = ::tipPayoutAuditEntity,
+                    auditState = { (response, _) -> Json.encodeToString(response) },
+                ),
             ) {
-                val payout = EmployeeTipPayoutBooking.parse(zBonId, request)
+                val payout = EmployeeTipPayoutBooking.parse(zBonId, request, tipPayoutSources)
 
                 // Checked before anything is generated, so a refused payout leaves no orphan Eigenbeleg.
                 // Not the binding check — that one runs again under the lock inside createSignedEntry.
-                val recipientName =
-                    dbQuery {
+                // The text names the closing by its Z-Nr (zbon_nummer), the number on the Z-Bon and in the exports, never by
+                // its surrogate id (fiscal slice 5, lead ruling 1).
+                val (recipientName, zbonNummer) =
+                    tx.run {
                         payout.requirePayable()
-                        Employee.findById(payout.employeeId)!!.zBonDisplayName()
+                        employees.getEmployeeById(payout.employeeId)!!.zBonDisplayName() to zBonRecords.findById(zBonId)!!.zbonNummer
                     }
-                val shop =
-                    dbQuery { shopInfoRepository.findById(1L) }
-                        ?: throw PosException(PosErrorCode.RESOURCE_NOT_FOUND, HttpStatusCode.NotFound, "Default shop not found")
 
-                val belegNr = dbQuery { kassenbuchRepository.getNextBelegNr(shop, null) }
+                // The forecast the Eigenbeleg prints, read without the lock; createSignedEntry derives the number again
+                // under it and, when another booking took it meanwhile, the Eigenbeleg is rendered again (follow-up 12).
+                // A write transaction: the fiscal book is created on first use.
+                val (forecast, fiscalBookName) =
+                    tx.run(write = true) {
+                        val book = books.fiscalBookFor(defaultShopId())
+                        writer.nextBelegNr(book.id) to book.name
+                    }
                 val belegDatum = formatBelegDatum(currentTimeStamp().date)
-                val description = "Auszahlung Trinkgeld (Arbeitnehmer) an $recipientName aus Z-Bon-ID $zBonId"
-                val eigenbeleg =
-                    dbQuery {
-                        EmployeeTipPayoutEntry.eigenbeleg(
-                            documents = documents,
-                            belegNr = belegNr,
-                            belegDatum = belegDatum,
-                            amount = payout.amount,
-                            description = description,
-                            operatorId = UUID.fromString(employeeId),
-                        )
-                    }
+                val description = "Auszahlung Trinkgeld (Arbeitnehmer) an $recipientName aus Z-Bon Nr. $zbonNummer"
 
-                // The same entry the in-closing payout books (F58) — see EmployeeTipPayoutEntry.
+                // The same entry the in-closing payout books (F58) — see EmployeeTipPayoutEntry. Its Eigenbeleg row is
+                // recorded in the entry's locked transaction (documentId set there).
                 val entryRequest =
                     EmployeeTipPayoutEntry.request(
                         amount = payout.amount,
                         recipientName = recipientName,
                         belegDatum = belegDatum,
                         description = description,
-                        documentId = eigenbeleg,
+                        documentId = null,
                     )
                 val (headerId, response) =
-                    createSignedEntry(
-                        employeeId,
-                        deviceId,
-                        entryRequest,
-                        systemLineKinds = EmployeeTipPayoutEntry.systemLineKinds,
-                        bookingHook = payout.hook(createdBy = UUID.fromString(employeeId)),
-                    )
+                    withNumberedEigenbeleg(
+                        forecastBelegNr = forecast,
+                        bookName = fiscalBookName,
+                        contentFor = { belegNr ->
+                            EmployeeTipPayoutEntry.eigenbeleg(
+                                belegNr = belegNr,
+                                belegDatum = belegDatum,
+                                amount = payout.amount,
+                                description = description,
+                                operatorId = UUID.fromString(employeeId),
+                            )
+                        },
+                    ) { eigenbeleg ->
+                        createSignedEntry(
+                            employeeId,
+                            deviceId,
+                            entryRequest,
+                            systemLineKinds = EmployeeTipPayoutEntry.systemLineKinds,
+                            bookingHook = payout.hook(createdBy = UUID.fromString(employeeId)),
+                            eigenbeleg = eigenbeleg,
+                        )
+                    }
 
+                val (status, payoutId) = tx.run { payout.currentStatus() to payoutIdOf(headerId) }
                 ZBonDto.TipPayoutResponseDto(
                     kassenbuchHeaderId = headerId,
                     belegNr = response.belegNr,
-                    status = dbQuery { payout.currentStatus() },
-                    payoutId = dbQuery { payoutIdOf(headerId) },
+                    status = status,
+                    payoutId = payoutId,
                 ) to signedTseTransactionId(headerId)
             }.first
 
@@ -1224,18 +1445,20 @@ class KassenbuchServiceImpl(
         payoutHeaderId: Long,
         request: ZBonDto.ReverseTipPayoutRequestDto,
     ): ZBonDto.TipPayoutResponseDto =
-        ExceptionConverter
-            .catchingThrows(
-                context = "reverseEmployeeTipPayout(zBonId=$zBonId, payoutHeaderId=$payoutHeaderId, employeeId=$employeeId)",
-                employeeId = employeeId,
-                operation = "REVERSE_EMPLOYEE_TIP_PAYOUT",
-                entityType = "KASSENBUCH",
-                deviceId = deviceId,
-                auditEntity = ::tipPayoutAuditEntity,
-                auditState = { (response, _) -> response.toString() },
+        auditor
+            .audited(
+                AuditSpec(
+                    context = "reverseEmployeeTipPayout(zBonId=$zBonId, payoutHeaderId=$payoutHeaderId, employeeId=$employeeId)",
+                    employeeId = employeeId,
+                    operation = "REVERSE_EMPLOYEE_TIP_PAYOUT",
+                    entityType = "KASSENBUCH",
+                    deviceId = deviceId,
+                    auditEntity = ::tipPayoutAuditEntity,
+                    auditState = { (response, _) -> Json.encodeToString(response) },
+                ),
             ) {
                 if (request.reason.isBlank()) throw validationFailed("A reason is required to storno a tip payout")
-                val reversal = EmployeeTipPayoutReversal(zBonId, payoutHeaderId)
+                val reversal = EmployeeTipPayoutReversal(zBonId, payoutHeaderId, payouts, zBonRecords, tipLedger)
 
                 // Checked before the Eigenbeleg is generated; re-checked under the lock in the hook.
                 data class Original(
@@ -1246,21 +1469,21 @@ class KassenbuchServiceImpl(
                     val recipientName: String,
                 )
                 val original =
-                    dbQuery {
+                    tx.run {
                         val payout = reversal.requirePayout()
-                        val header = KassenbuchHeader.findById(payoutHeaderId) ?: throw entryNotFound(payoutHeaderId)
+                        val header = records.findHeader(payoutHeaderId) ?: throw entryNotFound(payoutHeaderId)
                         Original(
                             payout = payout,
                             belegNr = header.belegNr,
                             belegDatum = header.belegDatum,
                             waehrung = header.waehrung,
-                            recipientName = Employee.findById(payout.employeeId)!!.zBonDisplayName(),
+                            recipientName = employees.getEmployeeById(payout.employeeId)!!.zBonDisplayName(),
                         )
                     }
 
-                val eigenbeleg =
-                    dbQuery {
-                        documents.createEigenbeleg(
+                val stornoEigenbeleg =
+                    renderStornoEigenbeleg(
+                        EigenbelegContent(
                             belegNr = "STORNO-${original.belegNr}",
                             date = original.belegDatum,
                             entryType = KassenbuchEntryType.CORRECTION_IN.displayName,
@@ -1270,8 +1493,8 @@ class KassenbuchServiceImpl(
                             correctsBelegNr = original.belegNr,
                             correctsDate = original.belegDatum,
                             reason = request.reason,
-                        )
-                    }
+                        ),
+                    )
 
                 // The same mechanism createCorrection uses for its Storno leg: the opposite entry type of
                 // the withdrawal (CORRECTION_IN, cash back IN), linked to the payout as REVERSAL, in the
@@ -1292,7 +1515,8 @@ class KassenbuchServiceImpl(
                         waehrung = original.waehrung,
                         belegtext = "Storno zu ${original.belegNr}".take(60),
                         nachricht = request.reason.take(120),
-                        documentId = eigenbeleg,
+                        // The Storno-Eigenbeleg, recorded under the lock (follow-up 12).
+                        documentId = null,
                     )
                 val (headerId, response) =
                     createSignedEntry(
@@ -1303,13 +1527,15 @@ class KassenbuchServiceImpl(
                         correctionRole = CorrectionRole.REVERSAL,
                         systemLineKinds = setOf(KassenbuchLineKind.EMPLOYEE_TIP),
                         bookingHook = reversal.hook(createdBy = UUID.fromString(employeeId)),
+                        eigenbeleg = stornoEigenbeleg,
                     )
 
+                val (status, payoutId) = tx.run { reversal.currentStatus(original.payout.employeeId) to payoutIdOf(headerId) }
                 ZBonDto.TipPayoutResponseDto(
                     kassenbuchHeaderId = headerId,
                     belegNr = response.belegNr,
-                    status = dbQuery { reversal.currentStatus(original.payout.employeeId) },
-                    payoutId = dbQuery { payoutIdOf(headerId) },
+                    status = status,
+                    payoutId = payoutId,
                 ) to signedTseTransactionId(headerId)
             }.first
 
@@ -1327,34 +1553,17 @@ class KassenbuchServiceImpl(
         )
 
     /** The `employee_tip_payout` row linked to Kassenbuch entry [headerId]. Needs a transaction. */
-    private fun payoutIdOf(headerId: Long): Long? =
-        EmployeeTipPayoutTable
-            .selectAll()
-            .where { EmployeeTipPayoutTable.kassenbuchHeaderId eq headerId }
-            .firstOrNull()
-            ?.get(EmployeeTipPayoutTable.id)
-            ?.value
+    private fun payoutIdOf(headerId: Long): Long? = payouts.idOfHeader(headerId)
 
     /** The id of the `tse_transaction` linked to [headerId] once signed, or null while unsigned. */
     private suspend fun signedTseTransactionId(headerId: Long): String? =
-        dbQuery {
-            KassenbuchHeader
-                .findById(headerId)
-                ?.tseTransaction
-                ?.id
-                ?.value
-                ?.toString()
+        tx.run {
+            records.findHeader(headerId)?.tseTransactionId?.toString()
         }
 
     override suspend fun getCashCountExpectation(): KassenbuchDto.CashCountExpectationDto {
-        val shop =
-            dbQuery { shopInfoRepository.findById(1L) }
-                ?: throw PosException(
-                    PosErrorCode.RESOURCE_NOT_FOUND,
-                    HttpStatusCode.NotFound,
-                    "Default shop not found",
-                )
-        val expectation = dbQuery { cashCountExpectation(shop) }
+        // A write transaction: the fiscal book is created on first use.
+        val expectation = tx.run(write = true) { cashCountExpectation(defaultShopId()) }
         return KassenbuchDto.CashCountExpectationDto(
             bookBalance = expectation.bookBalance.toDecimalString(),
             unbookedCashTakings = expectation.unbookedCashTakings.toDecimalString(),
@@ -1374,69 +1583,65 @@ class KassenbuchServiceImpl(
      * Book balance and unbooked cash takings read in ONE transaction, so a bill committing between
      * the two reads cannot land in neither or both figures.
      */
-    private fun cashCountExpectation(shop: ShopInfo): CashCountExpectation =
+    private fun cashCountExpectation(shopId: Long): CashCountExpectation =
         CashCountExpectation(
-            bookBalance = kassenbuchRepository.getCurrentBalance(shop, null),
-            unbookedCashTakings = DrawerCashDerivation.unbookedCashTakings(),
+            bookBalance = records.currentBalance(shopId, books.fiscalBookFor(shopId).id),
+            unbookedCashTakings = drawer.unbookedCashTakings(),
         )
 
     @Suppress("DefaultLocale")
     private fun formatBelegDatum(date: kotlinx.datetime.LocalDate): String = String.format("%02d.%02d.%04d", date.dayOfMonth, date.monthNumber, date.year)
 
+    // Both run in a write transaction: the fiscal book is created on first use.
     override suspend fun getFiscalBookBalanceAt(at: kotlinx.datetime.LocalDateTime): java.math.BigDecimal =
-        dbQuery {
-            kassenbuchRepository.getBalanceAt(at, fiscalBookId())
+        tx.run(write = true) {
+            records.balanceBefore(at, fiscalBookId())
         }
 
     override suspend fun findFiscalBookEntriesInWindow(
         start: kotlinx.datetime.LocalDateTime,
         end: kotlinx.datetime.LocalDateTime,
-    ): List<KassenbuchHeader> =
-        dbQuery {
-            kassenbuchRepository.findEntriesInWindow(start, end, fiscalBookId())
+    ): List<KassenbuchEntryView> =
+        tx.run(write = true) {
+            views.load(records.entriesInWindow(start, end, fiscalBookId()))
         }
 
-    /** The default shop's fiscal Ladenkasse. Needs an ambient transaction. */
-    private fun fiscalBookId(): Long {
-        val shop =
-            shopInfoRepository.findById(1L)
-                ?: throw PosException(PosErrorCode.RESOURCE_NOT_FOUND, HttpStatusCode.NotFound, "Default shop not found")
-        return cashBookRepository.fiscalBookFor(shop).id.value
-    }
+    /** The default shop's fiscal Ladenkasse, created on first use. Needs an ambient write transaction. */
+    private fun fiscalBookId(): Long = books.fiscalBookFor(defaultShopId()).id
 
     override suspend fun unlinkDocument(
         employeeId: String,
         deviceId: String,
         headerId: Long,
     ): KassenbuchDto.KassenbuchGroupedDetailDto =
-        ExceptionConverter.catchingThrows(
-            context = "unlinkDocument(headerId=$headerId, employeeId=$employeeId)",
-            employeeId = employeeId,
-            operation = "UNLINK_CASH_BOOK_DOCUMENT",
-            entityType = "KASSENBUCH",
-            deviceId = deviceId,
-            auditEntity = ::namesTheEntry,
+        auditor.audited(
+            AuditSpec(
+                context = "unlinkDocument(headerId=$headerId, employeeId=$employeeId)",
+                employeeId = employeeId,
+                operation = "UNLINK_CASH_BOOK_DOCUMENT",
+                entityType = "KASSENBUCH",
+                deviceId = deviceId,
+                auditEntity = ::namesTheEntry,
+            ),
         ) {
             val currency = configManager.getDefaultCurrency()
-            dbQuery {
-                val existingHeader =
-                    kassenbuchRepository.getEntryById(headerId)
-                        ?: throw entryNotFound(headerId)
+            // No lock, as before; not retried (fiscal slice 4, lead ruling 5).
+            tx.run(write = true) {
+                val existingHeader = records.findHeader(headerId) ?: throw entryNotFound(headerId)
                 if (existingHeader.correctionRole != null) {
                     throw correctionDocumentImmutable(headerId)
                 }
 
-                val header =
-                    try {
-                        kassenbuchRepository.unlinkDocument(headerId)
-                    } catch (e: IllegalArgumentException) {
-                        throw entryNotFound(headerId)
-                    }
+                try {
+                    links.unlink(headerId)
+                } catch (e: IllegalArgumentException) {
+                    throw entryNotFound(headerId)
+                }
                 logger.info(
                     "KassenbuchServiceImpl.unlinkDocument: successfully unlinked document from kassenbuch header {}",
                     headerId,
                 )
-                header.toGroupedDetailDto(currency, documents.linkedDocumentOf(header))
+                writtenEntryDetail(headerId, currency)
             }
         }
 
@@ -1485,7 +1690,7 @@ class KassenbuchServiceImpl(
      */
     private fun guardBalanceSnapshotEntry(
         entryType: KassenbuchEntryType,
-        shop: ShopInfo,
+        shopId: Long,
     ) {
         when (entryType) {
             KassenbuchEntryType.CLOSING_BALANCE -> throw PosException(
@@ -1496,8 +1701,8 @@ class KassenbuchServiceImpl(
             )
 
             KassenbuchEntryType.OPENING_BALANCE -> {
-                val currentBalance = kassenbuchRepository.getCurrentBalance(shop)
-                val priorClosingExists = zBonRepository.getLatestReportByShop() != null
+                val currentBalance = records.currentBalance(shopId, books.fiscalBookFor(shopId).id)
+                val priorClosingExists = zBons.anyClosingExists()
                 if (currentBalance.signum() != 0 || priorClosingExists) {
                     throw PosException(
                         PosErrorCode.VALIDATION_FAILED,
@@ -1512,5 +1717,10 @@ class KassenbuchServiceImpl(
 
             else -> Unit
         }
+    }
+
+    private companion object {
+        /** Renders of an entry's numbered Eigenbeleg before its moved forecast is refused 409, as [PrerenderedEigenbelege]. */
+        val EIGENBELEG_ATTEMPTS = RetryConfig.AGGRESSIVE.maxAttempts
     }
 }

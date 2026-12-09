@@ -4,14 +4,16 @@ import at.favre.lib.crypto.bcrypt.BCrypt
 import io.ktor.client.request.get
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Tag
 import java.net.URI
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
+@Tag("testdb")
 class MaintenancePageTest {
     @AfterEach
     fun restore() {
@@ -24,7 +26,7 @@ class MaintenancePageTest {
 
     @Test
     fun `the page is served with a restrictive CSP when the feature is on`() =
-        testApp { client ->
+        testDbApp { client, db ->
             enable()
             val response = client.get("/maintenance/")
             assertEquals(HttpStatusCode.OK, response.status)
@@ -37,7 +39,7 @@ class MaintenancePageTest {
 
     @Test
     fun `opened without the trailing slash the page's assets still resolve`() =
-        testApp { client ->
+        testDbApp { client, db ->
             enable()
             val response = client.get("/maintenance")
             assertEquals(HttpStatusCode.OK, response.status)
@@ -54,7 +56,7 @@ class MaintenancePageTest {
 
     @Test
     fun `every page file answers 404 while the feature is off`() =
-        testApp { client ->
+        testDbApp { client, db ->
             MaintenancePolicy.useForTesting(MaintenanceConfig.DISABLED)
             listOf("/maintenance/", "/maintenance/index.html", "/maintenance/app.js", "/maintenance/vendor/alpine.min.js").forEach {
                 assertEquals(HttpStatusCode.NotFound, client.get(it).status, it)

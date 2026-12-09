@@ -1,0 +1,413 @@
+unlinked UnlinkedDocumentFilter(fileType=null, excludeTypes=[], search=null, from=null, to=null, skipLinkFilter=false)	auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,gamma.pdf,scan.pdf	-
+unlinked UnlinkedDocumentFilter(fileType=BANK_STATEMENT, excludeTypes=[], search=null, from=null, to=null, skipLinkFilter=true)	auszug-april.pdf,auszug-feb.pdf	-
+unlinked UnlinkedDocumentFilter(fileType=INVOICE, excludeTypes=[], search=null, from=null, to=null, skipLinkFilter=false)	beleg.pdf,gamma.pdf,scan.pdf	-
+unlinked UnlinkedDocumentFilter(fileType=null, excludeTypes=[EIGENBELEG, ZBON_REPORT], search=null, from=null, to=null, skipLinkFilter=false)	auszug-feb.pdf,beleg.pdf,gamma.pdf,scan.pdf	-
+unlinked UnlinkedDocumentFilter(fileType=null, excludeTypes=[], search=AUSZUG, from=null, to=null, skipLinkFilter=false)	auszug-feb.pdf	-
+unlinked UnlinkedDocumentFilter(fileType=null, excludeTypes=[], search=null, from=2026-03-06T10:00, to=2026-03-31T23:59:59.999999, skipLinkFilter=false)	auszug-feb.pdf,beleg.pdf,gamma.pdf,scan.pdf	-
+inactive too + fileType INVOICE	Rechnung-Alpha.pdf,beleg.pdf,gamma.pdf,scan.pdf	4
+inactive too + fileType BANK_STATEMENT	auszug-april.pdf,auszug-feb.pdf	2
+inactive too + fileType blank		0
+inactive too + status COMPLETED	Rechnung-Alpha.pdf	1
+inactive too + status NONE+FAILED	auszug-april.pdf,auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,gamma.pdf,vertrag-alpha.pdf	6
+inactive too + status empty	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,gamma.pdf,scan.pdf,vertrag-alpha.pdf	8
+inactive too + month 2026-03	auszug-april.pdf,gamma.pdf,scan.pdf	3
+inactive too + month 2026-01	beleg.pdf	1
+inactive too + month 2026-12	eigenbeleg.pdf	1
+inactive too + month unparsable	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,gamma.pdf,scan.pdf,vertrag-alpha.pdf	8
+inactive too + fromDate	auszug-april.pdf,eigenbeleg.pdf,gamma.pdf,scan.pdf,vertrag-alpha.pdf	5
+inactive too + toDate	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf,beleg.pdf,gamma.pdf,scan.pdf	6
+inactive too + uploadedBy admin	Rechnung-Alpha.pdf,auszug-april.pdf,gamma.pdf,scan.pdf	4
+inactive too + uploadedBy manager	auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,vertrag-alpha.pdf	4
+inactive too + searchTerm alpha	Rechnung-Alpha.pdf,vertrag-alpha.pdf	2
+inactive too + searchTerm telekom	Rechnung-Alpha.pdf	1
+inactive too + searchTerm sparkasse	auszug-april.pdf	1
+inactive too + searchTerm blank	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,gamma.pdf,scan.pdf,vertrag-alpha.pdf	8
+inactive too + vendorName beta	Rechnung-Alpha.pdf	1
+inactive too + vendorName legacy only		0
+inactive too + invoiceNumber RE-2	Rechnung-Alpha.pdf	1
+inactive too + minAmount 100.10	Rechnung-Alpha.pdf,auszug-april.pdf,gamma.pdf	3
+inactive too + maxAmount 100.10	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf	3
+inactive too + minAmount 10	Rechnung-Alpha.pdf,auszug-april.pdf,gamma.pdf	3
+inactive too + maxAmount 9.00	auszug-feb.pdf	1
+inactive too + bankName kasse	auszug-april.pdf	1
+inactive too + statementNumber AZ-8	auszug-feb.pdf	1
+fileType INVOICE + fileType BANK_STATEMENT	auszug-april.pdf,auszug-feb.pdf	2
+fileType INVOICE + fileType blank		0
+fileType INVOICE + status COMPLETED	Rechnung-Alpha.pdf	1
+fileType INVOICE + status NONE+FAILED	beleg.pdf,gamma.pdf	2
+fileType INVOICE + status empty	Rechnung-Alpha.pdf,beleg.pdf,gamma.pdf,scan.pdf	4
+fileType INVOICE + month 2026-03	gamma.pdf,scan.pdf	2
+fileType INVOICE + month 2026-01	beleg.pdf	1
+fileType INVOICE + month 2026-12		0
+fileType INVOICE + month unparsable	Rechnung-Alpha.pdf,beleg.pdf,gamma.pdf,scan.pdf	4
+fileType INVOICE + fromDate	gamma.pdf,scan.pdf	2
+fileType INVOICE + toDate	Rechnung-Alpha.pdf,beleg.pdf,gamma.pdf,scan.pdf	4
+fileType INVOICE + uploadedBy admin	Rechnung-Alpha.pdf,gamma.pdf,scan.pdf	3
+fileType INVOICE + uploadedBy manager	beleg.pdf	1
+fileType INVOICE + searchTerm alpha	Rechnung-Alpha.pdf	1
+fileType INVOICE + searchTerm telekom	Rechnung-Alpha.pdf	1
+fileType INVOICE + searchTerm sparkasse		0
+fileType INVOICE + searchTerm blank	Rechnung-Alpha.pdf,beleg.pdf,gamma.pdf,scan.pdf	4
+fileType INVOICE + vendorName beta	Rechnung-Alpha.pdf	1
+fileType INVOICE + vendorName legacy only		0
+fileType INVOICE + invoiceNumber RE-2	Rechnung-Alpha.pdf	1
+fileType INVOICE + minAmount 100.10	Rechnung-Alpha.pdf,gamma.pdf	2
+fileType INVOICE + maxAmount 100.10	Rechnung-Alpha.pdf	1
+fileType INVOICE + minAmount 10	Rechnung-Alpha.pdf,gamma.pdf	2
+fileType INVOICE + maxAmount 9.00		0
+fileType INVOICE + bankName kasse		0
+fileType INVOICE + statementNumber AZ-8		0
+fileType BANK_STATEMENT + fileType blank		0
+fileType BANK_STATEMENT + status COMPLETED		0
+fileType BANK_STATEMENT + status NONE+FAILED	auszug-april.pdf,auszug-feb.pdf	2
+fileType BANK_STATEMENT + status empty	auszug-april.pdf,auszug-feb.pdf	2
+fileType BANK_STATEMENT + month 2026-03	auszug-april.pdf	1
+fileType BANK_STATEMENT + month 2026-01		0
+fileType BANK_STATEMENT + month 2026-12		0
+fileType BANK_STATEMENT + month unparsable	auszug-april.pdf,auszug-feb.pdf	2
+fileType BANK_STATEMENT + fromDate	auszug-april.pdf	1
+fileType BANK_STATEMENT + toDate	auszug-april.pdf,auszug-feb.pdf	2
+fileType BANK_STATEMENT + uploadedBy admin	auszug-april.pdf	1
+fileType BANK_STATEMENT + uploadedBy manager	auszug-feb.pdf	1
+fileType BANK_STATEMENT + searchTerm alpha		0
+fileType BANK_STATEMENT + searchTerm telekom		0
+fileType BANK_STATEMENT + searchTerm sparkasse	auszug-april.pdf	1
+fileType BANK_STATEMENT + searchTerm blank	auszug-april.pdf,auszug-feb.pdf	2
+fileType BANK_STATEMENT + vendorName beta		0
+fileType BANK_STATEMENT + vendorName legacy only		0
+fileType BANK_STATEMENT + invoiceNumber RE-2		0
+fileType BANK_STATEMENT + minAmount 100.10	auszug-april.pdf	1
+fileType BANK_STATEMENT + maxAmount 100.10	auszug-april.pdf,auszug-feb.pdf	2
+fileType BANK_STATEMENT + minAmount 10	auszug-april.pdf	1
+fileType BANK_STATEMENT + maxAmount 9.00	auszug-feb.pdf	1
+fileType BANK_STATEMENT + bankName kasse	auszug-april.pdf	1
+fileType BANK_STATEMENT + statementNumber AZ-8	auszug-feb.pdf	1
+fileType blank + status COMPLETED		0
+fileType blank + status NONE+FAILED		0
+fileType blank + status empty		0
+fileType blank + month 2026-03		0
+fileType blank + month 2026-01		0
+fileType blank + month 2026-12		0
+fileType blank + month unparsable		0
+fileType blank + fromDate		0
+fileType blank + toDate		0
+fileType blank + uploadedBy admin		0
+fileType blank + uploadedBy manager		0
+fileType blank + searchTerm alpha		0
+fileType blank + searchTerm telekom		0
+fileType blank + searchTerm sparkasse		0
+fileType blank + searchTerm blank		0
+fileType blank + vendorName beta		0
+fileType blank + vendorName legacy only		0
+fileType blank + invoiceNumber RE-2		0
+fileType blank + minAmount 100.10		0
+fileType blank + maxAmount 100.10		0
+fileType blank + minAmount 10		0
+fileType blank + maxAmount 9.00		0
+fileType blank + bankName kasse		0
+fileType blank + statementNumber AZ-8		0
+status COMPLETED + status NONE+FAILED	auszug-april.pdf,auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,gamma.pdf	5
+status COMPLETED + status empty	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,gamma.pdf,scan.pdf	7
+status COMPLETED + month 2026-03		0
+status COMPLETED + month 2026-01		0
+status COMPLETED + month 2026-12		0
+status COMPLETED + month unparsable	Rechnung-Alpha.pdf	1
+status COMPLETED + fromDate		0
+status COMPLETED + toDate	Rechnung-Alpha.pdf	1
+status COMPLETED + uploadedBy admin	Rechnung-Alpha.pdf	1
+status COMPLETED + uploadedBy manager		0
+status COMPLETED + searchTerm alpha	Rechnung-Alpha.pdf	1
+status COMPLETED + searchTerm telekom	Rechnung-Alpha.pdf	1
+status COMPLETED + searchTerm sparkasse		0
+status COMPLETED + searchTerm blank	Rechnung-Alpha.pdf	1
+status COMPLETED + vendorName beta	Rechnung-Alpha.pdf	1
+status COMPLETED + vendorName legacy only		0
+status COMPLETED + invoiceNumber RE-2	Rechnung-Alpha.pdf	1
+status COMPLETED + minAmount 100.10	Rechnung-Alpha.pdf	1
+status COMPLETED + maxAmount 100.10	Rechnung-Alpha.pdf	1
+status COMPLETED + minAmount 10	Rechnung-Alpha.pdf	1
+status COMPLETED + maxAmount 9.00		0
+status COMPLETED + bankName kasse		0
+status COMPLETED + statementNumber AZ-8		0
+status NONE+FAILED + status empty	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,gamma.pdf,scan.pdf	7
+status NONE+FAILED + month 2026-03	auszug-april.pdf,gamma.pdf	2
+status NONE+FAILED + month 2026-01	beleg.pdf	1
+status NONE+FAILED + month 2026-12	eigenbeleg.pdf	1
+status NONE+FAILED + month unparsable	auszug-april.pdf,auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,gamma.pdf	5
+status NONE+FAILED + fromDate	auszug-april.pdf,eigenbeleg.pdf,gamma.pdf	3
+status NONE+FAILED + toDate	auszug-april.pdf,auszug-feb.pdf,beleg.pdf,gamma.pdf	4
+status NONE+FAILED + uploadedBy admin	auszug-april.pdf,gamma.pdf	2
+status NONE+FAILED + uploadedBy manager	auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf	3
+status NONE+FAILED + searchTerm alpha		0
+status NONE+FAILED + searchTerm telekom		0
+status NONE+FAILED + searchTerm sparkasse	auszug-april.pdf	1
+status NONE+FAILED + searchTerm blank	auszug-april.pdf,auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,gamma.pdf	5
+status NONE+FAILED + vendorName beta		0
+status NONE+FAILED + vendorName legacy only		0
+status NONE+FAILED + invoiceNumber RE-2		0
+status NONE+FAILED + minAmount 100.10	auszug-april.pdf,gamma.pdf	2
+status NONE+FAILED + maxAmount 100.10	auszug-april.pdf,auszug-feb.pdf	2
+status NONE+FAILED + minAmount 10	auszug-april.pdf,gamma.pdf	2
+status NONE+FAILED + maxAmount 9.00	auszug-feb.pdf	1
+status NONE+FAILED + bankName kasse	auszug-april.pdf	1
+status NONE+FAILED + statementNumber AZ-8	auszug-feb.pdf	1
+status empty + month 2026-03	auszug-april.pdf,gamma.pdf,scan.pdf	3
+status empty + month 2026-01	beleg.pdf	1
+status empty + month 2026-12	eigenbeleg.pdf	1
+status empty + month unparsable	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,gamma.pdf,scan.pdf	7
+status empty + fromDate	auszug-april.pdf,eigenbeleg.pdf,gamma.pdf,scan.pdf	4
+status empty + toDate	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf,beleg.pdf,gamma.pdf,scan.pdf	6
+status empty + uploadedBy admin	Rechnung-Alpha.pdf,auszug-april.pdf,gamma.pdf,scan.pdf	4
+status empty + uploadedBy manager	auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf	3
+status empty + searchTerm alpha	Rechnung-Alpha.pdf	1
+status empty + searchTerm telekom	Rechnung-Alpha.pdf	1
+status empty + searchTerm sparkasse	auszug-april.pdf	1
+status empty + searchTerm blank	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,gamma.pdf,scan.pdf	7
+status empty + vendorName beta	Rechnung-Alpha.pdf	1
+status empty + vendorName legacy only		0
+status empty + invoiceNumber RE-2	Rechnung-Alpha.pdf	1
+status empty + minAmount 100.10	Rechnung-Alpha.pdf,auszug-april.pdf,gamma.pdf	3
+status empty + maxAmount 100.10	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf	3
+status empty + minAmount 10	Rechnung-Alpha.pdf,auszug-april.pdf,gamma.pdf	3
+status empty + maxAmount 9.00	auszug-feb.pdf	1
+status empty + bankName kasse	auszug-april.pdf	1
+status empty + statementNumber AZ-8	auszug-feb.pdf	1
+month 2026-03 + month 2026-01	beleg.pdf	1
+month 2026-03 + month 2026-12	eigenbeleg.pdf	1
+month 2026-03 + month unparsable	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,gamma.pdf,scan.pdf	7
+month 2026-03 + fromDate	auszug-april.pdf,gamma.pdf,scan.pdf	3
+month 2026-03 + toDate	auszug-april.pdf,gamma.pdf,scan.pdf	3
+month 2026-03 + uploadedBy admin	auszug-april.pdf,gamma.pdf,scan.pdf	3
+month 2026-03 + uploadedBy manager		0
+month 2026-03 + searchTerm alpha		0
+month 2026-03 + searchTerm telekom		0
+month 2026-03 + searchTerm sparkasse	auszug-april.pdf	1
+month 2026-03 + searchTerm blank	auszug-april.pdf,gamma.pdf,scan.pdf	3
+month 2026-03 + vendorName beta		0
+month 2026-03 + vendorName legacy only		0
+month 2026-03 + invoiceNumber RE-2		0
+month 2026-03 + minAmount 100.10	auszug-april.pdf,gamma.pdf	2
+month 2026-03 + maxAmount 100.10	auszug-april.pdf	1
+month 2026-03 + minAmount 10	auszug-april.pdf,gamma.pdf	2
+month 2026-03 + maxAmount 9.00		0
+month 2026-03 + bankName kasse	auszug-april.pdf	1
+month 2026-03 + statementNumber AZ-8		0
+month 2026-01 + month 2026-12	eigenbeleg.pdf	1
+month 2026-01 + month unparsable	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,gamma.pdf,scan.pdf	7
+month 2026-01 + fromDate		0
+month 2026-01 + toDate	beleg.pdf	1
+month 2026-01 + uploadedBy admin		0
+month 2026-01 + uploadedBy manager	beleg.pdf	1
+month 2026-01 + searchTerm alpha		0
+month 2026-01 + searchTerm telekom		0
+month 2026-01 + searchTerm sparkasse		0
+month 2026-01 + searchTerm blank	beleg.pdf	1
+month 2026-01 + vendorName beta		0
+month 2026-01 + vendorName legacy only		0
+month 2026-01 + invoiceNumber RE-2		0
+month 2026-01 + minAmount 100.10		0
+month 2026-01 + maxAmount 100.10		0
+month 2026-01 + minAmount 10		0
+month 2026-01 + maxAmount 9.00		0
+month 2026-01 + bankName kasse		0
+month 2026-01 + statementNumber AZ-8		0
+month 2026-12 + month unparsable	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,gamma.pdf,scan.pdf	7
+month 2026-12 + fromDate	eigenbeleg.pdf	1
+month 2026-12 + toDate		0
+month 2026-12 + uploadedBy admin		0
+month 2026-12 + uploadedBy manager	eigenbeleg.pdf	1
+month 2026-12 + searchTerm alpha		0
+month 2026-12 + searchTerm telekom		0
+month 2026-12 + searchTerm sparkasse		0
+month 2026-12 + searchTerm blank	eigenbeleg.pdf	1
+month 2026-12 + vendorName beta		0
+month 2026-12 + vendorName legacy only		0
+month 2026-12 + invoiceNumber RE-2		0
+month 2026-12 + minAmount 100.10		0
+month 2026-12 + maxAmount 100.10		0
+month 2026-12 + minAmount 10		0
+month 2026-12 + maxAmount 9.00		0
+month 2026-12 + bankName kasse		0
+month 2026-12 + statementNumber AZ-8		0
+month unparsable + fromDate	auszug-april.pdf,eigenbeleg.pdf,gamma.pdf,scan.pdf	4
+month unparsable + toDate	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf,beleg.pdf,gamma.pdf,scan.pdf	6
+month unparsable + uploadedBy admin	Rechnung-Alpha.pdf,auszug-april.pdf,gamma.pdf,scan.pdf	4
+month unparsable + uploadedBy manager	auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf	3
+month unparsable + searchTerm alpha	Rechnung-Alpha.pdf	1
+month unparsable + searchTerm telekom	Rechnung-Alpha.pdf	1
+month unparsable + searchTerm sparkasse	auszug-april.pdf	1
+month unparsable + searchTerm blank	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,gamma.pdf,scan.pdf	7
+month unparsable + vendorName beta	Rechnung-Alpha.pdf	1
+month unparsable + vendorName legacy only		0
+month unparsable + invoiceNumber RE-2	Rechnung-Alpha.pdf	1
+month unparsable + minAmount 100.10	Rechnung-Alpha.pdf,auszug-april.pdf,gamma.pdf	3
+month unparsable + maxAmount 100.10	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf	3
+month unparsable + minAmount 10	Rechnung-Alpha.pdf,auszug-april.pdf,gamma.pdf	3
+month unparsable + maxAmount 9.00	auszug-feb.pdf	1
+month unparsable + bankName kasse	auszug-april.pdf	1
+month unparsable + statementNumber AZ-8	auszug-feb.pdf	1
+fromDate + toDate	auszug-april.pdf,gamma.pdf,scan.pdf	3
+fromDate + uploadedBy admin	auszug-april.pdf,gamma.pdf,scan.pdf	3
+fromDate + uploadedBy manager	eigenbeleg.pdf	1
+fromDate + searchTerm alpha		0
+fromDate + searchTerm telekom		0
+fromDate + searchTerm sparkasse	auszug-april.pdf	1
+fromDate + searchTerm blank	auszug-april.pdf,eigenbeleg.pdf,gamma.pdf,scan.pdf	4
+fromDate + vendorName beta		0
+fromDate + vendorName legacy only		0
+fromDate + invoiceNumber RE-2		0
+fromDate + minAmount 100.10	auszug-april.pdf,gamma.pdf	2
+fromDate + maxAmount 100.10	auszug-april.pdf	1
+fromDate + minAmount 10	auszug-april.pdf,gamma.pdf	2
+fromDate + maxAmount 9.00		0
+fromDate + bankName kasse	auszug-april.pdf	1
+fromDate + statementNumber AZ-8		0
+toDate + uploadedBy admin	Rechnung-Alpha.pdf,auszug-april.pdf,gamma.pdf,scan.pdf	4
+toDate + uploadedBy manager	auszug-feb.pdf,beleg.pdf	2
+toDate + searchTerm alpha	Rechnung-Alpha.pdf	1
+toDate + searchTerm telekom	Rechnung-Alpha.pdf	1
+toDate + searchTerm sparkasse	auszug-april.pdf	1
+toDate + searchTerm blank	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf,beleg.pdf,gamma.pdf,scan.pdf	6
+toDate + vendorName beta	Rechnung-Alpha.pdf	1
+toDate + vendorName legacy only		0
+toDate + invoiceNumber RE-2	Rechnung-Alpha.pdf	1
+toDate + minAmount 100.10	Rechnung-Alpha.pdf,auszug-april.pdf,gamma.pdf	3
+toDate + maxAmount 100.10	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf	3
+toDate + minAmount 10	Rechnung-Alpha.pdf,auszug-april.pdf,gamma.pdf	3
+toDate + maxAmount 9.00	auszug-feb.pdf	1
+toDate + bankName kasse	auszug-april.pdf	1
+toDate + statementNumber AZ-8	auszug-feb.pdf	1
+uploadedBy admin + uploadedBy manager	auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf	3
+uploadedBy admin + searchTerm alpha	Rechnung-Alpha.pdf	1
+uploadedBy admin + searchTerm telekom	Rechnung-Alpha.pdf	1
+uploadedBy admin + searchTerm sparkasse	auszug-april.pdf	1
+uploadedBy admin + searchTerm blank	Rechnung-Alpha.pdf,auszug-april.pdf,gamma.pdf,scan.pdf	4
+uploadedBy admin + vendorName beta	Rechnung-Alpha.pdf	1
+uploadedBy admin + vendorName legacy only		0
+uploadedBy admin + invoiceNumber RE-2	Rechnung-Alpha.pdf	1
+uploadedBy admin + minAmount 100.10	Rechnung-Alpha.pdf,auszug-april.pdf,gamma.pdf	3
+uploadedBy admin + maxAmount 100.10	Rechnung-Alpha.pdf,auszug-april.pdf	2
+uploadedBy admin + minAmount 10	Rechnung-Alpha.pdf,auszug-april.pdf,gamma.pdf	3
+uploadedBy admin + maxAmount 9.00		0
+uploadedBy admin + bankName kasse	auszug-april.pdf	1
+uploadedBy admin + statementNumber AZ-8		0
+uploadedBy manager + searchTerm alpha		0
+uploadedBy manager + searchTerm telekom		0
+uploadedBy manager + searchTerm sparkasse		0
+uploadedBy manager + searchTerm blank	auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf	3
+uploadedBy manager + vendorName beta		0
+uploadedBy manager + vendorName legacy only		0
+uploadedBy manager + invoiceNumber RE-2		0
+uploadedBy manager + minAmount 100.10		0
+uploadedBy manager + maxAmount 100.10	auszug-feb.pdf	1
+uploadedBy manager + minAmount 10		0
+uploadedBy manager + maxAmount 9.00	auszug-feb.pdf	1
+uploadedBy manager + bankName kasse		0
+uploadedBy manager + statementNumber AZ-8	auszug-feb.pdf	1
+searchTerm alpha + searchTerm telekom	Rechnung-Alpha.pdf	1
+searchTerm alpha + searchTerm sparkasse	auszug-april.pdf	1
+searchTerm alpha + searchTerm blank	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,gamma.pdf,scan.pdf	7
+searchTerm alpha + vendorName beta	Rechnung-Alpha.pdf	1
+searchTerm alpha + vendorName legacy only		0
+searchTerm alpha + invoiceNumber RE-2	Rechnung-Alpha.pdf	1
+searchTerm alpha + minAmount 100.10	Rechnung-Alpha.pdf	1
+searchTerm alpha + maxAmount 100.10	Rechnung-Alpha.pdf	1
+searchTerm alpha + minAmount 10	Rechnung-Alpha.pdf	1
+searchTerm alpha + maxAmount 9.00		0
+searchTerm alpha + bankName kasse		0
+searchTerm alpha + statementNumber AZ-8		0
+searchTerm telekom + searchTerm sparkasse	auszug-april.pdf	1
+searchTerm telekom + searchTerm blank	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,gamma.pdf,scan.pdf	7
+searchTerm telekom + vendorName beta	Rechnung-Alpha.pdf	1
+searchTerm telekom + vendorName legacy only		0
+searchTerm telekom + invoiceNumber RE-2	Rechnung-Alpha.pdf	1
+searchTerm telekom + minAmount 100.10	Rechnung-Alpha.pdf	1
+searchTerm telekom + maxAmount 100.10	Rechnung-Alpha.pdf	1
+searchTerm telekom + minAmount 10	Rechnung-Alpha.pdf	1
+searchTerm telekom + maxAmount 9.00		0
+searchTerm telekom + bankName kasse		0
+searchTerm telekom + statementNumber AZ-8		0
+searchTerm sparkasse + searchTerm blank	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,gamma.pdf,scan.pdf	7
+searchTerm sparkasse + vendorName beta		0
+searchTerm sparkasse + vendorName legacy only		0
+searchTerm sparkasse + invoiceNumber RE-2		0
+searchTerm sparkasse + minAmount 100.10	auszug-april.pdf	1
+searchTerm sparkasse + maxAmount 100.10	auszug-april.pdf	1
+searchTerm sparkasse + minAmount 10	auszug-april.pdf	1
+searchTerm sparkasse + maxAmount 9.00		0
+searchTerm sparkasse + bankName kasse	auszug-april.pdf	1
+searchTerm sparkasse + statementNumber AZ-8		0
+searchTerm blank + vendorName beta	Rechnung-Alpha.pdf	1
+searchTerm blank + vendorName legacy only		0
+searchTerm blank + invoiceNumber RE-2	Rechnung-Alpha.pdf	1
+searchTerm blank + minAmount 100.10	Rechnung-Alpha.pdf,auszug-april.pdf,gamma.pdf	3
+searchTerm blank + maxAmount 100.10	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf	3
+searchTerm blank + minAmount 10	Rechnung-Alpha.pdf,auszug-april.pdf,gamma.pdf	3
+searchTerm blank + maxAmount 9.00	auszug-feb.pdf	1
+searchTerm blank + bankName kasse	auszug-april.pdf	1
+searchTerm blank + statementNumber AZ-8	auszug-feb.pdf	1
+vendorName beta + vendorName legacy only		0
+vendorName beta + invoiceNumber RE-2	Rechnung-Alpha.pdf	1
+vendorName beta + minAmount 100.10	Rechnung-Alpha.pdf	1
+vendorName beta + maxAmount 100.10	Rechnung-Alpha.pdf	1
+vendorName beta + minAmount 10	Rechnung-Alpha.pdf	1
+vendorName beta + maxAmount 9.00		0
+vendorName beta + bankName kasse		0
+vendorName beta + statementNumber AZ-8		0
+vendorName legacy only + invoiceNumber RE-2		0
+vendorName legacy only + minAmount 100.10		0
+vendorName legacy only + maxAmount 100.10		0
+vendorName legacy only + minAmount 10		0
+vendorName legacy only + maxAmount 9.00		0
+vendorName legacy only + bankName kasse		0
+vendorName legacy only + statementNumber AZ-8		0
+invoiceNumber RE-2 + minAmount 100.10	Rechnung-Alpha.pdf	1
+invoiceNumber RE-2 + maxAmount 100.10	Rechnung-Alpha.pdf	1
+invoiceNumber RE-2 + minAmount 10	Rechnung-Alpha.pdf	1
+invoiceNumber RE-2 + maxAmount 9.00		0
+invoiceNumber RE-2 + bankName kasse		0
+invoiceNumber RE-2 + statementNumber AZ-8		0
+minAmount 100.10 + maxAmount 100.10	Rechnung-Alpha.pdf,auszug-april.pdf	2
+minAmount 100.10 + minAmount 10	Rechnung-Alpha.pdf,auszug-april.pdf,gamma.pdf	3
+minAmount 100.10 + maxAmount 9.00		0
+minAmount 100.10 + bankName kasse	auszug-april.pdf	1
+minAmount 100.10 + statementNumber AZ-8		0
+maxAmount 100.10 + minAmount 10	Rechnung-Alpha.pdf,auszug-april.pdf	2
+maxAmount 100.10 + maxAmount 9.00	auszug-feb.pdf	1
+maxAmount 100.10 + bankName kasse	auszug-april.pdf	1
+maxAmount 100.10 + statementNumber AZ-8	auszug-feb.pdf	1
+minAmount 10 + maxAmount 9.00		0
+minAmount 10 + bankName kasse	auszug-april.pdf	1
+minAmount 10 + statementNumber AZ-8		0
+maxAmount 9.00 + bankName kasse		0
+maxAmount 9.00 + statementNumber AZ-8	auszug-feb.pdf	1
+bankName kasse + statementNumber AZ-8		0
+no filter	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,gamma.pdf,scan.pdf	7
+inactive too	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,gamma.pdf,scan.pdf,vertrag-alpha.pdf	8
+fileType INVOICE	Rechnung-Alpha.pdf,beleg.pdf,gamma.pdf,scan.pdf	4
+fileType BANK_STATEMENT	auszug-april.pdf,auszug-feb.pdf	2
+fileType blank		0
+status COMPLETED	Rechnung-Alpha.pdf	1
+status NONE+FAILED	auszug-april.pdf,auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,gamma.pdf	5
+status empty	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,gamma.pdf,scan.pdf	7
+month 2026-03	auszug-april.pdf,gamma.pdf,scan.pdf	3
+month 2026-01	beleg.pdf	1
+month 2026-12	eigenbeleg.pdf	1
+month unparsable	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,gamma.pdf,scan.pdf	7
+fromDate	auszug-april.pdf,eigenbeleg.pdf,gamma.pdf,scan.pdf	4
+toDate	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf,beleg.pdf,gamma.pdf,scan.pdf	6
+uploadedBy admin	Rechnung-Alpha.pdf,auszug-april.pdf,gamma.pdf,scan.pdf	4
+uploadedBy manager	auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf	3
+searchTerm alpha	Rechnung-Alpha.pdf	1
+searchTerm telekom	Rechnung-Alpha.pdf	1
+searchTerm sparkasse	auszug-april.pdf	1
+searchTerm blank	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf,beleg.pdf,eigenbeleg.pdf,gamma.pdf,scan.pdf	7
+vendorName beta	Rechnung-Alpha.pdf	1
+vendorName legacy only		0
+invoiceNumber RE-2	Rechnung-Alpha.pdf	1
+minAmount 100.10	Rechnung-Alpha.pdf,auszug-april.pdf,gamma.pdf	3
+maxAmount 100.10	Rechnung-Alpha.pdf,auszug-april.pdf,auszug-feb.pdf	3
+minAmount 10	Rechnung-Alpha.pdf,auszug-april.pdf,gamma.pdf	3
+maxAmount 9.00	auszug-feb.pdf	1
+bankName kasse	auszug-april.pdf	1
+statementNumber AZ-8	auszug-feb.pdf	1

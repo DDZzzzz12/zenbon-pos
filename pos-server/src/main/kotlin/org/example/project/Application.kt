@@ -9,9 +9,19 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.security.JwtConfig
+import org.example.project.database.DatabaseBootConfig
+import org.example.project.database.DatabaseEngineSetting
+import org.example.project.database.DatabaseFactory
 import org.example.project.database.DatabaseMode
 import org.example.project.database.EmbeddedDatabaseManager
-import org.example.project.features.audit.domain.models.TransactionAuditLog
+import org.example.project.database.EngineSwitchGuard
+import org.example.project.database.SqliteLocation
+import org.example.project.database.SqliteRollbackAdvice
+import org.example.project.database.boot.StartupRefused
+import org.example.project.db.EngineKind
+import org.example.project.db.Transactor
+import org.example.project.features.audit.domain.models.NewTransactionAudit
+import org.example.project.features.audit.domain.repository.AuditWriteRepository
 import org.example.project.features.auth.data.ApprovalRequestExpirySweeper
 import org.example.project.features.auth.domain.service.RefreshTokenService
 import org.example.project.features.cardTerminal.domain.service.CardTerminalService
@@ -25,7 +35,7 @@ import org.example.project.features.tse.data.service.TseSigningRetryService
 import org.example.project.features.tse.domain.provider.TseAdminProvider
 import org.example.project.features.tse.domain.session.TseAdminSessionReaper
 import org.example.project.features.update.data.service.UpdateBootReconciler
-import org.example.project.features.update.domain.repository.UpdateSettingsRepository
+import org.example.project.features.update.domain.service.UpdateSettingsService
 import org.example.project.infrastructure.di.httpClientModule
 import org.example.project.infrastructure.di.reposModule
 import org.example.project.infrastructure.di.serializationModule
@@ -36,8 +46,8 @@ import org.example.project.infrastructure.server.ServerConfig
 import org.example.project.infrastructure.server.ServerManager
 import org.example.project.infrastructure.server.plainHttpExposureWarning
 import org.example.project.utils.OsUtils
+import org.example.project.utils.config.AppConfig
 import org.example.project.utils.config.YamlConfigLoader
-import org.example.project.utils.dbQuery
 import org.koin.core.context.GlobalContext
 import org.koin.core.context.startKoin
 import org.koin.java.KoinJavaComponent.inject
@@ -55,9 +65,10 @@ import kotlin.system.exitProcess
  * Handles application lifecycle including database connection management and
  * graceful shutdown procedures.
  *
- * Supports two database modes:
+ * Supports two database engines (`database.engine`): PostgreSQL (default) in two modes, and SQLite (test and demo only):
  * - **EMBEDDED**: Starts a bundled PostgreSQL instance (no external installation required)
  * - **EXTERNAL**: Connects to a separately managed PostgreSQL server
+ * - **SQLite**: one file, no database server
  *
  * @since 1.0.0
  * @author Generated with Claude Code
@@ -112,49 +123,30 @@ fun main(args: Array<String>) {
         // Fail fast on a malformed MAINTAINER_PASSWORD_HASH, before the database is touched.
         MaintenancePolicy.logStartupState()
 
-        // Determine database mode from configuration
-        val databaseModeStr = config.getString("database.mode").uppercase()
-        val databaseMode =
+        // Resolve the database engine and mode from configuration (before anything starts)
+        val boot =
             try {
-                DatabaseMode.valueOf(databaseModeStr)
+                DatabaseEngineSetting.resolve(config)
+            } catch (e: StartupRefused) {
+                refuseStartup(e)
             } catch (e: IllegalArgumentException) {
-                logger.error("Invalid database.mode value: '$databaseModeStr'. Must be 'embedded' or 'external'.")
+                logger.error("Invalid database.mode value: '${config.getString("database.mode")}'. Must be 'embedded' or 'external'.")
                 exitProcess(1)
             }
 
-        logger.info("Database mode: $databaseMode")
-
-        when (databaseMode) {
-            DatabaseMode.EMBEDDED -> {
-                // Start bundled PostgreSQL — no external installation required
-                val embeddedConfig = config.getConfig("database.embedded")
-                val embeddedManager =
-                    EmbeddedDatabaseManager(
-                        port = embeddedConfig.getInt("port"),
-                        dataDirectory = embeddedConfig.getString("dataDirectory"),
-                        databaseName = embeddedConfig.getString("databaseName"),
-                        username = embeddedConfig.getString("username"),
-                        password = embeddedConfig.getString("password"),
-                    )
-
-                embeddedManager.start()
-                EmbeddedDatabaseManager.setInstance(embeddedManager)
-
-                // Initialize database connection via embedded PG
-                logger.info("Initializing database connection (embedded)...")
-                initDB(mode = DatabaseMode.EMBEDDED, embeddedManager = embeddedManager)
+        when (boot) {
+            is DatabaseBootConfig.Sqlite -> {
+                // Test/demo engine: no embedded PostgreSQL, no database server. A refused file stops the boot here.
+                logger.info("Database engine: SQLite")
+                try {
+                    initDB(boot = boot)
+                } catch (e: StartupRefused) {
+                    refuseStartup(e)
+                }
                 logger.info("Database initialization completed successfully")
             }
 
-            DatabaseMode.EXTERNAL -> {
-                // External PostgreSQL is operator-managed. The server connects to whatever
-                // is configured at database.external.url and fails loudly if unreachable.
-                // Operators are expected to provision the database/user (manually or via
-                // their preferred container/orchestrator) before starting the server.
-                logger.info("Initializing database connection (external)...")
-                initDB(mode = DatabaseMode.EXTERNAL)
-                logger.info("Database initialization completed successfully")
-            }
+            is DatabaseBootConfig.Postgres -> startPostgres(boot.mode, config)
         }
 
         // Initialize dependency injection if not already started
@@ -229,6 +221,9 @@ fun main(args: Array<String>) {
                 TsePendingSweeper.getInstance()?.shutdown()
                 GlobalContext.getOrNull()?.get<SchedulerEngine>()?.shutdown()
                 ServerManager.stopServer()
+                // Last of the application's own resources, after the workers, the scheduler and the server:
+                // the engine, then the pool. Idempotent; stopServer closes it too when the server was running.
+                DatabaseFactory.close()
 
                 // Stop embedded PostgreSQL after the server and connection pool are closed
                 val embeddedManager = EmbeddedDatabaseManager.instance
@@ -296,6 +291,68 @@ fun main(args: Array<String>) {
     }
 }
 
+/** Prints a boot refusal (German operator text) to the console and the log, then exits with status 1. */
+private fun refuseStartup(refusal: StartupRefused): Nothing {
+    System.err.println(refusal.message)
+    logger.error(refusal.message)
+    exitProcess(1)
+}
+
+/**
+ * Starts PostgreSQL for the configured [mode] and initialises the database on it: EMBEDDED starts the bundled instance,
+ * EXTERNAL connects to the operator-managed server. Unchanged from before the engine setting existed.
+ */
+private fun startPostgres(
+    mode: DatabaseMode,
+    config: AppConfig,
+) {
+    logger.info("Database mode: $mode")
+    when (mode) {
+        DatabaseMode.EMBEDDED -> {
+            // Start bundled PostgreSQL — no external installation required
+            val embeddedConfig = config.getConfig("database.embedded")
+            try {
+                // Never start an empty embedded database next to an existing SQLite file (S15).
+                EngineSwitchGuard.checkBeforeEmbeddedPostgres(
+                    EngineSwitchGuard.postgresDataDirectory(embeddedConfig.getString("dataDirectory"), OsUtils.getAppDataDirectory()),
+                    SqliteLocation.locate(
+                        if (config.hasPath("database.sqlite.path")) config.getString("database.sqlite.path") else "",
+                        OsUtils.getAppDataDirectory(),
+                    ),
+                )
+            } catch (e: StartupRefused) {
+                refuseStartup(e)
+            }
+            val embeddedManager =
+                EmbeddedDatabaseManager(
+                    port = embeddedConfig.getInt("port"),
+                    dataDirectory = embeddedConfig.getString("dataDirectory"),
+                    databaseName = embeddedConfig.getString("databaseName"),
+                    username = embeddedConfig.getString("username"),
+                    password = embeddedConfig.getString("password"),
+                )
+
+            embeddedManager.start()
+            EmbeddedDatabaseManager.setInstance(embeddedManager)
+
+            // Initialize database connection via embedded PG
+            logger.info("Initializing database connection (embedded)...")
+            initDB(mode = DatabaseMode.EMBEDDED, embeddedManager = embeddedManager)
+            logger.info("Database initialization completed successfully")
+        }
+
+        DatabaseMode.EXTERNAL -> {
+            // External PostgreSQL is operator-managed. The server connects to whatever
+            // is configured at database.external.url and fails loudly if unreachable.
+            // Operators are expected to provision the database/user (manually or via
+            // their preferred container/orchestrator) before starting the server.
+            logger.info("Initializing database connection (external)...")
+            initDB(mode = DatabaseMode.EXTERNAL)
+            logger.info("Database initialization completed successfully")
+        }
+    }
+}
+
 /**
  * Builds the boot reconciler against the real install directory and the version actually running.
  *
@@ -308,7 +365,14 @@ private fun updateBootReconciler(): UpdateBootReconciler =
         installDir = resolveInstallDir(),
         runningVersion = BuildConfig.APP_VERSION,
         recordAudit = ::recordUpdateAudit,
-        recordStatus = { GlobalContext.get().get<UpdateSettingsRepository>().recordCheck(it) },
+        recordStatus = { GlobalContext.get().get<UpdateSettingsService>().recordCheck(it) },
+        databaseRecoveryAdvice = { marker ->
+            if (DatabaseFactory.isInitialized() && DatabaseFactory.kind() == EngineKind.SQLITE) {
+                SqliteRollbackAdvice.text(DatabaseFactory.sqliteFile(), marker.databaseBackupPath)
+            } else {
+                "restore ${marker.databaseBackupPath}"
+            }
+        },
     )
 
 internal fun resolveInstallDir(): File {
@@ -331,19 +395,35 @@ private suspend fun recordUpdateAudit(
     detail: String,
 ) {
     val now = Instant.now().toString()
-    dbQuery {
-        TransactionAuditLog.new {
-            this.transactionId = "update-${UUID.randomUUID()}"
-            this.employeeId = "SYSTEM"
-            this.employeeNumber = "SYSTEM"
-            this.authorizationType = "SYSTEM"
-            this.operation = operation
-            this.entityType = "SOFTWARE_UPDATE"
-            this.entityId = BuildConfig.APP_VERSION
-            this.changesSummary = detail
-            this.timestamp = now
-            this.createdAt = now
-        }
-        Unit
+    val koin = GlobalContext.get()
+    val writes = koin.get<AuditWriteRepository>()
+    koin.get<Transactor>().run(write = true) {
+        writes.insertTransactionAudit(
+            NewTransactionAudit(
+                transactionId = "update-${UUID.randomUUID()}",
+                employeeId = "SYSTEM",
+                employeeNumber = "SYSTEM",
+                authorizationType = "SYSTEM",
+                authorizingManagerId = null,
+                authorizingManagerName = null,
+                operation = operation,
+                entityType = "SOFTWARE_UPDATE",
+                entityId = BuildConfig.APP_VERSION,
+                entityName = null,
+                beforeState = null,
+                afterState = null,
+                changesSummary = detail,
+                deviceId = null,
+                ipAddress = null,
+                reason = null,
+                amountImpact = null,
+                currencyCode = "EUR",
+                metadata = null,
+                timestamp = now,
+                fiscalRecordId = null,
+                traceId = null,
+                createdAt = now,
+            ),
+        )
     }
 }

@@ -1,0 +1,122 @@
+-- bank_statement (BankStatementRecordRepositoryImpl). format is written UNQUOTED everywhere, also as an INSERT
+-- column and a SET target: Exposed left it unquoted on H2 (stored FORMAT), so a quoted lower-case name is
+-- "column not found" there. No other identifier is quoted. created_at is stamped by insertStatement,
+-- updated_at only by touchStatement (an entry replacement); updateHeader, the overlap mark and the two
+-- account assignments stamp nothing. Balances are never summed or ordered in SQL.
+
+insertStatement:
+INSERT INTO bank_statement (source_document_id, format, account_iban, account_bic, bank_name, account_number,
+                            statement_number, legal_sequence_number, statement_date, period_start, period_end,
+                            opening_balance, closing_balance, currency, created_at)
+VALUES (:sourceDocumentId, :format, :accountIban, :accountBic, :bankName, :accountNumber,
+        :statementNumber, :legalSequenceNumber, :statementDate, :periodStart, :periodEnd,
+        :openingBalance, :closingBalance, :currency, :createdAt);
+
+-- The 13 parsed header fields, nulls included.
+updateHeader:
+UPDATE bank_statement
+SET format = :format, account_iban = :accountIban, account_bic = :accountBic, bank_name = :bankName,
+    account_number = :accountNumber, statement_number = :statementNumber,
+    legal_sequence_number = :legalSequenceNumber, statement_date = :statementDate, period_start = :periodStart,
+    period_end = :periodEnd, opening_balance = :openingBalance, closing_balance = :closingBalance,
+    currency = :currency
+WHERE bank_statement.id = :id;
+
+-- An entry replacement is a change to the statement; its zero-row result is the "Bank statement not found" refusal.
+touchStatement:
+UPDATE bank_statement SET updated_at = :at WHERE bank_statement.id = :id;
+
+selectById:
+SELECT bank_statement.id, bank_statement.source_document_id, bank_statement.bank_account_id, bank_statement.format,
+       bank_statement.account_iban, bank_statement.account_bic, bank_statement.bank_name,
+       bank_statement.account_number, bank_statement.statement_number, bank_statement.legal_sequence_number,
+       bank_statement.statement_date, bank_statement.period_start, bank_statement.period_end,
+       bank_statement.opening_balance, bank_statement.closing_balance, bank_statement.currency,
+       bank_statement.overlapping_statement_id, bank_statement.created_at, bank_statement.updated_at
+FROM bank_statement
+WHERE bank_statement.id = :id;
+
+-- source_document_id is a plain index, not unique: one upload may hold several statements.
+selectFirstBySourceDocument:
+SELECT bank_statement.id, bank_statement.source_document_id, bank_statement.bank_account_id, bank_statement.format,
+       bank_statement.account_iban, bank_statement.account_bic, bank_statement.bank_name,
+       bank_statement.account_number, bank_statement.statement_number, bank_statement.legal_sequence_number,
+       bank_statement.statement_date, bank_statement.period_start, bank_statement.period_end,
+       bank_statement.opening_balance, bank_statement.closing_balance, bank_statement.currency,
+       bank_statement.overlapping_statement_id, bank_statement.created_at, bank_statement.updated_at
+FROM bank_statement
+WHERE bank_statement.source_document_id = :documentId
+ORDER BY bank_statement.id
+LIMIT 1;
+
+-- Every statement on the documents, earliest first; the repository keeps the first per document.
+selectBySourceDocuments:
+SELECT bank_statement.id, bank_statement.source_document_id, bank_statement.bank_account_id, bank_statement.format,
+       bank_statement.account_iban, bank_statement.account_bic, bank_statement.bank_name,
+       bank_statement.account_number, bank_statement.statement_number, bank_statement.legal_sequence_number,
+       bank_statement.statement_date, bank_statement.period_start, bank_statement.period_end,
+       bank_statement.opening_balance, bank_statement.closing_balance, bank_statement.currency,
+       bank_statement.overlapping_statement_id, bank_statement.created_at, bank_statement.updated_at
+FROM bank_statement
+WHERE bank_statement.source_document_id IN ?
+ORDER BY bank_statement.id;
+
+selectOthersByIban:
+SELECT bank_statement.id, bank_statement.source_document_id, bank_statement.bank_account_id, bank_statement.format,
+       bank_statement.account_iban, bank_statement.account_bic, bank_statement.bank_name,
+       bank_statement.account_number, bank_statement.statement_number, bank_statement.legal_sequence_number,
+       bank_statement.statement_date, bank_statement.period_start, bank_statement.period_end,
+       bank_statement.opening_balance, bank_statement.closing_balance, bank_statement.currency,
+       bank_statement.overlapping_statement_id, bank_statement.created_at, bank_statement.updated_at
+FROM bank_statement
+WHERE bank_statement.account_iban = :iban AND bank_statement.id <> :excludeId
+ORDER BY bank_statement.id;
+
+selectOthersByAccountNumber:
+SELECT bank_statement.id, bank_statement.source_document_id, bank_statement.bank_account_id, bank_statement.format,
+       bank_statement.account_iban, bank_statement.account_bic, bank_statement.bank_name,
+       bank_statement.account_number, bank_statement.statement_number, bank_statement.legal_sequence_number,
+       bank_statement.statement_date, bank_statement.period_start, bank_statement.period_end,
+       bank_statement.opening_balance, bank_statement.closing_balance, bank_statement.currency,
+       bank_statement.overlapping_statement_id, bank_statement.created_at, bank_statement.updated_at
+FROM bank_statement
+WHERE bank_statement.account_number = :accountNumber AND bank_statement.id <> :excludeId
+ORDER BY bank_statement.id;
+
+markOverlap:
+UPDATE bank_statement SET overlapping_statement_id = :overlappingId WHERE bank_statement.id = :id;
+
+selectUnassigned:
+SELECT bank_statement.id, bank_statement.source_document_id, bank_statement.bank_account_id, bank_statement.format,
+       bank_statement.account_iban, bank_statement.account_bic, bank_statement.bank_name,
+       bank_statement.account_number, bank_statement.statement_number, bank_statement.legal_sequence_number,
+       bank_statement.statement_date, bank_statement.period_start, bank_statement.period_end,
+       bank_statement.opening_balance, bank_statement.closing_balance, bank_statement.currency,
+       bank_statement.overlapping_statement_id, bank_statement.created_at, bank_statement.updated_at
+FROM bank_statement
+WHERE bank_statement.bank_account_id IS NULL
+ORDER BY bank_statement.id;
+
+-- The resolver's write: the guard is in the statement, so an assignment committed after the caller's read
+-- is never overwritten.
+assignIfUnassigned:
+UPDATE bank_statement SET bank_account_id = :accountId
+WHERE bank_statement.id = :id AND bank_statement.bank_account_id IS NULL;
+
+-- The manual assignment: overwrites.
+assign:
+UPDATE bank_statement SET bank_account_id = :accountId WHERE bank_statement.id = :id;
+
+-- Period order with a missing value first on every engine (SQLite and H2 put NULLs first ascending,
+-- Postgres last, so it is spelled out).
+selectByAccounts:
+SELECT bank_statement.id, bank_statement.source_document_id, bank_statement.bank_account_id, bank_statement.format,
+       bank_statement.account_iban, bank_statement.account_bic, bank_statement.bank_name,
+       bank_statement.account_number, bank_statement.statement_number, bank_statement.legal_sequence_number,
+       bank_statement.statement_date, bank_statement.period_start, bank_statement.period_end,
+       bank_statement.opening_balance, bank_statement.closing_balance, bank_statement.currency,
+       bank_statement.overlapping_statement_id, bank_statement.created_at, bank_statement.updated_at
+FROM bank_statement
+WHERE bank_statement.bank_account_id IN ?
+ORDER BY bank_statement.bank_account_id, (bank_statement.period_start IS NULL) DESC, bank_statement.period_start,
+         (bank_statement.statement_date IS NULL) DESC, bank_statement.statement_date, bank_statement.id;

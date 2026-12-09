@@ -5,7 +5,8 @@ import io.ktor.client.request.header
 import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
+import org.junit.jupiter.api.Tag
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -25,10 +26,11 @@ import kotlin.test.assertTrue
  * then fail every PDF. The files served here are the stubs in `src/test/resources/admin/`;
  * the real bundle is only on the classpath of a deployment build (`-PbundleAdminPanel=true`).
  */
+@Tag("testdb")
 class AdminWebCacheTest {
     @Test
     fun `index html is no-cache`() =
-        testApp { client ->
+        testDbApp { client, db ->
             val response = client.get("/admin/index.html")
             assertEquals(HttpStatusCode.OK, response.status)
             val cacheControl = response.headers[HttpHeaders.CacheControl].orEmpty()
@@ -37,7 +39,7 @@ class AdminWebCacheTest {
 
     @Test
     fun `a stably named js chunk is no-cache`() =
-        testApp { client ->
+        testDbApp { client, db ->
             val response = client.get("/admin/604.js")
             assertEquals(HttpStatusCode.OK, response.status)
             val cacheControl = response.headers[HttpHeaders.CacheControl].orEmpty()
@@ -47,7 +49,7 @@ class AdminWebCacheTest {
 
     @Test
     fun `a revalidation with the sent ETag is answered with 304 and no body`() =
-        testApp { client ->
+        testDbApp { client, db ->
             val first = client.get("/admin/604.js")
             val etag = first.headers[HttpHeaders.ETag]
             assertNotNull(etag, "604.js sent no ETag")
@@ -60,7 +62,7 @@ class AdminWebCacheTest {
 
     @Test
     fun `a stale ETag gets the full file`() =
-        testApp { client ->
+        testDbApp { client, db ->
             val response = client.get("/admin/604.js") { header(HttpHeaders.IfNoneMatch, "\"stale\"") }
             assertEquals(HttpStatusCode.OK, response.status)
         }
@@ -73,7 +75,7 @@ class AdminWebCacheTest {
      */
     @Test
     fun `a stale ETag with a matching If-Modified-Since still gets the full file`() =
-        testApp { client ->
+        testDbApp { client, db ->
             val response =
                 client.get("/admin/604.js") {
                     header(HttpHeaders.IfNoneMatch, "\"stale\"")
@@ -84,7 +86,7 @@ class AdminWebCacheTest {
 
     @Test
     fun `the content-hashed wasm is cached publicly for a year`() =
-        testApp { client ->
+        testDbApp { client, db ->
             val response = client.get("/admin/stub-0123.wasm")
             assertEquals(HttpStatusCode.OK, response.status)
             val cacheControl = response.headers[HttpHeaders.CacheControl].orEmpty()
@@ -94,7 +96,7 @@ class AdminWebCacheTest {
 
     @Test
     fun `a precompressed sibling is served to a client that accepts gzip`() =
-        testApp { client ->
+        testDbApp { client, db ->
             val response = client.get("/admin/stub-pre.js") { header(HttpHeaders.AcceptEncoding, "gzip") }
             assertEquals(HttpStatusCode.OK, response.status)
             assertEquals("gzip", response.headers[HttpHeaders.ContentEncoding])
@@ -102,7 +104,7 @@ class AdminWebCacheTest {
 
     @Test
     fun `without Accept-Encoding the plain file is served`() =
-        testApp { client ->
+        testDbApp { client, db ->
             val response = client.get("/admin/stub-pre.js")
             assertNull(response.headers[HttpHeaders.ContentEncoding])
             assertEquals("console.log('plain');\n", response.bodyAsText())

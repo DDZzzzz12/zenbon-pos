@@ -92,7 +92,7 @@ fun ZBonTab(
                             onClose = { viewModel.clearSelectedZBon() },
                             onPrint = { viewModel.printZBon(zBonData.id) },
                             onViewPdf = {
-                                viewModel.viewZBonPdf(zBonData.id)
+                                viewModel.viewZBonPdf(zBonData.id, zBonData.zbonNummer)
                                 viewModel.clearSelectedZBon()
                             },
                             language = language,
@@ -149,7 +149,7 @@ fun ZBonTab(
                             onClose = { viewModel.clearSelectedZBon() },
                             onPrint = { viewModel.printZBon(selectedZBon.id) },
                             onViewPdf = {
-                                viewModel.viewZBonPdf(selectedZBon.id)
+                                viewModel.viewZBonPdf(selectedZBon.id, selectedZBon.zbonNummer)
                                 viewModel.clearSelectedZBon()
                             },
                             language = language,

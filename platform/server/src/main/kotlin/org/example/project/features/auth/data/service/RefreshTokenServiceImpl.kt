@@ -5,12 +5,12 @@ import kotlinx.datetime.toInstant
 import kotlinx.datetime.toLocalDateTime
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.websocket.NotificationHub
+import org.example.project.db.Transactor
 import org.example.project.features.auth.data.sha256Hex
 import org.example.project.features.auth.domain.repository.RefreshTokenRepository
 import org.example.project.features.auth.domain.repository.RefreshTokenRow
 import org.example.project.features.auth.domain.service.RefreshTokenService
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 import org.example.project.utils.formatter.currentTimeStamp
 import org.example.project.utils.formatter.getTimeZone
 import org.slf4j.LoggerFactory
@@ -22,6 +22,7 @@ import kotlin.time.Instant
 @OptIn(ExperimentalTime::class)
 class RefreshTokenServiceImpl(
     private val repository: RefreshTokenRepository,
+    private val tx: Transactor,
     private val cutoffSupplier: () -> Long,
 ) : RefreshTokenService {
     private val logger = LoggerFactory.getLogger(RefreshTokenServiceImpl::class.java)
@@ -38,7 +39,7 @@ class RefreshTokenServiceImpl(
         issuedAt: Instant,
         expiresAt: Instant,
     ) {
-        dbQuery { repository.insert(jti, sha256Hex(rawToken), employeeId, deviceId, issuedAt.local(), expiresAt.local()) }
+        tx.run(write = true) { repository.insert(jti, sha256Hex(rawToken), employeeId, deviceId, issuedAt.local(), expiresAt.local()) }
     }
 
     override suspend fun assertRefreshable(
@@ -47,7 +48,7 @@ class RefreshTokenServiceImpl(
         deviceId: String,
         employeeId: String,
     ) {
-        val row = dbQuery { repository.findByJti(jti) } ?: throw invalid("Unknown refresh token")
+        val row = tx.run { repository.findByJti(jti) } ?: throw invalid("Unknown refresh token")
         if (row.revokedAt != null) {
             if (isConcurrentRefresh(row, rawToken, deviceId)) {
                 logger.info("Refresh-token grace reuse accepted for employee={} jti={}", row.employeeId, jti)
@@ -55,7 +56,7 @@ class RefreshTokenServiceImpl(
             }
             if (row.replacedByJti != null) {
                 logger.warn("Refresh-token reuse detected for employee={} jti={}; revoking family", employeeId, jti)
-                dbQuery { repository.revokeAllForEmployee(row.employeeId, currentTimeStamp()) }
+                tx.run(write = true) { repository.revokeAllForEmployee(row.employeeId, currentTimeStamp()) }
                 closeStreams(row.employeeId)
             }
             throw invalid("Refresh token revoked")
@@ -94,14 +95,14 @@ class RefreshTokenServiceImpl(
         if (row.issuedAt.toInstant(zone).epochSeconds < cutoffSupplier()) return false
         val elapsed = currentTimeStamp().toInstant(zone) - revokedAt.toInstant(zone)
         if (elapsed < Duration.ZERO || elapsed > REUSE_GRACE) return false
-        return dbQuery { rotationChainEndsLive(successorJti) }
+        return tx.run { rotationChainEndsLive(successorJti) }
     }
 
     /**
      * Follows `replacedByJti` successors from [firstSuccessorJti] and reports whether one of them is
      * still live. A missing successor, a successor revoked without a successor of its own (logout,
      * admin revoke, revoke-all), or a chain longer than [MAX_ROTATION_CHAIN_HOPS] counts as dead.
-     * Repository access only: call inside `dbQuery`.
+     * Repository access only: call inside `tx.run`.
      */
     private fun rotationChainEndsLive(firstSuccessorJti: String): Boolean {
         var jti = firstSuccessorJti
@@ -122,7 +123,7 @@ class RefreshTokenServiceImpl(
         issuedAt: Instant,
         expiresAt: Instant,
     ) {
-        dbQuery {
+        tx.run(write = true) {
             // A grace-window replay rotates an already-revoked token again. Re-stamping revokedAt
             // there would restart the window on every replay and keep a stolen token alive for good.
             if (repository.findByJti(oldJti)?.revokedAt == null) {
@@ -133,11 +134,11 @@ class RefreshTokenServiceImpl(
     }
 
     override suspend fun revokeByJti(jti: String) {
-        dbQuery { repository.markRevoked(jti, replacedByJti = null, now = currentTimeStamp()) }
+        tx.run(write = true) { repository.markRevoked(jti, replacedByJti = null, now = currentTimeStamp()) }
     }
 
     override suspend fun revokeAllForEmployee(employeeId: String) {
-        dbQuery { repository.revokeAllForEmployee(employeeId, currentTimeStamp()) }
+        tx.run(write = true) { repository.revokeAllForEmployee(employeeId, currentTimeStamp()) }
         // Authoritative session teardown: also close any live SSE notification stream(s)
         // for this employee. Revoking only the refresh tokens leaves the stream open until
         // the access token expires (~15 min), during which a logged-out / revoked session
@@ -153,7 +154,7 @@ class RefreshTokenServiceImpl(
         }
     }
 
-    override suspend fun cleanupExpired(): Int = dbQuery { repository.deleteExpired(currentTimeStamp()) }
+    override suspend fun cleanupExpired(): Int = tx.run(write = true) { repository.deleteExpired(currentTimeStamp()) }
 
     private companion object {
         val REUSE_GRACE = 10.seconds

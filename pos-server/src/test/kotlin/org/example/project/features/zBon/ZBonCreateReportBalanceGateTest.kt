@@ -6,18 +6,18 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.zBon.domain.models.ZBon
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.adminOrNew
+import org.example.project.testutils.seed.closing.headers
+import org.example.project.testutils.seed.fiscal.count
+import org.example.project.testutils.seed.testDbApp
+import org.example.project.testutils.seed.zbon.HeaderSpec
+import org.example.project.testutils.seed.zbon.headerRow
+import org.example.project.testutils.seed.zbon.priorClosing
+import org.example.project.testutils.seed.zbon.unknownDeviceTerminal
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -30,7 +30,7 @@ import kotlin.test.assertTrue
  *
  * The gate used to select `createdAt less report.startTime and isLocked` ordered by id. Both halves
  * are needed for the bug: `report.startTime` IS the previous Z-Bon's `endTime`
- * (`ZBonRepositoryImpl.createReport`), and the aggregate entry that carries the closing balance is
+ * (`ZBonPeriods.startOf`), and the aggregate entry that carries the closing balance is
  * written *inside* that closing — phase 1 creates the entry, then stamps `endTime`, then phase 2
  * signs it on the TSE and `V78__release_fiscal_realignment` realigns `created_at` to that
  * TSE-attested signature time. The signature time is later than `endTime`, so the entry falls
@@ -46,10 +46,11 @@ import kotlin.test.assertTrue
  * predicate and this test goes RED with a 400 naming both balances.
  */
 @DisplayName("Z-Bon createReport — the balance gate reads the previous closing's own aggregate entry")
+@Tag("testdb")
 class ZBonCreateReportBalanceGateTest {
     @Test
     fun `a closing is not refused when the previous aggregate entry is timestamped after the period end`() =
-        testAppWithRealignedAggregateEntry { client ->
+        testAppWithRealignedAggregateEntry { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response = client.post("/api/z-bon") { bearerAuth(token) }
 
@@ -66,14 +67,14 @@ class ZBonCreateReportBalanceGateTest {
                 "the balance gate must not fire: ${response.bodyAsText()}",
             )
 
-            transaction {
+            run {
                 assertEquals(
                     2,
-                    ZBon.all().count().toInt(),
+                    db.count("zbon").toInt(),
                     "the new closing must be persisted alongside the seeded one",
                 )
                 assertTrue(
-                    KassenbuchHeader.all().all { it.isLocked },
+                    db.headers().all { it.isLocked },
                     "the closing must sweep the open entry it was created for",
                 )
             }
@@ -82,11 +83,6 @@ class ZBonCreateReportBalanceGateTest {
     // ---------------------------------------------------------------- fixtures
 
     private companion object {
-        /** H2 stand-in for the Postgres advisory lock `createReport` takes before anything else. */
-        const val ADVISORY_LOCK_ALIAS =
-            "CREATE ALIAS IF NOT EXISTS PG_ADVISORY_XACT_LOCK AS " +
-                "'long pgAdvisoryXactLock(long key) { return key; }'"
-
         val Z1_START = LocalDateTime(2026, 7, 30, 8, 0)
         val EARLIER_CREATED = LocalDateTime(2026, 7, 30, 18, 0)
         val Z1_END = LocalDateTime(2026, 7, 30, 21, 50, 5)
@@ -111,102 +107,72 @@ class ZBonCreateReportBalanceGateTest {
      *  - `Z1` with `closingBalance` = [AGGREGATE_BALANCE], so a correct gate finds them equal;
      *  - one UNLOCKED entry so there is open business for the new closing to sweep.
      *
-     * Creation order is load-bearing: `earlier` is `new {}`-ed first so `earlier.id < aggregate.id`,
+     * Creation order is load-bearing: `earlier` is written first so `earlier.id < aggregate.id`,
      * which is what lets the id ordering and the `createdAt` window disagree.
      */
-    private fun testAppWithRealignedAggregateEntry(block: suspend (io.ktor.client.HttpClient) -> Unit) =
-        org.example.project.testutils.testApp(
-            setupData = {
-                transaction {
-                    exec(ADVISORY_LOCK_ALIAS)
-                    val now = currentTimeStamp()
+    private fun testAppWithRealignedAggregateEntry(block: suspend (io.ktor.client.HttpClient, TestDbScope) -> Unit) =
+        testDbApp(
+            setupData = { db ->
+                db.unknownDeviceTerminal()
 
-                    Terminal.new {
-                        deviceId = "unknown"
-                        clientId = "TERM-TEST"
-                        registeredAt = now
-                        lastSeenAt = now
-                    }
+                val admin = db.seed.adminOrNew().id
+                val shop = db.seed.shop().shopId
+                val book = db.seed.fiscalBook(shop).id
 
-                    val admin =
-                        Employee.find { EmployeeTable.username eq "admin" }.firstOrNull()
-                            ?: TestData.createAdmin()
-                    val shop = TestData.createShopInfo()
+                // Z1 is written first so its two entries carry it from the start (the H2 test assigned it after
+                // writing them); the entries keep their id order.
+                val z1 = db.priorClosing(shop, admin, Z1_START to Z1_END, nummer = 1, balance = AGGREGATE_BALANCE)
 
-                    // (1) lower id, inside the previous period's time window.
-                    val earlier =
-                        KassenbuchHeader.new {
-                            this.shop = shop
-                            this.cashBook = CashBookRepositoryImpl().fiscalBookFor(shop)
-                            this.employee = admin
-                            this.entryType = KassenbuchEntryType.CASH_DEPOSIT
-                            this.belegNr = "2026-07-0073"
-                            this.belegDatum = "30.07.2026"
-                            this.belegtext = "Lieferando"
-                            this.waehrung = "EUR"
-                            this.totalAmount = BigDecimal("449.00")
-                            this.currentBalance = EARLIER_BALANCE
-                            this.createdAt = EARLIER_CREATED
-                            this.isLocked = true
-                        }
+                // (1) lower id, inside the previous period's time window.
+                db.headerRow(
+                    shop,
+                    book,
+                    admin,
+                    HeaderSpec(
+                        belegNr = "2026-07-0073",
+                        belegDatum = "30.07.2026",
+                        belegtext = "Lieferando",
+                        totalAmount = BigDecimal("449.00"),
+                        currentBalance = EARLIER_BALANCE,
+                        createdAt = EARLIER_CREATED,
+                        isLocked = true,
+                        zBonId = z1,
+                    ),
+                )
 
-                    // (2) higher id, but timestamped AFTER the period end — the realigned aggregate.
-                    val aggregate =
-                        KassenbuchHeader.new {
-                            this.shop = shop
-                            this.cashBook = CashBookRepositoryImpl().fiscalBookFor(shop)
-                            this.employee = admin
-                            this.entryType = KassenbuchEntryType.CASH_SALE
-                            this.belegNr = "2026-07-0074"
-                            this.belegDatum = "30.07.2026"
-                            this.belegtext = "ZBon Nr. 1"
-                            this.waehrung = "EUR"
-                            this.totalAmount = BigDecimal("443.20")
-                            this.currentBalance = AGGREGATE_BALANCE
-                            this.createdAt = AGGREGATE_CREATED
-                            this.isLocked = true
-                            this.isZbonAggregate = true
-                        }
+                // (2) higher id, but timestamped AFTER the period end — the realigned aggregate.
+                db.headerRow(
+                    shop,
+                    book,
+                    admin,
+                    HeaderSpec(
+                        belegNr = "2026-07-0074",
+                        belegDatum = "30.07.2026",
+                        belegtext = "ZBon Nr. 1",
+                        totalAmount = BigDecimal("443.20"),
+                        currentBalance = AGGREGATE_BALANCE,
+                        createdAt = AGGREGATE_CREATED,
+                        entryType = KassenbuchEntryType.CASH_SALE,
+                        isLocked = true,
+                        isZbonAggregate = true,
+                        zBonId = z1,
+                    ),
+                )
 
-                    val z1 =
-                        ZBon.new {
-                            this.shopInfo = shop
-                            this.employee = admin
-                            this.startTime = Z1_START
-                            this.endTime = Z1_END
-                            this.cancelledAmount = BigDecimal.ZERO
-                            this.totalDiscounts = BigDecimal.ZERO
-                            this.totalPosRevenue = BigDecimal.ZERO
-                            this.adminTip = BigDecimal.ZERO
-                            this.openingBalance = BigDecimal.ZERO
-                            this.expenses = BigDecimal.ZERO
-                            this.cashRevenue = AGGREGATE_BALANCE
-                            this.closingBalance = AGGREGATE_BALANCE
-                            this.createdAt = Z1_END
-                            this.trainingRevenue = BigDecimal.ZERO
-                            this.trainingBillCount = 0
-                            this.refundAmount = BigDecimal.ZERO
-                            this.stornoBillCount = 0
-                            this.zbonNummer = 1
-                        }
-                    earlier.zBon = z1
-                    aggregate.zBon = z1
-
-                    // (3) the open business the new closing is taken for.
-                    KassenbuchHeader.new {
-                        this.shop = shop
-                        this.cashBook = CashBookRepositoryImpl().fiscalBookFor(shop)
-                        this.employee = admin
-                        this.entryType = KassenbuchEntryType.CASH_DEPOSIT
-                        this.belegNr = "2026-07-0075"
-                        this.belegDatum = "31.07.2026"
-                        this.belegtext = "Privateinlage"
-                        this.waehrung = "EUR"
-                        this.totalAmount = BigDecimal("846.10")
-                        this.currentBalance = BigDecimal("2343.66")
-                        this.createdAt = LocalDateTime(2026, 7, 31, 18, 0)
-                    }
-                }
+                // (3) the open business the new closing is taken for.
+                db.headerRow(
+                    shop,
+                    book,
+                    admin,
+                    HeaderSpec(
+                        belegNr = "2026-07-0075",
+                        belegDatum = "31.07.2026",
+                        belegtext = "Privateinlage",
+                        totalAmount = BigDecimal("846.10"),
+                        currentBalance = BigDecimal("2343.66"),
+                        createdAt = LocalDateTime(2026, 7, 31, 18, 0),
+                    ),
+                )
             },
-        ) { client -> block(client) }
+        ) { client, db -> block(client, db) }
 }

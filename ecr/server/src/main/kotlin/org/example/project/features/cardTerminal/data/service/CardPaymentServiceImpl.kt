@@ -13,19 +13,30 @@
 package org.example.project.features.cardTerminal.data.service
 
 import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.emptyFlow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.withContext
 import org.example.project.core.domain.dto.cardTerminal.CardTransactionDto
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.cardTerminal.domain.models.CardTransaction
+import org.example.project.db.Transactor
+import org.example.project.features.cardTerminal.domain.models.CardTransactionRecord
+import org.example.project.features.cardTerminal.domain.models.NewCardTransaction
 import org.example.project.features.cardTerminal.domain.repository.CardTerminalRepository
 import org.example.project.features.cardTerminal.domain.repository.CardTransactionRepository
 import org.example.project.features.cardTerminal.domain.service.CardPaymentService
+import org.example.project.features.cardTerminal.zvt.client.ZvtClient
+import org.example.project.features.cardTerminal.zvt.models.ZvtTransactionResult
+import org.example.project.features.employee.domain.repository.EmployeeRepository
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 import org.example.project.utils.formatter.currentTimeStamp
 import org.slf4j.LoggerFactory
+import java.util.UUID
+import org.example.project.features.bill.domain.requireMayBillAs as requireRoleMayBill
 
 /**
  * Implementation of [CardPaymentService].
@@ -33,14 +44,21 @@ import org.slf4j.LoggerFactory
  * Delegates ZVT network calls to the ZvtClient obtained from [CardTerminalServiceImpl].
  * Stores approved transactions in the database via [CardTransactionRepository].
  *
+ * No ZVT I/O runs inside a transaction: an authorization claims the terminal (one transaction, committed), talks
+ * to the device with none open, records the result in a second and releases the terminal in a third.
+ *
  * @property terminalService Provides access to active ZvtClient and ZvtMessageHandler instances
- * @property terminalRepository For reading and updating terminal busy state
- * @property transactionRepository For persisting card transaction records
+ * @property terminals Claims and releases the terminal's busy flag
+ * @property transactions Persists card transaction records
+ * @property employees Resolves the employee a card payment is attributed to ([requireMayBillAs], the station-account guard)
+ * @property tx The transaction boundary
  */
 class CardPaymentServiceImpl(
     private val terminalService: CardTerminalServiceImpl,
-    private val terminalRepository: CardTerminalRepository,
-    private val transactionRepository: CardTransactionRepository,
+    private val terminals: CardTerminalRepository,
+    private val transactions: CardTransactionRepository,
+    private val employees: EmployeeRepository,
+    private val tx: Transactor,
 ) : CardPaymentService {
     private val logger = LoggerFactory.getLogger(CardPaymentServiceImpl::class.java)
 
@@ -51,68 +69,45 @@ class CardPaymentServiceImpl(
     ): CardTransactionDto.CardTransactionResponseDto {
         val client = terminalService.getClient(terminalId) ?: throw cardTerminalDisconnected(terminalId)
 
-        // Check terminal not busy
-        val isBusy = dbQuery { terminalRepository.getById(terminalId)?.isBusy ?: false }
-        if (isBusy) throw cardTerminalBusy(terminalId)
-
+        claimTerminal(terminalId)
         try {
-            dbQuery { terminalRepository.updateBusyState(terminalId, true) }
-
-            val r =
-                try {
-                    client.authorize(amountCents, currencyCode(currency))
-                } catch (e: PosException) {
-                    throw cardTerminalUnreachable(terminalId, e.message ?: "protocol error", cause = e)
-                } catch (e: java.io.IOException) {
-                    throw cardTerminalUnreachable(terminalId, e.message ?: "I/O", cause = e)
-                } catch (e: Exception) {
-                    logger.error("Authorize failed for terminal $terminalId: ${e.message}", e)
-                    throw cardTerminalUnreachable(terminalId, e.message ?: "unknown", cause = e)
-                }
-
+            // The claim committed even if the caller went away meanwhile; leave through the release below.
+            currentCoroutineContext().ensureActive()
+            val r = authorizeOnDevice(client, terminalId, amountCents, currency)
             if (!r.approved) {
                 logger.info("Payment declined for terminal $terminalId: ${r.errorDescription}")
                 throw cardTransactionDeclined(r.errorDescription ?: "declined")
             }
-
-            return dbQuery {
-                val transaction =
-                    transactionRepository.create(
-                        cardTerminalId = terminalId,
-                        traceNumber = r.traceNumber?.toString() ?: "0",
-                        receiptNumber = r.receiptNumber?.toString(),
-                        amountCents = r.amountCents,
-                        currency = currency.uppercase(),
-                        cardType = r.cardType,
-                        cardTypeName = r.cardTypeName,
-                        panLast4 = r.pan?.takeLast(4),
-                        expiryDate = r.expiryDate,
-                        aid = r.aid,
-                        paymentType = r.paymentTypeName ?: "CARD",
-                        resultCode = r.resultCode,
-                        receiptTextMerchant = r.receiptText.joinToString("\n").takeIf { it.isNotBlank() },
-                        receiptTextCustomer = null,
-                        transactionTime = currentTimeStamp(),
-                    )
-                transaction.toResponse()
-            }
+            return recordApproved(r.toNewTransaction(terminalId, currency))
         } finally {
-            try {
-                dbQuery { terminalRepository.updateBusyState(terminalId, false) }
-            } catch (e: Exception) {
-                logger.warn("Failed to clear busy state for terminal $terminalId: ${e.message}")
-            }
+            releaseTerminal(terminalId)
         }
+    }
+
+    override suspend fun requireMayBillAs(employeeId: String) {
+        val role =
+            tx.run {
+                runCatching { UUID.fromString(employeeId) }
+                    .getOrNull()
+                    ?.let { employees.getEmployeeById(it) }
+                    ?.role
+            } ?: throw PosException(
+                PosErrorCode.AUTH_FORBIDDEN,
+                HttpStatusCode.Forbidden,
+                "No billing under an unknown employee",
+            )
+        requireRoleMayBill(role)
     }
 
     override suspend fun linkTransactionToPayment(
         cardTransactionId: Long,
         paymentId: Long,
     ) {
-        try {
-            dbQuery { transactionRepository.linkToPayment(cardTransactionId, paymentId) }
-        } catch (e: NoSuchElementException) {
-            throw cardTransactionNotFound(cardTransactionId)
+        tx.run(write = true) {
+            if (!transactions.exists(cardTransactionId) || !transactions.paymentExists(paymentId)) {
+                throw cardTransactionNotFound(cardTransactionId)
+            }
+            transactions.setPayment(cardTransactionId, paymentId)
         }
     }
 
@@ -135,6 +130,95 @@ class CardPaymentServiceImpl(
 
     // ===== Helpers =====
 
+    /**
+     * Marks the terminal busy in one conditional UPDATE (Decision 11): of two concurrent authorizations exactly one
+     * claims it, the other gets 409. Committed before the device is touched.
+     *
+     * Runs [NonCancellable]: a cancellation landing after the commit but before `tx.run` returns would otherwise throw
+     * out of here with the flag set and no `finally` to clear it. The caller checks for cancellation once inside its
+     * `try`.
+     */
+    private suspend fun claimTerminal(terminalId: Long) {
+        withContext(NonCancellable) {
+            tx.run(write = true) {
+                if (terminals.claimBusy(terminalId)) return@run
+                if (terminals.getById(terminalId) == null) throw NoSuchElementException("CardTerminal not found: $terminalId")
+                throw cardTerminalBusy(terminalId)
+            }
+        }
+    }
+
+    /**
+     * Clears the busy flag after a claimed authorization, whatever its outcome, including cancellation (the SSE client
+     * went away mid-authorization): [NonCancellable], since every `Transactor.run` starts with a `withContext` that a
+     * cancelled coroutine would refuse before the UPDATE. A database failure here is only logged.
+     */
+    private suspend fun releaseTerminal(terminalId: Long) {
+        withContext(NonCancellable) {
+            try {
+                val released = tx.run(write = true) { terminals.releaseBusy(terminalId) }
+                if (!released) logger.warn("Failed to clear busy state for terminal $terminalId: terminal not found")
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                logger.warn("Failed to clear busy state for terminal $terminalId: ${e.message}")
+            }
+        }
+    }
+
+    /**
+     * Records an approval the terminal has already given, [NonCancellable]: once the card is charged, a caller that goes
+     * away (the SSE client) must not leave it without its `card_transaction` row.
+     */
+    private suspend fun recordApproved(approved: NewCardTransaction): CardTransactionDto.CardTransactionResponseDto =
+        withContext(NonCancellable) {
+            tx.run(write = true) { transactions.create(approved).toResponse() }
+        }
+
+    /**
+     * Runs the ZVT authorization (no transaction open), mapping every device failure to 503 unreachable. A
+     * cancellation is not a device failure and is rethrown as is.
+     */
+    private suspend fun authorizeOnDevice(
+        client: ZvtClient,
+        terminalId: Long,
+        amountCents: Long,
+        currency: String,
+    ): ZvtTransactionResult =
+        try {
+            client.authorize(amountCents, currencyCode(currency))
+        } catch (e: PosException) {
+            throw cardTerminalUnreachable(terminalId, e.message ?: "protocol error", cause = e)
+        } catch (e: java.io.IOException) {
+            throw cardTerminalUnreachable(terminalId, e.message ?: "I/O", cause = e)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger.error("Authorize failed for terminal $terminalId: ${e.message}", e)
+            throw cardTerminalUnreachable(terminalId, e.message ?: "unknown", cause = e)
+        }
+
+    private fun ZvtTransactionResult.toNewTransaction(
+        terminalId: Long,
+        currency: String,
+    ) = NewCardTransaction(
+        cardTerminalId = terminalId,
+        traceNumber = traceNumber?.toString() ?: "0",
+        receiptNumber = receiptNumber?.toString(),
+        amountCents = amountCents,
+        currency = currency.uppercase(),
+        cardType = cardType,
+        cardTypeName = cardTypeName,
+        panLast4 = pan?.takeLast(4),
+        expiryDate = expiryDate,
+        aid = aid,
+        paymentType = paymentTypeName ?: "CARD",
+        resultCode = resultCode,
+        receiptTextMerchant = receiptText.joinToString("\n").takeIf { it.isNotBlank() },
+        receiptTextCustomer = null,
+        transactionTime = currentTimeStamp(),
+    )
+
     private fun currencyCode(currency: String): Int =
         when (currency.uppercase()) {
             "EUR" -> 978
@@ -146,11 +230,11 @@ class CardPaymentServiceImpl(
 
     // ===== Mapping =====
 
-    private fun CardTransaction.toResponse(): CardTransactionDto.CardTransactionResponseDto =
+    private fun CardTransactionRecord.toResponse(): CardTransactionDto.CardTransactionResponseDto =
         CardTransactionDto.CardTransactionResponseDto(
-            id = id.value,
-            paymentId = payment?.id?.value,
-            cardTerminalId = cardTerminal.id.value,
+            id = id,
+            paymentId = paymentId,
+            cardTerminalId = cardTerminalId,
             traceNumber = traceNumber,
             receiptNumber = receiptNumber,
             amountCents = amountCents,

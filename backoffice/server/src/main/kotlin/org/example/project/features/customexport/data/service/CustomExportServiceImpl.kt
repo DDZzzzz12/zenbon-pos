@@ -7,10 +7,21 @@ import kotlinx.serialization.json.Json
 import org.example.project.core.domain.dto.customexport.CustomExportDto
 import org.example.project.core.domain.enums.auth.Capability
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.EngineKind
+import org.example.project.db.Isolation
+import org.example.project.db.Transactor
+import org.example.project.db.adapters.LocalDateTimeTextAdapter
 import org.example.project.export.csv.CsvValue
 import org.example.project.export.csv.SpreadsheetCsvWriter
-import org.example.project.features.customexport.database.tables.ExportDefinitionFieldTable
-import org.example.project.features.customexport.database.tables.ExportDefinitionTable
+import org.example.project.features.customexport.data.query.DetailQuery
+import org.example.project.features.customexport.data.query.ExportDetailReducer
+import org.example.project.features.customexport.data.query.ExportQuery
+import org.example.project.features.customexport.data.query.ExportSqlRenderer
+import org.example.project.features.customexport.data.query.KotlinReduction
+import org.example.project.features.customexport.data.query.OrderItem
+import org.example.project.features.customexport.data.query.SelectItem
+import org.example.project.features.customexport.data.repository.ExportQueryRepository
+import org.example.project.features.customexport.domain.catalogue.AggregateFunction
 import org.example.project.features.customexport.domain.catalogue.Cardinality
 import org.example.project.features.customexport.domain.catalogue.ExportAggregateField
 import org.example.project.features.customexport.domain.catalogue.ExportCatalogue
@@ -18,34 +29,25 @@ import org.example.project.features.customexport.domain.catalogue.ExportField
 import org.example.project.features.customexport.domain.catalogue.ExportFieldResolver
 import org.example.project.features.customexport.domain.catalogue.ExportFieldType
 import org.example.project.features.customexport.domain.catalogue.ExportOffering
+import org.example.project.features.customexport.domain.catalogue.ExportPredicate
 import org.example.project.features.customexport.domain.catalogue.ExportRelationPath
 import org.example.project.features.customexport.domain.catalogue.ExportSubject
-import org.example.project.features.customexport.domain.models.ExportDefinition
-import org.example.project.features.customexport.domain.models.ExportDefinitionField
+import org.example.project.features.customexport.domain.catalogue.ExportTableRegistry
+import org.example.project.features.customexport.domain.catalogue.RelationHop
+import org.example.project.features.customexport.domain.models.ExportDefinitionFieldRecord
+import org.example.project.features.customexport.domain.models.ExportDefinitionRecord
+import org.example.project.features.customexport.domain.models.NewExportDefinition
+import org.example.project.features.customexport.domain.repository.ExportDefinitionRepository
 import org.example.project.features.customexport.domain.service.CustomExportService
-import org.example.project.features.setup.domain.models.ShopInfo
+import org.example.project.features.setup.domain.models.ShopInfoRecord
+import org.example.project.features.setup.domain.repository.ShopInfoRepository
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.utils.TestOnlyApi
-import org.example.project.utils.dbQuery
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.Column
-import org.jetbrains.exposed.v1.core.ColumnSet
-import org.jetbrains.exposed.v1.core.Expression
-import org.jetbrains.exposed.v1.core.Op
-import org.jetbrains.exposed.v1.core.ResultRow
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.core.dao.id.IdTable
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.core.greaterEq
-import org.jetbrains.exposed.v1.core.lessEq
-import org.jetbrains.exposed.v1.jdbc.deleteWhere
-import org.jetbrains.exposed.v1.jdbc.select
 import java.math.BigDecimal
 import java.math.RoundingMode
 
 /**
- * See [CustomExportService]. Every method that touches a table does so inside its own [dbQuery] —
+ * See [CustomExportService]. Every method that touches a table does so inside its own [Transactor.run] —
  * routes hold no transaction.
  *
  * The class has one recurring shape worth naming: **validation happens on write, brokenness is
@@ -57,6 +59,13 @@ import java.math.RoundingMode
  * is quietly one column short is worse than no CSV.
  */
 class CustomExportServiceImpl(
+    private val tx: Transactor,
+    private val definitions: ExportDefinitionRepository,
+    private val shops: ShopInfoRepository,
+    /** Runs the rendered export statements; the only class that does. */
+    private val queries: ExportQueryRepository,
+    /** The engine the statements are rendered for — see [ExportSqlRenderer]. */
+    engineKind: EngineKind,
     /**
      * The most data rows one run will write.
      *
@@ -83,18 +92,21 @@ class CustomExportServiceImpl(
      * reject; run-time refusal is what keeps the bound true for definitions saved before it.
      *
      * Unlike an ordinary column, which is read off a row the query was fetching anyway, every
-     * aggregate is a correlated scalar subquery evaluated **once per row**. At [rowCap] that is a
-     * hundred thousand subqueries per aggregate column, so the cost of ticking one more is a whole
-     * further pass over the related table. Ordinary columns stay uncapped for the same reason: they
-     * cost nothing per row.
+     * aggregate costs a pass over the related table: a correlated scalar subquery evaluated **once per
+     * row**, or — for a Kotlin-reduced one — a detail query over every kept row's related rows. At
+     * [rowCap] that is a hundred thousand related lookups per aggregate column. Ordinary columns stay
+     * uncapped for the same reason: they cost nothing per row.
      *
      * A parameter so a test can drive the refusal without a definition wide enough to hit the real
      * limit — a guard no test can reach is a guard nobody knows works. Production never passes it.
      */
     private val maxAggregateColumns: Int = DEFAULT_MAX_AGGREGATE_COLUMNS,
 ) : CustomExportService {
+    private val renderer = ExportSqlRenderer(engineKind)
+    private val detailReducer = ExportDetailReducer(renderer, queries::fetchDetail)
+
     /**
-     * No [dbQuery]: the catalogue is declared in Kotlin, not reflected from the schema, so this
+     * No transaction: the catalogue is declared in Kotlin, not reflected from the schema, so this
      * method reads no table.
      */
     override suspend fun catalogue(held: Set<Capability>): List<CustomExportDto.SubjectDto> =
@@ -124,11 +136,8 @@ class CustomExportServiceImpl(
         }
 
     override suspend fun list(): List<CustomExportDto.DefinitionDto> =
-        dbQuery {
-            ExportDefinition
-                .find { ExportDefinitionTable.shopId eq currentShop().id }
-                .orderBy(ExportDefinitionTable.name to SortOrder.ASC)
-                .map { it.toDto() }
+        tx.run {
+            definitions.listForShop(currentShop().shopId).map { it.toDto() }
         }
 
     /**
@@ -140,8 +149,8 @@ class CustomExportServiceImpl(
      * them consistent when it does.
      */
     override suspend fun get(id: Long): CustomExportDto.DefinitionDto? =
-        dbQuery {
-            ExportDefinition.findById(id)?.toDto()
+        tx.run {
+            definitions.findById(id)?.toDto()
         }
 
     override suspend fun save(
@@ -153,15 +162,10 @@ class CustomExportServiceImpl(
         val dateFrom = parseBound(request.dateFrom, "dateFrom")
         val dateTo = parseBound(request.dateTo, "dateTo")
 
-        return dbQuery {
-            val definition =
-                ExportDefinition.new {
-                    this.shop = currentShop()
-                    this.createdByEmployeeId = employeeId
-                    this.writeHeader(request, subject, dateFrom, dateTo)
-                }
-            writeFields(definition, request.fields)
-            definition.toDto()
+        return tx.run(write = true) {
+            definitions
+                .create(request.toNewDefinition(currentShop().shopId, employeeId, subject, dateFrom, dateTo))
+                .toDto()
         }
     }
 
@@ -182,18 +186,18 @@ class CustomExportServiceImpl(
         val dateFrom = parseBound(request.dateFrom, "dateFrom")
         val dateTo = parseBound(request.dateTo, "dateTo")
 
-        return dbQuery {
-            val definition = ExportDefinition.findById(id) ?: throw definitionNotFound(id)
+        return tx.run(write = true) {
+            val definition = definitions.findById(id) ?: throw definitionNotFound(id)
             // The server half of the editor's locked Datenbereich picker: a definition's subject is
             // what one row of its file *is*, so a different subject is a different export.
             if (definition.subjectKey != subject.key) {
                 reject("The subject of a saved export cannot be changed; save a new export for '${subject.key}' instead")
             }
-            definition.writeHeader(request, subject, dateFrom, dateTo)
-            definition.updatedAt = currentTimeStamp()
-            ExportDefinitionFieldTable.deleteWhere { ExportDefinitionFieldTable.definitionId eq definition.id }
-            writeFields(definition, request.fields)
-            definition.toDto()
+            // Shop and author are kept by the repository; the header and the columns are replaced wholesale.
+            definitions
+                .update(id, request.toNewDefinition(definition.shopId, definition.createdByEmployeeId, subject, dateFrom, dateTo))
+                ?.toDto()
+                ?: throw definitionNotFound(id)
         }
     }
 
@@ -239,126 +243,294 @@ class CustomExportServiceImpl(
         return subject
     }
 
-    /** The definition's own columns, shared by [save] and [update]. Must run inside a transaction. */
-    private fun ExportDefinition.writeHeader(
-        request: CustomExportDto.SaveDefinitionRequestDto,
+    /** What [save] and [update] write, shared so both normalise the request the same way. */
+    private fun CustomExportDto.SaveDefinitionRequestDto.toNewDefinition(
+        shopId: Long,
+        createdByEmployeeId: String?,
         subject: ExportSubject,
         dateFrom: LocalDateTime?,
         dateTo: LocalDateTime?,
-    ) {
-        this.name = request.name.trim()
-        this.subjectKey = subject.key
-        this.dateFrom = dateFrom
-        this.dateTo = dateTo
+    ) = NewExportDefinition(
+        shopId = shopId,
+        name = name.trim(),
+        subjectKey = subject.key,
+        createdByEmployeeId = createdByEmployeeId,
+        dateFrom = dateFrom,
+        dateTo = dateTo,
         // Null rather than "[]" for the empty case, so "no toggle was ever switched on"
         // and "the empty set was stored" do not become two shapes meaning one thing.
-        this.enabledToggles =
-            request.enabledToggles.takeIf { it.isNotEmpty() }?.let { Json.encodeToString(it) }
-    }
-
-    /** Inserts [fields] as [definition]'s columns. Must run inside a transaction. */
-    private fun writeFields(
-        definition: ExportDefinition,
-        fields: List<CustomExportDto.DefinitionFieldDto>,
-    ) {
-        fields.forEach { field ->
-            ExportDefinitionField.new {
-                this.definition = definition
-                this.fieldKey = field.fieldKey
-                this.position = field.position
-                this.heading = field.heading
-            }
-        }
-    }
+        enabledToggles = enabledToggles.takeIf { it.isNotEmpty() }?.let { Json.encodeToString(it) },
+        fields = fields.map { ExportDefinitionFieldRecord(it.fieldKey, it.position, it.heading) },
+    )
 
     override suspend fun delete(id: Long) {
-        dbQuery {
-            val definition = ExportDefinition.findById(id) ?: throw definitionNotFound(id)
+        tx.run(write = true) {
             // The child rows go with it through the table's CASCADE, not by hand.
-            definition.delete()
+            if (!definitions.delete(id)) throw definitionNotFound(id)
         }
     }
 
     /**
      * See [CustomExportService.run].
      *
-     * Deliberately a short orchestration of four named steps — resolve, filter, fetch, write. Every
+     * Deliberately a short orchestration of named steps — resolve, plan, fetch, reduce, write. Every
      * rule this feature has converges on this one call, and a single long method is how one of them
      * ends up silently missing.
+     *
+     * Everything that reads a table — the definition, the main query and the detail queries over the
+     * kept rows — runs in one REPEATABLE READ transaction, so the file is one consistent snapshot: under
+     * Postgres's default READ COMMITTED each statement would see its own, and an invoice committed
+     * between the main query and a detail query could count in a row's `Umsatz` but not its `Anzahl`.
+     * (SQLite ignores the level; its readers see one snapshot anyway.) The CSV is written after it has
+     * closed.
      */
     @OptIn(TestOnlyApi::class)
     override suspend fun run(
         definitionId: Long,
         held: Set<Capability>,
-    ): CustomExportDto.RunResultDto =
-        dbQuery {
-            val definition =
-                ExportDefinition.findById(definitionId)
-                    ?: throw PosException(
-                        PosErrorCode.RESOURCE_NOT_FOUND,
-                        HttpStatusCode.NotFound,
-                        "Export definition $definitionId not found",
+    ): CustomExportDto.RunResultDto {
+        val fetched =
+            tx.run(isolation = Isolation.REPEATABLE_READ) {
+                val definition =
+                    definitions.findById(definitionId)
+                        ?: throw PosException(
+                            PosErrorCode.RESOURCE_NOT_FOUND,
+                            HttpStatusCode.NotFound,
+                            "Export definition $definitionId not found",
+                        )
+                val subject = resolveSubject(definition)
+                val offerings = resolveColumns(definition, subject, held)
+                val select = SelectList()
+                val columns = offerings.map { (offering, heading) -> ResolvedColumn(offering, select.indexFor(offering, subject, definition), heading) }
+                val query =
+                    ExportQuery(
+                        root = subject.root,
+                        joins = joinSourceFor(subject, columns.mapNotNull { (it.offering as? ExportField)?.key }),
+                        select = select.items,
+                        where = rowFilter(definition, subject),
+                        // Ordered before the cap, so the rows kept are the earliest, and every run of an
+                        // unchanged definition yields the same file.
+                        orderBy = rowOrder(subject),
+                        // One more than we will keep: that single extra row is how we know the query
+                        // matched more than the cap without paying for a second COUNT over the same
+                        // predicate.
+                        limit = rowCap + 1,
                     )
-            val subject = resolveSubject(definition)
-            val columns = resolveColumns(definition, subject, held)
+                val rows = queries.fetch(renderer.render(query), select.types)
+                val truncated = rows.size > rowCap
+                val kept = if (truncated) rows.take(rowCap) else rows
+                FetchedExport(definition.name, columns, cellsOf(columns, kept, definition), truncated)
+            }
 
-            val fetched =
-                sourceFor(subject, columns)
-                    .select(columns.map { it.expression }.distinct())
-                    .where(rowFilter(definition, subject))
-                    // Ordered before the cap, so the rows kept are the earliest, and every run of an
-                    // unchanged definition yields the same file.
-                    .orderBy(*rowOrder(subject))
-                    // One more than we will keep: that single extra row is how we know the query
-                    // matched more than the cap without paying for a second COUNT over the same
-                    // predicate.
-                    .limit(rowCap + 1)
-                    .toList()
-            val truncated = fetched.size > rowCap
-            val kept = if (truncated) fetched.take(rowCap) else fetched
+        return CustomExportDto.RunResultDto(
+            fileName = fileNameFor(fetched.name),
+            bytes = writeCsv(fetched.columns, fetched.cells),
+            rowCount = fetched.cells.size,
+            truncated = fetched.truncated,
+        )
+    }
 
-            CustomExportDto.RunResultDto(
-                fileName = fileNameFor(definition.name),
-                bytes = writeCsv(columns, kept),
-                rowCount = kept.size,
-                truncated = truncated,
-            )
-        }
-
-    /**
-     * One column of the output: which catalogue offering feeds it, as what SQL, under which heading.
-     *
-     * The triple is resolved once, in `position` order, and then carries that order through both the
-     * heading row and every data row — so the two cannot drift apart.
-     *
-     * [expression] is built here and **reused by identity**: it is what goes into the `SELECT` list and
-     * what each row is read back by, and Exposed matches a result row's values to the very expression
-     * instances the query was built from. A second, equal-looking expression built at write time would
-     * not be found in the row at all.
-     */
-    private data class ResolvedColumn(
-        val offering: ExportOffering,
-        val expression: Expression<*>,
-        val heading: String,
+    /** What one run read, carried out of its transaction to be written as CSV. */
+    private class FetchedExport(
+        val name: String,
+        val columns: List<ResolvedColumn>,
+        val cells: List<List<Any?>>,
+        val truncated: Boolean,
     )
 
     /**
-     * The SQL one offering contributes: a column, or a correlated subquery.
+     * One column of the output: which catalogue offering feeds it, which cell of the main query's row
+     * it reads, and under which heading.
      *
-     * The `when` is exhaustive over the sealed [ExportOffering], which is what stops a future third
-     * kind from being silently dropped from every export that ticks it.
+     * Resolved once, in `position` order, and then carried through both the heading row and every data
+     * row — so the two cannot drift apart. For a Kotlin-reduced aggregate [index] is its hidden anchor
+     * column: the cell is the reduction looked up by that row's anchor.
      */
-    private fun expressionFor(
-        offering: ExportOffering,
-        definition: ExportDefinition,
-    ): Expression<*> =
-        when (offering) {
-            is ExportField -> offering.column
-            // The definition's own Zeitraum, handed down so a period-scoped aggregate can bound its
-            // subquery with it. The outer query's date filter is a different predicate on a different
-            // table's column; see `AggregateExpressions.scopedWhere`.
-            is ExportAggregateField -> AggregateExpressions.expressionFor(offering, definition.dateFrom, definition.dateTo)
+    private data class ResolvedColumn(
+        val offering: ExportOffering,
+        val index: Int,
+        val heading: String,
+    ) {
+        val kotlinReduced: ExportAggregateField?
+            get() = (offering as? ExportAggregateField)?.takeIf { KotlinReduction.isKotlinReduced(it.aggregate) }
+    }
+
+    /**
+     * The main query's select list, built as the columns are resolved, with the type each cell is read
+     * as (`null` for a hidden anchor). A repeated item with the same type is selected once.
+     */
+    private inner class SelectList {
+        private val entries = mutableListOf<Pair<SelectItem, ExportFieldType?>>()
+
+        val items: List<SelectItem> get() = entries.map { it.first }
+        val types: List<ExportFieldType?> get() = entries.map { it.second }
+
+        /**
+         * The cell [offering] reads. The `when` is exhaustive over the sealed [ExportOffering], which is
+         * what stops a future third kind from being silently dropped from every export that ticks it.
+         */
+        fun indexFor(
+            offering: ExportOffering,
+            subject: ExportSubject,
+            definition: ExportDefinitionRecord,
+        ): Int =
+            when (offering) {
+                is ExportField -> add(SelectItem.Column(offering.table, offering.column), offering.type)
+                is ExportAggregateField ->
+                    if (KotlinReduction.isKotlinReduced(offering.aggregate)) {
+                        val anchor = anchorOf(offering)
+                        check(anchor.fromTable == subject.root) {
+                            "Aggregate '${offering.key}' is not correlated through the subject's root '${subject.root}'"
+                        }
+                        add(SelectItem.Column(anchor.fromTable, anchor.fromColumn), null)
+                    } else {
+                        add(sqlAggregate(offering, definition), offering.type)
+                    }
+            }
+
+        private fun add(
+            item: SelectItem,
+            type: ExportFieldType?,
+        ): Int {
+            val entry = item to type
+            val existing = entries.indexOf(entry)
+            if (existing >= 0) return existing
+            entries += entry
+            return entries.lastIndex
         }
+    }
+
+    /**
+     * An aggregate SQL reduces portably, as its correlated subquery: `COUNT`, or `MIN`/`MAX` over a date.
+     *
+     * The subquery is correlated through the path's first hop and its remaining hops are INNER-joined,
+     * so the related rows are anchored to one root row — which the outer query has already narrowed to
+     * the current shop, so no shop predicate is repeated inside. The definition's Zeitraum reaches it
+     * only as the field's [period scope][periodScope], a different predicate on a different table's
+     * column from the outer date filter.
+     *
+     * Any other function over any other type is a catalogue declaration the runner cannot reduce
+     * portably, and fails loudly rather than producing a figure through a float.
+     */
+    private fun sqlAggregate(
+        field: ExportAggregateField,
+        definition: ExportDefinitionRecord,
+    ): SelectItem {
+        val aggregate = field.aggregate
+        val scope = periodScope(field, definition.dateFrom, definition.dateTo)
+        return when (aggregate.function) {
+            AggregateFunction.COUNT -> SelectItem.Count(field.path.hops, scope)
+            AggregateFunction.MIN, AggregateFunction.MAX -> {
+                check(aggregate.type == ExportFieldType.DATE) {
+                    "Aggregate '${field.key}' is a ${aggregate.function} over ${aggregate.type}, which is reduced neither in SQL nor in Kotlin"
+                }
+                val column = checkNotNull(aggregate.column) { "Aggregate '${aggregate.key}' reduces values but names no column." }
+                SelectItem.DateBound(aggregate.function, field.path.hops, field.table, column, scope)
+            }
+            AggregateFunction.SUM, AggregateFunction.LIST ->
+                error("Aggregate '${field.key}' (${aggregate.function} over ${aggregate.type}) cannot be reduced in SQL")
+        }
+    }
+
+    /** The first hop of [field]'s path — the one its related rows are correlated through. */
+    private fun anchorOf(field: ExportAggregateField): RelationHop =
+        checkNotNull(field.path.hops.firstOrNull()) {
+            "Aggregate '${field.key}' has no hops, so there is no relation to correlate its rows through."
+        }
+
+    /**
+     * The period bounds of a [scoped][ExportAggregateField.periodScoped] aggregate, or null.
+     *
+     * An unscoped field has none, and neither has a scoped one under a definition with no Zeitraum —
+     * "all time" is what no bound means, the same answer the unscoped twin gives. Inclusive at both
+     * ends, matching the outer date filter.
+     *
+     * A scoped field whose table declares no period column is a contradiction the catalogue cannot
+     * produce (`ExportRelationPath.twinsOf` mints the twin only when there is one); reaching it fails
+     * loudly, because an unbounded figure under a `(Zeitraum)` heading is a wrong number nothing in the
+     * file discloses. An invoice with **no** issue date satisfies neither bound and drops out of the
+     * scoped twin only — there is no date on which it falls inside the Zeitraum.
+     */
+    private fun periodScope(
+        field: ExportAggregateField,
+        dateFrom: LocalDateTime?,
+        dateTo: LocalDateTime?,
+    ): ExportPredicate? {
+        if (!field.periodScoped) return null
+        if (dateFrom == null && dateTo == null) return null
+        val periodColumn =
+            checkNotNull(ExportTableRegistry.entryFor(field.table)?.periodColumn) {
+                "Aggregate '${field.key}' is offered as period-scoped, but table '${field.table}' " +
+                    "declares no period column to bound it on. Bounding nothing under a '(Zeitraum)' label " +
+                    "would report a lifetime figure as a period one."
+            }
+        return allOf(bounds(field.table, periodColumn, dateFrom, dateTo))
+    }
+
+    /** Inclusive `>=`/`<=` bounds on `table.column`, bound as the fixed-width text every engine compares correctly. */
+    private fun bounds(
+        table: String,
+        column: String,
+        dateFrom: LocalDateTime?,
+        dateTo: LocalDateTime?,
+    ): List<ExportPredicate> =
+        buildList {
+            dateFrom?.let { add(ExportPredicate.AtLeast(table, column, LocalDateTimeTextAdapter.encode(it))) }
+            dateTo?.let { add(ExportPredicate.AtMost(table, column, LocalDateTimeTextAdapter.encode(it))) }
+        }
+
+    /** [parts] ANDed, or null when there are none. */
+    private fun allOf(parts: List<ExportPredicate>): ExportPredicate? =
+        when (parts.size) {
+            0 -> null
+            1 -> parts.single()
+            else -> ExportPredicate.And(parts)
+        }
+
+    /**
+     * Every cell of every kept row, in column order: a main-query cell as read, or a Kotlin-reduced
+     * aggregate looked up by the row's anchor. An anchor with no related row gets `null`, a blank cell,
+     * exactly as SQL's reduction over no rows did.
+     */
+    private fun cellsOf(
+        columns: List<ResolvedColumn>,
+        kept: List<List<Any?>>,
+        definition: ExportDefinitionRecord,
+    ): List<List<Any?>> {
+        val reductions =
+            columns
+                .mapNotNull { it.kotlinReduced?.let { field -> field to it.index } }
+                .distinctBy { (field, _) -> field.key }
+                .associate { (field, index) -> field.key to reduceDetail(field, kept.mapNotNull { it[index] }, definition) }
+        return kept.map { row ->
+            columns.map { column ->
+                val field = column.kotlinReduced
+                if (field == null) row[column.index] else reductions.getValue(field.key)[row[column.index]?.toString()]
+            }
+        }
+    }
+
+    /** One Kotlin-reduced aggregate over the related rows of [anchors]; see [ExportDetailReducer]. */
+    private fun reduceDetail(
+        field: ExportAggregateField,
+        anchors: List<Any>,
+        definition: ExportDefinitionRecord,
+    ): Map<String, Any?> {
+        if (anchors.isEmpty()) return emptyMap()
+        val aggregate = field.aggregate
+        val valueColumn = checkNotNull(aggregate.column) { "Aggregate '${aggregate.key}' reduces values but names no column." }
+        val detail =
+            DetailQuery(
+                hops = field.path.hops,
+                valueTable = field.table,
+                valueColumn = valueColumn,
+                orderTable = aggregate.orderColumn?.let { field.table },
+                orderColumn = aggregate.orderColumn,
+                scope = periodScope(field, definition.dateFrom, definition.dateTo),
+                anchors = anchors,
+            )
+        return detailReducer.reduce(detail, aggregate.function, aggregate.type)
+    }
 
     /**
      * The subject the definition names, or a refusal.
@@ -367,13 +539,13 @@ class CustomExportServiceImpl(
      * produce from a definition whose subject the catalogue lost: not an empty file, not a partial
      * one.
      */
-    private fun resolveSubject(definition: ExportDefinition): ExportSubject =
+    private fun resolveSubject(definition: ExportDefinitionRecord): ExportSubject =
         ExportCatalogue.subject(definition.subjectKey)
-            ?: rejectBroken("Export definition ${definition.id.value} names an unknown subject '${definition.subjectKey}'")
+            ?: rejectBroken("Export definition ${definition.id} names an unknown subject '${definition.subjectKey}'")
 
     /**
      * Every stored field key resolved against today's catalogue and checked against [held], in
-     * `position` order.
+     * `position` order, as the offering and its heading.
      *
      * Two refusals, and neither degrades into a blank column:
      *
@@ -386,16 +558,13 @@ class CustomExportServiceImpl(
      *   validation says nothing about who is running it today.
      */
     private fun resolveColumns(
-        definition: ExportDefinition,
+        definition: ExportDefinitionRecord,
         subject: ExportSubject,
         held: Set<Capability>,
-    ): List<ResolvedColumn> {
-        val stored =
-            ExportDefinitionField
-                .find { ExportDefinitionFieldTable.definitionId eq definition.id }
-                .orderBy(ExportDefinitionFieldTable.position to SortOrder.ASC)
-                .toList()
-        if (stored.isEmpty()) rejectBroken("Export definition ${definition.id.value} has no columns")
+    ): List<Pair<ExportOffering, String>> {
+        // Already in position order: the repository guarantees it.
+        val stored = definition.fields
+        if (stored.isEmpty()) rejectBroken("Export definition ${definition.id} has no columns")
 
         // `allOfferings`, not `allFields`: a stored aggregate key resolves against the same list its
         // column siblings do, or every saved aggregate would be reported as a key the catalogue no
@@ -415,15 +584,12 @@ class CustomExportServiceImpl(
         val unknown = resolved.filter { (_, field) -> field == null }.map { (row, _) -> row.fieldKey }
         if (unknown.isNotEmpty()) {
             rejectBroken(
-                "Export definition ${definition.id.value} names fields the catalogue no longer knows: " +
+                "Export definition ${definition.id} names fields the catalogue no longer knows: " +
                     unknown.joinToString(),
             )
         }
 
-        val columns =
-            resolved.mapNotNull { (row, offering) ->
-                offering?.let { ResolvedColumn(it, expressionFor(it, definition), row.heading) }
-            }
+        val columns = resolved.mapNotNull { (row, offering) -> offering?.let { it to row.heading } }
         // The path's whole required set, not the field's own capability: a relation field is only
         // usable by someone who may read every table the query touches to reach it.
         //
@@ -432,11 +598,11 @@ class CustomExportServiceImpl(
         // legacy-keyed field straight past its capability check.
         val requirements = subject.capabilityRequirements()
         val refused =
-            columns.firstNotNullOfOrNull { column ->
-                requirements[column.offering.key]
+            columns.firstNotNullOfOrNull { (offering, _) ->
+                requirements[offering.key]
                     .orEmpty()
                     .firstOrNull { it !in held }
-                    ?.let { column.offering.key to it }
+                    ?.let { offering.key to it }
             }
         if (refused != null) {
             throw PosException(
@@ -445,7 +611,7 @@ class CustomExportServiceImpl(
                 "Field '${refused.first}' requires ${refused.second}",
             )
         }
-        requireWithinAggregateCap(columns.map { it.offering })
+        requireWithinAggregateCap(columns.map { it.first })
         return columns
     }
 
@@ -508,14 +674,15 @@ class CustomExportServiceImpl(
         if (aggregates > maxAggregateColumns) {
             reject(
                 "This export selects $aggregates aggregate columns, more than the limit of " +
-                    "$maxAggregateColumns. Each one is a separate subquery per exported row. " +
+                    "$maxAggregateColumns. Each one is a separate lookup per exported row. " +
                     "Remove some.",
             )
         }
     }
 
     /**
-     * The query source: the subject's root, plus the relation paths this run actually needs.
+     * The to-one hops this run LEFT-joins onto the subject's root, each target table once — and the one
+     * place the three join guards are applied.
      *
      * Two reasons a path is needed — a selected column lives on it, or the subject declared it
      * [ExportSubject.alwaysJoined] because a filter reads it. Nothing else is joined: a table nobody
@@ -524,32 +691,25 @@ class CustomExportServiceImpl(
      * Matched on the **field key**, not on the column's table: a table reachable two ways contributes
      * two distinct sets of fields, and only the key says which route a stored definition meant.
      *
-     * **Aggregate keys are partitioned off before this, not filtered inside it.** An aggregate's path
-     * is to-many, and joining a to-many path is the row multiplication the whole aggregate design
-     * exists to prevent — so such a path must never reach `ExportRelationPath.applyAll` or the
-     * two-routes check. Its hops belong inside the correlated subquery
-     * [AggregateExpressions.expressionFor] builds, and nowhere else in the query.
-     */
-    @OptIn(TestOnlyApi::class)
-    private fun sourceFor(
-        subject: ExportSubject,
-        columns: List<ResolvedColumn>,
-    ): ColumnSet = joinSourceFor(subject, columns.mapNotNull { (it.offering as? ExportField)?.key })
-
-    /**
-     * [sourceFor] over bare field keys, and the one place the three join guards are applied.
+     * **Aggregate keys are never passed here.** An aggregate's path is to-many, and joining a to-many
+     * path is the row multiplication the whole aggregate design exists to prevent; its hops belong
+     * inside the aggregate's correlated subquery or detail query, and nowhere else.
      *
-     * `internal` so a test can drive a refusal without assembling resolved columns — and, for the
-     * to-many guard, without a to-many field the catalogue will not offer in the first place.
+     * A subject's path list holds a path and its own prefixes as separate entries — `supplier` and
+     * `supplier → business_partner` share their first hop — so a hop already joined is skipped. That is
+     * only sound because the repeated hop is the **same** hop; two different hops into one table are
+     * refused first by [requireOneRoutePerTable].
      *
-     * The guards are checked before anything is folded, so the operator gets a sentence naming the
+     * `@TestOnlyApi`-public so a test can drive a refusal without assembling resolved columns — and,
+     * for the to-many guard, without a to-many field the catalogue will not offer in the first place.
+     * The guards are checked before anything is rendered, so the operator gets a sentence naming the
      * problem rather than invalid SQL or a quietly wrong cell.
      */
     @TestOnlyApi
     fun joinSourceFor(
         subject: ExportSubject,
         selectedFieldKeys: List<String>,
-    ): ColumnSet {
+    ): List<RelationHop> {
         val selected =
             subject.paths.filter { path ->
                 selectedFieldKeys.any { key -> path.fields.any { it.key == key } }
@@ -558,7 +718,7 @@ class CustomExportServiceImpl(
         requireNoToManyPath(needed)
         requireOneRoutePerTable(needed)
         requireWithinJoinCap(needed)
-        return ExportRelationPath.applyAll(subject.root, needed)
+        return needed.flatMap { it.hops }.distinctBy { it.target }
     }
 
     /**
@@ -584,8 +744,7 @@ class CustomExportServiceImpl(
     /**
      * Refuses two paths that would reach one table by different foreign keys.
      *
-     * One FROM clause holds the table once, so [ExportRelationPath.applyAll] would keep one route and
-     * drop the other — and the dropped path's columns would then read the surviving route's row. A
+     * One FROM clause holds the table once, so [joinSourceFor] would keep one route and drop the other — and the dropped path's columns would then read the surviving route's row. A
      * wrong value in a cell is worse than a refusal, because nothing about the file says it happened.
      *
      * No registered subject can produce this pair today; the check is what keeps that from becoming a
@@ -595,7 +754,7 @@ class CustomExportServiceImpl(
     private fun requireOneRoutePerTable(paths: List<ExportRelationPath>) {
         val conflict = ExportRelationPath.tableJoinedTwoWays(paths) ?: return
         rejectBroken(
-            "Two relation paths reach '${conflict.tableName}' by different foreign keys. One export " +
+            "Two relation paths reach '$conflict' by different foreign keys. One export " +
                 "cannot join a table twice, so this definition cannot be run.",
         )
     }
@@ -619,19 +778,21 @@ class CustomExportServiceImpl(
      * partner export emits every shop's rows, which looks identical in a single-shop install and is
      * a data leak the moment it is not one.
      *
-     * [Op.TRUE] is the identity for the fold, and is what a subject with no shop column, no base
-     * predicate, no bounds and no toggles legitimately reduces to.
+     * Null — no `WHERE` — is what a subject with no shop column, no base predicate, no bounds and no
+     * toggles legitimately reduces to.
      */
     private fun rowFilter(
-        definition: ExportDefinition,
+        definition: ExportDefinitionRecord,
         subject: ExportSubject,
-    ): Op<Boolean> =
-        buildList {
-            subject.shopColumn?.let { add(it eq currentShop().id) }
-            subject.basePredicate?.let { add(it()) }
-            addAll(dateBounds(definition, subject.dateColumn))
-            addAll(togglePredicates(definition, subject))
-        }.fold<Op<Boolean>, Op<Boolean>>(Op.TRUE) { acc, op -> acc and op }
+    ): ExportPredicate? =
+        allOf(
+            buildList {
+                subject.shopColumn?.let { add(ExportPredicate.Eq(subject.root, it, currentShop().shopId)) }
+                subject.basePredicate?.let { add(it) }
+                addAll(dateBounds(definition, subject))
+                addAll(togglePredicates(definition, subject))
+            },
+        )
 
     /**
      * The order an export's rows come out in: by the subject's [date column][ExportSubject.dateColumn]
@@ -639,12 +800,15 @@ class CustomExportServiceImpl(
      * root's id as a tiebreak, so rows sharing a timestamp (or a subject with no date at all) still
      * come out in one stable order. Without an `ORDER BY` the database returns whatever its plan
      * yields, which differs between runs and is why the QA pass found the rows "not ordered by date".
+     *
+     * The date sorts NULL last, Postgres's ascending order, spelled out so SQLite (NULL first) agrees.
      */
-    internal fun rowOrder(subject: ExportSubject): Array<Pair<Expression<*>, SortOrder>> =
-        buildList<Pair<Expression<*>, SortOrder>> {
-            subject.dateColumn?.let { add(it to SortOrder.ASC) }
-            (subject.root as? IdTable<*>)?.let { add(it.id to SortOrder.ASC) }
-        }.toTypedArray()
+    private fun rowOrder(subject: ExportSubject): List<OrderItem> =
+        buildList {
+            subject.dateColumn?.let { add(OrderItem(subject.root, it, nullsLast = true)) }
+            val root = checkNotNull(ExportTableRegistry.entryFor(subject.root)) { "Subject root '${subject.root}' is not registered" }
+            add(OrderItem(subject.root, root.idColumn, nullsLast = false))
+        }
 
     /**
      * The date range, for whichever bounds are set.
@@ -655,14 +819,11 @@ class CustomExportServiceImpl(
      * definition saved when it did have one.
      */
     private fun dateBounds(
-        definition: ExportDefinition,
-        dateColumn: Column<LocalDateTime>?,
-    ): List<Op<Boolean>> {
-        if (dateColumn == null) return emptyList()
-        return buildList {
-            definition.dateFrom?.let { add(dateColumn greaterEq it) }
-            definition.dateTo?.let { add(dateColumn lessEq it) }
-        }
+        definition: ExportDefinitionRecord,
+        subject: ExportSubject,
+    ): List<ExportPredicate> {
+        val dateColumn = subject.dateColumn ?: return emptyList()
+        return bounds(subject.root, dateColumn, definition.dateFrom, definition.dateTo)
     }
 
     /**
@@ -673,17 +834,17 @@ class CustomExportServiceImpl(
      * operator cannot see in the file they receive.
      */
     private fun togglePredicates(
-        definition: ExportDefinition,
+        definition: ExportDefinitionRecord,
         subject: ExportSubject,
-    ): List<Op<Boolean>> {
+    ): List<ExportPredicate> {
         val enabled = definition.enabledToggles?.let { Json.decodeFromString<List<String>>(it) } ?: emptyList()
         return enabled.map { key ->
             val toggle =
                 subject.toggles.firstOrNull { it.key == key }
                     ?: rejectBroken(
-                        "Export definition ${definition.id.value} enables a filter the catalogue no longer knows: '$key'",
+                        "Export definition ${definition.id} enables a filter the catalogue no longer knows: '$key'",
                     )
-            toggle.predicate()
+            toggle.predicate
         }
     }
 
@@ -691,19 +852,18 @@ class CustomExportServiceImpl(
     @OptIn(TestOnlyApi::class)
     private fun writeCsv(
         columns: List<ResolvedColumn>,
-        rows: List<ResultRow>,
+        rows: List<List<Any?>>,
     ): ByteArray {
         val writer = SpreadsheetCsvWriter()
         // Headings are [CsvValue.Text] and therefore formula-guarded: an operator typed them, and
         // operator-entered text is exactly what the guard is for, heading row or not.
         writer.writeRow(columns.map { CsvValue.Text(it.heading) })
         rows.forEach { row ->
-            // Read back by the very expression the SELECT was built from — a column or a subquery,
-            // rendered by its declared type either way. An aggregate that matched no related row
-            // arrives as SQL left it: `0` from a `count(*)`, NULL — and so a blank cell — from every
-            // other reduction, which is the distinction between "no invoices" and "invoices totalling
+            // One cell per column, rendered by its declared type. An aggregate that matched no related
+            // row arrives as `0` from a `count(*)` and NULL — and so a blank cell — from every other
+            // reduction, which is the distinction between "no invoices" and "invoices totalling
             // nothing" and must not be coalesced away.
-            writer.writeRow(columns.map { renderCell(it.offering.type, row.getOrNull(it.expression)) })
+            writer.writeRow(columns.zip(row) { column, value -> renderCell(column.offering.type, value) })
         }
         return writer.toByteArray()
     }
@@ -736,15 +896,16 @@ class CustomExportServiceImpl(
     /**
      * ISO `yyyy-MM-dd` — the date only, whatever precision the column carries.
      *
-     * A time of day in a spreadsheet column of dates is noise the recipient then has to strip. Both
-     * kotlinx and `java.time` date-times print as `2026-09-01T10:15`, so cutting at the `T` is the
-     * one rule that covers every date-ish column a subject can declare.
+     * A time of day in a spreadsheet column of dates is noise the recipient then has to strip. A date
+     * read as text is `2026-09-01T10:15:00.000000` on SQLite and `2026-09-01 10:15:00` on Postgres,
+     * and kotlinx and `java.time` date-times print as `2026-09-01T10:15`, so cutting at the `T` or
+     * the space is the one rule that covers every date-ish column a subject can declare.
      */
     private fun renderDate(value: Any): String =
         when (value) {
             is LocalDateTime -> value.date.toString()
             is LocalDate -> value.toString()
-            else -> value.toString().substringBefore('T')
+            else -> value.toString().substringBefore('T').substringBefore(' ')
         }
 
     /**
@@ -854,8 +1015,8 @@ class CustomExportServiceImpl(
      * A definition is saved so the same extract comes out the same way next month; that is the whole
      * reason it exists rather than being re-picked each time. Two fields at one position leave the
      * column order to whatever the database returns, which is the defect
-     * `ExportDefinition.fields`' KDoc warns about — only arriving from the client instead of from the
-     * DAO, so sorting on read cannot save us.
+     * the old DAO `fields` KDoc warned about — only arriving from the client instead of from the
+     * database, so sorting on read cannot save us.
      *
      * Distinct, not contiguous and not zero-based: a client sending 0/2/5 has expressed an
      * unambiguous order, and there is nothing wrong with it to refuse.
@@ -903,8 +1064,8 @@ class CustomExportServiceImpl(
      * `SupplierRepositoryImpl.create` takes it. Multi-shop work must pass a shop in explicitly:
      * an arbitrary `first()` over several shops would file a definition under the wrong one.
      */
-    private fun currentShop(): ShopInfo =
-        ShopInfo.all().firstOrNull()
+    private fun currentShop(): ShopInfoRecord =
+        shops.first()
             ?: throw PosException(
                 PosErrorCode.RESOURCE_NOT_FOUND,
                 HttpStatusCode.NotFound,
@@ -937,17 +1098,11 @@ class CustomExportServiceImpl(
      * Field keys are only checked when the subject itself resolved: if the subject is gone there is
      * nothing to check them against, and listing every field key as "unknown" would be noise on top
      * of the one fact that matters.
-     *
-     * Must run inside a transaction — the fields are read lazily.
      */
-    private fun ExportDefinition.toDto(): CustomExportDto.DefinitionDto {
+    private fun ExportDefinitionRecord.toDto(): CustomExportDto.DefinitionDto {
         val subject = ExportCatalogue.subject(subjectKey)
-        // Explicit orderBy: DAO referrers carry no ordering, and the column order is the export.
-        val storedFields =
-            ExportDefinitionField
-                .find { ExportDefinitionFieldTable.definitionId eq id }
-                .orderBy(ExportDefinitionFieldTable.position to SortOrder.ASC)
-                .toList()
+        // The record's fields are in position order: the column order is the export.
+        val storedFields = fields
         val unknownKeys =
             buildList {
                 if (subject == null) {
@@ -965,7 +1120,7 @@ class CustomExportServiceImpl(
                 }
             }
         return CustomExportDto.DefinitionDto(
-            id = id.value,
+            id = id,
             name = name,
             subjectKey = subjectKey,
             fields =

@@ -1,9 +1,8 @@
 package org.example.project.features.bank.data.service
 
 import org.example.project.features.bank.domain.repository.BankAccountRepository
-import org.example.project.features.document.database.tables.BankStatementTable
-import org.example.project.features.document.domain.models.BankStatement
-import org.jetbrains.exposed.v1.core.*
+import org.example.project.features.document.domain.models.BankStatementRecord
+import org.example.project.features.document.domain.repository.BankStatementRecordRepository
 import org.slf4j.LoggerFactory
 
 /**
@@ -19,10 +18,16 @@ import org.slf4j.LoggerFactory
  * statements. A statement already carrying an account is left untouched, so a deliberate manual
  * assignment survives the next sweep.
  *
- * Requires an ambient transaction.
+ * **The assignment is conditional, in the statement itself** (`UPDATE … WHERE bank_account_id IS NULL`,
+ * [BankStatementRecordRepository.assignIfUnassigned]): a manual assignment committed between this class's
+ * read and its write is never overwritten, without a lock. A statement that lost that race counts as
+ * already assigned. Nothing here writes `updated_at`.
+ *
+ * Never opens a transaction; requires an ambient write transaction.
  */
 class StatementAccountResolver(
     private val accounts: BankAccountRepository,
+    private val statements: BankStatementRecordRepository,
 ) {
     private val logger = LoggerFactory.getLogger(StatementAccountResolver::class.java)
 
@@ -31,19 +36,14 @@ class StatementAccountResolver(
         var withoutIban = 0
         val unknown = linkedSetOf<String>()
 
-        // Materialised up front: assigning below flushes the entity cache, which must not happen
-        // while a lazy SizedIterable over the same table is still being consumed.
-        BankStatement
-            .find { BankStatementTable.bankAccountId eq null }
-            .toList()
-            .forEach { statement ->
-                when (val outcome = assign(statement)) {
-                    Outcome.Resolved -> resolved++
-                    Outcome.WithoutIban -> withoutIban++
-                    is Outcome.UnknownIban -> unknown += outcome.iban
-                    Outcome.AlreadyAssigned -> Unit
-                }
+        statements.unassigned().forEach { statement ->
+            when (val outcome = assign(statement)) {
+                Outcome.Resolved -> resolved++
+                Outcome.WithoutIban -> withoutIban++
+                is Outcome.UnknownIban -> unknown += outcome.iban
+                Outcome.AlreadyAssigned -> Unit
             }
+        }
 
         if (resolved > 0 || unknown.isNotEmpty()) {
             logger.info(
@@ -62,18 +62,14 @@ class StatementAccountResolver(
      * so a statement for the shop's own registered IBAN sat under "Auszüge ohne Konto" until one of
      * them did. Returns true when the statement was assigned by this call.
      */
-    fun resolve(statementId: Long): Boolean {
-        val statement = BankStatement.findById(statementId) ?: return false
-        return assign(statement) == Outcome.Resolved
-    }
+    fun resolve(statementId: Long): Boolean = statements.findById(statementId)?.let(::assign) == Outcome.Resolved
 
     /** The one matching rule both entry points share; never touches an already-assigned statement. */
-    private fun assign(statement: BankStatement): Outcome {
-        if (statement.bankAccount != null) return Outcome.AlreadyAssigned
+    private fun assign(statement: BankStatementRecord): Outcome {
+        if (statement.bankAccountId != null) return Outcome.AlreadyAssigned
         val iban = statement.accountIban?.takeIf { it.isNotBlank() } ?: return Outcome.WithoutIban
         val account = accounts.findByIban(iban) ?: return Outcome.UnknownIban(iban)
-        statement.bankAccount = account
-        return Outcome.Resolved
+        return if (statements.assignIfUnassigned(statement.id, account.id)) Outcome.Resolved else Outcome.AlreadyAssigned
     }
 
     private sealed interface Outcome {

@@ -10,12 +10,8 @@ dependencies {
     // (`PosException.code: PosErrorCode`, `ApplicationCall.heldCapabilities(): Set<Capability>`).
     api(projects.platformApi)
 
-    // Exposed ORM (for DatabaseTransactionManager / dbQuery)
-    implementation(libs.exposed.core)
-    implementation(libs.exposed.dao)
-    implementation(libs.exposed.jdbc)
-    implementation(libs.exposed.kotlinDatetime)
-    implementation(libs.exposed.json)
+    // Database framework contracts (DatabaseEngine, Transactor), part of server-common's public API.
+    api(projects.platformDb)
 
     // PostgreSQL (for TransactionRetry PSQLException handling)
     implementation(libs.postgresql)

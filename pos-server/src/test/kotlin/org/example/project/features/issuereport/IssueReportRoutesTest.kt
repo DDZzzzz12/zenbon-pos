@@ -12,72 +12,53 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
-import org.example.project.features.issuereport.database.tables.IssueReportSettingsTable
+import org.example.project.features.issuereport.data.repository.IssueReportSettingsRepositoryImpl
 import org.example.project.features.update.data.crypto.TokenCipher
-import org.example.project.features.update.database.tables.UpdateSettingsTable
+import org.example.project.features.update.data.repository.UpdateSettingsRepositoryImpl
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
-import org.jetbrains.exposed.v1.jdbc.update
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import java.time.OffsetDateTime
-import java.time.ZoneOffset
+import java.time.Instant
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 /**
  * The authorization surface of `/api/issue-reports`. The route registry denies by default, so a
- * 200 here also proves the rule module is registered, and the token never comes back out.
+ * 200 here also proves the rule module is registered, and the token never comes back out. On TestDb.
  */
+@Tag("testdb")
 @DisplayName("IssueReportRoutes")
 class IssueReportRoutesTest {
-    private fun seedRow(configure: (org.jetbrains.exposed.v1.core.statements.UpdateStatement) -> Unit) {
-        transaction {
-            val exists =
-                IssueReportSettingsTable
-                    .selectAll()
-                    .where { IssueReportSettingsTable.id eq IssueReportSettingsTable.SINGLETON_ID }
-                    .empty()
-                    .not()
-            if (!exists) IssueReportSettingsTable.insert { it[id] = IssueReportSettingsTable.SINGLETON_ID }
-            IssueReportSettingsTable.update({ IssueReportSettingsTable.id eq IssueReportSettingsTable.SINGLETON_ID }) {
-                configure(it)
-            }
-        }
+    /** The settings singleton as a fresh install inserts it (`insertDefaultsIfAbsent`), then [isPublic] on it. */
+    private fun TestDbScope.seedVisibility(isPublic: Boolean) {
+        val settings = IssueReportSettingsRepositoryImpl(engine) { Instant.now() }
+        seed.write { settings.insertDefaultsIfAbsent() }
+        // No repository writes the visibility alone (`saveTarget` needs an owner the fresh row lacks).
+        check(seed.rows.update("issue_report_settings", mapOf("is_public" to isPublic), mapOf("id" to 1)) == 1L)
     }
 
     /** Seals under a key this process does not hold, so the server reads it back as UNREADABLE. */
-    private fun seedSealedToken(plaintext: String): String {
+    private fun TestDbScope.seedSealedToken(plaintext: String): String {
         val sealed = TokenCipher(TokenCipher.generateKeyBase64()).encrypt(plaintext)
-        seedRow {
-            it[IssueReportSettingsTable.tokenCiphertext] = sealed.ciphertextBase64
-            it[IssueReportSettingsTable.tokenNonce] = sealed.nonceBase64
-            it[IssueReportSettingsTable.tokenSetAt] = OffsetDateTime.now(ZoneOffset.UTC)
+        val settings = IssueReportSettingsRepositoryImpl(engine) { Instant.now() }
+        seed.write {
+            settings.insertDefaultsIfAbsent()
+            settings.storeToken(ciphertext = sealed.ciphertextBase64, nonce = sealed.nonceBase64)
         }
         return sealed.ciphertextBase64
     }
 
     /** Seals an UPDATE token under a key this process does not hold, so it reads back as UNREADABLE. */
-    private fun seedUnreadableUpdateToken(plaintext: String): String {
+    private fun TestDbScope.seedUnreadableUpdateToken(plaintext: String): String {
         val sealed = TokenCipher(TokenCipher.generateKeyBase64()).encrypt(plaintext)
-        transaction {
-            val missing =
-                UpdateSettingsTable
-                    .selectAll()
-                    .where { UpdateSettingsTable.id eq UpdateSettingsTable.SINGLETON_ID }
-                    .empty()
-            if (missing) UpdateSettingsTable.insert { it[id] = UpdateSettingsTable.SINGLETON_ID }
-            UpdateSettingsTable.update({ UpdateSettingsTable.id eq UpdateSettingsTable.SINGLETON_ID }) {
-                it[tokenCiphertext] = sealed.ciphertextBase64
-                it[tokenNonce] = sealed.nonceBase64
-                it[tokenSetAt] = OffsetDateTime.now(ZoneOffset.UTC)
-            }
+        val settings = UpdateSettingsRepositoryImpl(engine) { Instant.now() }
+        seed.write {
+            settings.insertDefaultsIfAbsent()
+            settings.storeToken(ciphertext = sealed.ciphertextBase64, nonce = sealed.nonceBase64)
         }
         return sealed.ciphertextBase64
     }
@@ -92,7 +73,7 @@ class IssueReportRoutesTest {
     @Test
     @DisplayName("manager POST /preview reaches the service (200)")
     fun `a manager may preview a report`() =
-        testApp(setupData = { TestData.createManager() }) { client ->
+        testDbApp(setupData = { it.seed.manager() }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val response =
                 client.post("/api/issue-reports/preview") {
@@ -109,8 +90,8 @@ class IssueReportRoutesTest {
     @Test
     @DisplayName("POST with includeLogs but no previewId is 400 even for a private repository")
     fun `logs are never sent without a preview`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
-            seedRow { it[IssueReportSettingsTable.isPublic] = false }
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
+            db.seedVisibility(isPublic = false)
             val token = TestAuthHelper.loginAsAdmin(client)
             val response =
                 client.post("/api/issue-reports") {
@@ -124,7 +105,7 @@ class IssueReportRoutesTest {
     @Test
     @DisplayName("POST with a previewId this caller never received is 409")
     fun `an unknown preview is refused`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response =
                 client.post("/api/issue-reports") {
@@ -143,7 +124,7 @@ class IssueReportRoutesTest {
     @Test
     @DisplayName("manager POST with no token configured is 409")
     fun `filing without a token is a conflict`() =
-        testApp(setupData = { TestData.createManager() }) { client ->
+        testDbApp(setupData = { it.seed.manager() }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val response =
                 client.post("/api/issue-reports") {
@@ -156,7 +137,7 @@ class IssueReportRoutesTest {
     @Test
     @DisplayName("manager GET/PUT settings and PUT/DELETE token are 403")
     fun `a manager cannot configure reporting`() =
-        testApp(setupData = { TestData.createManager() }) { client ->
+        testDbApp(setupData = { it.seed.manager() }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val read = client.get("/api/issue-reports/settings") { bearerAuth(token) }
             assertEquals(HttpStatusCode.Forbidden, read.status, "body: ${read.bodyAsText()}")
@@ -179,7 +160,7 @@ class IssueReportRoutesTest {
     @Test
     @DisplayName("admin GET /settings shows NONE and carries no token key")
     fun `the settings read of a fresh install has no token`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response = client.get("/api/issue-reports/settings") { bearerAuth(token) }
             assertEquals(HttpStatusCode.OK, response.status, "body: ${response.bodyAsText()}")
@@ -196,8 +177,8 @@ class IssueReportRoutesTest {
     @Test
     @DisplayName("GET /settings shows the update token's state and nothing of it")
     fun `the settings read shows the update token state only`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
-            val ciphertext = seedUnreadableUpdateToken("github_pat_11UPDATE_supersecretupdate")
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
+            val ciphertext = db.seedUnreadableUpdateToken("github_pat_11UPDATE_supersecretupdate")
             val token = TestAuthHelper.loginAsAdmin(client)
             val response = client.get("/api/issue-reports/settings") { bearerAuth(token) }
             assertEquals(HttpStatusCode.OK, response.status, "body: ${response.bodyAsText()}")
@@ -212,7 +193,7 @@ class IssueReportRoutesTest {
     @Test
     @DisplayName("PUT /settings choosing the update token for another host is 400")
     fun `the update token is never retargeted to a foreign host`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val evil =
                 client.put("/api/issue-reports/settings") {
@@ -238,8 +219,8 @@ class IssueReportRoutesTest {
     @Test
     @DisplayName("an unreadable sealed token leaks neither plaintext nor ciphertext")
     fun `the settings read never returns the stored token`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
-            val ciphertext = seedSealedToken("github_pat_11ABCDEFG_supersecretvalue")
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
+            val ciphertext = db.seedSealedToken("github_pat_11ABCDEFG_supersecretvalue")
             val token = TestAuthHelper.loginAsAdmin(client)
             val response = client.get("/api/issue-reports/settings") { bearerAuth(token) }
             assertEquals(HttpStatusCode.OK, response.status, "body: ${response.bodyAsText()}")
@@ -253,7 +234,7 @@ class IssueReportRoutesTest {
     @Test
     @DisplayName("PUT /settings with an http base url is 400")
     fun `a plaintext base url is refused`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response =
                 client.put("/api/issue-reports/settings") {
@@ -266,7 +247,7 @@ class IssueReportRoutesTest {
     @Test
     @DisplayName("PUT /settings with a raw IP base url is 400")
     fun `a raw ip base url is refused`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response =
                 client.put("/api/issue-reports/settings") {
@@ -279,8 +260,8 @@ class IssueReportRoutesTest {
     @Test
     @DisplayName("POST with includeLogs against a public repository is 400")
     fun `logs are refused for a public repository`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
-            seedRow { it[IssueReportSettingsTable.isPublic] = true }
+        testDbApp(setupData = { it.seed.admin() }) { client, db ->
+            db.seedVisibility(isPublic = true)
             val token = TestAuthHelper.loginAsAdmin(client)
             val response =
                 client.post("/api/issue-reports") {
@@ -293,7 +274,7 @@ class IssueReportRoutesTest {
     @Test
     @DisplayName("unauthenticated POST is 401")
     fun `an unauthenticated report is refused`() =
-        testApp { client ->
+        testDbApp { client, _ ->
             val response = client.post("/api/issue-reports") { setBody(report()) }
             assertEquals(HttpStatusCode.Unauthorized, response.status, "body: ${response.bodyAsText()}")
         }

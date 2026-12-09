@@ -9,14 +9,15 @@ import org.example.project.core.domain.dto.setup.ShopInfoDto
 import org.example.project.core.domain.dto.tse.TseConfigDto
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.data.repository.ShopInfoRepositoryImpl
+import org.example.project.features.setup.data.repository.ConfigurationRepositoryImpl
 import org.example.project.features.setup.database.tables.ConfigKey
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.testutils.TestDatabase
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.features.setup.domain.models.ShopInfoRecord
+import org.example.project.features.setup.domain.repository.ShopInfoRepository
+import org.example.project.testutils.seed.TestDbScope
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -30,23 +31,32 @@ import kotlin.test.assertTrue
  *
  * What outlived the column was `UpdateShopInfoRequestDto.tseMode` plus its `hasChanges()` term.
  * That combination made `PUT /api/shop-info/{id}` answer 200 to a TSE-mode-only body — the guard
- * saw a change, the repository had no `ShopInfo.tseMode` to assign, and the caller was told the
+ * saw a change, the repository had no `tse_mode` column to write, and the caller was told the
  * fiscal mode had been switched when nothing was written.
  *
  * These tests pin the removal, and pin that shop-info updates leave the real owner alone. Adding
  * the column back instead would give a safety-critical fiscal setting two competing sources of
  * truth, only one of which `TseServiceFactory` actually dispatches on.
  */
+@Tag("testdb")
 @DisplayName("ShopInfo — TSE mode is owned by TSE_CONFIG, not shop-info")
 class ShopInfoTseModeOwnershipTest {
-    private val repository = ShopInfoRepositoryImpl()
-    private val configRepository = ConfigurationRepository()
+    private lateinit var db: TestDbScope
+    private lateinit var repository: ShopInfoRepository
+    private lateinit var configRepository: ConfigurationRepository
 
     @BeforeEach
-    fun setup() = TestDatabase.setup()
+    fun setup() {
+        db = TestDbScope.open()
+        repository = db.seed.repository()
+        configRepository = ConfigurationRepositoryImpl(db.engine, emptyList())
+    }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
+
+    /** [block] in one write transaction of the test's engine, where the old test used an Exposed `transaction`. */
+    private fun <T> transaction(block: () -> T): T = db.seed.write(block)
 
     private fun createRequest() =
         ShopInfoDto.CreateShopInfoRequestDto(
@@ -62,12 +72,13 @@ class ShopInfoTseModeOwnershipTest {
     @Test
     fun everyUpdateFieldHasSomewhereToBeWritten() {
         // The general invariant the tseMode bug violated: a field is only meaningful on the update
-        // DTO if `ShopInfoRepositoryImpl.update` has an entity property to assign it to. Anything
-        // declared here but absent from the entity is silently dropped while still counting towards
-        // hasChanges() — i.e. a phantom 200. Driven off the serial descriptor because that, not the
-        // Kotlin class, is the wire contract clients actually send.
-        val entityWriters =
-            ShopInfo::class.java.methods
+        // DTO if the shop row stores it, i.e. `ShopInfoRepositoryImpl.update` writes it and the
+        // [ShopInfoRecord] it returns reads it back. Anything declared here but absent from the record
+        // is silently dropped while still counting towards hasChanges() — i.e. a phantom 200. Driven
+        // off the serial descriptor because that, not the Kotlin class, is the wire contract clients
+        // actually send.
+        val recordFields =
+            ShopInfoRecord::class.java.declaredFields
                 .map { it.name }
                 .toSet()
 
@@ -76,11 +87,11 @@ class ShopInfoTseModeOwnershipTest {
                 .serializer()
                 .descriptor
                 .elementNames
-                .filterNot { "set${it.replaceFirstChar(Char::uppercaseChar)}" in entityWriters }
+                .filterNot { it in recordFields }
 
         assertTrue(
             orphaned.isEmpty(),
-            "UpdateShopInfoRequestDto declares field(s) with no writable ShopInfo property: " +
+            "UpdateShopInfoRequestDto declares field(s) with no ShopInfoRecord property: " +
                 "$orphaned. Either wire them up in ShopInfoRepositoryImpl.update, or drop them " +
                 "from the DTO and hasChanges() — do not leave them silently unwritten.",
         )
@@ -124,7 +135,7 @@ class ShopInfoTseModeOwnershipTest {
             // Ownership, stated positively: TSE mode lives in the shop_configuration key-value store,
             // and writing shop-info neither reads nor disturbs it.
             val shop = transaction { repository.create(createRequest()) }
-            val shopId = shop.id.value
+            val shopId = shop.shopId
 
             val storedConfig =
                 TseConfigDto.TseConfig(

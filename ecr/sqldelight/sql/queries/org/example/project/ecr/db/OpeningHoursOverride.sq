@@ -1,0 +1,38 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- (override_date, shop_id) is unique, so a created row is read back by that pair: shared SQL has no
+-- RETURNING, and last_insert_rowid() is SQLite-only.
+
+selectById:
+SELECT id, override_date, open_time, close_time, is_closed, reason, shop_id, created_at
+FROM opening_hours_override
+WHERE id = ?;
+
+selectByDate:
+SELECT id, override_date, open_time, close_time, is_closed, reason, shop_id, created_at
+FROM opening_hours_override
+WHERE override_date = ? AND shop_id = ?;
+
+-- Both ends inclusive.
+selectByDateRange:
+SELECT id, override_date, open_time, close_time, is_closed, reason, shop_id, created_at
+FROM opening_hours_override
+WHERE override_date >= :startDate AND override_date <= :endDate AND shop_id = :shopId
+ORDER BY override_date, id;
+
+insert:
+INSERT INTO opening_hours_override(override_date, open_time, close_time, is_closed, reason, shop_id, created_at)
+VALUES (?, ?, ?, ?, ?, ?, ?);
+
+-- The merged values are written whole: a null time or reason is a real value here, not "unchanged".
+update:
+UPDATE opening_hours_override
+SET open_time = :openTime,
+    close_time = :closeTime,
+    is_closed = :isClosed,
+    reason = :reason
+WHERE id = :id;
+
+deleteById:
+DELETE FROM opening_hours_override WHERE id = ?;

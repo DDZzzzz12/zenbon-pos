@@ -55,6 +55,13 @@ class ZBonFormatterTest {
     }
 
     @Test
+    fun `the shop country prints in German`() {
+        assertTrue(print(zBon(0, "0.00").copy(shopCountry = "Germany")).any { it.trim() == "Deutschland" })
+        assertTrue(print(zBon(0, "0.00").copy(shopCountry = "DE")).any { it.trim() == "Deutschland" })
+        assertTrue(print(zBon(0, "0.00").copy(shopCountry = "Atlantis")).any { it.trim() == "Atlantis" })
+    }
+
+    @Test
     fun `the Zahlartwechsel line prints its full label, its count and its amount on one line`() {
         val lines = print(zBon(rebookCount = 7, rebookAmount = "158.50"))
 

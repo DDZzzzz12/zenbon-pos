@@ -2,9 +2,12 @@
  * Thread-safe tracker for pending bill numbers to prevent duplicates during concurrent transactions.
  *
  * **Not the uniqueness mechanism any more.** Bill numbers come from the month's counter row in
- * `bill_number_sequence`, locked `FOR UPDATE` inside the bill's transaction (real-TSE QA rt12: this
- * tracker, released before commit, let two parallel bills share `RE-260506-39`). The tracker stays
- * as an in-process second guard; a number is drawn once and a refused reservation aborts.
+ * `bill_number_sequence`, incremented (an `UPDATE` that takes the row lock) inside the bill's
+ * transaction by `BillNumberAllocator` (real-TSE QA rt12: this tracker, released before commit, let
+ * two parallel bills share `RE-260506-39`). The tracker stays as an in-process second guard; a number
+ * is drawn once and a refused reservation aborts. A number is released after its transaction ends
+ * (in a `finally` around the transaction), not inside it: released earlier, a second request could
+ * claim it while the first has not committed.
  *
  * This singleton maintains an in-memory map of bill numbers with reservation timestamps
  * to prevent race conditions where multiple concurrent requests could generate the same

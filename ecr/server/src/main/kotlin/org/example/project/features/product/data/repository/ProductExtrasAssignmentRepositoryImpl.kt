@@ -1,114 +1,64 @@
 package org.example.project.features.product.data.repository
 
 import kotlinx.datetime.LocalDateTime
-import org.example.project.features.product.database.tables.ProductExtrasAssignmentTable
-import org.example.project.features.product.database.tables.ProductTable
+import org.example.project.db.DatabaseEngine
+import org.example.project.ecr.db.EcrDatabases
+import org.example.project.ecr.db.Product_extras_assignment
 import org.example.project.features.product.domain.models.ProductExtrasAssignment
 import org.example.project.features.product.domain.repository.ProductExtrasAssignmentRepository
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.core.inList
-import org.jetbrains.exposed.v1.jdbc.*
-import org.jetbrains.exposed.v1.jdbc.andWhere
-import org.jetbrains.exposed.v1.jdbc.deleteWhere
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.selectAll
+import org.example.project.utils.formatter.currentTimeStamp
 
-class ProductExtrasAssignmentRepositoryImpl : ProductExtrasAssignmentRepository {
-    override fun getAll(includeInactive: Boolean?): List<ProductExtrasAssignment> {
-        val query =
-            ProductExtrasAssignmentTable
-                .innerJoin(ProductTable)
-                .selectAll()
+/**
+ * [ProductExtrasAssignmentRepository] on any [DatabaseEngine] (SQLite or PostgreSQL): one set of queries (`ProductExtrasAssignment.sq`). Never opens a transaction.
+ */
+class ProductExtrasAssignmentRepositoryImpl(
+    engine: DatabaseEngine,
+    private val now: () -> LocalDateTime = ::currentTimeStamp,
+) : ProductExtrasAssignmentRepository {
+    private val queries = EcrDatabases.create(engine.driver).productExtrasAssignmentQueries
 
-        if (includeInactive != true) {
-            query.andWhere { ProductTable.isActive eq true }
+    override fun list(includeInactive: Boolean?): List<ProductExtrasAssignment> =
+        if (includeInactive == true) {
+            queries.selectAll().executeAsList().map { it.toAssignment() }
+        } else {
+            queries.selectOfActiveProducts().executeAsList().map { ProductExtrasAssignment(it.product_id, it.extras_id.toInt()) }
         }
 
-        return query.map { row ->
-            ProductExtrasAssignment(
-                productId = row[ProductExtrasAssignmentTable.productId].value,
-                extrasId = row[ProductExtrasAssignmentTable.extrasId].value,
-            )
-        }
-    }
+    override fun listForProduct(productId: Long): List<ProductExtrasAssignment> = queries.selectForProduct(productId).executeAsList().map { it.toAssignment() }
 
-    override fun getByProductId(productId: Long): List<ProductExtrasAssignment> {
-        val assignment =
-            ProductExtrasAssignmentTable
-                .selectAll()
-                .where { ProductExtrasAssignmentTable.productId eq productId }
-                .map { row ->
-                    ProductExtrasAssignment(
-                        productId = row[ProductExtrasAssignmentTable.productId].value,
-                        extrasId = row[ProductExtrasAssignmentTable.extrasId].value,
-                    )
-                }
-        return assignment
-    }
-
-    override fun create(
+    override fun createIfAbsent(
         productId: Long,
         extrasId: Int,
-    ): ProductExtrasAssignment {
-        ProductExtrasAssignmentTable.insert {
-            it[ProductExtrasAssignmentTable.productId] = productId
-            it[ProductExtrasAssignmentTable.extrasId] = extrasId
-        }
-        return ProductExtrasAssignment(productId = productId, extrasId = extrasId)
-    }
-
-    override fun createIfNotExists(
-        productId: Long,
-        extrasId: Int,
-    ): ProductExtrasAssignment? {
-        val exists =
-            ProductExtrasAssignmentTable
-                .selectAll()
-                .where {
-                    (ProductExtrasAssignmentTable.productId eq productId) and
-                        (ProductExtrasAssignmentTable.extrasId eq extrasId)
-                }.count() > 0
-
-        if (exists) return null
-
-        ProductExtrasAssignmentTable.insert {
-            it[ProductExtrasAssignmentTable.productId] = productId
-            it[ProductExtrasAssignmentTable.extrasId] = extrasId
-        }
-        return ProductExtrasAssignment(productId = productId, extrasId = extrasId)
+    ): Boolean {
+        if (queries.countOne(productId = productId, extrasId = extrasId.toLong()).executeAsOne() > 0) return false
+        queries.insert(productId, extrasId.toLong(), now())
+        return true
     }
 
     override fun delete(
         productId: Long,
         extrasId: Int,
-    ): Boolean =
-        ProductExtrasAssignmentTable.deleteWhere {
-            (ProductExtrasAssignmentTable.productId eq productId) and
-                (ProductExtrasAssignmentTable.extrasId eq extrasId)
-        } > 0
-
-    override fun deleteByProductIds(
-        productIds: List<Long>,
-        extrasId: Int,
-    ) {
-        if (productIds.isEmpty()) return
-        ProductExtrasAssignmentTable.deleteWhere {
-            (ProductExtrasAssignmentTable.productId inList productIds) and
-                (ProductExtrasAssignmentTable.extrasId eq extrasId)
-        }
+    ): Boolean {
+        if (queries.countOne(productId = productId, extrasId = extrasId.toLong()).executeAsOne() == 0L) return false
+        queries.deleteOne(productId = productId, extrasId = extrasId.toLong())
+        return true
     }
 
-    override fun getUpdatedAfter(lastSyncTime: LocalDateTime): List<ProductExtrasAssignment> =
-        ProductExtrasAssignmentTable
-            .selectAll()
-            .where {
-                ProductExtrasAssignmentTable.updatedAt greater lastSyncTime
-            }.map { row ->
-                ProductExtrasAssignment(
-                    productId = row[ProductExtrasAssignmentTable.productId].value,
-                    extrasId = row[ProductExtrasAssignmentTable.extrasId].value,
-                )
-            }
+    override fun deleteForProducts(
+        productIds: Collection<Long>,
+        extrasId: Int,
+    ): Int {
+        if (productIds.isEmpty()) return 0
+        val ids = productIds.distinct()
+        val removed = queries.countForProducts(productIds = ids, extrasId = extrasId.toLong()).executeAsOne().toInt()
+        queries.deleteForProducts(productIds = ids, extrasId = extrasId.toLong())
+        return removed
+    }
+
+    override fun updatedAfter(since: LocalDateTime): List<ProductExtrasAssignment> =
+        queries.selectUpdatedAfter(since = since).executeAsList().map {
+            it.toAssignment()
+        }
+
+    private fun Product_extras_assignment.toAssignment() = ProductExtrasAssignment(productId = product_id, extrasId = extras_id.toInt())
 }

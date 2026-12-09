@@ -18,22 +18,19 @@ import org.example.project.core.domain.dto.terminal.TerminalDto
 import org.example.project.core.domain.enums.employee.EmployeeRole
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.security.JwtConfig
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
 import org.example.project.features.terminal.data.service.PairAttemptLimiter
-import org.example.project.features.terminal.database.tables.TerminalTable
-import org.example.project.features.terminal.domain.models.Terminal
 import org.example.project.features.tse.domain.session.TseAdminSession
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.platform.terminalDeviceEmployee
+import org.example.project.testutils.seed.routes.removeTerminalDeviceEmployee
+import org.example.project.testutils.seed.setTseMode
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.example.project.utils.formatter.currentInstant
 import org.example.project.utils.formatter.getTimeZone
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -49,6 +46,7 @@ import kotlin.time.ExperimentalTime
  */
 @OptIn(ExperimentalTime::class)
 @DisplayName("POST /api/v1/terminals/session")
+@Tag("testdb")
 class StationSessionRouteTest {
     private data class Paired(
         val dbId: Long,
@@ -98,13 +96,13 @@ class StationSessionRouteTest {
 
     @Test
     fun `a paired fiscal order station receives a masked station JWT`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createTerminalDeviceEmployee()
-                TestData.setTseMode(TseMode.SIMULATION)
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.terminalDeviceEmployee()
+                db.seed.setTseMode(TseMode.SIMULATION)
             },
-        ) { client ->
+        ) { client, db ->
             val admin = TestAuthHelper.loginAsAdmin(client)
             val station = pair(client, admin, "station-session-ok", "ORDER_STATION")
 
@@ -125,38 +123,35 @@ class StationSessionRouteTest {
             assertEquals(EmployeeRole.TERMINAL_DEVICE.name, claims.role)
             assertEquals("station-session-ok", claims.deviceId, "the PHYSICAL device id, not the TER- client id")
             val terminalEmployeeId =
-                transaction {
-                    Employee
-                        .find { EmployeeTable.username eq "terminal-device" }
-                        .first()
-                        .id.value
-                        .toString()
-                }
+                db.seed
+                    .employeeByUsername("terminal-device")
+                    .id
+                    .toString()
             assertEquals(terminalEmployeeId, claims.employeeId)
             assertEquals(assertNotNull(claims.expiresAt).toString(), dto.expiresAt)
         }
 
     @Test
     fun `an unknown device token is refused as unpaired with 409`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createTerminalDeviceEmployee()
-                TestData.setTseMode(TseMode.SIMULATION)
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.terminalDeviceEmployee()
+                db.seed.setTseMode(TseMode.SIMULATION)
             },
-        ) { client ->
+        ) { client, db ->
             assertEquals(HttpStatusCode.Conflict, openSession(client, "totally-bogus-token").status)
         }
 
     @Test
     fun `a deactivated station is refused with 403`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createTerminalDeviceEmployee()
-                TestData.setTseMode(TseMode.SIMULATION)
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.terminalDeviceEmployee()
+                db.seed.setTseMode(TseMode.SIMULATION)
             },
-        ) { client ->
+        ) { client, db ->
             val admin = TestAuthHelper.loginAsAdmin(client)
             val station = pair(client, admin, "station-session-deactivated", "ORDER_STATION")
             client.delete("/api/v1/terminals/${station.dbId}") { bearerAuth(admin) }
@@ -166,13 +161,13 @@ class StationSessionRouteTest {
 
     @Test
     fun `a CASHIER terminal has no station shell and is refused with 403`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createTerminalDeviceEmployee()
-                TestData.setTseMode(TseMode.SIMULATION)
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.terminalDeviceEmployee()
+                db.seed.setTseMode(TseMode.SIMULATION)
             },
-        ) { client ->
+        ) { client, db ->
             val admin = TestAuthHelper.loginAsAdmin(client)
             val till = pair(client, admin, "station-session-cashier", "CASHIER")
 
@@ -183,13 +178,13 @@ class StationSessionRouteTest {
 
     @Test
     fun `a KITCHEN terminal is refused with 403`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createTerminalDeviceEmployee()
-                TestData.setTseMode(TseMode.SIMULATION)
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.terminalDeviceEmployee()
+                db.seed.setTseMode(TseMode.SIMULATION)
             },
-        ) { client ->
+        ) { client, db ->
             val admin = TestAuthHelper.loginAsAdmin(client)
             val kitchen = pair(client, admin, "station-session-kitchen", "KITCHEN")
 
@@ -199,13 +194,13 @@ class StationSessionRouteTest {
 
     @Test
     fun `an unregistered station in NORMAL TSE mode is refused with 424`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createTerminalDeviceEmployee()
-                TestData.setTseMode(TseMode.NORMAL)
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.terminalDeviceEmployee()
+                db.seed.setTseMode(TseMode.NORMAL)
             },
-        ) { client ->
+        ) { client, db ->
             val admin = TestAuthHelper.loginAsAdmin(client)
             val station = pair(client, admin, "station-session-unregistered", "ORDER_STATION")
 
@@ -214,17 +209,17 @@ class StationSessionRouteTest {
 
     @Test
     fun `a missing terminal-device employee is a broken install and answers 500`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
                 // Deleted rather than merely not created: bootstrap seeds this row on every start
                 // now, so the absent-row case has to be produced deliberately. It is still reachable
                 // in the field — someone can delete the employee — and must still be a 500 and not a
                 // silently attributed order.
-                TestData.removeTerminalDeviceEmployee()
-                TestData.setTseMode(TseMode.SIMULATION)
+                db.seed.removeTerminalDeviceEmployee()
+                db.seed.setTseMode(TseMode.SIMULATION)
             },
-        ) { client ->
+        ) { client, db ->
             val admin = TestAuthHelper.loginAsAdmin(client)
             val station = pair(client, admin, "station-session-no-employee", "ORDER_STATION")
 
@@ -247,13 +242,13 @@ class StationSessionRouteTest {
      */
     @Test
     fun `the reported capability set is the set the route plugin enforces`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createTerminalDeviceEmployee()
-                TestData.setTseMode(TseMode.SIMULATION)
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.terminalDeviceEmployee()
+                db.seed.setTseMode(TseMode.SIMULATION)
             },
-        ) { client ->
+        ) { client, db ->
             val admin = TestAuthHelper.loginAsAdmin(client)
             val station = pair(client, admin, "station-session-enforced", "ORDER_STATION")
 
@@ -286,22 +281,18 @@ class StationSessionRouteTest {
      */
     @Test
     fun `an expired device token is rejected with 401`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createTerminalDeviceEmployee()
-                TestData.setTseMode(TseMode.SIMULATION)
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.terminalDeviceEmployee()
+                db.seed.setTseMode(TseMode.SIMULATION)
             },
-        ) { client ->
+        ) { client, db ->
             val admin = TestAuthHelper.loginAsAdmin(client)
             val station = pair(client, admin, "station-session-expired", "ORDER_STATION")
 
-            transaction {
-                Terminal
-                    .find { TerminalTable.clientId eq station.clientId }
-                    .first()
-                    .deviceTokenExpiresAt = currentInstant().minus(1.days).toLocalDateTime(getTimeZone())
-            }
+            val expired = currentInstant().minus(1.days).toLocalDateTime(getTimeZone())
+            check(db.seed.rows.update("terminals", mapOf("device_token_expires_at" to expired), mapOf("terminal_id" to station.clientId)) == 1L)
 
             assertEquals(HttpStatusCode.Unauthorized, openSession(client, station.deviceToken).status)
         }

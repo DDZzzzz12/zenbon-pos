@@ -1,0 +1,176 @@
+-- Document search and the unlinked-document candidates (DocumentRecordRepositoryImpl). Reads only.
+--
+-- searchDocuments and countDocuments write out the SAME FROM and WHERE (SQLDelight has no shared fragments):
+-- the two copies must stay identical, and DocumentSearchContract pins count == the unpaged search for every
+-- filter. DocumentRecordRepositoryImpl.bindings builds each parameter once for both.
+--
+-- FROM documents LEFT JOIN document_bank_statement_metadata is always present and safe: pdf_document_id is
+-- unique, so the join keeps one row per document, and every predicate that reads the joined row sits inside
+-- an optional filter. A document without bank metadata is therefore affected only by filters that mention
+-- bank columns (bankName, statementNumber, the searchTerm bank leg and the closing-balance leg of the amount
+-- bounds), as with the conditional join this replaces.
+--
+-- Each invoice filter (the searchTerm seller leg, vendorName, invoiceNumber and the gross leg of each amount
+-- bound) has its own correlated EXISTS: invoice references the document through a non-unique
+-- source_document_id, so a join would duplicate the document, and two filters may be met by two different
+-- invoices of one document (deliberate; consolidating them into one EXISTS would change the result).
+--
+-- The document date is COALESCE(earliest invoice.issue_date, earliest document_invoice_metadata.invoice_date,
+-- earliest bank_statement.statement_date, the legacy document_bank_statement_metadata.statement_date (read
+-- from the join: pdf_document_id is unique, so it is that MIN), documents.uploaded_at). It is written out once
+-- per bound: lowerBound (inclusive: the later of fromDate and the month's first day), toDate (inclusive) and
+-- monthEnd (exclusive: the next month's first day). On SQLite the MIN and the comparison work on TEXT, which
+-- is chronological only because every writer stores LocalDateTimeTextAdapter's fixed-width form.
+--
+-- The amount bounds compare (col + 0.0) against (:bound + 0.0): SQLDelight's CAST accepts no NUMERIC, and
+-- SQLite would compare the decimal TEXT ('9.0000' > '10'). SQLDelight types the bound REAL: the one Double of
+-- the search, a filter bound converted at the repository boundary, never stored or summed.
+--
+-- uploadedBy compares CAST(documents.uploaded_by AS TEXT) with the canonical lower-case UUID text: Postgres
+-- has no uuid = text operator. The cast forgoes the uploaded_by index for this filter only.
+--
+-- Case-insensitive matches are lower(col) LIKE :pattern with a lower-cased pattern. SQLite's built-in lower() folds
+-- ASCII only, so the JVM SQLite driver replaces it on every connection with a Unicode-aware one
+-- (UnicodeLowerFunction in :platform-db); pinned by ProductRepositoryContract's umlaut search.
+-- Every LIKE says ESCAPE '\': SQLite has no default escape character while Postgres and H2 default to a
+-- backslash, so a backslash in a search term would otherwise match differently per engine.
+--
+-- On/off switches are integer flags, `(:anyStatus = 1 OR …)`: a parameter that appears only inside
+-- CAST(:x AS TEXT) IS NULL has no type SQLDelight can bind ("Cannot bind unknown types"), and a boolean
+-- literal would type it as INTEGER on SQLite but compare bigint = boolean on Postgres. The flag is 1 (off)
+-- or 0 (filter applies). The status filter is IN :statuses behind :anyStatus; Kotlin passes a one-element
+-- placeholder list when it is off, because an empty IN () is invalid on Postgres.
+--
+-- invoice, bank_statement and document_invoice_metadata (frozen legacy) are read here only; their writes
+-- belong to slices 5 and 6 (the invoice and bank-statement record repositories).
+
+searchDocuments:
+SELECT documents.id, documents.filename, documents.file_type, documents.file_path, documents.file_size,
+       documents.uploaded_at, documents.updated_at, documents.uploaded_by, documents.metadata_json,
+       documents.is_active, documents.content_hash, documents.ocr_text, documents.media_type,
+       documents.processing_status, documents.processing_retry_count, documents.processing_error,
+       documents.processing_started_at
+FROM documents
+LEFT JOIN document_bank_statement_metadata ON document_bank_statement_metadata.pdf_document_id = documents.id
+WHERE (:anyActivity = 1 OR documents.is_active = TRUE)
+  AND (CAST(:fileType AS TEXT) IS NULL OR documents.file_type = CAST(:fileType AS TEXT))
+  AND (:anyStatus = 1 OR documents.processing_status IN :statuses)
+  AND (CAST(:lowerBound AS TEXT) IS NULL OR COALESCE(
+        (SELECT MIN(invoice.issue_date) FROM invoice WHERE invoice.source_document_id = documents.id),
+        (SELECT MIN(document_invoice_metadata.invoice_date) FROM document_invoice_metadata
+         WHERE document_invoice_metadata.pdf_document_id = documents.id),
+        (SELECT MIN(bank_statement.statement_date) FROM bank_statement WHERE bank_statement.source_document_id = documents.id),
+        document_bank_statement_metadata.statement_date,
+        documents.uploaded_at) >= :lowerBound)
+  AND (CAST(:toDate AS TEXT) IS NULL OR COALESCE(
+        (SELECT MIN(invoice.issue_date) FROM invoice WHERE invoice.source_document_id = documents.id),
+        (SELECT MIN(document_invoice_metadata.invoice_date) FROM document_invoice_metadata
+         WHERE document_invoice_metadata.pdf_document_id = documents.id),
+        (SELECT MIN(bank_statement.statement_date) FROM bank_statement WHERE bank_statement.source_document_id = documents.id),
+        document_bank_statement_metadata.statement_date,
+        documents.uploaded_at) <= :toDate)
+  AND (CAST(:monthEnd AS TEXT) IS NULL OR COALESCE(
+        (SELECT MIN(invoice.issue_date) FROM invoice WHERE invoice.source_document_id = documents.id),
+        (SELECT MIN(document_invoice_metadata.invoice_date) FROM document_invoice_metadata
+         WHERE document_invoice_metadata.pdf_document_id = documents.id),
+        (SELECT MIN(bank_statement.statement_date) FROM bank_statement WHERE bank_statement.source_document_id = documents.id),
+        document_bank_statement_metadata.statement_date,
+        documents.uploaded_at) < :monthEnd)
+  AND (CAST(:uploadedBy AS TEXT) IS NULL OR CAST(documents.uploaded_by AS TEXT) = CAST(:uploadedBy AS TEXT))
+  AND (CAST(:searchPattern AS TEXT) IS NULL
+       OR lower(documents.filename) LIKE :searchPattern ESCAPE '\'
+       OR lower(documents.ocr_text) LIKE :searchPattern ESCAPE '\'
+       OR EXISTS (SELECT 1 FROM invoice WHERE invoice.source_document_id = documents.id
+                  AND lower(invoice.seller_name) LIKE :searchPattern ESCAPE '\')
+       OR lower(document_bank_statement_metadata.bank_name) LIKE :searchPattern ESCAPE '\')
+  AND (CAST(:vendorPattern AS TEXT) IS NULL
+       OR EXISTS (SELECT 1 FROM invoice WHERE invoice.source_document_id = documents.id
+                  AND lower(invoice.seller_name) LIKE :vendorPattern ESCAPE '\'))
+  AND (CAST(:invoiceNumber AS TEXT) IS NULL
+       OR EXISTS (SELECT 1 FROM invoice WHERE invoice.source_document_id = documents.id
+                  AND invoice.invoice_number = CAST(:invoiceNumber AS TEXT)))
+  AND (CAST(:minAmount AS TEXT) IS NULL
+       OR EXISTS (SELECT 1 FROM invoice WHERE invoice.source_document_id = documents.id
+                  AND (invoice.tax_inclusive_total + 0.0) >= (:minAmount + 0.0))
+       OR (document_bank_statement_metadata.closing_balance + 0.0) >= (:minAmount + 0.0))
+  AND (CAST(:maxAmount AS TEXT) IS NULL
+       OR EXISTS (SELECT 1 FROM invoice WHERE invoice.source_document_id = documents.id
+                  AND (invoice.tax_inclusive_total + 0.0) <= (:maxAmount + 0.0))
+       OR (document_bank_statement_metadata.closing_balance + 0.0) <= (:maxAmount + 0.0))
+  AND (CAST(:bankPattern AS TEXT) IS NULL OR lower(document_bank_statement_metadata.bank_name) LIKE :bankPattern ESCAPE '\')
+  AND (CAST(:statementNumber AS TEXT) IS NULL
+       OR document_bank_statement_metadata.statement_number = CAST(:statementNumber AS TEXT))
+ORDER BY documents.uploaded_at DESC, documents.id DESC
+LIMIT :limit OFFSET :offset;
+
+countDocuments:
+SELECT COUNT(documents.id)
+FROM documents
+LEFT JOIN document_bank_statement_metadata ON document_bank_statement_metadata.pdf_document_id = documents.id
+WHERE (:anyActivity = 1 OR documents.is_active = TRUE)
+  AND (CAST(:fileType AS TEXT) IS NULL OR documents.file_type = CAST(:fileType AS TEXT))
+  AND (:anyStatus = 1 OR documents.processing_status IN :statuses)
+  AND (CAST(:lowerBound AS TEXT) IS NULL OR COALESCE(
+        (SELECT MIN(invoice.issue_date) FROM invoice WHERE invoice.source_document_id = documents.id),
+        (SELECT MIN(document_invoice_metadata.invoice_date) FROM document_invoice_metadata
+         WHERE document_invoice_metadata.pdf_document_id = documents.id),
+        (SELECT MIN(bank_statement.statement_date) FROM bank_statement WHERE bank_statement.source_document_id = documents.id),
+        document_bank_statement_metadata.statement_date,
+        documents.uploaded_at) >= :lowerBound)
+  AND (CAST(:toDate AS TEXT) IS NULL OR COALESCE(
+        (SELECT MIN(invoice.issue_date) FROM invoice WHERE invoice.source_document_id = documents.id),
+        (SELECT MIN(document_invoice_metadata.invoice_date) FROM document_invoice_metadata
+         WHERE document_invoice_metadata.pdf_document_id = documents.id),
+        (SELECT MIN(bank_statement.statement_date) FROM bank_statement WHERE bank_statement.source_document_id = documents.id),
+        document_bank_statement_metadata.statement_date,
+        documents.uploaded_at) <= :toDate)
+  AND (CAST(:monthEnd AS TEXT) IS NULL OR COALESCE(
+        (SELECT MIN(invoice.issue_date) FROM invoice WHERE invoice.source_document_id = documents.id),
+        (SELECT MIN(document_invoice_metadata.invoice_date) FROM document_invoice_metadata
+         WHERE document_invoice_metadata.pdf_document_id = documents.id),
+        (SELECT MIN(bank_statement.statement_date) FROM bank_statement WHERE bank_statement.source_document_id = documents.id),
+        document_bank_statement_metadata.statement_date,
+        documents.uploaded_at) < :monthEnd)
+  AND (CAST(:uploadedBy AS TEXT) IS NULL OR CAST(documents.uploaded_by AS TEXT) = CAST(:uploadedBy AS TEXT))
+  AND (CAST(:searchPattern AS TEXT) IS NULL
+       OR lower(documents.filename) LIKE :searchPattern ESCAPE '\'
+       OR lower(documents.ocr_text) LIKE :searchPattern ESCAPE '\'
+       OR EXISTS (SELECT 1 FROM invoice WHERE invoice.source_document_id = documents.id
+                  AND lower(invoice.seller_name) LIKE :searchPattern ESCAPE '\')
+       OR lower(document_bank_statement_metadata.bank_name) LIKE :searchPattern ESCAPE '\')
+  AND (CAST(:vendorPattern AS TEXT) IS NULL
+       OR EXISTS (SELECT 1 FROM invoice WHERE invoice.source_document_id = documents.id
+                  AND lower(invoice.seller_name) LIKE :vendorPattern ESCAPE '\'))
+  AND (CAST(:invoiceNumber AS TEXT) IS NULL
+       OR EXISTS (SELECT 1 FROM invoice WHERE invoice.source_document_id = documents.id
+                  AND invoice.invoice_number = CAST(:invoiceNumber AS TEXT)))
+  AND (CAST(:minAmount AS TEXT) IS NULL
+       OR EXISTS (SELECT 1 FROM invoice WHERE invoice.source_document_id = documents.id
+                  AND (invoice.tax_inclusive_total + 0.0) >= (:minAmount + 0.0))
+       OR (document_bank_statement_metadata.closing_balance + 0.0) >= (:minAmount + 0.0))
+  AND (CAST(:maxAmount AS TEXT) IS NULL
+       OR EXISTS (SELECT 1 FROM invoice WHERE invoice.source_document_id = documents.id
+                  AND (invoice.tax_inclusive_total + 0.0) <= (:maxAmount + 0.0))
+       OR (document_bank_statement_metadata.closing_balance + 0.0) <= (:maxAmount + 0.0))
+  AND (CAST(:bankPattern AS TEXT) IS NULL OR lower(document_bank_statement_metadata.bank_name) LIKE :bankPattern ESCAPE '\')
+  AND (CAST(:statementNumber AS TEXT) IS NULL
+       OR document_bank_statement_metadata.statement_number = CAST(:statementNumber AS TEXT));
+
+-- The unlinked-document candidates: (id, uploaded_at) of every ACTIVE document matching the filters, unpaged.
+-- :keepLinked = 0 drops a document linked on either side of document_links (1 for bank statements, which
+-- may be linked to many documents). The Kassenbuch exclusion (kassenbuch_header.linked_document_id) is not
+-- here: the column is fiscal's and not in this schema, so the caller drops those ids and pages in Kotlin.
+-- :excludeTypes is a one-element placeholder list while :noExclusions = 1 (an empty NOT IN () is invalid).
+selectUnlinkedCandidates:
+SELECT documents.id, documents.uploaded_at
+FROM documents
+WHERE documents.is_active = TRUE
+  AND (CAST(:fileType AS TEXT) IS NULL OR documents.file_type = CAST(:fileType AS TEXT))
+  AND (:noExclusions = 1 OR documents.file_type NOT IN :excludeTypes)
+  AND (CAST(:searchPattern AS TEXT) IS NULL OR lower(documents.filename) LIKE :searchPattern ESCAPE '\')
+  AND (CAST(:fromDate AS TEXT) IS NULL OR documents.uploaded_at >= :fromDate)
+  AND (CAST(:toDate AS TEXT) IS NULL OR documents.uploaded_at <= :toDate)
+  AND (:keepLinked = 1
+       OR (NOT EXISTS (SELECT 1 FROM document_links WHERE document_links.document_id = documents.id)
+           AND NOT EXISTS (SELECT 1 FROM document_links WHERE document_links.bank_statement_document_id = documents.id)))
+ORDER BY documents.uploaded_at DESC, documents.id DESC;

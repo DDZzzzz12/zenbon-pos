@@ -158,6 +158,9 @@ fun PosApiException.toUiError(): UiError.FromServer {
                 BackOfficeErrorKeys.usernameTakenTitle to BackOfficeErrorKeys.usernameTaken
             PosErrorCode.SYSTEM_RECORD_PROTECTED ->
                 BackOfficeErrorKeys.systemRecordTitle to BackOfficeErrorKeys.systemRecordProtected
+            // rt77 MD-05: deleting an occupied table toasted "Table has active session and cannot be deleted".
+            PosErrorCode.TABLE_HAS_ACTIVE_SESSION ->
+                BackOfficeErrorKeys.tableActiveSessionTitle to BackOfficeErrorKeys.tableActiveSession
             PosErrorCode.LAST_ADMIN ->
                 BackOfficeErrorKeys.lastAdminTitle to BackOfficeErrorKeys.lastAdmin
             PosErrorCode.SELF_MODIFICATION_FORBIDDEN ->
@@ -191,6 +194,8 @@ fun PosApiException.toUiError(): UiError.FromServer {
                 BackOfficeErrorKeys.pdfPasswordRequiredTitle to BackOfficeErrorKeys.pdfPasswordRequired
             PosErrorCode.PDF_PASSWORD_INCORRECT ->
                 BackOfficeErrorKeys.pdfPasswordIncorrectTitle to BackOfficeErrorKeys.pdfPasswordIncorrect
+            PosErrorCode.DOCUMENT_DUPLICATE_CONTENT ->
+                BackOfficeErrorKeys.documentDuplicateTitle to BackOfficeErrorKeys.documentDuplicate
             PosErrorCode.DATEV_EXPORT_TYPE_NOT_SCHEDULABLE ->
                 BackOfficeErrorKeys.datevNotSchedulableTitle to BackOfficeErrorKeys.datevNotSchedulable
             // A restore onto another installation carried that shop's folder paths; writes there are

@@ -4,13 +4,14 @@ import io.ktor.client.request.*
 import io.ktor.http.*
 import io.ktor.http.content.*
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 
+@Tag("testdb")
 @DisplayName("DSFinV-K Export Routes")
 class DsfinvkExportRoutesTest {
     @Nested
@@ -18,7 +19,7 @@ class DsfinvkExportRoutesTest {
     inner class GenerateExport {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/v1/dsfinvk/export") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -28,9 +29,9 @@ class DsfinvkExportRoutesTest {
 
         @Test
         fun `returns 403 for cashier role`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response =
                     client.post("/api/v1/dsfinvk/export") {
@@ -42,9 +43,9 @@ class DsfinvkExportRoutesTest {
 
         @Test
         fun `returns 400 for invalid request body`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/v1/dsfinvk/export") {
@@ -60,16 +61,16 @@ class DsfinvkExportRoutesTest {
     inner class ValidateExportData {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/v1/dsfinvk/validate?startDate=2026-01-01&endDate=2026-12-31")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 403 for cashier role`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response =
                     client.get("/api/v1/dsfinvk/validate?startDate=2026-01-01&endDate=2026-12-31") {
@@ -80,9 +81,9 @@ class DsfinvkExportRoutesTest {
 
         @Test
         fun `returns 400 when startDate missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/dsfinvk/validate?endDate=2026-12-31") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -90,9 +91,9 @@ class DsfinvkExportRoutesTest {
 
         @Test
         fun `returns 400 when endDate missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/dsfinvk/validate?startDate=2026-01-01") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -100,9 +101,9 @@ class DsfinvkExportRoutesTest {
 
         @Test
         fun `returns 400 when both dates missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/dsfinvk/validate") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -114,16 +115,16 @@ class DsfinvkExportRoutesTest {
     inner class GetExportStatistics {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/v1/dsfinvk/statistics?startDate=2026-01-01&endDate=2026-12-31")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 403 for cashier role`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response =
                     client.get("/api/v1/dsfinvk/statistics?startDate=2026-01-01&endDate=2026-12-31") {
@@ -134,9 +135,9 @@ class DsfinvkExportRoutesTest {
 
         @Test
         fun `returns 400 when startDate missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/dsfinvk/statistics?endDate=2026-12-31") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -144,9 +145,9 @@ class DsfinvkExportRoutesTest {
 
         @Test
         fun `returns 400 when endDate missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/dsfinvk/statistics?startDate=2026-01-01") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -154,9 +155,9 @@ class DsfinvkExportRoutesTest {
 
         @Test
         fun `returns 400 when both dates missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/v1/dsfinvk/statistics") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)

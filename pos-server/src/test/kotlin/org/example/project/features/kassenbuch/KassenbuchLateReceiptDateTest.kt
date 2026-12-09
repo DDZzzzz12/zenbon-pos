@@ -14,34 +14,30 @@ import org.example.project.core.domain.dto.tse.TseConfigDto
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.document.domain.models.Document
 import org.example.project.features.document.domain.service.DocumentManagementService
 import org.example.project.features.document.domain.service.PdfGenerationService
-import org.example.project.features.employee.data.repository.EmployeeRepositoryImpl
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
+import org.example.project.features.employee.domain.models.EmployeeRecord
 import org.example.project.features.kassenbuch.data.service.KassenbuchServiceImpl
-import org.example.project.features.kassenbuch.domain.models.CashBook
-import org.example.project.features.kassenbuch.domain.models.CashBookClose
-import org.example.project.features.setup.data.repository.ShopInfoRepositoryImpl
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.terminal.data.repository.TerminalRepositoryImpl
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.tse.data.service.TseVorgangSigner
-import org.example.project.features.zBon.data.repository.ZBonRepositoryImpl
+import org.example.project.features.kassenbuch.domain.models.CashBookRecord
+import org.example.project.features.setup.domain.models.ShopInfoRecord
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testKassenbuchDocuments
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.documentRow
+import org.example.project.testutils.seed.closing.fiscalRows
+import org.example.project.testutils.seed.closing.fundFirstShop
+import org.example.project.testutils.seed.closing.kassenbuchServiceOf
+import org.example.project.testutils.seed.closing.kassensturz
+import org.example.project.testutils.seed.kassenbuchDocuments
+import org.example.project.testutils.seed.kassenbuchTseSigner
+import org.example.project.testutils.seed.terminal
+import org.example.project.testutils.seed.tseVorgangSigner
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Proxy
-import java.math.BigDecimal
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 
@@ -54,15 +50,18 @@ import kotlin.test.assertFailsWith
  * morning — could not be booked at all (E2E-2026-09-20 round 2, Q). Every other consumer already
  * assigns an entry to its period by `created_at`, the TSE-attested booking time: the Z-Bon sweep
  * takes every unswept entry, DSFinV-K selects by Z-Bon / `created_at`, the DATEV exports select by
- * `created_at` (`KassenbuchRepositoryImpl.getEntriesByDateRange`), and the Kassensturz locks by
- * `created_at`. The guard was the one place a typed date decided the period.
+ * `created_at` (`KassenbuchExportSource` via `KassenbuchRecordRepository.entriesCreatedBetween`),
+ * and the Kassensturz locks by `created_at`. The guard was the one place a typed date decided the period.
  *
  * The rule now: a Beleg date may lie inside a closed period — the entry lands in the open period by
  * its booking time and keeps its real date — but not in the future, and not further back than the
  * shop's limit (default 31 days). The limit replaces the old protection against `01.01.1999`.
  */
 @DisplayName("Kassenbuch — late receipts keep their date and book into the open period")
+@Tag("testdb")
 class KassenbuchLateReceiptDateTest {
+    private lateinit var db: TestDbScope
+
     private val dev = "late-receipt-device"
     private val today = currentTimeStamp().date
 
@@ -70,54 +69,52 @@ class KassenbuchLateReceiptDateTest {
     private var maxAgeDays = 31
 
     private lateinit var service: KassenbuchServiceImpl
-    private lateinit var shop: ShopInfo
-    private lateinit var employee: Employee
+    private lateinit var shop: ShopInfoRecord
+    private lateinit var employee: EmployeeRecord
     private lateinit var emp: String
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
         service =
-            KassenbuchServiceImpl(
-                kassenbuchRepository = KassenbuchRepositoryImpl(testKassenbuchDocuments()),
-                zBonRepository = ZBonRepositoryImpl(),
-                employeeRepository = EmployeeRepositoryImpl(),
-                shopInfoRepository = ShopInfoRepositoryImpl(),
-                tseServiceFactory =
-                    org.example.project.features.tse.domain.factory.TseServiceFactory(
-                        tseTransactionRepository = stub(),
-                        tseSignClient = stub(),
-                        signer = TseVorgangSigner(stub(), stub(), stub()),
-                    ),
-                tseSigningQueueService = stub(),
-                terminalRepository = TerminalRepositoryImpl(),
+            db.seed.kassenbuchServiceOf(
+                terminalRepository = db.seed.repository(),
                 documents =
-                    testKassenbuchDocuments(
+                    db.seed.kassenbuchDocuments(
                         pdfGenerationService = stub<PdfGenerationService>(),
                         documentManagementService = stub<DocumentManagementService>(),
                     ),
                 configManager = configManager,
+                signer =
+                    db.seed.kassenbuchTseSigner(
+                        configManager,
+                        org.example.project.features.tse.domain.factory.TseServiceFactory(
+                            tseSignClient = stub(),
+                            signer = db.seed.tseVorgangSigner(stub(), stub(), stub()),
+                        ),
+                        stub(),
+                    ),
             )
-        shop = TestData.createShopInfo()
-        employee = TestData.createAdmin()
-        emp = employee.id.value.toString()
+        shop = db.seed.shop()
+        employee = db.seed.admin()
+        emp = employee.id.toString()
         // F59: the 7.50 expenses below need cash in the Ladenkasse (Kassenminus guard); what these
         // tests assert is the Beleg date, not the balance.
-        TestData.fundCashBook("100.00")
-        transaction {
-            Terminal.new {
-                this.deviceId = dev
-                this.clientId = "client-late"
-                this.isActive = true
-                this.tseClientRegistered = true
-                this.registeredAt = currentTimeStamp()
-                this.lastSeenAt = currentTimeStamp()
-            }
+        db.seed.fundFirstShop("100.00")
+        run {
+            db.fiscalRows.terminal(
+                deviceId = dev,
+                clientId = "client-late",
+                isActive = true,
+                tseClientRegistered = true,
+                registeredAt = currentTimeStamp(),
+                lastSeenAt = currentTimeStamp(),
+            )
         }
     }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
     @Test
     fun `after today's Z-Bon a cash expense dated today can still be booked`() {
@@ -140,14 +137,14 @@ class KassenbuchLateReceiptDateTest {
 
     @Test
     fun `a Tresor receipt dated inside a counted period is booked into the open period`() {
-        val tresor = transaction { CashBookRepositoryImpl().create(shop, "Tresor", isFiscal = false, datevAccount = "1010") }
+        val tresor = db.seed.cashBook(shop.shopId, "Tresor", isFiscal = false, datevAccount = "1010")
         val periodEnd = today.minus(DatePeriod(days = 3))
         kassensturzThrough(tresor, periodEnd)
-        TestData.fundCashBook("100.00", tresor.id.value) // F59: the Tresor pays the 7.50 out of what it holds
+        db.seed.fundFirstShop("100.00", tresor.id) // F59: the Tresor pays the 7.50 out of what it holds
 
         val response =
             runBlocking {
-                service.createEntry(emp, dev, expense(periodEnd.minus(DatePeriod(days = 1)), cashBookId = tresor.id.value))
+                service.createEntry(emp, dev, expense(periodEnd.minus(DatePeriod(days = 1)), cashBookId = tresor.id))
             }
 
         assertEquals(germanDate(periodEnd.minus(DatePeriod(days = 1))), response.entries.first().belegDatum)
@@ -209,40 +206,24 @@ class KassenbuchLateReceiptDateTest {
     )
 
     private fun newDocumentId(): Long =
-        transaction {
-            Document
-                .new {
-                    this.filename = "receipt-${++docCounter}.pdf"
-                    this.fileType = "INVOICE"
-                    this.filePath = "/nonexistent/receipt-$docCounter.pdf"
-                    this.fileSize = 1024L
-                    this.uploadedAt = currentTimeStamp()
-                    this.uploadedBy = employee
-                    this.isActive = true
-                    this.contentHash = "hash-late-$docCounter"
-                    this.mediaType = "application/pdf"
-                }.id.value
-        }
+        db.seed.documentRow("receipt-${++docCounter}.pdf", "/nonexistent/receipt-$docCounter.pdf", "hash-late-$docCounter", employee.id)
 
     private fun zBonClosedAt(end: LocalDateTime) {
-        TestData.createZBon(shop, employee, start = LocalDateTime(end.date, LocalTime(0, 0)), end = end, nummer = 1L)
+        db.fiscalRows.zBonOver(shop.shopId, employee.id, start = LocalDateTime(end.date, LocalTime(0, 0)), end = end, nummer = 1L)
     }
 
     private fun kassensturzThrough(
-        book: CashBook,
+        book: CashBookRecord,
         periodEnd: LocalDate,
-    ) = transaction {
-        CashBookClose.new {
-            this.cashBook = book
-            this.periodStart = periodEnd.minus(DatePeriod(days = 7))
-            this.periodEnd = periodEnd
-            this.bookBalance = BigDecimal("100.00")
-            this.countedBalance = BigDecimal("100.00")
-            this.difference = BigDecimal.ZERO
-            this.closedBy = employee
-            this.closedAt = LocalDateTime(periodEnd, LocalTime(23, 59))
-        }
-    }
+    ) = db.seed.kassensturz(
+        cashBookId = book.id,
+        periodEnd = periodEnd,
+        closedBy = employee.id,
+        bookBalance = "100.00",
+        countedBalance = "100.00",
+        periodStart = periodEnd.minus(DatePeriod(days = 7)),
+        closedAt = LocalDateTime(periodEnd, LocalTime(23, 59)),
+    )
 
     private fun germanDate(d: LocalDate): String = "${d.day.toString().padStart(2, '0')}.${d.month.number.toString().padStart(2, '0')}.${d.year}"
 

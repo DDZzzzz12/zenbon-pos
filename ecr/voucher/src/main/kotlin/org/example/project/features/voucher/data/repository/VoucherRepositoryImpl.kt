@@ -1,279 +1,184 @@
-/**
- * Implementation of Voucher repository using Exposed ORM.
- *
- * Provides data access operations for Voucher entities. Returns plain entities;
- * exceptions propagate naturally to the service layer.
- *
- * @since 1.0.0
- * @author Generated with Claude Code
- */
 package org.example.project.features.voucher.data.repository
 
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.voucher.VoucherDto
+import org.example.project.core.domain.enums.voucher.VoucherInvalidationSource
 import org.example.project.core.domain.enums.voucher.VoucherStatus
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.voucher.database.tables.VoucherRedeemTable
-import org.example.project.features.voucher.database.tables.VoucherTable
-import org.example.project.features.voucher.domain.models.Voucher
-import org.example.project.features.voucher.domain.models.VoucherRedeem
+import org.example.project.db.DatabaseEngine
+import org.example.project.ecr.db.EcrDatabases
+import org.example.project.features.voucher.domain.models.NewVoucher
+import org.example.project.features.voucher.domain.models.VoucherRecord
 import org.example.project.features.voucher.domain.repository.VoucherRepository
+import org.example.project.money.Decimal
 import org.example.project.utils.formatter.currentTimeStamp
 import org.example.project.utils.formatter.toDecimalString
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.jdbc.*
-import java.math.BigDecimal
+import org.example.project.utils.readInChunks
+import org.example.project.utils.toBigDecimal
+import org.example.project.utils.writeInChunks
+import java.util.UUID
 
 /**
- * Exposed ORM implementation of VoucherRepository.
+ * [VoucherRepository] on any [DatabaseEngine] (SQLite or PostgreSQL): one set
+ * of queries (`Voucher.sq`). Never opens a transaction; the calling service owns it.
  *
- * Handles all database operations for Voucher entities including
- * CRUD operations, redemption tracking, balance management,
- * and validation.
+ * The statistics read every voucher's status and amounts and add them here with exact [Decimal]
+ * arithmetic: no money is summed in SQL. [now] stamps the voucher [create] inserts and the invalidation
+ * [invalidateIfUnused] writes. The balance changes only
+ * through [compareAndSetBalance], whose new value the caller computes.
  */
-class VoucherRepositoryImpl : VoucherRepository {
-    override fun getAllVouchers(
+class VoucherRepositoryImpl(
+    private val engine: DatabaseEngine,
+    private val now: () -> LocalDateTime = ::currentTimeStamp,
+) : VoucherRepository {
+    private val queries = EcrDatabases.create(engine.driver).voucherQueries
+
+    override fun findByNumber(voucherNumber: String): VoucherRecord? = queries.selectByNumber(voucherNumber, ::toRecord).executeAsOneOrNull()
+
+    override fun active(
         limit: Int?,
         offset: Int,
-        includeRedeemed: Boolean,
-    ): List<Voucher> {
-        var query = Voucher.all()
+    ): List<VoucherRecord> = queries.selectActive(Decimal.ZERO, pageSize(limit), offset.toLong(), ::toRecord).executeAsList()
 
-        // Filter out fully redeemed if requested
-        if (!includeRedeemed) {
-            query = Voucher.find { VoucherTable.fullyRedeemedAt.isNull() }
-        }
-
-        // Apply pagination
-        if (offset > 0) {
-            query = query.limit(count = limit ?: Int.MAX_VALUE).offset(offset.toLong())
-        } else if (limit != null) {
-            query = query.limit(count = limit)
-        }
-
-        return query.toList()
-    }
-
-    override fun getVoucherById(id: Long): Voucher? = Voucher.findById(id)
-
-    override fun getVoucherByNumber(voucherNumber: String): Voucher? = Voucher.find { VoucherTable.voucherNumber eq voucherNumber }.firstOrNull()
-
-    override fun getActiveVouchers(
+    override fun searchByNumber(
+        term: String,
         limit: Int?,
         offset: Int,
-    ): List<Voucher> {
-        var query =
-            Voucher.find {
-                (VoucherTable.remainingValue greater BigDecimal.ZERO) and
-                    VoucherTable.fullyRedeemedAt.isNull() and
-                    (VoucherTable.status eq VoucherStatus.ACTIVE)
-            }
+    ): List<VoucherRecord> = queries.searchByNumber("%${term.lowercase()}%", pageSize(limit), offset.toLong(), ::toRecord).executeAsList()
 
-        // Apply pagination
-        if (offset > 0) {
-            query = query.limit(count = limit ?: Int.MAX_VALUE).offset(offset.toLong())
-        } else if (limit != null) {
-            query = query.limit(count = limit)
-        }
+    override fun createdBetween(
+        start: LocalDateTime,
+        end: LocalDateTime,
+    ): List<VoucherRecord> = queries.selectCreatedBetween(start, end, ::toRecord).executeAsList()
 
-        return query.toList()
-    }
+    override fun statistics(): VoucherDto.VoucherStatistics {
+        val rows = queries.selectStatisticsRows().executeAsList()
+        // "Active" means outstanding liability: still ACTIVE *and* not yet fully redeemed. The count and
+        // the remaining value use this one predicate, so they describe one set of vouchers.
+        val active = rows.filter { it.status == VoucherStatus.ACTIVE.name && it.fully_redeemed_at == null }
+        val invalidated = rows.filter { it.status == VoucherStatus.INVALIDATED.name }
 
-    override fun searchVouchersByNumber(
-        searchTerm: String,
-        limit: Int?,
-        offset: Int,
-    ): List<Voucher> {
-        var query =
-            Voucher.find {
-                VoucherTable.voucherNumber.lowerCase() like "%${searchTerm.lowercase()}%"
-            }
-
-        // Apply pagination
-        if (offset > 0) {
-            query = query.limit(count = limit ?: Int.MAX_VALUE).offset(offset.toLong())
-        } else if (limit != null) {
-            query = query.limit(count = limit)
-        }
-
-        return query.toList()
-    }
-
-    override fun createVoucher(
-        voucherNumber: String,
-        originalValue: BigDecimal,
-    ): Voucher =
-        Voucher.new {
-            this.voucherNumber = voucherNumber
-            this.originalValue = originalValue
-            this.remainingValue = originalValue
-            this.createdAt = currentTimeStamp()
-        }
-
-    override fun voucherNumberExists(
-        voucherNumber: String,
-        excludeId: Long?,
-    ): Boolean {
-        val query =
-            if (excludeId != null) {
-                Voucher.find {
-                    (VoucherTable.voucherNumber eq voucherNumber) and (VoucherTable.id neq excludeId)
-                }
-            } else {
-                Voucher.find { VoucherTable.voucherNumber eq voucherNumber }
-            }
-
-        return query.count() > 0
-    }
-
-    override fun getVoucherStatistics(employeeId: String?): VoucherDto.VoucherStatistics {
-        val totalVouchers = Voucher.count()
-        // "Active" means outstanding liability: still ACTIVE *and* not yet fully redeemed. Counting
-        // only `fullyRedeemedAt IS NULL` used to include invalidated vouchers, so a storno'd voucher
-        // inflated the count while contributing nothing to totalValueRemaining below — the count and
-        // the value disagreed about what "active" meant. The two predicates must stay identical.
-        val activeVouchers =
-            Voucher
-                .find { (VoucherTable.status eq VoucherStatus.ACTIVE) and VoucherTable.fullyRedeemedAt.isNull() }
-                .count()
-        val fullyRedeemedVouchers = Voucher.find { VoucherTable.fullyRedeemedAt.isNotNull() }.count()
-        val invalidatedVouchers = Voucher.find { VoucherTable.status eq VoucherStatus.INVALIDATED }.count()
-
-        // Calculate value aggregates
-        val totalValueIssued =
-            VoucherTable
-                .select(VoucherTable.originalValue.sum())
-                .firstOrNull()
-                ?.get(VoucherTable.originalValue.sum()) ?: BigDecimal.ZERO
-
-        // Same predicate as activeVouchers above, so the count and the value describe one set. A
-        // fully-redeemed ACTIVE voucher carries a zero remaining balance, so excluding it does not
-        // move this sum — it only stops the two figures being derived from different populations.
-        val totalValueRemaining =
-            VoucherTable
-                .select(VoucherTable.remainingValue.sum())
-                .where { (VoucherTable.status eq VoucherStatus.ACTIVE) and VoucherTable.fullyRedeemedAt.isNull() }
-                .firstOrNull()
-                ?.get(VoucherTable.remainingValue.sum()) ?: BigDecimal.ZERO
-
-        val totalValueInvalidated =
-            VoucherTable
-                .select(VoucherTable.originalValue.sum())
-                .where { VoucherTable.status eq VoucherStatus.INVALIDATED }
-                .firstOrNull()
-                ?.get(VoucherTable.originalValue.sum()) ?: BigDecimal.ZERO
-
-        val totalValueRedeemed = totalValueIssued.subtract(totalValueRemaining).subtract(totalValueInvalidated)
+        val issued = rows.sumOf { it.original_value }
+        val remaining = active.sumOf { it.remaining_value }
+        val invalidatedValue = invalidated.sumOf { it.original_value }
+        val redeemed = issued - remaining - invalidatedValue
 
         return VoucherDto.VoucherStatistics(
-            totalVouchers = totalVouchers,
-            activeVouchers = activeVouchers,
-            fullyRedeemedVouchers = fullyRedeemedVouchers,
-            totalValueIssued = totalValueIssued.toDecimalString(),
-            totalValueRedeemed = totalValueRedeemed.toDecimalString(),
-            totalValueRemaining = totalValueRemaining.toDecimalString(),
-            invalidatedVouchers = invalidatedVouchers,
-            totalValueInvalidated = totalValueInvalidated.toDecimalString(),
+            totalVouchers = rows.size.toLong(),
+            activeVouchers = active.size.toLong(),
+            fullyRedeemedVouchers = rows.count { it.fully_redeemed_at != null }.toLong(),
+            totalValueIssued = issued.toBigDecimal().toDecimalString(),
+            totalValueRedeemed = redeemed.toBigDecimal().toDecimalString(),
+            totalValueRemaining = remaining.toBigDecimal().toDecimalString(),
+            invalidatedVouchers = invalidated.size.toLong(),
+            totalValueInvalidated = invalidatedValue.toBigDecimal().toDecimalString(),
         )
     }
 
-    override fun getVoucherRedemptionHistory(voucherId: Long): List<VoucherRedeem> =
-        VoucherRedeem
-            .find { VoucherRedeemTable.voucherId eq voucherId }
-            .orderBy(VoucherRedeemTable.redeemedAt to SortOrder.DESC)
-            .toList()
+    override fun findById(id: Long): VoucherRecord? = queries.selectById(id, ::toRecord).executeAsOneOrNull()
 
-    override fun createVoucherWithOrderItem(
-        voucherNumber: String,
-        voucherValue: BigDecimal,
+    override fun remainingValuesOf(ids: Collection<Long>): Map<Long, Decimal> =
+        ids.readInChunks { chunk -> queries.selectRemainingValues(chunk).executeAsList() }.associate {
+            it.id to it.remaining_value
+        }
+
+    override fun create(voucher: NewVoucher): VoucherRecord {
+        queries.insert(voucher.orderItemId, voucher.voucherNumber, voucher.originalValue, voucher.originalValue, now())
+        return checkNotNull(findByNumber(voucher.voucherNumber)) { "Voucher ${voucher.voucherNumber} vanished after its insert" }
+    }
+
+    override fun countCreatedBetween(
+        from: LocalDateTime,
+        until: LocalDateTime,
+    ): Long = queries.countCreatedBetween(from, until).executeAsOne()
+
+    override fun compareAndSetBalance(
+        id: Long,
+        expected: Decimal,
+        remaining: Decimal,
+        fullyRedeemedAt: LocalDateTime?,
+    ): Boolean =
+        queries
+            .compareAndSetBalance(
+                remaining = remaining,
+                fullyRedeemedAt = fullyRedeemedAt,
+                id = id,
+                expected = expected,
+            ).value == 1L
+
+    override fun invalidateIfUnused(
+        id: Long,
+        reason: String,
+        source: VoucherInvalidationSource,
+    ): Boolean =
+        queries
+            .invalidateIfUnused(
+                reason = reason,
+                invalidatedAt = now(),
+                source = source.name,
+                zero = Decimal.ZERO,
+                id = id,
+            ).value == 1L
+
+    // Chunked by item, so every voucher of an item falls in one chunk; re-sorted by item, then id, after the merge, so
+    // the first row of each item is its lowest-id voucher and the keys come in item order.
+    override fun byOrderItemIds(orderItemIds: Collection<Long>): Map<Long, VoucherRecord> =
+        orderItemIds
+            .readInChunks { chunk -> queries.selectByOrderItemIds(chunk, ::toRecord).executeAsList() }
+            .sortedWith(compareBy({ it.orderItemId }, { it.id }))
+            .groupBy { it.orderItemId }
+            .mapValues { (_, vouchers) -> vouchers.first() }
+
+    override fun relinkOrderItem(
+        id: Long,
         orderItemId: Long,
-    ): Voucher {
-        // Find order item
-        val orderItem =
-            OrderItem.findById(orderItemId)
-                ?: throw NoSuchElementException("Order item not found: $orderItemId")
+    ): Boolean = queries.relinkOrderItem(orderItemId = orderItemId, id = id).value == 1L
 
-        // Check if voucher number already exists
-        val existing = Voucher.find { VoucherTable.voucherNumber eq voucherNumber }.firstOrNull()
-        if (existing != null) {
-            throw IllegalArgumentException("Voucher number already exists: $voucherNumber")
-        }
+    /** An unbounded page passes the largest LIMIT every engine accepts. */
+    private fun pageSize(limit: Int?): Long = (limit ?: Int.MAX_VALUE).toLong()
 
-        // Create voucher
-        return Voucher.new {
-            this.voucherNumber = voucherNumber
-            this.orderItem = orderItem
-            this.originalValue = voucherValue
-            this.remainingValue = voucherValue
-            this.createdAt = currentTimeStamp()
-        }
-    }
+    /** Exact [Decimal] total of [selector] over this list; zero when empty. */
+    private inline fun <T> List<T>.sumOf(selector: (T) -> Decimal): Decimal = fold(Decimal.ZERO) { sum, row -> sum + selector(row) }
 
-    override fun countVouchersByYear(year: Int): Long {
-        // Calculate start and end of the year
-        val startOfYear = kotlinx.datetime.LocalDateTime(year, 1, 1, 0, 0, 0, 0)
-        val endOfYear = kotlinx.datetime.LocalDateTime(year + 1, 1, 1, 0, 0, 0, 0)
+    @Suppress("LongParameterList")
+    private fun toRecord(
+        id: Long,
+        orderItemId: Long,
+        voucherNumber: String,
+        originalValue: Decimal,
+        remainingValue: Decimal,
+        createdAt: LocalDateTime,
+        fullyRedeemedAt: LocalDateTime?,
+        zBonId: Long?,
+        status: String,
+        invalidationReason: String?,
+        invalidatedAt: LocalDateTime?,
+        invalidationSource: String?,
+        employeeId: String?,
+    ) = VoucherRecord(
+        id = id,
+        orderItemId = orderItemId,
+        voucherNumber = voucherNumber,
+        originalValue = originalValue,
+        remainingValue = remainingValue,
+        createdAt = createdAt,
+        fullyRedeemedAt = fullyRedeemedAt,
+        zBonId = zBonId,
+        status = VoucherStatus.valueOf(status),
+        invalidationReason = invalidationReason,
+        invalidatedAt = invalidatedAt,
+        invalidationSource = invalidationSource?.let(VoucherInvalidationSource::valueOf),
+        employeeId = employeeId?.let(UUID::fromString),
+    )
 
-        // Count vouchers created within the year
-        return Voucher
-            .find {
-                VoucherTable.createdAt greaterEq startOfYear and
-                    (VoucherTable.createdAt less endOfYear)
-            }.count()
-    }
+    override fun unclosedIdsCreatedIn(
+        start: LocalDateTime,
+        end: LocalDateTime,
+    ): List<Long> = queries.selectUnclosedIdsCreatedIn(start, end).executeAsList()
 
-    override fun getVouchersCreatedInRange(
-        startDate: LocalDateTime,
-        endDate: LocalDateTime,
-        employee: Employee?,
-    ): List<Voucher> {
-        // Base query: vouchers created in date range
-        val query =
-            Voucher.find {
-                VoucherTable.createdAt greaterEq startDate and
-                    (VoucherTable.createdAt lessEq endDate)
-            }
+    override fun stampZBon(
+        ids: Collection<Long>,
+        zBonId: Long,
+    ): Int = ids.writeInChunks { chunk -> queries.stampZBon(zBonId = zBonId, ids = chunk).value }
 
-        // Filter by employee if provided
-        // `employee` is already the resolved TARGET: `resolveTargetEmployee` hands down null for
-        // "everyone" and a specific employee otherwise. Re-deriving the same decision from that
-        // employee's ROLE second-guessed it — and got it backwards for anyone whose role outranks
-        // their capabilities, handing them every row after the service had scoped them to their own.
-        return if (employee != null) {
-            query.filter { voucher ->
-                // Get employee number from orderItem -> order -> employee
-                voucher.orderItem.getEmployee() == employee
-            }
-        } else {
-            query.toList()
-        }
-    }
-
-    override fun getVoucherRedemptionsInRange(
-        startDate: LocalDateTime,
-        endDate: LocalDateTime,
-        employee: Employee?,
-    ): List<VoucherRedeem> {
-        // Base query: redemptions in date range
-        val query =
-            VoucherRedeem.find {
-                VoucherRedeemTable.redeemedAt greaterEq startDate and
-                    (VoucherRedeemTable.redeemedAt lessEq endDate)
-            }
-
-        // Filter by employee if provided
-        // `employee` is already the resolved TARGET: `resolveTargetEmployee` hands down null for
-        // "everyone" and a specific employee otherwise. Re-deriving the same decision from that
-        // employee's ROLE second-guessed it — and got it backwards for anyone whose role outranks
-        // their capabilities, handing them every row after the service had scoped them to their own.
-        return if (employee != null) {
-            query.filter { redemption ->
-                // Get employee number from bill -> employeeId
-                redemption.payment.bill.employeeId == employee
-            }
-        } else {
-            query.toList()
-        }
-    }
+    override fun byZBon(zBonId: Long): List<VoucherRecord> = queries.selectByZBon(zBonId, ::toRecord).executeAsList()
 }

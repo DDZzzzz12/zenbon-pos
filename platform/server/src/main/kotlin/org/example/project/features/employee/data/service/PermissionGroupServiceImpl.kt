@@ -7,10 +7,13 @@ import org.example.project.core.domain.enums.auth.Capability
 import org.example.project.core.domain.enums.setup.LogOperation
 import org.example.project.core.domain.enums.websocket.ChangeEntityType
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
 import org.example.project.features.employee.domain.repository.PermissionGroupRepository
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
-import org.example.project.utils.log.EntryLogHelper
+import org.example.project.utils.errorHandling.AuditSpec
+import org.example.project.utils.errorHandling.OperationAuditor
+import org.example.project.utils.log.EntryLogConfig
+import org.example.project.utils.log.EntryLogData
 import org.slf4j.LoggerFactory
 import java.util.UUID
 
@@ -28,6 +31,8 @@ import java.util.UUID
 class PermissionGroupServiceImpl(
     private val repository: PermissionGroupRepository,
     private val resolver: GroupCapabilityResolver,
+    private val tx: Transactor,
+    private val auditor: OperationAuditor,
 ) {
     private val logger = LoggerFactory.getLogger(PermissionGroupServiceImpl::class.java)
 
@@ -40,9 +45,16 @@ class PermissionGroupServiceImpl(
      */
     private val lockoutCritical = setOf(Capability.PERMISSION_ADMIN, Capability.SYSTEM_CONFIG)
 
-    suspend fun list(): List<PermissionGroupDto.PermissionGroupResponseDto> = dbQuery { repository.listGroups().map { it.toDto() } }
+    suspend fun list(): List<PermissionGroupDto.PermissionGroupResponseDto> = tx.run { repository.listGroups().map { it.toDto() } }
 
-    suspend fun get(code: String): PermissionGroupDto.PermissionGroupResponseDto = dbQuery { repository.findGroup(code)?.toDto() ?: throw groupNotFound(code) }
+    suspend fun get(code: String): PermissionGroupDto.PermissionGroupResponseDto = tx.run { repository.findGroup(code)?.toDto() ?: throw groupNotFound(code) }
+
+    /**
+     * The stored display name of the group [code] names, or null for no group (or a code that no
+     * longer resolves). Reported beside the code so a client can label an operator-made group, whose
+     * name it has no translation for, without needing PERMISSION_ADMIN to list the groups (R6-4).
+     */
+    suspend fun displayNameOf(code: String?): String? = tx.run { code?.let { repository.findGroup(it)?.name } }
 
     /** Every capability, flagged with whether a group may be given it. Drives the editor's picker. */
     fun capabilityCatalog(): PermissionGroupDto.CapabilityCatalogDto =
@@ -68,17 +80,20 @@ class PermissionGroupServiceImpl(
         requireAssignable(capabilities)
         requireActorHolds(capabilities, actorId)
 
-        return dbQuery {
-            if (!repository.createGroup(code, request.name.trim(), request.description?.trim(), capabilities)) {
-                throw PosException(
-                    PosErrorCode.VALIDATION_FAILED,
-                    HttpStatusCode.Conflict,
-                    "A permission group with code '$code' already exists",
-                )
-            }
-            audit(code, LogOperation.CREATE, "created with ${capabilities.size} capabilities", actorId)
-            repository.findGroup(code)!!.toDto()
-        }.also { invalidate(code) }
+        return auditor
+            .mutate(
+                spec = auditSpec("createPermissionGroup", code, actorId),
+                entryLog = entryLog(code, LogOperation.CREATE, "created with ${capabilities.size} capabilities", actorId),
+            ) {
+                if (!repository.createGroup(code, request.name.trim(), request.description?.trim(), capabilities)) {
+                    throw PosException(
+                        PosErrorCode.VALIDATION_FAILED,
+                        HttpStatusCode.Conflict,
+                        "A permission group with code '$code' already exists",
+                    )
+                }
+                repository.findGroup(code)!!.toDto()
+            }.also { invalidate(code) }
     }
 
     suspend fun update(
@@ -86,7 +101,7 @@ class PermissionGroupServiceImpl(
         request: PermissionGroupDto.UpdateGroupRequestDto,
         actorId: UUID,
     ): PermissionGroupDto.PermissionGroupResponseDto {
-        val existing = dbQuery { repository.findGroup(code) } ?: throw groupNotFound(code)
+        val existing = tx.run { repository.findGroup(code) } ?: throw groupNotFound(code)
 
         val capabilities = request.capabilities?.let { parseCapabilities(it) }
         if (capabilities != null) {
@@ -106,24 +121,23 @@ class PermissionGroupServiceImpl(
             requireNoLockout(existing, capabilities, actorId)
         }
 
-        return dbQuery {
-            repository.updateGroupMetadata(code, request.name?.trim(), request.description?.trim())
-            capabilities?.let { repository.replaceCapabilities(code, it) }
-            audit(
-                code,
-                LogOperation.UPDATE,
-                capabilities?.let { "capabilities -> ${it.size}" } ?: "metadata updated",
-                actorId,
-            )
-            repository.findGroup(code)!!.toDto()
-        }.also { invalidate(code) }
+        val detail = capabilities?.let { "capabilities -> ${it.size}" } ?: "metadata updated"
+        return auditor
+            .mutate(
+                spec = auditSpec("updatePermissionGroup", code, actorId),
+                entryLog = entryLog(code, LogOperation.UPDATE, detail, actorId),
+            ) {
+                repository.updateGroupMetadata(code, request.name?.trim(), request.description?.trim())
+                capabilities?.let { repository.replaceCapabilities(code, it) }
+                repository.findGroup(code)!!.toDto()
+            }.also { invalidate(code) }
     }
 
     suspend fun delete(
         code: String,
         actorId: UUID,
     ) {
-        val existing = dbQuery { repository.findGroup(code) } ?: throw groupNotFound(code)
+        val existing = tx.run { repository.findGroup(code) } ?: throw groupNotFound(code)
 
         if (!existing.isDeletable) {
             throw PosException(
@@ -144,9 +158,11 @@ class PermissionGroupServiceImpl(
             )
         }
 
-        dbQuery {
+        auditor.mutate(
+            spec = auditSpec("deletePermissionGroup", code, actorId),
+            entryLog = entryLog(code, LogOperation.DELETE, "deleted", actorId),
+        ) {
             repository.deleteGroup(code)
-            audit(code, LogOperation.DELETE, "deleted", actorId)
         }
         invalidate(code)
     }
@@ -227,7 +243,7 @@ class PermissionGroupServiceImpl(
         }
 
         // And refused if it would leave nobody at all — the shop-wide version of the same lockout.
-        dbQuery {
+        tx.run {
             critical.forEach { capability ->
                 val holdersElsewhere = repository.activeHolderCount(capability) - existing.memberCount
                 if (holdersElsewhere <= 0) {
@@ -258,21 +274,27 @@ class PermissionGroupServiceImpl(
         logger.info("Permission group {} changed — capability caches cleared", code)
     }
 
-    private fun audit(
+    /**
+     * No `operation`: group edits write no transaction-audit row, only the change-feed row of [entryLog].
+     * The context's first non-employee parameter is the group code, which a failed edit's `ERROR` row names.
+     */
+    private fun <T> auditSpec(
+        call: String,
+        code: String,
+        actorId: UUID,
+    ) = AuditSpec<T>(context = "$call(code=$code, employeeId=$actorId)", employeeId = actorId.toString())
+
+    /** The group's `entry_log` row, written in the mutation's own transaction. */
+    private fun <T> entryLog(
         code: String,
         operation: LogOperation,
         detail: String,
         actorId: UUID,
-    ) {
-        EntryLogHelper.logOperation(
-            type = ChangeEntityType.EMPLOYEE,
-            operation = operation,
-            entityId = code,
-            entityName = code,
-            message = "Permission group $code: $detail, by $actorId",
-            userId = actorId.toString(),
-        )
-    }
+    ) = EntryLogConfig<T>(
+        logType = ChangeEntityType.EMPLOYEE,
+        logOperation = operation,
+        extractLogData = { EntryLogData(code, code, "Permission group $code: $detail, by $actorId") },
+    )
 
     private fun PermissionGroupRepository.GroupRecord.toDto() =
         PermissionGroupDto.PermissionGroupResponseDto(

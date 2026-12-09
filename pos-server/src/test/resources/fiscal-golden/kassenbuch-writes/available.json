@@ -1,0 +1,19 @@
+{
+    "getAvailableCash(null)": {
+        "cashBookId": 2,
+        "bookBalance": "47.00",
+        "unbookedCashTakings": "0.00",
+        "availableCash": "47.00"
+    },
+    "getAvailableCash(tresor)": {
+        "cashBookId": 1,
+        "bookBalance": "385.05",
+        "unbookedCashTakings": "0.00",
+        "availableCash": "385.05"
+    },
+    "getCashCountExpectation()": {
+        "bookBalance": "47.00",
+        "unbookedCashTakings": "0.00",
+        "expectedCash": "47.00"
+    }
+}

@@ -27,7 +27,7 @@ interface TransactionAuditService {
      * @param traceId The request's `X-Request-ID`, tying this row to the server log line and to the
      *   id the operator was shown. Null for genuinely background work — the TSE sweeper, startup.
      *   **Capture it at the top of the calling operation, not here**: MDC is thread-local and this
-     *   method is normally reached from inside a `dbQuery`, i.e. past a suspension point.
+     *   method is normally reached from inside a `Transactor.run`, i.e. past a suspension point.
      * @return generated transaction ID
      */
     suspend fun logTransaction(
@@ -45,7 +45,6 @@ interface TransactionAuditService {
         deviceId: String? = null,
         ipAddress: String? = null,
         reason: String? = null,
-        amountImpact: Double? = null,
         fiscalRecordId: String? = null,
         metadata: Map<String, Any>? = null,
         traceId: String? = null,

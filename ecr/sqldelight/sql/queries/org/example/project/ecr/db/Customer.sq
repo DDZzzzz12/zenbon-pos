@@ -1,0 +1,58 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- Ids are generated in Kotlin (UUID.randomUUID(), as Exposed's UUIDTable does), so a create reads its row
+-- back by that id. Optional filters are (CAST(:x AS TEXT) IS NULL OR predicate): SQLDelight rewrites a bare
+-- `= :x` to `IS ?` for a nullable parameter, which PostgreSQL rejects.
+
+selectById:
+SELECT customer_id, customer_number, first_name, last_name, email, phone, notes, marketing_consent,
+       data_processing_consent, last_purchase_at, is_active, created_at, updated_at
+FROM customers
+WHERE customer_id = ?;
+
+selectByPhone:
+SELECT customer_id, customer_number, first_name, last_name, email, phone, notes, marketing_consent,
+       data_processing_consent, last_purchase_at, is_active, created_at, updated_at
+FROM customers
+WHERE phone = ?;
+
+selectByIds:
+SELECT customer_id, customer_number, first_name, last_name, email, phone, notes, marketing_consent,
+       data_processing_consent, last_purchase_at, is_active, created_at, updated_at
+FROM customers
+WHERE customer_id IN :ids
+ORDER BY created_at, customer_id;
+
+-- allStatuses = TRUE ignores :active; otherwise is_active = :active. The search pattern is
+-- "%" + lower(term) + "%": first name, last name and email match case-insensitively, phone and customer
+-- number are plain LIKE (case-sensitive on PostgreSQL and H2, ASCII case-insensitive on SQLite); lower() is
+-- Unicode-aware on SQLite too (UnicodeLowerFunction).
+list:
+SELECT customer_id, customer_number, first_name, last_name, email, phone, notes, marketing_consent,
+       data_processing_consent, last_purchase_at, is_active, created_at, updated_at
+FROM customers
+WHERE (:allStatuses OR is_active = :active)
+  AND (CAST(:searchPattern AS TEXT) IS NULL
+       OR lower(first_name) LIKE CAST(:searchPattern AS TEXT)
+       OR lower(last_name) LIKE CAST(:searchPattern AS TEXT)
+       OR lower(email) LIKE CAST(:searchPattern AS TEXT)
+       OR phone LIKE CAST(:searchPattern AS TEXT)
+       OR customer_number LIKE CAST(:searchPattern AS TEXT))
+ORDER BY created_at, customer_id
+LIMIT :limit OFFSET :offset;
+
+countByCustomerNumber:
+SELECT COUNT(*) FROM customers WHERE customer_number = ?;
+
+countByEmail:
+SELECT COUNT(*) FROM customers WHERE email = ?;
+
+countByPhone:
+SELECT COUNT(*) FROM customers WHERE phone = ?;
+
+-- last_purchase_at is not written: a new customer has none.
+insert:
+INSERT INTO customers(customer_id, customer_number, first_name, last_name, email, phone, notes,
+                      marketing_consent, data_processing_consent, is_active, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);

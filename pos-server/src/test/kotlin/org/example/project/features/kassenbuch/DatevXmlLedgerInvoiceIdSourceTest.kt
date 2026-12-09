@@ -2,19 +2,20 @@ package org.example.project.features.kassenbuch
 
 import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
+import org.example.project.features.employee.domain.models.EmployeeRecord
 import org.example.project.features.kassenbuch.data.service.DatevXmlExportServiceImpl
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testKassenbuchDocuments
+import org.example.project.features.setup.domain.models.ShopInfoRecord
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.ClosingDocuments
+import org.example.project.testutils.seed.closing.exportEntry
+import org.example.project.testutils.seed.closing.kassenbuchExportSource
+import org.example.project.testutils.seed.closing.linkDocument
+import org.example.project.testutils.seed.kassenbuchEntry
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Proxy
 import java.math.BigDecimal
@@ -35,11 +36,12 @@ import kotlin.test.assertNull
  * change does not touch it).
  */
 @DisplayName("Kassenbuch DATEV XML — invoiceId comes from the normalized invoice")
+@Tag("testdb")
 class DatevXmlLedgerInvoiceIdSourceTest {
-    private lateinit var repository: KassenbuchRepositoryImpl
-    private lateinit var shop: ShopInfo
-    private lateinit var employee: Employee
-    private val documentRepository = DocumentRepositoryImpl()
+    private lateinit var db: TestDbScope
+    private lateinit var shop: ShopInfoRecord
+    private lateinit var employee: EmployeeRecord
+    private val documentRepository by lazy { ClosingDocuments(db.seed) }
 
     private inline fun <reified T : Any> noopProxy(): T {
         @Suppress("UNCHECKED_CAST")
@@ -50,25 +52,23 @@ class DatevXmlLedgerInvoiceIdSourceTest {
 
     private val service by lazy {
         DatevXmlExportServiceImpl(
-            kassenbuchRepository = repository,
-            shopInfoRepository = noopProxy(),
+            source = db.seed.kassenbuchExportSource(),
             zBonService = noopProxy(),
             configManager = noopProxy(),
             exportLogService = noopProxy(),
-            documentRepository = documentRepository,
+            tx = noopProxy(),
         )
     }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
-        repository = KassenbuchRepositoryImpl(testKassenbuchDocuments())
-        shop = TestData.createShopInfo()
-        employee = TestData.createAdmin()
+        db = TestDbScope.open()
+        shop = db.seed.shop()
+        employee = db.seed.admin()
     }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
     private fun invoiceDocument(filename: String): Long =
         documentRepository
@@ -78,15 +78,15 @@ class DatevXmlLedgerInvoiceIdSourceTest {
                 filePath = "/nonexistent/$filename",
                 fileSize = 1024L,
                 uploadedAt = currentTimeStamp(),
-                uploadedBy = employee.id.value,
+                uploadedBy = employee.id,
                 contentHash = "hash-${System.nanoTime()}",
                 mediaType = "application/pdf",
-            ).id.value
+            ).id
 
     private fun expense(belegNr: String) =
-        repository.createEntry(
-            shop = shop,
-            employee = employee,
+        db.seed.kassenbuchEntry(
+            shopId = shop.shopId,
+            employeeId = employee.id,
             headerData =
                 KassenbuchDto.KassenbuchData(
                     entryType = KassenbuchEntryType.CASH_EXPENSE,
@@ -100,7 +100,7 @@ class DatevXmlLedgerInvoiceIdSourceTest {
 
     @Test
     fun `invoiceId is the suppliers number from the normalized invoice, not our belegNr`() {
-        transaction {
+        run {
             val header = expense("2026-07-0300")
             val documentId = invoiceDocument("lieferantenrechnung.pdf")
             documentRepository.createInvoice(
@@ -109,9 +109,9 @@ class DatevXmlLedgerInvoiceIdSourceTest {
                 sellerName = "Lieferant GmbH",
                 taxInclusiveTotal = BigDecimal("119.00"),
             )
-            repository.linkDocument(header.id.value, documentId)
+            db.seed.linkDocument(header, documentId)
 
-            val entries = service.mapHeaderToEntries(header, null)
+            val entries = service.mapHeaderToEntries(db.seed.exportEntry(header), null)
             assertEquals(
                 "RE-LIEFERANT-4711",
                 entries.single().invoiceId,
@@ -120,14 +120,63 @@ class DatevXmlLedgerInvoiceIdSourceTest {
         }
     }
 
+    /**
+     * The second rung: a pre-migration document with only the frozen `document_invoice_metadata` row. Pins the
+     * read that moved from the deleted `Document.invoiceMetadata` entity reference to
+     * `DocumentRecordRepository.legacyInvoiceMetadataFor`.
+     */
+    @Test
+    fun `a linked invoice document with only a legacy metadata row emits the legacy number`() {
+        run {
+            val header = expense("2026-07-0303")
+            val documentId = invoiceDocument("altbestand.pdf")
+            documentRepository.updateInvoiceMetadata(documentId = documentId, invoiceNumber = "ALT-RE-0815")
+            db.seed.linkDocument(header, documentId)
+
+            val entries = service.mapHeaderToEntries(db.seed.exportEntry(header), null)
+            assertEquals(
+                "ALT-RE-0815",
+                entries.single().invoiceId,
+                "with no normalized invoice the frozen legacy number comes before our belegNr",
+            )
+        }
+    }
+
+    /**
+     * Pins the precedence of the first two rungs: when a document has both a normalized invoice and a frozen legacy
+     * row, the normalized number wins.
+     */
+    @Test
+    fun `a linked invoice document with both a normalized invoice and a legacy row emits the normalized number`() {
+        run {
+            val header = expense("2026-07-0304")
+            val documentId = invoiceDocument("beides.pdf")
+            documentRepository.updateInvoiceMetadata(documentId = documentId, invoiceNumber = "ALT")
+            documentRepository.createInvoice(
+                sourceDocumentId = documentId,
+                invoiceNumber = "RE-NEU",
+                sellerName = "Lieferant GmbH",
+                taxInclusiveTotal = BigDecimal("119.00"),
+            )
+            db.seed.linkDocument(header, documentId)
+
+            val entries = service.mapHeaderToEntries(db.seed.exportEntry(header), null)
+            assertEquals(
+                "RE-NEU",
+                entries.single().invoiceId,
+                "the normalized invoice comes before the frozen legacy row",
+            )
+        }
+    }
+
     @Test
     fun `a linked invoice document with no invoice row still falls back to belegNr`() {
-        transaction {
+        run {
             val header = expense("2026-07-0301")
             val documentId = invoiceDocument("nur-scan.pdf")
-            repository.linkDocument(header.id.value, documentId)
+            db.seed.linkDocument(header, documentId)
 
-            val entries = service.mapHeaderToEntries(header, null)
+            val entries = service.mapHeaderToEntries(db.seed.exportEntry(header), null)
             assertEquals(
                 "2026-07-0301",
                 entries.single().invoiceId,
@@ -138,9 +187,9 @@ class DatevXmlLedgerInvoiceIdSourceTest {
 
     @Test
     fun `a header with no linked document emits no invoiceId`() {
-        transaction {
+        run {
             val header = expense("2026-07-0302")
-            assertNull(service.mapHeaderToEntries(header, null).single().invoiceId)
+            assertNull(service.mapHeaderToEntries(db.seed.exportEntry(header), null).single().invoiceId)
         }
     }
 }

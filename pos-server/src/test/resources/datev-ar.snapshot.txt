@@ -1,0 +1,153 @@
+=== document.xml === bytes=2170 cr=0 lf=47 sha256=11a3f90bebc52b0609f122d03726f8575058e277a1d4797b6ceea2fd3683a941
+<?xml version="1.0" encoding="UTF-8"?>
+<archive xmlns="http://xml.datev.de/bedi/tps/document/v06.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://xml.datev.de/bedi/tps/document/v06.0 Document_v060.xsd" version="6.0" generatingSystem="POS-KMP">
+  <header>
+    <date><now></date>
+    <description>DATEV XML Ausgangsrechnungen Export 2026-08-01 bis 2026-08-31</description>
+    <consultantNumber>12345</consultantNumber>
+    <clientNumber>67890</clientNumber>
+    <clientName>Laden Süd</clientName>
+  </header>
+  <content>
+    <document>
+      <extension xsi:type="accountsReceivableLedger" datafile="Rechnungsdaten_AR_RG-2026-00001.xml">
+        <property key="1" value="2026-08"/>
+        <property key="3" value="Ausgangsrechnungen"/>
+      </extension>
+      <extension xsi:type="File" name="Invoice_RG-2026-00001.pdf"/>
+    </document>
+    <document>
+      <extension xsi:type="accountsReceivableLedger" datafile="Rechnungsdaten_AR_RG-2026-00002.xml">
+        <property key="1" value="2026-08"/>
+        <property key="3" value="Ausgangsrechnungen"/>
+      </extension>
+      <extension xsi:type="File" name="Invoice_RG-2026-00002.pdf"/>
+    </document>
+    <document>
+      <extension xsi:type="accountsReceivableLedger" datafile="Rechnungsdaten_AR_RG-2026-00003.xml">
+        <property key="1" value="2026-08"/>
+        <property key="3" value="Ausgangsrechnungen"/>
+      </extension>
+      <extension xsi:type="File" name="Invoice_RG-2026-00003.pdf"/>
+    </document>
+    <document>
+      <extension xsi:type="accountsReceivableLedger" datafile="Rechnungsdaten_AR_RG-2026-00004.xml">
+        <property key="1" value="2026-08"/>
+        <property key="3" value="Ausgangsrechnungen"/>
+      </extension>
+      <extension xsi:type="File" name="Invoice_RG-2026-00004.pdf"/>
+    </document>
+    <document>
+      <extension xsi:type="accountsReceivableLedger" datafile="Rechnungsdaten_AR_RG-2026-00005.xml">
+        <property key="1" value="2026-08"/>
+        <property key="3" value="Ausgangsrechnungen"/>
+      </extension>
+      <extension xsi:type="File" name="Invoice_RG-2026-00005.pdf"/>
+    </document>
+  </content>
+</archive>
+=== Rechnungsdaten_AR_RG-2026-00001.xml === bytes=1233 cr=0 lf=21 sha256=7693269519488e3c6e755b0fef2e82f560fd2af2e9386fe2a26b276c2084973a
+<?xml version="1.0" encoding="UTF-8"?>
+<LedgerImport xmlns="http://xml.datev.de/bedi/tps/ledger/v060" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://xml.datev.de/bedi/tps/ledger/v060 Belegverwaltung_online_ledger_import_v060.xsd" version="6.0" generator_info="Laden Süd" generating_system="POS-KMP" xml_data="Kopie nur zur Verbuchung berechtigt nicht zum Vorsteuerabzug">
+  <consolidate consolidatedAmount="119.00" consolidatedDate="2026-08-03" consolidatedInvoiceId="RG-2026-00001" consolidatedCurrencyCode="EUR" consolidatedDeliveryDate="2026-07-31">
+    <accountsReceivableLedger>
+      <date>2026-08-03</date>
+      <amount>119.00</amount>
+      <accountNo>8400</accountNo>
+      <tax>19.00</tax>
+      <information>RG-2026-00001</information>
+      <currencyCode>EUR</currencyCode>
+      <invoiceId>RG-2026-00001</invoiceId>
+      <bookingText>Beratung Juli</bookingText>
+      <vatId>DE123456789</vatId>
+      <dueDate>2026-08-17</dueDate>
+      <bpAccountNo>10010</bpAccountNo>
+      <deliveryDate>2026-07-31</deliveryDate>
+      <customerName>Müller &amp; Söhne GmbH</customerName>
+      <customerCity>Köln</customerCity>
+    </accountsReceivableLedger>
+  </consolidate>
+</LedgerImport>
+=== Rechnungsdaten_AR_RG-2026-00002.xml === bytes=1603 cr=0 lf=31 sha256=051a6c233f005dc8f7250013d577578ac9e2d21296e91229000853bff1866d5f
+<?xml version="1.0" encoding="UTF-8"?>
+<LedgerImport xmlns="http://xml.datev.de/bedi/tps/ledger/v060" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://xml.datev.de/bedi/tps/ledger/v060 Belegverwaltung_online_ledger_import_v060.xsd" version="6.0" generator_info="Laden Süd" generating_system="POS-KMP" xml_data="Kopie nur zur Verbuchung berechtigt nicht zum Vorsteuerabzug">
+  <consolidate consolidatedAmount="291.50" consolidatedDate="2026-08-08" consolidatedInvoiceId="RG-2026-00002" consolidatedCurrencyCode="EUR" consolidatedDeliveryDate="2026-07-31">
+    <accountsReceivableLedger>
+      <date>2026-08-08</date>
+      <amount>238.00</amount>
+      <accountNo>8400</accountNo>
+      <tax>19.00</tax>
+      <information>RG-2026-00002</information>
+      <currencyCode>EUR</currencyCode>
+      <invoiceId>RG-2026-00002</invoiceId>
+      <bpAccountNo>10000</bpAccountNo>
+      <deliveryDate>2026-07-31</deliveryDate>
+      <customerName>Café Größenwahn</customerName>
+      <customerCity>München</customerCity>
+    </accountsReceivableLedger>
+    <accountsReceivableLedger>
+      <date>2026-08-08</date>
+      <amount>53.50</amount>
+      <accountNo>8300</accountNo>
+      <tax>7.00</tax>
+      <information>RG-2026-00002</information>
+      <currencyCode>EUR</currencyCode>
+      <invoiceId>RG-2026-00002</invoiceId>
+      <bpAccountNo>10000</bpAccountNo>
+      <deliveryDate>2026-07-31</deliveryDate>
+      <customerName>Café Größenwahn</customerName>
+      <customerCity>München</customerCity>
+    </accountsReceivableLedger>
+  </consolidate>
+</LedgerImport>
+=== Rechnungsdaten_AR_RG-2026-00003.xml === bytes=1026 cr=0 lf=16 sha256=9c3c893fc39807297a6aed2852277cce4a898c47a9ed5ec88480d82b0b1eaf7a
+<?xml version="1.0" encoding="UTF-8"?>
+<LedgerImport xmlns="http://xml.datev.de/bedi/tps/ledger/v060" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://xml.datev.de/bedi/tps/ledger/v060 Belegverwaltung_online_ledger_import_v060.xsd" version="6.0" generator_info="Laden Süd" generating_system="POS-KMP" xml_data="Kopie nur zur Verbuchung berechtigt nicht zum Vorsteuerabzug">
+  <consolidate consolidatedAmount="13.21" consolidatedDate="2026-08-07" consolidatedInvoiceId="RG-2026-00003" consolidatedCurrencyCode="EUR" consolidatedDeliveryDate="2026-07-31">
+    <accountsReceivableLedger>
+      <date>2026-08-07</date>
+      <amount>13.21</amount>
+      <accountNo>8300</accountNo>
+      <tax>7.00</tax>
+      <currencyCode>EUR</currencyCode>
+      <invoiceId>RG-2026-00003</invoiceId>
+      <bpAccountNo>10010</bpAccountNo>
+      <deliveryDate>2026-07-31</deliveryDate>
+      <customerName>Müller &amp; Söhne GmbH</customerName>
+    </accountsReceivableLedger>
+  </consolidate>
+</LedgerImport>
+=== Rechnungsdaten_AR_RG-2026-00004.xml === bytes=1014 cr=0 lf=16 sha256=f2597a1a6815be33b48a1e3ee155ecec75f06a0026f055f41d5f18ca71b8f0d1
+<?xml version="1.0" encoding="UTF-8"?>
+<LedgerImport xmlns="http://xml.datev.de/bedi/tps/ledger/v060" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://xml.datev.de/bedi/tps/ledger/v060 Belegverwaltung_online_ledger_import_v060.xsd" version="6.0" generator_info="Laden Süd" generating_system="POS-KMP" xml_data="Kopie nur zur Verbuchung berechtigt nicht zum Vorsteuerabzug">
+  <consolidate consolidatedAmount="95.20" consolidatedDate="2026-08-04" consolidatedInvoiceId="RG-2026-00004" consolidatedCurrencyCode="EUR" consolidatedDeliveryDate="2026-07-31">
+    <accountsReceivableLedger>
+      <date>2026-08-04</date>
+      <amount>95.20</amount>
+      <accountNo>8400</accountNo>
+      <tax>19.00</tax>
+      <currencyCode>EUR</currencyCode>
+      <invoiceId>RG-2026-00004</invoiceId>
+      <bpAccountNo>10000</bpAccountNo>
+      <deliveryDate>2026-07-31</deliveryDate>
+      <customerName>Kanzlei Nord</customerName>
+    </accountsReceivableLedger>
+  </consolidate>
+</LedgerImport>
+=== Rechnungsdaten_AR_RG-2026-00005.xml === bytes=1016 cr=0 lf=16 sha256=ef71c016367c73d2487cf2d5d1da151a649156df78888dd04986a5c5c3f28122
+<?xml version="1.0" encoding="UTF-8"?>
+<LedgerImport xmlns="http://xml.datev.de/bedi/tps/ledger/v060" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:schemaLocation="http://xml.datev.de/bedi/tps/ledger/v060 Belegverwaltung_online_ledger_import_v060.xsd" version="6.0" generator_info="Laden Süd" generating_system="POS-KMP" xml_data="Kopie nur zur Verbuchung berechtigt nicht zum Vorsteuerabzug">
+  <consolidate consolidatedAmount="-95.20" consolidatedDate="2026-08-11" consolidatedInvoiceId="RG-2026-00005" consolidatedCurrencyCode="EUR" consolidatedDeliveryDate="2026-07-31">
+    <accountsReceivableLedger>
+      <date>2026-08-11</date>
+      <amount>-95.20</amount>
+      <accountNo>8400</accountNo>
+      <tax>19.00</tax>
+      <currencyCode>EUR</currencyCode>
+      <invoiceId>RG-2026-00005</invoiceId>
+      <bpAccountNo>10000</bpAccountNo>
+      <deliveryDate>2026-07-31</deliveryDate>
+      <customerName>Kanzlei Nord</customerName>
+    </accountsReceivableLedger>
+  </consolidate>
+</LedgerImport>

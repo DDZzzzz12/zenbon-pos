@@ -1,13 +1,17 @@
 package org.example.project.features.bill.data.service
 
 import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
 import kotlinx.datetime.LocalDateTime
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.domain.constants.WellKnownLocationTypes
 import org.example.project.core.domain.dto.bill.BillDto
-import org.example.project.core.domain.dto.payment.PaymentDto
 import org.example.project.core.domain.dto.promotion.PromotionDto
 import org.example.project.core.domain.dto.voucher.VoucherDto
 import org.example.project.core.domain.dto.websocket.NotificationDto
@@ -15,201 +19,214 @@ import org.example.project.core.domain.enums.auth.Capability
 import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.bill.StornoReason
 import org.example.project.core.domain.enums.bill.TipRecipient
+import org.example.project.core.domain.enums.employee.EmployeeRole
 import org.example.project.core.domain.enums.employee.isTerminal
 import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.promotion.DiscountType
 import org.example.project.core.domain.enums.promotion.PromotionScope
 import org.example.project.core.domain.enums.rTable.TableStatus
-import org.example.project.core.domain.enums.tse.BonType
-import org.example.project.core.domain.enums.tse.ProcessType
 import org.example.project.core.domain.enums.tse.TseEntityType
-import org.example.project.core.domain.enums.tse.TseSigningStatus
 import org.example.project.core.domain.enums.voucher.VoucherInvalidationSource
-import org.example.project.core.domain.enums.voucher.VoucherStatus
 import org.example.project.core.domain.models.setup.VoucherSourceType
 import org.example.project.core.error.PosErrorCode
-import org.example.project.core.mapper.websocket.createTableStatusUpdateDto
 import org.example.project.core.utils.ItemPromotionCap
 import org.example.project.core.utils.RebookTender
 import org.example.project.core.utils.isStandingSale
 import org.example.project.core.websocket.NotificationService
-import org.example.project.features.bill.database.tables.BillTable
+import org.example.project.db.Isolation
+import org.example.project.db.Transactor
 import org.example.project.features.bill.domain.RebookEligibility
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.bill.domain.models.BillVatDetail
+import org.example.project.features.bill.domain.models.BillRecord
+import org.example.project.features.bill.domain.models.BillSearchFilter
+import org.example.project.features.bill.domain.models.BillSigning
+import org.example.project.features.bill.domain.models.BillWriteSettings
+import org.example.project.features.bill.domain.models.NewBill
+import org.example.project.features.bill.domain.models.NewBillPromotion
+import org.example.project.features.bill.domain.models.NewBillVatDetail
+import org.example.project.features.bill.domain.models.NewPayment
+import org.example.project.features.bill.domain.models.RebookBasis
+import org.example.project.features.bill.domain.models.SaleWrite
+import org.example.project.features.bill.domain.models.WrittenBill
+import org.example.project.features.bill.domain.repository.BillPromotionRepository
 import org.example.project.features.bill.domain.repository.BillRepository
+import org.example.project.features.bill.domain.repository.BillVatDetailRepository
 import org.example.project.features.bill.domain.requireMayBillAs
 import org.example.project.features.bill.domain.service.BillInvoiceLink
 import org.example.project.features.bill.domain.service.BillService
 import org.example.project.features.bill.domain.service.SaleSigningGateway
-import org.example.project.features.bill.domain.service.SaleSigningKind
-import org.example.project.features.bill.domain.service.SaleSigningRequest
+import org.example.project.features.bill.mapper.BillRelationLoader
+import org.example.project.features.bill.mapper.BillTseParts
+import org.example.project.features.bill.mapper.BillView
+import org.example.project.features.bill.mapper.BillViews
+import org.example.project.features.bill.mapper.forSale
+import org.example.project.features.bill.mapper.forStorno
 import org.example.project.features.bill.mapper.rebookFacts
 import org.example.project.features.bill.mapper.toResponseDto
-import org.example.project.features.bill.mapper.toResponseDtos
-import org.example.project.features.bill.mapper.toSummaryDtos
-import org.example.project.features.bill.mapper.toTseQrCodeDataDto
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.order.database.tables.ItemExtrasTable
-import org.example.project.features.order.database.tables.OrderItemTable
-import org.example.project.features.order.domain.models.ItemExtras
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.payment.domain.models.Vat
+import org.example.project.features.bill.mapper.toSummaryDto
+import org.example.project.features.employee.domain.models.EmployeeRecord
+import org.example.project.features.employee.domain.repository.EmployeeRepository
+import org.example.project.features.order.domain.models.ItemExtraRecord
+import org.example.project.features.order.domain.models.NewItemExtra
+import org.example.project.features.order.domain.models.NewOrderItem
+import org.example.project.features.order.domain.models.OrderItemRecord
+import org.example.project.features.order.domain.repository.OrderItemRepository
+import org.example.project.features.payment.domain.models.PaymentTypeRecord
+import org.example.project.features.payment.domain.models.VatRecord
+import org.example.project.features.payment.domain.repository.PaymentRepository
+import org.example.project.features.payment.domain.repository.PaymentTypeRepository
 import org.example.project.features.payment.domain.requireActivePaymentType
 import org.example.project.features.printer.domain.service.PrinterService
-import org.example.project.features.promotion.database.tables.BillPromotionTable
-import org.example.project.features.promotion.database.tables.PromotionTable
-import org.example.project.features.promotion.domain.models.BillPromotion
-import org.example.project.features.promotion.domain.models.Promotion
-import org.example.project.features.table.database.tables.TableSessionTable
-import org.example.project.features.table.domain.models.RTable
-import org.example.project.features.table.domain.models.TableSession
+import org.example.project.features.promotion.domain.models.PromotionRecord
+import org.example.project.features.promotion.domain.repository.PromotionRepository
+import org.example.project.features.setup.domain.repository.VatRepository
+import org.example.project.features.table.data.service.TableSessionLifecycle
+import org.example.project.features.table.domain.models.TableSessionRecord
 import org.example.project.features.table.domain.repository.RTableRepository
 import org.example.project.features.table.domain.repository.TableSessionRepository
-import org.example.project.features.terminal.domain.models.Terminal
+import org.example.project.features.table.mapper.SessionCardRef
+import org.example.project.features.table.mapper.TableStatusCards
+import org.example.project.features.table.mapper.toCardRef
+import org.example.project.features.terminal.domain.models.TerminalRecord
 import org.example.project.features.terminal.domain.repository.TerminalRepository
 import org.example.project.features.terminal.domain.requireSigningTerminal
-import org.example.project.features.voucher.database.tables.VoucherTable
-import org.example.project.features.voucher.domain.models.Voucher
-import org.example.project.features.voucher.domain.models.VoucherRedeem
+import org.example.project.features.tse.domain.repository.TseTransactionReader
+import org.example.project.features.voucher.domain.models.NewVoucherRedeem
+import org.example.project.features.voucher.domain.models.VoucherDebit
+import org.example.project.features.voucher.domain.models.VoucherRecord
+import org.example.project.features.voucher.domain.service.VoucherLedger
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.money.Decimal
-import org.example.project.utils.NonTaxableTipCarrier
 import org.example.project.utils.OwnerTipApportionment
 import org.example.project.utils.OwnerTipBasis
 import org.example.project.utils.PromotionGroupApportionment
 import org.example.project.utils.PromotionGroupBasis
 import org.example.project.utils.TestOnlyApi
+import org.example.project.utils.builder.KassenbelegInput
 import org.example.project.utils.builder.ProcessDataBuilder
-import org.example.project.utils.dbQuery
-import org.example.project.utils.errorHandling.ExceptionConverter
+import org.example.project.utils.errorHandling.AuditSpec
+import org.example.project.utils.errorHandling.OperationAuditor
 import org.example.project.utils.formatter.currentTimeStamp
 import org.example.project.utils.formatter.formatDecimal
 import org.example.project.utils.formatter.toBigDecimal
+import org.example.project.utils.formatter.toDecimalString
 import org.example.project.utils.log.AuditEntityRef
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.core.dao.id.EntityID
-import org.jetbrains.exposed.v1.dao.exceptions.EntityNotFoundException
-import org.jetbrains.exposed.v1.jdbc.*
+import org.example.project.utils.toBigDecimal
+import org.example.project.utils.toDecimal
 import org.slf4j.LoggerFactory
 import java.math.BigDecimal
 import java.math.RoundingMode
-import java.sql.Connection
 import java.util.UUID
 
 /**
  * Implementation of [BillService].
  *
+ * [createBill] is [prepareBill] (the shop settings and the month's bill-number seed, before any transaction),
+ * [writeSale] (every write, in one REPEATABLE_READ write transaction retried on a serialization failure) and
+ * [completeWritten] (the table card and the TSE signing, after the commit). [deleteBill] (the Storno) has the same
+ * shape: [prepareBill], its writes in one REPEATABLE_READ write transaction retried on a serialization failure
+ * ([stornoInTransaction]), then the card and the signing after the commit. [rebookBill] (the Zahlartwechsel) books the
+ * Storno and the Neubuchung ([writeSale]) in one REPEATABLE_READ write transaction, then signs both after the commit,
+ * Storno first. A Storno's signing is not cancelled by its caller ([signUncancellable]). Nothing outside the database
+ * runs inside a transaction.
+ *
  * Throws [PosException] on errors; the global StatusPages handler converts to
  * application/problem+json. Migrated from Result<T, Error> in Stage B Batch 2.
  */
+@Suppress("LongParameterList") // the bill's repositories and collaborators
 class BillServiceImpl(
-    private val repository: BillRepository,
-    private val tableSessionRepository: TableSessionRepository,
+    private val bills: BillRepository,
     private val printerService: PrinterService,
     private val saleSigning: SaleSigningGateway,
-    private val terminalRepository: TerminalRepository,
     private val configManager: IShopConfigurationManager,
-    private val tableRepository: RTableRepository,
     private val invoices: BillInvoiceLink,
+    private val voucherLedger: VoucherLedger,
+    private val tx: Transactor,
+    private val vatDetails: BillVatDetailRepository,
+    private val payments: PaymentRepository,
+    private val billPromotions: BillPromotionRepository,
+    private val orderItems: OrderItemRepository,
+    private val sessions: TableSessionRepository,
+    private val employees: EmployeeRepository,
+    private val views: BillViews,
+    private val auditor: OperationAuditor,
+    private val numbers: BillNumberAllocator,
+    private val signer: BillSigner,
+    private val lifecycle: TableSessionLifecycle,
+    private val cards: TableStatusCards,
+    private val tables: RTableRepository,
+    private val terminals: TerminalRepository,
+    private val types: PaymentTypeRepository,
+    private val vats: VatRepository,
+    private val promotions: PromotionRepository,
+    private val tse: TseTransactionReader,
 ) : BillService {
     private val logger = LoggerFactory.getLogger(BillServiceImpl::class.java)
 
+    /** The bill relations, read on [bills] and [orderItems] (`Bill.sq`, `OrderItem.sq`). */
+    private val relationLoader = BillRelationLoader(bills, orderItems)
+
     /**
-     * A single bill's response plus its Nachsignierung note. Only single-bill reads and the print
-     * path use it — on a list it would cost one query per row.
+     * The responses of [records] in their order, relations batch-loaded once ([BillRelationLoader]) and the views
+     * once ([BillViews]); the signing note only [withNote] — on a list it would cost one query per row. Runs on the
+     * caller's transaction.
      */
-    private fun Bill.toDetailDto(): BillDto.BillResponseDto {
-        val note = saleSigning.signingNoteFor(TseEntityType.BILL, id.value.toString())
-        return toResponseDto(invoices).copy(tseSigningNote = note)
+    private fun responsesOf(
+        records: List<BillRecord>,
+        withNote: Boolean,
+    ): List<BillDto.BillResponseDto> {
+        val relations = relationLoader.load(records.map { it.id }, invoices)
+        return views.viewsOf(records).map { view ->
+            view.toResponseDto(
+                relations = relations.getValue(view.id),
+                liveInvoice = invoices.liveInvoiceFor(view.id),
+                tse = BillTseParts.of(view, tse),
+                note = if (withNote) saleSigning.signingNoteFor(TseEntityType.BILL, view.id.toString()) else null,
+            )
+        }
     }
 
-    override suspend fun getAllBills(includeDeleted: Boolean): List<BillDto.BillResponseDto> =
-        dbQuery {
-            val bills = repository.findAll()
-            val filtered = if (includeDeleted) bills else bills.filter { it.deletingReason == null }
-            filtered.toResponseDtos(invoices)
-        }
+    /** A single bill's response plus its Nachsignierung note (single-bill reads and the print path). */
+    private fun detailOf(bill: BillRecord): BillDto.BillResponseDto = responsesOf(listOf(bill), withNote = true).single()
 
-    override suspend fun getBillById(billId: String): BillDto.BillResponseDto =
-        dbQuery {
-            val bill = repository.findById(billId.toLong()) ?: throw billNotFound(billId)
-            bill.toDetailDto()
-        }
+    /** Bill [id]'s response plus its Nachsignierung note, or null when there is no such bill. */
+    private fun detailOf(id: Long): BillDto.BillResponseDto? = bills.findRecord(id)?.let(::detailOf)
+
+    override suspend fun getAllBills(includeDeleted: Boolean): List<BillDto.BillResponseDto> =
+        tx.run { responsesOf(bills.search(BillSearchFilter(includeDeleted = includeDeleted)), withNote = false) }
+
+    override suspend fun getBillById(billId: String): BillDto.BillResponseDto {
+        val id = billId.toLong()
+        return tx.run { detailOf(id) ?: throw billNotFound(billId) }
+    }
 
     override suspend fun getBillByNumber(billNumber: String): BillDto.BillResponseDto =
-        dbQuery {
-            val bill = repository.findByBillNumber(billNumber) ?: throw billNotFoundByNumber(billNumber)
-            bill.toDetailDto()
-        }
+        tx.run { detailOf(bills.byNumber(billNumber) ?: throw billNotFoundByNumber(billNumber)) }
 
     override suspend fun getBillByTseTransactionNumber(transactionNumber: Long): BillDto.BillResponseDto =
-        dbQuery {
+        tx.run {
             val bill =
-                repository.findByTseTransactionNumber(transactionNumber)
+                bills.byTseTransactionNumber(transactionNumber)
                     ?: throw PosException(
                         PosErrorCode.BILL_NOT_FOUND,
                         HttpStatusCode.NotFound,
                         "Bill not found for TSE transaction number $transactionNumber",
                     )
-            bill.toDetailDto()
-        }
-
-    override suspend fun getBillsByEmployeeId(
-        employeeId: String,
-        includeDeleted: Boolean,
-    ): List<BillDto.BillResponseDto> =
-        dbQuery {
-            val employee =
-                Employee.findById(UUID.fromString(employeeId))
-                    ?: throw employeeNotFound(employeeId)
-
-            val bills = repository.findByEmployee(employee)
-            val filtered = if (includeDeleted) bills else bills.filter { it.deletingReason == null }
-            filtered.toResponseDtos(invoices)
+            detailOf(bill)
         }
 
     override suspend fun getBillsByTableSessionId(
         tableSessionId: Long,
         includeDeleted: Boolean,
     ): List<BillDto.BillResponseDto> =
-        dbQuery {
-            val tableSession =
-                TableSession.findById(tableSessionId)
-                    ?: throw PosException(
-                        PosErrorCode.TABLE_HAS_NO_SESSION,
-                        HttpStatusCode.NotFound,
-                        "TableSession not found: $tableSessionId",
-                    )
-
-            val bills = repository.findByTableSessionId(tableSession.id.value)
-            val filtered = if (includeDeleted) bills else bills.filter { it.deletingReason == null }
-            filtered.toResponseDtos(invoices)
-        }
-
-    override suspend fun getBillsByDateRange(
-        startDate: LocalDateTime,
-        endDate: LocalDateTime,
-        includeDeleted: Boolean,
-    ): List<BillDto.BillResponseDto> =
-        dbQuery {
-            val bills = repository.findByDateRange(startDate, endDate)
-            val filtered = if (includeDeleted) bills else bills.filter { it.deletingReason == null }
-            filtered.toResponseDtos(invoices)
-        }
-
-    override suspend fun getBillsByAmountRange(
-        minAmount: BigDecimal,
-        maxAmount: BigDecimal,
-        includeDeleted: Boolean,
-    ): List<BillDto.BillResponseDto> =
-        dbQuery {
-            val bills = repository.findByAmountRange(minAmount, maxAmount)
-            val filtered = if (includeDeleted) bills else bills.filter { it.deletingReason == null }
-            filtered.toResponseDtos(invoices)
+        tx.run {
+            sessions.findById(tableSessionId)
+                ?: throw PosException(
+                    PosErrorCode.TABLE_HAS_NO_SESSION,
+                    HttpStatusCode.NotFound,
+                    "TableSession not found: $tableSessionId",
+                )
+            val all = bills.bySession(tableSessionId)
+            responsesOf(if (includeDeleted) all else all.filter { it.deletingReason == null }, withNote = false)
         }
 
     override suspend fun printBill(
@@ -218,30 +235,30 @@ class BillServiceImpl(
         bewirtungsbeleg: Boolean,
     ) {
         try {
-            val result =
-                dbQuery {
-                    val printEnabled = configManager.isPrinterSettingsEnabled()
-                    if (!printEnabled) {
-                        throw PosException(
-                            PosErrorCode.PRINTING_DISABLED,
-                            HttpStatusCode.Conflict,
-                            "Printing is not enabled",
-                        )
-                    }
-                    val employeeUuid = UUID.fromString(employeeId)
+            // Read before the transaction: the configuration manager suspends.
+            if (!configManager.isPrinterSettingsEnabled()) {
+                throw PosException(
+                    PosErrorCode.PRINTING_DISABLED,
+                    HttpStatusCode.Conflict,
+                    "Printing is not enabled",
+                )
+            }
+            val employeeUuid = UUID.fromString(employeeId)
+            val (detail, printedBy) =
+                tx.run {
                     val employee =
-                        Employee.findById(employeeUuid)
-                            ?: throw EntityNotFoundException(EntityID(id = employeeUuid, EmployeeTable), Employee)
+                        employees.getEmployeeById(employeeUuid)
+                            ?: throw printTargetMissing("Employee $employeeUuid")
                     val billIdLong = billId.toLong()
-                    val bill =
-                        Bill.findById(billIdLong)
-                            ?: throw EntityNotFoundException(EntityID(id = billIdLong, BillTable), Bill)
-
-                    val detail = bill.toDetailDto()
+                    val detail =
+                        detailOf(billIdLong)
+                            ?: throw printTargetMissing("Bill $billIdLong")
                     if (bewirtungsbeleg) requireBewirtungsbelegable(detail)
-                    printerService.printBill(detail, employee, bewirtungsbeleg = bewirtungsbeleg)
+                    detail to employee.employeeNumber
                 }
-            // Thrown after dbQuery returns so the failure cannot roll back the print audit row.
+            // Printed after the read transaction ended: no printer I/O inside a transaction (the printer service opens
+            // its own).
+            val result = printerService.printBill(detail, printedBy, bewirtungsbeleg = bewirtungsbeleg)
             if (!result.success) {
                 throw PosException(PosErrorCode.PRINTER_UNAVAILABLE, HttpStatusCode.BadGateway, result.message)
             }
@@ -258,187 +275,151 @@ class BillServiceImpl(
         deviceId: String,
         request: BillDto.CreateBillRequestDto,
     ): BillDto.BillResponseDto {
-        data class BillCreationResult(
-            val billResponse: BillDto.BillResponseDto,
-            val signing: BillSigning,
+        // The audit wraps the retries, not the other way round: a bill-number conflict that a retry resolves is
+        // contention, not a failure, and wrote an ERROR trace plus a FAILED CREATE_BILL row for a bill that exists
+        // (real-TSE QA rt14). Only the final outcome is audited.
+        val written =
+            auditor.audited(createBillAudit(employeeId, deviceId)) {
+                BillWriteConflict.retrying(operationName = "createBill(employeeId=$employeeId, tableSessionId=${request.tableSessionId})") {
+                    val settings = prepareBill()
+                    val reserved = mutableListOf<String>()
+                    try {
+                        tx.run(write = true, isolation = Isolation.REPEATABLE_READ) {
+                            writeSale(saleOf(employeeId, deviceId, request, settings), settings, reserved)
+                        }
+                    } finally {
+                        // After the transaction ended either way: committed, the row holds the number; rolled back,
+                        // nothing does (BillNumberTracker).
+                        reserved.forEach { BillNumberTracker.release(it) }
+                    }
+                }
+            }
+        completeWritten(written)
+        // Read after signing on every path: the till renders its receipt dialog — QR code and TSE transaction
+        // included — straight from this reply (E2E round 4, R4-2), and a queued bill must already show why.
+        return tx.run { detailOf(written.billId) ?: throw billNotFound(written.billId.toString()) }
+    }
+
+    /** The CREATE_BILL audit of one sale, naming the bill it wrote: the committed row's own id and Beleg number. */
+    private fun createBillAudit(
+        employeeId: String,
+        deviceId: String,
+    ): AuditSpec<WrittenBill> =
+        AuditSpec(
+            context = "createBill(employeeId=$employeeId)",
+            employeeId = employeeId,
+            operation = "CREATE_BILL",
+            entityType = "BILL",
+            deviceId = deviceId,
+            auditEntity = { AuditEntityRef(id = it.billId.toString(), name = it.billNumber) },
         )
 
-        // Phase 1: DB transaction (retryable) — create bill, collect TSE data.
-        // The audit wraps the retries, not the other way round: a bill-number conflict that a retry
-        // resolves is contention, not a failure, and wrote an ERROR trace plus a FAILED CREATE_BILL
-        // row for a bill that exists (real-TSE QA rt14). Only the final outcome is audited.
-        val phase1 =
-            ExceptionConverter.catchingThrows(
-                context = "createBill(employeeId=$employeeId)",
-                employeeId = employeeId,
-                operation = "CREATE_BILL",
-                entityType = "BILL",
-                deviceId = deviceId,
-                // The bill this call created. `signing` carries the committed row's own
-                // primary key and Beleg number, so the audit row joins straight to `bill`.
-                auditEntity = { AuditEntityRef(id = it.signing.billId.toString(), name = it.signing.billNumber) },
-                block = {
-                    BillWriteConflict.retrying(operationName = "createBill(employeeId=$employeeId, tableSessionId=${request.tableSessionId})") {
-                        dbQuery(transactionIsolation = Connection.TRANSACTION_REPEATABLE_READ) {
-                            // Hoisted, along with the terminal resolution + signing guard right below,
-                            // so a fiscal-safety rejection fires BEFORE the bill entity is ever created
-                            // — a throw here rolls back nothing because nothing has been written yet.
-                            val mode = configManager.getTseMode()
+    /**
+     * What a bill write reads before its transaction opens, once per attempt: the shop settings (the configuration
+     * manager suspends) and the month's bill-number counter row, seeded in its own READ COMMITTED transaction outside
+     * the bill's snapshot ([BillNumberAllocator.ensureSeeded]), so two first bills of a month do not both seed it.
+     */
+    suspend fun prepareBill(): BillWriteSettings {
+        numbers.ensureSeeded()
+        return BillWriteSettings(
+            tseMode = configManager.getTseMode(),
+            allowCrossEmployeeBilling = configManager.isAllowCrossEmployeeBilling(),
+            currency = configManager.getDefaultCurrency(),
+        )
+    }
 
-                            // Resolve the terminal and enforce the fiscal-signing guard FAIL-FAST,
-                            // before the bill entity exists. Previously this ran late (right before
-                            // signing, after createBillInternal had already created the bill, marked
-                            // items PAID, and recorded payments), so a rejection had to roll back an
-                            // already-created, already-paid bill. See TransactionSigningGuard for the
-                            // rule.
-                            // requireSigningTerminal rejects non-terminal (admin-web) clients from fiscal ops
-                            // and standardizes the not-found code to CARD_TERMINAL_NOT_FOUND (TerminalSigningGuard).
-                            val terminal = requireSigningTerminal(terminalRepository, deviceId, mode)
+    /**
+     * The sale [request] describes, after the checks that run before anything is written, on the caller's
+     * transaction: the terminal and the fiscal-signing guard (fail-fast, so a rejection rolls back nothing), the
+     * employee and the station-account refusal (OS-b), the request's own validation, the table and session row locks
+     * (TABLE before SESSION, see [writeSale]), the session's state and training flag, and the billing authorisation.
+     */
+    private fun saleOf(
+        employeeId: String,
+        deviceId: String,
+        request: BillDto.CreateBillRequestDto,
+        settings: BillWriteSettings,
+    ): SaleWrite {
+        // requireSigningTerminal rejects non-terminal (admin-web) clients from fiscal ops and standardizes the
+        // not-found code to CARD_TERMINAL_NOT_FOUND (TerminalSigningGuard). See TransactionSigningGuard for the rule.
+        val terminal = requireSigningTerminal(terminals, deviceId, settings.tseMode)
 
-                            // The employee the bill is registered under.
-                            val employee =
-                                Employee.findById(UUID.fromString(employeeId))
-                                    ?: throw employeeNotFound(employeeId)
+        val employee = employees.getEmployeeById(UUID.fromString(employeeId)) ?: throw employeeNotFound(employeeId)
+        // No bill under the station account (OS-b). Attribution, not device: a person's own login on the station
+        // device bills.
+        requireMayBillAs(employee.role)
 
-                            // No bill under the station account (OS-b), before anything is written.
-                            // Attribution, not device: a person's own login on the station device bills.
-                            requireMayBillAs(employee.role)
+        try {
+            request.validate()
+        } catch (e: IllegalArgumentException) {
+            throw validationFailed(e.message ?: "Invalid bill request")
+        }
 
-                            // 1. Validate the request
-                            try {
-                                request.validate()
-                            } catch (e: IllegalArgumentException) {
-                                throw validationFailed(e.message ?: "Invalid bill request")
-                            }
-
-                            // LOCK ORDERING INVARIANT (project-wide): acquire the TABLE row
-                            // lock BEFORE the SESSION row lock, then never lock a table after
-                            // a session in the same transaction.
-                            //
-                            // Bill completion writes the table row (`table.reset()` via
-                            // completeSession). Order-creation resolves/creates the session
-                            // under a table-row lock. Both therefore take TABLE-then-SESSION,
-                            // so a bill completing a session and an order attaching new OPEN
-                            // items to that same session serialize on the table row instead of
-                            // racing across disjoint locks.
-                            //
-                            // We only have the session id here, so read the session's table id
-                            // with a non-locking lookup first (a session's table FK is
-                            // immutable, so this read needs no lock), lock the table row, then
-                            // lock the session row.
-                            val tableId =
-                                (
-                                    TableSession.findById(request.tableSessionId)
-                                        ?: throw PosException(
-                                            PosErrorCode.TABLE_HAS_NO_SESSION,
-                                            HttpStatusCode.NotFound,
-                                            "TableSession not found: ${request.tableSessionId}",
-                                        )
-                                ).table.id.value
-
-                            tableRepository.getTableByIdForUpdate(tableId)
-                                ?: throw PosException(
-                                    PosErrorCode.TABLE_NOT_FOUND,
-                                    HttpStatusCode.NotFound,
-                                    "Table not found: $tableId",
-                                )
-
-                            // Lock the session row so bill-creation serializes against
-                            // concurrent order-creation, and reject an already-completed
-                            // session.
-                            val session =
-                                TableSession
-                                    .find { TableSessionTable.id eq request.tableSessionId }
-                                    .forUpdate()
-                                    .firstOrNull()
-                                    ?: throw PosException(
-                                        PosErrorCode.TABLE_HAS_NO_SESSION,
-                                        HttpStatusCode.NotFound,
-                                        "TableSession not found: ${request.tableSessionId}",
-                                    )
-
-                            if (session.completed) {
-                                throw PosException(
-                                    PosErrorCode.SESSION_ALREADY_CLOSED,
-                                    HttpStatusCode.Conflict,
-                                    "Cannot create bill: session ${request.tableSessionId} is already completed",
-                                )
-                            }
-
-                            if (session.isTraining != employee.trainingMode) {
-                                throw PosException(
-                                    PosErrorCode.TRAINING_MODE_MISMATCH,
-                                    HttpStatusCode.Conflict,
-                                    "Cannot create bill: employee training mode (${employee.trainingMode}) " +
-                                        "does not match session training mode (${session.isTraining})",
-                                )
-                            }
-
-                            // 3. Validate employee authorization
-                            val allowCrossEmployeeBilling = configManager.isAllowCrossEmployeeBilling()
-                            val authorized =
-                                session.employeeId == employee ||
-                                    employee.isManager() ||
-                                    (allowCrossEmployeeBilling && !employee.role.isTerminal())
-                            if (!authorized) {
-                                throw billAuthorizationDenied(
-                                    "Creating Bill for table session ${request.tableSessionId} " +
-                                        "(table ${session.table.tableNumber}) is not allowed for employee $employeeId",
-                                )
-                            }
-
-                            val bill =
-                                createBillInternal(
-                                    employee = employee,
-                                    session = session,
-                                    orderItems = request.orderItems,
-                                    billAmount = toBigDecimal(request.billAmount),
-                                    tips = toBigDecimal(request.tips),
-                                    paymentsRequest = request.payments,
-                                    voucherRedeems = request.voucherRedeem,
-                                    promotionRequests = request.promotions,
-                                    deviceId = deviceId,
-                                )
-
-                            // Collect TSE signing data. Shared with the PENDING-sweeper (TSER-9) so a
-                            // swept re-enqueue signs byte-identical data — see ProcessDataBuilder.buildForBill.
-                            val processData = ProcessDataBuilder.buildForBill(bill)
-                            bill.terminal = terminal // persist so TsePendingSweeper can rebuild the signing client
-
-                            val clientId = terminal.clientId
-
-                            val billResponse = bill.toResponseDto(invoices)
-                            logger.info("BillServiceImpl.createBill: bill created id=${bill.id.value}, number=${bill.billNumber}")
-
-                            BillCreationResult(
-                                billResponse = billResponse,
-                                signing =
-                                    BillSigning(
-                                        billId = bill.id.value,
-                                        billNumber = bill.billNumber,
-                                        processData = processData,
-                                        clientId = clientId,
-                                        logTag = "BillServiceImpl.createBill",
-                                    ),
-                            )
-                        }
-                    }
-                },
+        val session = lockedSession(request.tableSessionId)
+        if (session.completed) {
+            throw PosException(
+                PosErrorCode.SESSION_ALREADY_CLOSED,
+                HttpStatusCode.Conflict,
+                "Cannot create bill: session ${request.tableSessionId} is already completed",
             )
+        }
+        if (session.isTraining != employee.trainingMode) {
+            throw PosException(
+                PosErrorCode.TRAINING_MODE_MISMATCH,
+                HttpStatusCode.Conflict,
+                "Cannot create bill: employee training mode (${employee.trainingMode}) " +
+                    "does not match session training mode (${session.isTraining})",
+            )
+        }
 
-        val (billResponse, signing) = phase1
+        val authorized =
+            session.employeeId == employee.id ||
+                employee.isManager() ||
+                (settings.allowCrossEmployeeBilling && !employee.role.isTerminal())
+        if (!authorized) {
+            throw billAuthorizationDenied(
+                "Creating Bill for table session ${request.tableSessionId} " +
+                    "(table ${session.tableNumber}) is not allowed for employee $employeeId",
+            )
+        }
 
-        // Phase 2: TSE signing via shared resolver
-        val signed = signBillOrQueue(signing)
+        return SaleWrite(
+            employee = employee,
+            session = session,
+            orderItemIds = request.orderItems,
+            billAmount = toBigDecimal(request.billAmount),
+            tips = toBigDecimal(request.tips),
+            payments = request.payments,
+            voucherRedeems = request.voucherRedeem,
+            promotionRequests = request.promotions,
+            terminal = terminal,
+        )
+    }
 
-        // The response was built before signing. The till renders its receipt dialog — QR code and
-        // TSE transaction included — straight from this reply, so a bill signed online must be
-        // re-read, or the receipt shows no TSE data for a sale that has it (E2E round 4, R4-2).
-        if (signed.signed) return dbQuery { Bill.findById(signing.billId)!!.toResponseDto(invoices) }
-        // A queued bill must already show why on the receipt the till renders from it.
-        if (!signed.enqueued) return billResponse
-        val note = dbQuery { saleSigning.signingNoteFor(TseEntityType.BILL, signing.billId.toString()) }
-        return billResponse.copy(tseSigningNote = note)
+    /**
+     * Session [sessionId], read after its table's row lock and then its own (TABLE before SESSION, project-wide).
+     * Only the session id is known, so the session's table id is read first without a lock: a session's table FK is
+     * immutable. Bill completion resets the table row, and order creation resolves the session under the same table
+     * row lock and writes it (`touch`), so a bill completing a session and an order attaching new OPEN items to it
+     * serialise on the table row; under REPEATABLE_READ the later one fails its lock and is retried on a fresh
+     * snapshot.
+     */
+    private fun lockedSession(sessionId: Long): TableSessionRecord {
+        val tableId = (sessions.findById(sessionId) ?: throw sessionNotFound(sessionId)).tableId
+        if (!tables.lockRow(tableId)) {
+            throw PosException(PosErrorCode.TABLE_NOT_FOUND, HttpStatusCode.NotFound, "Table not found: $tableId")
+        }
+        if (!sessions.lockRow(sessionId)) throw sessionNotFound(sessionId)
+        return sessions.findById(sessionId) ?: throw sessionNotFound(sessionId)
+    }
+
+    /**
+     * The committed sale's effects outside the database, in this order: its table card (built in the transaction,
+     * sent only now, so a rolled-back or retried attempt announces nothing), then its TSE signing ([BillSigner]).
+     */
+    suspend fun completeWritten(written: WrittenBill) {
+        written.card?.let { NotificationService.notifyTableStatusUpdate(it) }
+        signer.signOrQueue(written.signing)
     }
 
     /**
@@ -454,10 +435,10 @@ class BillServiceImpl(
      * invoice stood, leaving a §14 document for a reversed sale.
      */
     private fun requireNoIssuedInvoice(
-        bill: Bill,
+        bill: BillRecord,
         action: String,
     ) {
-        val invoice = invoices.liveInvoiceFor(bill.id.value) ?: return
+        val invoice = invoices.liveInvoiceFor(bill.id) ?: return
         if (!invoice.issued) return
         throw PosException(
             PosErrorCode.SALES_INVOICE_IMMUTABLE,
@@ -493,28 +474,30 @@ class BillServiceImpl(
      * conflict dialog (CLAUDE.md rule 8).
      *
      * Only a completed session is re-opened, and a virtual table (counter voucher sale) is never
-     * restored, so both pass. The table row is locked FOR UPDATE so a party seated concurrently
-     * (`RTableServiceImpl` opens a session under the same lock) cannot slip past the check. No
+     * restored, so both pass. The table row is locked (`RTableRepository.lockRow`, a value-neutral `UPDATE`) and
+     * read again as a record, so a party seated concurrently
+     * (`RTableServiceImpl` opens a session under the same row lock) cannot slip past the check. No
      * session row lock is held here, so this respects table-before-session lock ordering.
      */
-    private fun requireTableFreeForRestore(session: TableSession) {
+    private fun requireTableFreeForRestore(session: TableSessionRecord) {
         if (!session.completed) return
-        val location = session.table.locationTypeRef
+        val location = tables.findById(session.tableId) ?: return
         if (!location.isTakeaway && location.isVirtual) return
-        val table = tableRepository.getTableByIdForUpdate(session.table.id.value) ?: return
+        if (!tables.lockRow(session.tableId)) return
+        val table = tables.findById(session.tableId) ?: return
         val current = table.currentSession ?: return
-        if (current.id.value == session.id.value || current.completed) return
+        if (current.id == session.id || current.completed) return
         throw PosException(
             PosErrorCode.TABLE_HAS_ACTIVE_SESSION,
             HttpStatusCode.Conflict,
-            "Cannot re-open session ${session.id.value}: table ${table.id.value} is occupied by session " +
-                "${current.id.value}. Storno without re-opening the table (restoreSession=false).",
+            "Cannot re-open session ${session.id}: table ${table.id} is occupied by session " +
+                "${current.id}. Storno without re-opening the table (restoreSession=false).",
         )
     }
 
     /** Removes a `DRAFT` invoice that describes a bill being reversed. It consumed no number. */
-    private fun deleteDraftFor(bill: Bill) {
-        invoices.deleteDraftInvoiceFor(bill.id.value)
+    private fun deleteDraftFor(bill: BillRecord) {
+        invoices.deleteDraftInvoiceFor(bill.id)
     }
 
     override suspend fun deleteBill(
@@ -524,130 +507,92 @@ class BillServiceImpl(
         deletingReason: String?,
         restoreSession: Boolean,
     ) {
-        data class StornoCommit(
-            val signing: BillSigning,
-            /**
-             * Card for a table whose session this storno handed items back to (re-opened or still
-             * live); sent after the commit.
-             */
-            val rebillingTableUpdate: NotificationDto.TableStatusUpdateDto? = null,
-        )
-
-        // Phase 1: DB transaction (retryable) — create reversal, collect TSE data
-        val commit =
-            ExceptionConverter.catchingThrows(
-                context = "deleteBill($billId)",
-                employeeId = employeeId,
-                operation = "DELETE_BILL",
-                entityType = "BILL",
-                deviceId = deviceId,
-                // The bill that was REVERSED, not the reversal the block returns: `billId` is
-                // this call's own subject (`repository.findById(billId.toLong())` above), so a
-                // DELETE_BILL row carries the same entity_id its CREATE_BILL row did and the two
-                // join into one bill's lifecycle. The reversal is named in entity_name and its id
-                // is in afterState.
-                auditEntity = { AuditEntityRef(id = billId, name = "Storno: ${it.signing.billNumber}") },
-                block = {
-                    BillWriteConflict.retrying(operationName = "deleteBill(employeeId=$employeeId, billNumber=$billId, deletingReason=$deletingReason)") {
-                        var billNumberToRelease: String? = null
-                        try {
-                            dbQuery(transactionIsolation = Connection.TRANSACTION_REPEATABLE_READ) {
-                                // Hoisted, along with the terminal resolution + signing guard right
-                                // below, so a fiscal-safety rejection fires BEFORE the reverse bill is
-                                // ever created — a throw here rolls back nothing because nothing has
-                                // been written yet.
-                                val mode = configManager.getTseMode()
-
-                                // Resolve the terminal and enforce the fiscal-signing guard FAIL-FAST,
-                                // before the reverse-bill entity exists. Previously this ran late
-                                // (right before signing, after the reverse bill was created, payments
-                                // refunded, and VAT details reversed), so a rejection had to roll back
-                                // an already-created refund. See TransactionSigningGuard for the rule.
-                                // requireSigningTerminal rejects non-terminal (admin-web) clients from fiscal ops
-                                // and standardizes the not-found code to CARD_TERMINAL_NOT_FOUND (TerminalSigningGuard).
-                                val terminal = requireSigningTerminal(terminalRepository, deviceId, mode)
-
-                                // 1. Find required entities (employee lookup ensures the actor exists)
-                                val actor =
-                                    Employee.findById(UUID.fromString(employeeId))
-                                        ?: throw employeeNotFound(employeeId)
-
-                                // No Storno by the station account (OS-b) — not even under a step-up
-                                // lending BILL_VOID, which does not change who acts. Before the
-                                // reverse bill exists.
-                                requireMayBillAs(actor.role)
-
-                                val bill =
-                                    repository.findById(billId.toLong())
-                                        ?: throw billNotFound(billId)
-
-                                val session = requireStornoable(bill, "delete")
-                                // 4c §9a: a draft invoice goes with the storno.
-                                deleteDraftFor(bill)
-
-                                // Before the bill number is reserved: a refusal writes nothing.
-                                if (restoreSession) requireTableFreeForRestore(session)
-
-                                val billNumber = generateAndReserveBillNumber()
-                                billNumberToRelease = billNumber
-
-                                val storno =
-                                    stornoWithinTx(
-                                        bill = bill,
-                                        session = session,
-                                        terminal = terminal,
-                                        context =
-                                            StornoContext(
-                                                billNumber = billNumber,
-                                                freeText = deletingReason,
-                                                category = null,
-                                                mode = if (restoreSession) StornoMode.REOPEN_FOR_REBILLING else StornoMode.PLAIN,
-                                                logTag = "BillServiceImpl.deleteBill",
-                                            ),
-                                    )
-
-                                StornoCommit(
-                                    signing =
-                                        BillSigning(
-                                            billId = storno.reverseBill.id.value,
-                                            billNumber = storno.reverseBill.billNumber,
-                                            processData = storno.processData,
-                                            clientId = terminal.clientId,
-                                            logTag = "BillServiceImpl.deleteBill",
-                                            isReversal = true,
-                                        ),
-                                    // Built after the items were re-added, so the card's open amount
-                                    // is the restored one. The floor plans kept showing the table
-                                    // "Frei" until a restart (E2E-2026-09-18 #11), and a reopen into a
-                                    // session that was still open (partial bill) kept the old amount
-                                    // on every card (emu18 NOTE-g).
-                                    rebillingTableUpdate =
-                                        storno.rebillingSession?.let { rebilling ->
-                                            createTableStatusUpdateDto(
-                                                table = rebilling.table,
-                                                status = rebilling.table.tableStatus,
-                                                sessionId = rebilling.id.value,
-                                                sessionStartTime = rebilling.startTime.toString(),
-                                                employee = rebilling.employeeId,
-                                                isTraining = rebilling.isTraining,
-                                            )
-                                        },
-                                )
-                            }
-                        } catch (e: Exception) {
-                            billNumberToRelease?.let { BillNumberTracker.release(it) }
-                            billNumberToRelease = null
-                            throw e
-                        }
+        val call = StornoCall(employeeId, deviceId, billId, deletingReason, restoreSession)
+        // The audit wraps the retries, as for the sale: a conflict a retry resolves is contention, not a failure.
+        val written =
+            auditor.audited(deleteBillAudit(call)) {
+                BillWriteConflict.retrying(operationName = "deleteBill(employeeId=$employeeId, billNumber=$billId, deletingReason=$deletingReason)") {
+                    val settings = prepareBill()
+                    val reserved = mutableListOf<String>()
+                    try {
+                        tx.run(write = true, isolation = Isolation.REPEATABLE_READ) { stornoOf(call, settings, reserved) }
+                    } finally {
+                        // After the transaction ended either way: committed, the reverse bill holds the number; rolled
+                        // back, nothing does (BillNumberTracker).
+                        reserved.forEach { BillNumberTracker.release(it) }
                     }
-                },
-            )
+                }
+            }
 
         // After the commit only: a rolled-back storno must announce nothing.
-        commit.rebillingTableUpdate?.let { NotificationService.notifyTableStatusUpdate(it) }
+        written.card?.let { NotificationService.notifyTableStatusUpdate(it) }
 
-        // Phase 2: TSE signing via shared resolver
-        signBillOrQueue(commit.signing)
+        // TSE signing, after the commit (BillSigner), whatever happens to the caller meanwhile.
+        signUncancellable(listOf(written.signing))
+    }
+
+    /** One Storno request, as the route hands it over. */
+    private data class StornoCall(
+        val employeeId: String,
+        val deviceId: String,
+        val billId: String,
+        val deletingReason: String?,
+        val restoreSession: Boolean,
+    )
+
+    /**
+     * The DELETE_BILL audit of one Storno. It names the bill that was REVERSED, not the reversal: `billId` is the
+     * call's own subject, so a DELETE_BILL row carries the same entity_id its CREATE_BILL row did and the two join
+     * into one bill's lifecycle. The reversal is named in entity_name.
+     */
+    private fun deleteBillAudit(call: StornoCall): AuditSpec<StornoWritten> =
+        AuditSpec(
+            context = "deleteBill(${call.billId})",
+            employeeId = call.employeeId,
+            operation = "DELETE_BILL",
+            entityType = "BILL",
+            deviceId = call.deviceId,
+            auditEntity = { AuditEntityRef(id = call.billId, name = "Storno: ${it.reverseBillNumber}") },
+        )
+
+    /**
+     * The Storno [call] asks for, on the caller's transaction, in today's order: the terminal and the fiscal-signing
+     * guard (fail-fast, before the reverse bill exists, so a rejection rolls back nothing), the actor and the
+     * station-account refusal (OS-b, not even under a step-up lending BILL_VOID, which does not change who acts), the
+     * bill and [requireStornoable], the draft invoice (4c §9a), the restore guard, then the number (added to
+     * [reserved], which the caller releases after the transaction ended) and [stornoInTransaction].
+     */
+    private fun stornoOf(
+        call: StornoCall,
+        settings: BillWriteSettings,
+        reserved: MutableList<String>,
+    ): StornoWritten {
+        // requireSigningTerminal rejects non-terminal (admin-web) clients from fiscal ops and standardizes the
+        // not-found code to CARD_TERMINAL_NOT_FOUND (TerminalSigningGuard). See TransactionSigningGuard for the rule.
+        val terminal = requireSigningTerminal(terminals, call.deviceId, settings.tseMode)
+        val actor = employees.getEmployeeById(UUID.fromString(call.employeeId)) ?: throw employeeNotFound(call.employeeId)
+        requireMayBillAs(actor.role)
+
+        val bill = bills.findRecord(call.billId.toLong()) ?: throw billNotFound(call.billId)
+        val session = requireStornoable(bill, "delete")
+        deleteDraftFor(bill)
+        // Before the bill number is reserved: a refusal writes nothing.
+        if (call.restoreSession) requireTableFreeForRestore(session)
+
+        val billNumber = generateAndReserveBillNumber().also { reserved += it }
+        return stornoInTransaction(
+            bill = bill,
+            session = session,
+            terminal = terminal,
+            context =
+                StornoContext(
+                    billNumber = billNumber,
+                    freeText = call.deletingReason,
+                    category = null,
+                    mode = if (call.restoreSession) StornoMode.REOPEN_FOR_REBILLING else StornoMode.PLAIN,
+                    logTag = "BillServiceImpl.deleteBill",
+                ),
+        )
     }
 
     /** One rebook request, as the route hands it over. */
@@ -687,87 +632,115 @@ class BillServiceImpl(
         actorCapabilities: Set<Capability>,
     ): BillDto.BillResponseDto {
         val call = RebookCall(employeeId, deviceId, billId, request, actorCapabilities)
-        // Phase 1: one DB transaction (retryable) — Storno + Neubuchung, collect both TSE payloads.
+        // Phase 1: one DB transaction (retryable) — Storno + Neubuchung, collect both TSE payloads. The audit wraps
+        // the retries, as for the sale: a conflict a retry resolves is contention, not a failure.
         val written =
-            ExceptionConverter.catchingThrows(
-                context = "rebookBill($billId)",
-                employeeId = employeeId,
-                operation = "REBOOK_BILL",
-                entityType = "BILL",
-                deviceId = deviceId,
-                // The bill that was rebooked — the call's own subject, as for DELETE_BILL — so the
-                // row joins that bill's lifecycle; the Storno and the Neubuchung are named.
-                auditEntity = { AuditEntityRef(id = billId, name = "Zahlartwechsel: ${it.stornoNumber} / ${it.newBillNumber}") },
-                auditState = { it.toAuditJson(rebookedBillId = billId) },
-                block = { BillWriteConflict.retrying(operationName = "rebookBill(employeeId=$employeeId, billId=$billId)") { rebookCommitted(call) } },
-            )
+            auditor.audited(rebookBillAudit(call)) {
+                BillWriteConflict.retrying(operationName = "rebookBill(employeeId=$employeeId, billId=$billId)") { rebookCommitted(call) }
+            }
 
-        // Phase 2: Storno first, then the Neubuchung — each signed or queued like any bill.
+        // Phase 2, after the commit: Storno first, then the Neubuchung — each signed or queued like any bill.
         signRebook(written)
-        return dbQuery { repository.findById(written.newBillId)!!.toDetailDto() }
+        return tx.run { detailOf(written.newBillId) ?: throw billNotFound(written.newBillId.toString()) }
     }
 
     /**
-     * Signs both Belege of a committed rebook, Storno first. Under FAIL the Storno's signing error is
-     * held until the Neubuchung was attempted too: both bills are already committed, and a Neubuchung
-     * left without any signing attempt would stay unsigned without even a queue entry. The Storno's
+     * The REBOOK_BILL audit of one rebook. It names the bill that was rebooked — the call's own subject, as for
+     * DELETE_BILL — so the row joins that bill's lifecycle; the Storno and the Neubuchung are named.
+     */
+    private fun rebookBillAudit(call: RebookCall): AuditSpec<RebookWritten> =
+        AuditSpec(
+            context = "rebookBill(${call.billId})",
+            employeeId = call.employeeId,
+            operation = "REBOOK_BILL",
+            entityType = "BILL",
+            deviceId = call.deviceId,
+            auditEntity = { AuditEntityRef(id = call.billId, name = "Zahlartwechsel: ${it.stornoNumber} / ${it.newBillNumber}") },
+            auditState = { it.toAuditJson(rebookedBillId = call.billId) },
+        )
+
+    /**
+     * Signs both Belege of a committed rebook, Storno first ([signUncancellable]). Under FAIL the Storno's
+     * signing error is held until the Neubuchung was attempted too: both bills are already committed, and a
+     * Neubuchung left without any signing attempt would stay unsigned without even a queue entry. The Storno's
      * error is the one thrown; a Neubuchung error rides along as suppressed, so neither is lost.
      */
-    private suspend fun signRebook(written: RebookWritten) {
-        val stornoFailure = signingFailureOf(written.stornoSigning)
-        val newBillFailure = signingFailureOf(written.newBillSigning)
-        val first = stornoFailure ?: newBillFailure ?: return
-        if (stornoFailure != null && newBillFailure != null) first.addSuppressed(newBillFailure)
+    private suspend fun signRebook(written: RebookWritten) = signUncancellable(listOf(written.stornoSigning, written.newBillSigning))
+
+    /**
+     * Signs [signings] of a committed Storno or rebook in their order, each attempt and its recorded outcome under
+     * `NonCancellable`: a Storno Beleg left PENDING is never signed later (`TsePendingSweeper` sweeps forward sales
+     * only), so a cancelled caller must not stop its attempt, nor the next Beleg's — each Beleg's link is recorded
+     * before the next one is attempted. The caller's cancellation is then rethrown with every FAIL-mode error
+     * attached as suppressed; without one, the first FAIL-mode error (503 `TSE_SIGNING_FAILED`, the bills stay
+     * committed) is thrown with the later ones suppressed.
+     */
+    private suspend fun signUncancellable(signings: List<BillSigning>) {
+        var failures: List<PosException> = emptyList()
+        try {
+            withContext(NonCancellable) { failures = signings.mapNotNull { signingFailureOf(it) } }
+            currentCoroutineContext().ensureActive()
+        } catch (e: CancellationException) {
+            failures.forEach(e::addSuppressed)
+            throw e
+        }
+        val first = failures.firstOrNull() ?: return
+        failures.drop(1).forEach(first::addSuppressed)
         throw first
     }
 
-    /** [signBillOrQueue], with its FAIL-mode error returned instead of thrown. */
+    /** [BillSigner.signOrQueue], with its FAIL-mode error returned instead of thrown. */
     private suspend fun signingFailureOf(signing: BillSigning): PosException? =
         try {
-            signBillOrQueue(signing)
+            signer.signOrQueue(signing)
             null
         } catch (e: PosException) {
             e
         }
 
     /**
-     * Runs [rebookWithinTx] in one REPEATABLE_READ transaction. The Storno number is released
-     * after the transaction ends either way — after a commit the row holds it, after a rollback
-     * nothing does. The Neubuchung's number is managed by [createBillInternal] itself.
+     * One rebook attempt: [prepareBill] (the shop settings and the month's bill-number seed, before the transaction),
+     * then [rebookWithinTx] in one REPEATABLE_READ write transaction. Both numbers are released after the transaction
+     * ended either way — after a commit the rows hold them, after a rollback nothing does. The Storno's number and the
+     * Neubuchung's, drawn by [writeSale], go into the same list.
      */
     private suspend fun rebookCommitted(call: RebookCall): RebookWritten {
+        val settings = prepareBill()
         val reserved = mutableListOf<String>()
         try {
-            return dbQuery(transactionIsolation = Connection.TRANSACTION_REPEATABLE_READ) { rebookWithinTx(call, reserved) }
+            return tx.run(write = true, isolation = Isolation.REPEATABLE_READ) { rebookWithinTx(call, settings, reserved) }
         } finally {
             reserved.forEach { BillNumberTracker.release(it) }
         }
     }
 
     /**
-     * Zahlartwechsel as Storno + Neubuchung, inside the caller's transaction. Every refusal throws
+     * Zahlartwechsel as Storno + Neubuchung, inside the caller's transaction, on records. Every refusal throws
      * before anything is written, or rolls the whole transaction back — Storno, restored vouchers
-     * and the deleted draft invoice included.
+     * and the deleted draft invoice included. Takes no table or session lock: the
+     * table and its session are left as they are, and a second rebook or Storno of the bill conflicts on the
+     * original's UPDATE.
      */
-    private suspend fun rebookWithinTx(
+    private fun rebookWithinTx(
         call: RebookCall,
+        settings: BillWriteSettings,
         reservedNumbers: MutableList<String>,
     ): RebookWritten {
-        val mode = configManager.getTseMode()
-        val terminal = requireSigningTerminal(terminalRepository, call.deviceId, mode)
+        val terminal = requireSigningTerminal(terminals, call.deviceId, settings.tseMode)
         requireRebookActor(call.employeeId)
 
-        val bill = repository.findById(call.billId.toLong()) ?: throw billNotFound(call.billId)
-        requireRebookable(bill)
-        val session = requireStornoable(bill, action = "rebook")
-        val tips = requireRebookTender(bill, call.request, mayLowerTip = Capability.BILL_VOID in call.actorCapabilities)
+        val original = bills.findRecord(call.billId.toLong()) ?: throw billNotFound(call.billId)
+        val view = views.viewsOf(listOf(original)).single()
+        requireRebookable(view)
+        val session = requireStornoable(original, action = "rebook")
+        val tips = requireRebookTender(view, call.request, mayLowerTip = Capability.BILL_VOID in call.actorCapabilities)
 
         // 4c §9a: a draft invoice goes with the storno; the Neubuchung can be invoiced afresh.
-        deleteDraftFor(bill)
+        deleteDraftFor(original)
         val stornoNumber = generateAndReserveBillNumber().also { reservedNumbers += it }
         val storno =
-            stornoWithinTx(
-                bill = bill,
+            stornoInTransaction(
+                bill = original,
                 session = session,
                 terminal = terminal,
                 context =
@@ -780,39 +753,25 @@ class BillServiceImpl(
                     ),
             )
 
-        val newBill = bookRebookedSale(RebookSale(bill, session, storno, tips, call))
-        newBill.rebooksBill = bill
-        newBill.terminal = terminal // persist so TsePendingSweeper can rebuild the signing client
+        // The Neubuchung bills under the original's seller; no cross-employee rule applies to it.
+        val saleSettings = settings.copy(allowCrossEmployeeBilling = false)
+        val newBill = bookRebookedSale(RebookSale(original, session, storno, tips, call), terminal, saleSettings, reservedNumbers)
+        bills.setRebooks(newBill.billId, original.id)
 
-        logger.info("BillServiceImpl.rebookBill: ${bill.billNumber} rebooked as ${newBill.billNumber} via Storno ${storno.reverseBill.billNumber}")
+        logger.info("BillServiceImpl.rebookBill: ${original.billNumber} rebooked as ${newBill.billNumber} via Storno ${storno.reverseBillNumber}")
         return RebookWritten(
-            stornoNumber = storno.reverseBill.billNumber,
+            stornoNumber = storno.reverseBillNumber,
             newBillNumber = newBill.billNumber,
-            newBillId = newBill.id.value,
-            stornoSigning =
-                BillSigning(
-                    billId = storno.reverseBill.id.value,
-                    billNumber = storno.reverseBill.billNumber,
-                    processData = storno.processData,
-                    clientId = terminal.clientId,
-                    logTag = "BillServiceImpl.rebookBill",
-                    isReversal = true,
-                ),
-            // Built after the training flag and every row of the new bill are in place.
-            newBillSigning =
-                BillSigning(
-                    billId = newBill.id.value,
-                    billNumber = newBill.billNumber,
-                    processData = ProcessDataBuilder.buildForBill(newBill),
-                    clientId = terminal.clientId,
-                    logTag = "BillServiceImpl.rebookBill",
-                ),
+            newBillId = newBill.billId,
+            stornoSigning = storno.signing,
+            // Built from the new bill's stored rows, after every one of them is in place.
+            newBillSigning = newBill.signing.copy(logTag = "BillServiceImpl.rebookBill"),
         )
     }
 
     /** The acting person exists and may bill — a station account may not (OS-b). */
     private fun requireRebookActor(employeeId: String) {
-        val actor = Employee.findById(UUID.fromString(employeeId)) ?: throw employeeNotFound(employeeId)
+        val actor = employees.getEmployeeById(UUID.fromString(employeeId)) ?: throw employeeNotFound(employeeId)
         requireMayBillAs(actor.role)
     }
 
@@ -821,12 +780,12 @@ class BillServiceImpl(
      * `isRebookable` reads too). A cancelled original — stornoed or already rebooked — is refused as
      * already cancelled, exactly as `deleteBill` refuses it; a Storno Beleg is not a sale at all.
      */
-    private fun requireRebookable(bill: Bill) {
+    private fun requireRebookable(bill: BillView) {
         val refusal = RebookEligibility.refusal(bill.rebookFacts()) ?: return
         throw when (refusal) {
             RebookEligibility.Refusal.NOT_A_STANDING_SALE ->
-                if (bill.deletedBill == null) {
-                    billAlreadyDeleted(bill.id.value.toString())
+                if (bill.deletedBillId == null) {
+                    billAlreadyDeleted(bill.id.toString())
                 } else {
                     PosException(
                         PosErrorCode.BILL_NOT_A_STANDING_SALE,
@@ -851,7 +810,7 @@ class BillServiceImpl(
      * stored money.
      */
     private fun requireRebookTender(
-        bill: Bill,
+        bill: BillView,
         request: BillDto.RebookRequestDto,
         mayLowerTip: Boolean,
     ): BigDecimal {
@@ -888,20 +847,21 @@ class BillServiceImpl(
             throw PosException(
                 PosErrorCode.BILL_REBOOK_TIP_DECREASE_FORBIDDEN,
                 HttpStatusCode.Forbidden,
-                "Lowering the tip of bill ${bill.billNumber} from ${bill.tips.toPlainString()} to ${tips.toPlainString()} requires BILL_VOID",
+                "Lowering the tip of bill ${bill.billNumber} from ${bill.tips.toDecimalString()} to ${tips.toDecimalString()} requires BILL_VOID",
             )
         }
-        payments.forEach { (typeId, _) -> requireActivePaymentType(typeId) }
+        payments.forEach { (typeId, _) -> requireActivePaymentType(types, typeId) }
         return tips
     }
 
-    /** The bill's standing tender: its completed payments, their redeemed vouchers and its tip. */
-    private fun Bill.currentTender(): RebookTender {
+    /** The bill's standing tender: its completed payments (by id), their redeemed vouchers and its tip. */
+    private fun BillView.currentTender(): RebookTender {
         val completed = payments.filter { it.paymentStatus == PaymentStatus.COMPLETED }
+        val voucherOf = redeems.associate { it.paymentId to it.voucherNumber }
         return RebookTender(
-            payments = completed.map { it.paymentType.id.value to it.amount.toDecimal() },
+            payments = completed.map { it.paymentTypeId to it.amount.toDecimal() },
             tip = tips.toDecimal(),
-            vouchers = completed.mapNotNull { it.voucherRedeem?.voucherNumber },
+            vouchers = completed.mapNotNull { voucherOf[it.id] },
         )
     }
 
@@ -909,87 +869,100 @@ class BillServiceImpl(
 
     /** Everything the Neubuchung is booked from. */
     private data class RebookSale(
-        val original: Bill,
+        val original: BillRecord,
         /** The original's session, completed by the original; the duplicated items are back on it. */
-        val session: TableSession,
-        val storno: StornoResult,
+        val session: TableSessionRecord,
+        val storno: StornoWritten,
         /** The Neubuchung's whole tip, validated by [requireRebookTender]. */
         val tips: BigDecimal,
         val call: RebookCall,
     )
 
     /**
-     * Books the Storno's duplicated items again as a new bill through the ordinary bill-creation
-     * core: under the ORIGINAL seller, with the original's tip recipient and training flag, the requested tender and tip, and the original's promotions re-applied as of
-     * the original's close. The session was completed by the original and stays completed; the table
-     * is not touched (new guests may sit there).
+     * Books the Storno's duplicated items again as a new bill through the ordinary sale write ([writeSale]): under the
+     * ORIGINAL seller, with the original's tip recipient and training flag, the requested tender and tip, and the
+     * original's promotions re-applied as of the original's close, signed under [terminal]. The session was completed
+     * by the original and stays completed; the table is not touched (new guests may sit there). Runs on the rebook's
+     * transaction; the drawn number joins [reservedNumbers].
      */
-    private suspend fun bookRebookedSale(sale: RebookSale): Bill {
+    private fun bookRebookedSale(
+        sale: RebookSale,
+        terminal: TerminalRecord,
+        settings: BillWriteSettings,
+        reservedNumbers: MutableList<String>,
+    ): WrittenBill {
         val original = sale.original
+        val sellerId = original.employeeId
+        val write =
+            SaleWrite(
+                employee = employees.getEmployeeById(sellerId) ?: throw employeeNotFound(sellerId.toString()),
+                session = sessions.findById(sale.session.id) ?: throw sessionNotFound(sale.session.id),
+                orderItemIds =
+                    sale.storno.duplicatedFrom.values
+                        .toList(),
+                billAmount = original.billAmount.toBigDecimal(),
+                tips = sale.tips,
+                payments = sale.call.request.payments,
+                voucherRedeems = sale.call.request.voucherRedeem,
+                promotionRequests = promotionRequestsFor(original.id, sale.storno.duplicatedFrom),
+                terminal = terminal,
+                skipSessionCompletion = true,
+                rebookBasis =
+                    RebookBasis(
+                        promotionsAsOf = original.endTime,
+                        isTraining = original.isTraining,
+                        tipRecipient = original.tipRecipient,
+                    ),
+            )
         val newBill =
             try {
-                createBillInternal(
-                    employee = original.employeeId,
-                    session = sale.session,
-                    orderItems =
-                        sale.storno.duplicatedFrom.values
-                            .map { it.id.value },
-                    billAmount = original.billAmount,
-                    tips = sale.tips,
-                    paymentsRequest = sale.call.request.payments,
-                    voucherRedeems = sale.call.request.voucherRedeem,
-                    promotionRequests = original.promotionRequestsFor(sale.storno.duplicatedFrom),
-                    deviceId = sale.call.deviceId,
-                    skipSessionCompletion = true,
-                    rebookBasis =
-                        RebookBasis(
-                            promotionsAsOf = original.endTime,
-                            isTraining = original.isTraining,
-                            tipRecipient = original.tipRecipient,
-                        ),
-                )
+                writeSale(write, settings, reservedNumbers)
             } catch (e: PosException) {
                 // The tender was checked to cover billAmount − the ORIGINAL promotion amount + tip,
                 // with billAmount and tip unchanged, so a total mismatch here can only mean the
                 // re-applied promotions deduct a different amount today.
-                if (e.code == PosErrorCode.PAYMENT_TOTAL_MISMATCH) throw rebookPromotionChanged(original)
+                if (e.code == PosErrorCode.PAYMENT_TOTAL_MISMATCH) throw rebookPromotionChanged(original.billNumber)
                 throw e
             }
-        // Unreachable backstop: createBillInternal's total check already caught a different promotion
-        // amount above. Kept so a future change to that check cannot let a drifted promotion through.
-        if (newBill.promotionAmount.compareTo(original.promotionAmount) != 0) throw rebookPromotionChanged(original)
+        // Unreachable backstop: writeSale's total check already caught a different promotion amount above. Kept so a
+        // future change to that check cannot let a drifted promotion through.
+        val promotionAmount = checkNotNull(bills.findRecord(newBill.billId)) { "bill ${newBill.billId} vanished" }.promotionAmount
+        if (promotionAmount.toBigDecimal().compareTo(original.promotionAmount.toBigDecimal()) != 0) {
+            throw rebookPromotionChanged(original.billNumber)
+        }
         return newBill
     }
 
     /**
-     * The original's promotions as apply-requests for the Neubuchung, in the order they were applied;
-     * an item-specific one is re-pointed at the duplicate of the item it discounted.
+     * Bill [billId]'s promotions as apply-requests for the Neubuchung, in the order they were applied (by id); an
+     * item-specific one is re-pointed at the duplicate of the item it discounted ([duplicatedFrom]: original line id →
+     * duplicate id).
      */
-    private fun Bill.promotionRequestsFor(duplicatedFrom: Map<Long, OrderItem>): List<PromotionDto.PromotionApplyRequestDto> =
-        BillPromotion
-            .find { BillPromotionTable.billId eq this@promotionRequestsFor.id }
-            .orderBy(BillPromotionTable.id to SortOrder.ASC)
-            .map { applied ->
-                PromotionDto.PromotionApplyRequestDto(
-                    promotionId = applied.promotion.id.value,
-                    orderItemId = applied.orderItem?.let { item -> duplicatedFrom.getValue(item.id.value).id.value },
-                )
-            }
+    private fun promotionRequestsFor(
+        billId: Long,
+        duplicatedFrom: Map<Long, Long>,
+    ): List<PromotionDto.PromotionApplyRequestDto> =
+        billPromotions.byBill(billId).map { applied ->
+            PromotionDto.PromotionApplyRequestDto(
+                promotionId = applied.promotionId,
+                orderItemId = applied.orderItemId?.let(duplicatedFrom::getValue),
+            )
+        }
 
-    private fun rebookPromotionChanged(bill: Bill) =
+    private fun rebookPromotionChanged(billNumber: String) =
         PosException(
             PosErrorCode.BILL_REBOOK_PROMOTION_CHANGED,
             HttpStatusCode.Conflict,
-            "A promotion on bill ${bill.billNumber} changed since the sale; storno and bill again",
+            "A promotion on bill $billNumber changed since the sale; storno and bill again",
         )
 
-    /** The checks a Storno needs on the bill itself; runs inside the caller's transaction. */
+    /** The checks a Storno needs on the bill itself; runs inside the caller's transaction. Returns the bill's session. */
     private fun requireStornoable(
-        bill: Bill,
+        bill: BillRecord,
         action: String,
-    ): TableSession {
-        if (bill.deletingReason != null || bill.deletedBill != null) {
-            throw billAlreadyDeleted(bill.id.value.toString())
+    ): TableSessionRecord {
+        if (bill.deletingReason != null || bill.deletedBillId != null) {
+            throw billAlreadyDeleted(bill.id.toString())
         }
 
         // Round-3 KABS-1: once the business day is closed, the bill's data is
@@ -997,11 +970,11 @@ class BillServiceImpl(
         // reversedByBill on the ORIGINAL's redemptions (silently rewriting the
         // closed closing's businesscases) and its cash refund would never reach
         // the current closing's balance.
-        if (bill.zBon != null) {
+        if (bill.zbonId != null) {
             throw PosException(
                 PosErrorCode.VALIDATION_FAILED,
                 HttpStatusCode.Conflict,
-                "Cannot $action bill: business day of bill ${bill.id.value} is already closed (Z-Bon exists). " +
+                "Cannot $action bill: business day of bill ${bill.id} is already closed (Z-Bon exists). " +
                     "Book the correction as a new negative sale or Kassenbuch entry.",
             )
         }
@@ -1009,34 +982,36 @@ class BillServiceImpl(
         // 4c §9a: an issued invoice blocks the storno.
         requireNoIssuedInvoice(bill, action)
 
-        return TableSession.findById(bill.tableSession.id.value)
+        return sessions.findById(bill.tableSessionId)
             ?: throw PosException(
                 PosErrorCode.TABLE_HAS_NO_SESSION,
                 HttpStatusCode.NotFound,
-                "TableSession not found: ${bill.tableSession.id.value}",
+                "TableSession not found: ${bill.tableSessionId}",
             )
     }
 
     /** What a Storno wrote, for the caller's TSE phase and notifications. */
-    private data class StornoResult(
-        val reverseBill: Bill,
-        val processData: String,
-        /** Original billed item id → its re-billable duplicate (item-specific promotions follow it). */
-        val duplicatedFrom: Map<Long, OrderItem>,
+    private data class StornoWritten(
+        val reverseBillId: Long,
+        val reverseBillNumber: String,
+        /** The Storno Beleg's signing, its payload built from the rows as stored. */
+        val signing: BillSigning,
+        /** Original billed item id → its re-billable duplicate's id (item-specific promotions follow it). */
+        val duplicatedFrom: Map<Long, Long>,
         /**
-         * The real-table session a [StornoMode.REOPEN_FOR_REBILLING] Storno handed the items back to —
-         * re-opened if it was completed, or still live after a partial bill. Its open amount changed,
-         * so the caller announces its card. Null for [StornoMode.PLAIN], [StornoMode.REBOOK] (the
-         * Neubuchung pays the copies at once, the open amount is unchanged) and virtual tables.
+         * The card of the real table whose session a [StornoMode.REOPEN_FOR_REBILLING] Storno handed the items back
+         * to — re-opened if it was completed, or still live after a partial bill. Its open amount changed, so the
+         * caller announces it after the commit. Null for [StornoMode.PLAIN], [StornoMode.REBOOK] (the Neubuchung pays
+         * the copies at once, the open amount is unchanged) and virtual tables.
          */
-        val rebillingSession: TableSession?,
+        val card: NotificationDto.TableStatusUpdateDto?,
     )
 
     /** Why and how a Storno is booked. */
     private data class StornoContext(
         /**
-         * The Storno Beleg's number, already reserved by the caller — who releases it if the
-         * transaction fails, including at commit, which this function cannot see.
+         * The Storno Beleg's number, already reserved by the caller — who releases it after the transaction ended,
+         * committed or not (`BillNumberTracker.release` in its `finally`).
          */
         val billNumber: String,
         val freeText: String?,
@@ -1072,313 +1047,247 @@ class BillServiceImpl(
 
     /**
      * Performs a full bill Storno (Belegstorno) per DSFinV-K — see [BillService.deleteBill].
-     * Books the Storno Beleg for [bill] inside the caller's transaction: reverse bill, refunded payments,
-     * restored vouchers, negated VAT rows, and — per [StornoContext.mode] — the session reopened and/or
-     * items duplicated back to it for re-billing. Only [StornoMode.REOPEN_FOR_REBILLING] touches the
-     * table; [StornoMode.PLAIN] and [StornoMode.REBOOK] leave it and its session exactly as they are (a
-     * Zahlartwechsel re-bills at once and must not reopen a table that new guests may occupy).
+     * Books the Storno Beleg for [bill] on the caller's transaction, in this order: the reverse bill, the refunded
+     * COMPLETED payments, the restored vouchers, the negated VAT rows (in the original's id order), the original
+     * marked reversed, and — per [StornoContext.mode] — the session re-opened and/or the items duplicated back to it
+     * for re-billing. Only [StornoMode.REOPEN_FOR_REBILLING] touches the table; [StornoMode.PLAIN] and
+     * [StornoMode.REBOOK] leave it and its session exactly as they are (a Zahlartwechsel re-bills at once and must not
+     * reopen a table that new guests may occupy). The signing payload is built from the reverse bill and the refunded
+     * payments as stored, and the card after every write.
      */
-    private fun stornoWithinTx(
-        bill: Bill,
-        session: TableSession,
-        terminal: Terminal,
+    private fun stornoInTransaction(
+        bill: BillRecord,
+        session: TableSessionRecord,
+        terminal: TerminalRecord,
         context: StornoContext,
-    ): StornoResult {
-        // 3. Create reverse bill (negative amounts)
-        val reverseBill =
-            Bill.new {
-                this.employeeId = bill.employeeId
-                this.tableSession = session
-                this.billNumber = context.billNumber
-                this.billAmount = bill.billAmount.negate()
-                this.discountAmount = bill.discountAmount.negate()
-                this.promotionAmount = bill.promotionAmount.negate()
-                this.tips = bill.tips.negate()
-                this.tipRecipient = bill.tipRecipient
-                this.deletingReason = context.freeText
-                this.deletedBill = bill
-                this.paidAmount = bill.paidAmount.negate()
-                this.startTime = currentTimeStamp()
-                this.endTime = currentTimeStamp()
-                this.isTraining = bill.isTraining
-                this.stornoReason = context.category
-            }
+    ): StornoWritten {
+        val reverseBillId = insertReverseBill(bill, session, terminal, context)
+        val reverseBillNumber = context.billNumber
 
-        logger.info(
-            "${context.logTag}: reverse bill created id=${reverseBill.id.value}, number=${reverseBill.billNumber} for original bill ${bill.billNumber}, training=${reverseBill.isTraining}",
+        // Refund the bill's completed payments, restore voucher balances, and stamp their redemptions as reversed for
+        // the Z-Bon. The restore is a compare-and-set through the ledger (a training bill never debited a real
+        // balance, so it restores none).
+        val refundedIds = payments.byBill(bill.id).filter { it.paymentStatus == PaymentStatus.COMPLETED }.map { it.id }
+        payments.refund(refundedIds, reverseBillId, currentTimeStamp())
+        voucherLedger.reverseRedemptions(refundedIds, reverseBillId, restoreBalances = !bill.isTraining)
+
+        // The VAT rows, negated, in the original's id order.
+        val originalVat = vatDetails.byBill(bill.id)
+        vatDetails.insertAll(
+            originalVat.map { row ->
+                NewBillVatDetail(
+                    billId = reverseBillId,
+                    vatId = row.vatId,
+                    vatAmount = -row.vatAmount,
+                    netAmount = -row.netAmount,
+                    totalAmount = -row.totalAmount,
+                )
+            },
         )
+        logger.info("${context.logTag}: reversed ${originalVat.size} VAT details for reverse bill $reverseBillNumber")
 
-        // 4. Refund the bill's completed payments, restore voucher balances, and
-        // stamp their redemptions as reversed for the Z-Bon.
-        val refundedPayments = bill.payments.filter { it.paymentStatus == PaymentStatus.COMPLETED }
-        refundedPayments.forEach { payment ->
-            payment.paymentStatus = PaymentStatus.REFUNDED
-            payment.refundTime = currentTimeStamp()
-            payment.refundedBillId = reverseBill
+        bills.markReversed(bill.id, reverseBillNumber + " : " + context.freeText)
 
-            payment.voucherRedeem?.let { redeem ->
-                if (!bill.isTraining) {
-                    redeem.voucher?.let { voucher ->
-                        voucher.remainingValue += redeem.redeemAmount
-                        voucher.fullyRedeemedAt = null
-                    }
-                }
-                redeem.reversedByBill = reverseBill
-            }
-        }
-
-        // 5. Reverse Bill VAT Details
-        bill.vatDetails.forEach { originalVatDetail ->
-            BillVatDetail.new {
-                this.bill = reverseBill
-                this.totalAmount = originalVatDetail.totalAmount.negate()
-                this.netAmount = originalVatDetail.netAmount.negate()
-                this.vatAmount = originalVatDetail.vatAmount.negate()
-                this.vat = originalVatDetail.vat
-            }
-        }
-
-        logger.info(
-            "${context.logTag}: reversed ${bill.vatDetails.count()} VAT details for reverse bill ${reverseBill.billNumber}",
-        )
-
-        bill.deletingReason = reverseBill.billNumber + " : " + context.freeText
-
-        // 6. Collect TSE signing data
-        val stornoBonType = if (bill.isTraining) BonType.AV_TRAINING else BonType.BELEG
+        // The signing payload, from the rows as stored — what TsePendingSweeper rebuilds later. The 5th slot carries
+        // the original's non-taxable tip, negated (a pre-2026-09-16 original whose tip is a 0 % row, copied above
+        // already, contributes ZERO): the same formula DsfinvkExportServiceImpl.generateBonkopfUst uses for the
+        // Storno's key-5 row, so the signed WORM payload and the export read one formula.
+        val refunded = payments.byBill(bill.id).filter { it.id in refundedIds }
         val processData =
-            ProcessDataBuilder.build(
-                processType = ProcessType.KASSENBELEG_V1,
-                bonType = stornoBonType,
-                vatDetail = reverseBill.vatDetails.toList(),
-                payments = refundedPayments,
-                // The original's non-taxable tip, negated. A pre-2026-09-16
-                // original whose tip is a 0 % row (copied above already)
-                // contributes ZERO. SAME function
-                // DsfinvkExportServiceImpl.generateBonkopfUst calls for the
-                // storno's key-5 row, so the signed WORM payload and the
-                // export read one formula.
-                nonTaxableExtra = NonTaxableTipCarrier.outsideVatDetails(bill).negate(),
+            ProcessDataBuilder.buildKassenbeleg(
+                KassenbelegInput.forStorno(
+                    original = bill,
+                    originalVatTotals = originalVat.map { it.totalAmount.toBigDecimal() },
+                    reverseVat = vatDetails.byBill(reverseBillId),
+                    refunded = refunded,
+                ),
             )
-        reverseBill.terminal = terminal // persist so TsePendingSweeper can rebuild the signing client
 
-        // 7. Handle virtual-table (counter voucher sale) vs table-session restoration.
-        // A virtual table has no seating to hand back, so a Storno there only
-        // invalidates the voucher; a real table session is re-opened for re-billing
-        // (only in [StornoMode.REOPEN_FOR_REBILLING]).
-        val duplicated = mutableMapOf<Long, OrderItem>()
-        // Set when this storno hands items back to a real table's session for re-billing (below).
-        var rebillingSession: TableSession? = null
-        val sessionLocation = session.table.locationTypeRef
-        val billedItems = bill.items.toList()
-        val isVirtualTableBill = !sessionLocation.isTakeaway && sessionLocation.isVirtual
-
-        // Batched lookups for the loops below (replaces one itemExtras query
-        // per duplicated item and one voucher query per VOU item):
-        // one query for all snapshotted extras of the billed items, one query
-        // for all vouchers referencing them. Read-only; write order unchanged.
-        val billedItemIds = billedItems.map { it.id.value }
-        val extrasByItemId: Map<Long, List<ItemExtras>> =
-            if (billedItemIds.isEmpty()) {
-                emptyMap()
-            } else {
-                ItemExtras
-                    .find { ItemExtrasTable.orderItemId inList billedItemIds }
-                    .groupBy { it.orderItem.id.value }
-            }
-        val vouchersByItemId: Map<Long, Voucher> =
-            if (billedItemIds.isEmpty()) {
-                emptyMap()
-            } else {
-                Voucher
-                    .find { VoucherTable.orderItem inList billedItemIds }
-                    .groupBy { it.orderItem.id.value }
-                    .mapValues { (_, vouchers) -> vouchers.first() }
-            }
-
-        // A sold voucher that is not handed back for re-billing dies with the
-        // sale — unless it was already (partly) spent.
-        fun invalidateUnusedVoucher(voucher: Voucher?) {
-            if (voucher != null &&
-                voucher.status == VoucherStatus.ACTIVE &&
-                voucher.remainingValue.compareTo(voucher.originalValue) == 0
-            ) {
-                voucher.invalidate(
-                    reason = "Storno: ${reverseBill.billNumber}",
-                    source = VoucherInvalidationSource.BILL_STORNO,
-                )
-                logger.info(
-                    "${context.logTag}: invalidated voucher ${voucher.voucherNumber} for Storno without re-billing",
-                )
-            }
-        }
-
-        if (isVirtualTableBill) {
-            val voucherItem = billedItems.firstOrNull { it.product.productNumber == "VOU" }
-            invalidateUnusedVoucher(voucherItem?.let { vouchersByItemId[it.id.value] })
-            logger.info("${context.logTag}: virtual-table bill — skipped session/table restoration")
-        } else if (context.mode == StornoMode.PLAIN) {
-            // The cashier chose a plain Storno: the session stays completed, the
-            // table is untouched (it may seat new guests), and nothing is copied
-            // for re-billing. The reverse bill above already cancels the sale.
-            billedItems
-                .filter { it.product.productNumber == "VOU" }
-                .forEach { invalidateUnusedVoucher(vouchersByItemId[it.id.value]) }
-            logger.info(
-                "${context.logTag}: restoreSession=false — session ${session.id.value} left closed, no items duplicated",
-            )
-        } else {
-            if (context.mode == StornoMode.REOPEN_FOR_REBILLING) rebillingSession = session
-            if (context.mode == StornoMode.REOPEN_FOR_REBILLING && session.completed) {
-                session.completed = false
-                session.endTime = null
-
-                val table = RTable.findById(session.table.id.value)
-                table?.let {
-                    it.tableStatus = TableStatus.OCCUPIED
-                    it.currentSession = session
-                }
-
-                logger.info("${context.logTag}: session ${session.id.value} restored after bill Storno")
-            }
-
-            // 8. Duplicate order items for re-billing (DSFinV-K compliant)
-            billedItems
-                .filter { context.mode == StornoMode.REBOOK || it.order != null || it.duplicatedFromBill != null }
-                .forEach { originalItem ->
-                    val extras = extrasByItemId[originalItem.id.value].orEmpty()
-
-                    val newItem =
-                        OrderItem.new {
-                            this.order = null
-                            this.session = originalItem.session
-                            this.bill = null
-                            this.product = originalItem.product
-                            this.unitPrice = originalItem.unitPrice
-                            this.finalPrice = originalItem.finalPrice
-                            this.itemStatus = ItemStatus.OPEN
-                            this.vat = originalItem.vat
-                            this.discount = originalItem.discount
-                            this.customPrice = originalItem.customPrice
-                            this.takeAway = originalItem.takeAway
-                            this.transferred = originalItem.transferred
-                            this.sideNotes = originalItem.sideNotes
-                            this.duplicatedFromBill = bill
-                        }
-
-                    // Copy snapshotted option rows onto the duplicated item.
-                    extras.forEach { extra ->
-                        ItemExtrasTable.insert {
-                            it[orderItemId] = newItem.id.value
-                            it[productExtrasId] = extra.productExtras?.id?.value
-                            it[optionNameSnapshot] = extra.optionNameSnapshot
-                            it[priceDeltaSnapshot] = extra.priceDeltaSnapshot
-                            it[groupNameSnapshot] = extra.groupNameSnapshot
-                            it[quantity] = extra.quantity
-                        }
-                    }
-
-                    if (originalItem.product.productNumber == "VOU") {
-                        val voucher = vouchersByItemId[originalItem.id.value]
-                        if (voucher != null) {
-                            voucher.orderItem = newItem
-                            logger.info(
-                                "${context.logTag}: re-linked voucher ${voucher.voucherNumber} to duplicated item ${newItem.id.value}",
-                            )
-                        }
-                    }
-
-                    duplicated[originalItem.id.value] = newItem
-                }
-
-            logger.info(
-                "${context.logTag}: duplicated ${duplicated.size} items from canceled bill ${bill.billNumber} for re-billing (skipped ${billedItems.size - duplicated.size} order-less items)",
-            )
-        }
-
-        logger.info(
-            "${context.logTag}: completed original=${bill.billNumber}, reverse=${reverseBill.billNumber}",
-        )
-
-        return StornoResult(
-            reverseBill = reverseBill,
-            processData = processData,
-            duplicatedFrom = duplicated,
-            rebillingSession = rebillingSession,
+        val handBack = handBackItems(bill, session, context)
+        logger.info("${context.logTag}: completed original=${bill.billNumber}, reverse=$reverseBillNumber")
+        return StornoWritten(
+            reverseBillId = reverseBillId,
+            reverseBillNumber = reverseBillNumber,
+            signing =
+                BillSigning(
+                    billId = reverseBillId,
+                    billNumber = reverseBillNumber,
+                    processData = processData,
+                    clientId = terminal.clientId,
+                    logTag = context.logTag,
+                    isReversal = true,
+                ),
+            duplicatedFrom = handBack.duplicatedFrom,
+            card = handBack.card,
         )
     }
 
-    /** Phase 2 of every bill write: which bill to sign, with what, and how to name it in logs. */
-    private data class BillSigning(
-        val billId: Long,
-        val billNumber: String,
-        val processData: String,
-        val clientId: String,
-        /** Prefix for log lines, e.g. `BillServiceImpl.createBill`. */
-        val logTag: String,
-        /** A Storno Beleg: logged as "reversal", and the FAIL-mode error says "reversal bill". */
-        val isReversal: Boolean = false,
-    )
+    /**
+     * The Storno Beleg's row: the original's amounts negated, its seller, tip recipient and training flag, the reason,
+     * and [terminal], persisted so TsePendingSweeper can rebuild the signing client. Returns its id.
+     */
+    private fun insertReverseBill(
+        bill: BillRecord,
+        session: TableSessionRecord,
+        terminal: TerminalRecord,
+        context: StornoContext,
+    ): Long {
+        val reverseBillId =
+            bills.insert(
+                NewBill(
+                    billNumber = context.billNumber,
+                    employeeId = bill.employeeId,
+                    tipRecipient = bill.tipRecipient,
+                    tableSessionId = session.id,
+                    billAmount = -bill.billAmount,
+                    discountAmount = -bill.discountAmount,
+                    promotionAmount = -bill.promotionAmount,
+                    paidAmount = -bill.paidAmount,
+                    tips = -bill.tips,
+                    startTime = currentTimeStamp(),
+                    endTime = currentTimeStamp(),
+                    isTraining = bill.isTraining,
+                    terminalId = terminal.id,
+                    deletedBillId = bill.id,
+                    deletingReason = context.freeText,
+                    stornoReason = context.category,
+                ),
+            )
+        logger.info(
+            "${context.logTag}: reverse bill created id=$reverseBillId, number=${context.billNumber} for original bill ${bill.billNumber}, training=${bill.isTraining}",
+        )
+        return reverseBillId
+    }
 
-    /** How [signBillOrQueue] ended when it did not throw. */
-    private data class SignOrQueueResult(
-        /** Signed online; the bill row now carries its TSE transaction. */
-        val signed: Boolean,
-        /** Handed to the Nachsignierung queue per the TSE failure policy. */
-        val enqueued: Boolean,
+    /** What a Storno did with the billed items: the duplicates it made, and the card of the table it re-opened. */
+    private data class HandBack(
+        val duplicatedFrom: Map<Long, Long>,
+        val card: NotificationDto.TableStatusUpdateDto?,
     )
 
     /**
-     * Phase 2 of every bill write: sign [BillSigning.processData] for the bill, or queue it per the TSE
-     * failure policy. Runs after the Phase-1 commit. The fiscal/registration guard is enforced
-     * FAIL-FAST at the top of Phase 1 (pre-commit, before the bill was even created) — see
-     * TransactionSigningGuard; a check here could no longer roll back a committed bill.
+     * The virtual-table (counter voucher sale) vs table-session part of a Storno. A virtual table has no seating to
+     * hand back, so a Storno there only invalidates the voucher; a [StornoMode.PLAIN] Storno leaves the session
+     * closed and invalidates unused sold vouchers; otherwise the items are duplicated back to the session (DSFinV-K
+     * compliant re-billing), and a [StornoMode.REOPEN_FOR_REBILLING] Storno re-opens a completed session and its
+     * table and returns the table's card, built after the items were re-added so its open amount is the restored one.
      */
-    private suspend fun signBillOrQueue(signing: BillSigning): SignOrQueueResult {
-        val logNoun = if (signing.isReversal) "reversal" else "bill"
-        val signingRequest =
-            SaleSigningRequest(
-                kind = SaleSigningKind.RECEIPT,
-                processData = signing.processData,
-                referenceId = signing.billId.toString(),
-                clientId = signing.clientId,
-                // Every bill write — a reversal too — is a BILL: the CANCELLATION consumer parses
-                // the reference as OrderItem ids and would never link a storno Beleg — leaving it
-                // permanently „TSE-Signierung ausstehend" after Nachsignieren (audit H9).
-                entityType = TseEntityType.BILL,
-            )
-        val decision = saleSigning.attempt(signingRequest)
-        val signedTx = decision.transaction
+    private fun handBackItems(
+        bill: BillRecord,
+        session: TableSessionRecord,
+        context: StornoContext,
+    ): HandBack {
+        val table = checkNotNull(tables.findById(session.tableId)) { "session ${session.id} points at missing table ${session.tableId}" }
+        val billedItems = orderItems.byBills(listOf(bill.id))
+        // Batched lookups: one query for all snapshotted extras of the billed items, one for all vouchers
+        // referencing them. Read-only; write order unchanged.
+        val billedItemIds = billedItems.map { it.id }
+        val extrasByItemId = orderItems.extrasOf(billedItemIds)
+        val vouchersByItemId: Map<Long, VoucherRecord> = voucherLedger.vouchersForItems(billedItemIds)
 
-        dbQuery {
-            val bill = Bill.findById(signing.billId)!!
-            if (signedTx != null) bill.tseTransaction = signedTx
-            bill.tseSigningStatus = decision.status
-        }
-
-        if (decision.enqueue) {
-            try {
-                saleSigning.enqueue(signingRequest, decision)
-            } catch (eq: PosException) {
-                logger.error(
-                    "${signing.logTag}: failed to queue $logNoun ${signing.billNumber}: code=${eq.code} msg=${eq.message}",
-                    eq,
-                )
-                dbQuery { Bill.findById(signing.billId)!!.tseSigningStatus = TseSigningStatus.PENDING }
+        // A sold voucher that is not handed back for re-billing dies with the sale — unless it was already (partly)
+        // spent.
+        fun invalidateUnusedVoucher(voucher: VoucherRecord?) {
+            if (voucher != null &&
+                voucherLedger.invalidateIfUnused(voucher.id, "Storno: ${context.billNumber}", VoucherInvalidationSource.BILL_STORNO)
+            ) {
+                logger.info("${context.logTag}: invalidated voucher ${voucher.voucherNumber} for Storno without re-billing")
             }
         }
 
-        decision.rethrow?.let {
-            logger.error("${signing.logTag}: TSE signing failed for $logNoun ${signing.billNumber}, FAIL mode", it)
-            val subject = if (signing.isReversal) "reversal bill" else "bill"
-            throw PosException(
-                PosErrorCode.TSE_SIGNING_FAILED,
-                HttpStatusCode.ServiceUnavailable,
-                "TSE signing failed for $subject ${signing.billNumber}",
-            )
+        if (!table.isTakeaway && table.isVirtual) {
+            val voucherItem = billedItems.firstOrNull { it.productNumber == "VOU" }
+            invalidateUnusedVoucher(voucherItem?.let { vouchersByItemId[it.id] })
+            logger.info("${context.logTag}: virtual-table bill — skipped session/table restoration")
+            return HandBack(emptyMap(), card = null)
+        }
+        if (context.mode == StornoMode.PLAIN) {
+            // The cashier chose a plain Storno: the session stays completed, the table is untouched (it may seat new
+            // guests), and nothing is copied for re-billing. The reverse bill already cancels the sale.
+            billedItems
+                .filter { it.productNumber == "VOU" }
+                .forEach { invalidateUnusedVoucher(vouchersByItemId[it.id]) }
+            logger.info("${context.logTag}: restoreSession=false — session ${session.id} left closed, no items duplicated")
+            return HandBack(emptyMap(), card = null)
         }
 
-        return SignOrQueueResult(signed = signedTx != null, enqueued = decision.enqueue)
+        val reopening = context.mode == StornoMode.REOPEN_FOR_REBILLING
+        if (reopening && session.completed) {
+            sessions.reopen(session.id)
+            tables.occupy(session.tableId, session.id)
+            logger.info("${context.logTag}: session ${session.id} restored after bill Storno")
+        }
+
+        val duplicated = linkedMapOf<Long, Long>()
+        billedItems
+            .filter { context.mode == StornoMode.REBOOK || it.orderId != null || it.duplicatedFromBillId != null }
+            .forEach { originalItem ->
+                val duplicateId = duplicateItem(bill.id, originalItem, extrasByItemId[originalItem.id].orEmpty())
+                if (originalItem.productNumber == "VOU") {
+                    vouchersByItemId[originalItem.id]?.let { voucher ->
+                        voucherLedger.relink(voucher.id, duplicateId)
+                        logger.info("${context.logTag}: re-linked voucher ${voucher.voucherNumber} to duplicated item $duplicateId")
+                    }
+                }
+                duplicated[originalItem.id] = duplicateId
+            }
+        logger.info(
+            "${context.logTag}: duplicated ${duplicated.size} items from canceled bill ${bill.billNumber} for re-billing (skipped ${billedItems.size - duplicated.size} order-less items)",
+        )
+
+        // Built after the items were re-added, so the card's open amount is the restored one. The floor plans kept
+        // showing the table "Frei" until a restart (E2E-2026-09-18 #11), and a reopen into a session that was still
+        // open (partial bill) kept the old amount on every card (emu18 NOTE-g).
+        val card =
+            if (reopening) {
+                val now = checkNotNull(tables.findById(session.tableId)) { "table ${session.tableId} vanished" }
+                cards.card(now.id, now.tableStatus, owner = session.employeeId, session = session.toCardRef())
+            } else {
+                null
+            }
+        return HandBack(duplicated, card)
+    }
+
+    /**
+     * An OPEN, order-less copy of [original] on its session for re-billing, marked as duplicated from bill
+     * [billId], with its snapshotted options copied (their `group_id` is not copied, as before). Returns its id.
+     */
+    private fun duplicateItem(
+        billId: Long,
+        original: OrderItemRecord,
+        extras: List<ItemExtraRecord>,
+    ): Long {
+        val duplicateId =
+            orderItems.insert(
+                NewOrderItem(
+                    orderId = null,
+                    sessionId = original.sessionId,
+                    productId = original.productId,
+                    unitPrice = original.unitPrice,
+                    finalPrice = original.finalPrice,
+                    vatId = original.vatId,
+                    discount = original.discount,
+                    customPrice = original.customPrice,
+                    takeAway = original.takeAway,
+                    sideNotes = original.sideNotes,
+                    duplicatedFromBillId = billId,
+                    transferred = original.transferred,
+                ),
+            )
+        orderItems.insertExtras(
+            extras.map { extra ->
+                NewItemExtra(
+                    orderItemId = duplicateId,
+                    productExtrasId = extra.productExtrasId,
+                    optionName = extra.optionName,
+                    priceDelta = extra.priceDelta,
+                    groupName = extra.groupName,
+                    groupId = null,
+                    quantity = extra.quantity,
+                )
+            },
+        )
+        return duplicateId
     }
 
     override suspend fun getBillSummaries(
@@ -1386,8 +1295,10 @@ class BillServiceImpl(
         limit: Int,
         includeDeleted: Boolean,
     ): List<BillDto.BillSummaryDto> =
-        dbQuery {
-            repository.findWithPagination(offset, limit, includeDeleted).toSummaryDtos(invoices)
+        tx.run {
+            val page = bills.search(BillSearchFilter(includeDeleted = includeDeleted, offset = offset.toLong(), limit = limit))
+            val relations = relationLoader.load(page.map { it.id }, invoices)
+            views.viewsOf(page).map { it.toSummaryDto(relations.getValue(it.id)) }
         }
 
     override suspend fun searchBills(
@@ -1407,36 +1318,33 @@ class BillServiceImpl(
         // now raised before a negative value reaches the SQL OFFSET/LIMIT.
         require(offset >= 0) { "Requested element count $offset is less than zero." }
         require(limit >= 0) { "Requested element count $limit is less than zero." }
-        return dbQuery {
-            val parsedTipRecipient =
-                tipRecipient?.let {
-                    try {
-                        TipRecipient.valueOf(it)
-                    } catch (e: Exception) {
-                        throw PosException(
-                            PosErrorCode.VALIDATION_FAILED,
-                            HttpStatusCode.BadRequest,
-                            "Invalid tipRecipient: expected EMPLOYEE or OWNER, got $it",
-                        )
-                    }
+        val parsedTipRecipient =
+            tipRecipient?.let {
+                try {
+                    TipRecipient.valueOf(it)
+                } catch (e: Exception) {
+                    throw PosException(
+                        PosErrorCode.VALIDATION_FAILED,
+                        HttpStatusCode.BadRequest,
+                        "Invalid tipRecipient: expected EMPLOYEE or OWNER, got $it",
+                    )
                 }
-
-            val bills =
-                repository.searchBills(
-                    employeeId = employeeId,
-                    tableSessionId = tableSessionId,
-                    startDate = startDate,
-                    endDate = endDate,
-                    minAmount = minAmount,
-                    maxAmount = maxAmount,
-                    tipRecipient = parsedTipRecipient,
-                    includeDeleted = includeDeleted,
-                    offset = offset.toLong(),
-                    limit = limit,
-                    includeTraining = includeTraining,
-                )
-            bills.toResponseDtos(invoices)
-        }
+            }
+        val filter =
+            BillSearchFilter(
+                employeeId = employeeId?.let(UUID::fromString),
+                tableSessionId = tableSessionId,
+                start = startDate,
+                end = endDate,
+                minAmount = minAmount,
+                maxAmount = maxAmount,
+                tipRecipient = parsedTipRecipient,
+                includeDeleted = includeDeleted,
+                includeTraining = includeTraining,
+                offset = offset.toLong(),
+                limit = limit,
+            )
+        return tx.run { responsesOf(bills.search(filter), withNote = false) }
     }
 
     override suspend fun getBillStatistics(
@@ -1444,15 +1352,15 @@ class BillServiceImpl(
         endDate: LocalDateTime,
         includeDeleted: Boolean,
     ): BillDto.BillStatisticsDto =
-        dbQuery {
-            val allBills = repository.findByDateRange(startDate, endDate)
-            val bills = if (includeDeleted) allBills else allBills.filter { it.deletingReason == null }
+        tx.run {
+            val inWindow = bills.search(BillSearchFilter(start = startDate, end = endDate, includeDeleted = includeDeleted))
 
-            val totalRevenue = repository.getTotalRevenue(startDate, endDate, includeDeleted)
-            val totalTips = repository.getTotalTips(startDate, endDate, includeDeleted)
-            val totalCount = repository.countByDateRange(startDate, endDate, includeDeleted)
-            val deletedCount = bills.count { it.deletedBill != null }.toLong()
-            val voucherCount = bills.flatMap { bill -> bill.payments.mapNotNull { it.voucherRedeem } }.count().toLong()
+            // Summed exactly in Kotlin (BigDecimal), never in SQL.
+            val totalRevenue = inWindow.fold(BigDecimal.ZERO) { sum, bill -> sum + bill.billAmount.toBigDecimal() }
+            val totalTips = inWindow.fold(BigDecimal.ZERO) { sum, bill -> sum + bill.tips.toBigDecimal() }
+            val totalCount = inWindow.size.toLong()
+            val deletedCount = inWindow.count { it.deletedBillId != null }.toLong()
+            val voucherCount = views.redemptionCountOf(inWindow.map { it.id }).toLong()
 
             val averageAmount =
                 if (totalCount > 0) {
@@ -1461,18 +1369,6 @@ class BillServiceImpl(
                     BigDecimal.ZERO
                 }
 
-            val billsByEmployee =
-                bills
-                    .groupBy {
-                        it.employeeId.id.value
-                            .toString()
-                    }.mapValues { it.value.size.toLong() }
-
-            val billsByTipRecipient =
-                bills
-                    .groupBy { it.tipRecipient.name }
-                    .mapValues { it.value.size.toLong() }
-
             BillDto.BillStatisticsDto(
                 totalBills = totalCount,
                 totalRevenue = formatDecimal(totalRevenue),
@@ -1480,145 +1376,574 @@ class BillServiceImpl(
                 averageBillAmount = formatDecimal(averageAmount),
                 deletedBills = deletedCount,
                 billsWithVouchers = voucherCount,
-                billsByEmployee = billsByEmployee,
-                billsByTipRecipient = billsByTipRecipient,
+                billsByEmployee = inWindow.groupBy { it.employeeId.toString() }.mapValues { it.value.size.toLong() },
+                billsByTipRecipient = inWindow.groupBy { it.tipRecipient.name }.mapValues { it.value.size.toLong() },
             )
         }
 
-    private fun redeemVoucher(
-        payment: Payment,
-        dto: VoucherDto.RedeemVoucherRequestDto,
-    ) {
-        val voucher =
-            if (dto.voucherSource == VoucherSourceType.INTERNAL) {
-                // Lock the voucher row to prevent concurrent redemptions from reading the same balance
-                Voucher
-                    .find { VoucherTable.voucherNumber eq dto.voucherNumber }
-                    .forUpdate()
-                    .firstOrNull()
-                    ?: throw PosException(
-                        PosErrorCode.VOUCHER_NOT_FOUND,
-                        HttpStatusCode.NotFound,
-                        "Voucher not found: ${dto.voucherNumber}",
+    /** One payment [writeSale] booked, in request order. */
+    private data class BookedPayment(
+        val id: Long,
+        val type: PaymentTypeRecord,
+        val amount: BigDecimal,
+    )
+
+    /** One promotion [writeSale] applied: its row and what it deducted (before a cap). */
+    private data class AppliedPromotion(
+        val id: Long,
+        val deducted: BigDecimal,
+    )
+
+    /**
+     * Writes one sale on the caller's write transaction and returns what its commit hands on: the signing payload,
+     * built from the stored rows, and the table card, built after the writes. Nothing here leaves the database: the
+     * card is sent and the bill signed by [completeWritten], after the commit. The bill number drawn is added to
+     * [reserved], which the caller releases after the transaction ended. Checks, exceptions and writes run in this
+     * order: the bill row; the empty-items refusal; the lines (locked, checked, then PAID); the discount, payments,
+     * voucher redemptions and promotions; the total check; the VAT rows and totals and the VAT-sum invariant; the
+     * session completion or the partial card.
+     *
+     * Lock order (project-wide TABLE before SESSION; the sale's caller holds the first two, the rebook's caller holds
+     * neither — it leaves the table and the session as they are, see [rebookWithinTx]):
+     *  1. `r_table` (`RTableRepository.lockRow`), after an unlocked read of the session's table id;
+     *  2. `table_session` (`TableSessionRepository.lockRow`, value-neutral);
+     *  3. the month's `bill_number_sequence` row (the allocator's increment), and `EcrLocks.BILL_NUMBER_SEED` only when
+     *     the month row is missing;
+     *  4. the `t_order_item` rows ([OrderItemRepository.lockForBill]);
+     *  5. `voucher` rows (the ledger's compare-and-set `UPDATE`).
+     *
+     * The bill never takes the rotation lock, 1003 or 1004. Order creation takes `r_table` first too, and writes it, so
+     * the two meet on the table row; under REPEATABLE_READ the bill's table lock fails with a serialization error when
+     * an order committed after its snapshot, and the retry sees the order's OPEN lines.
+     */
+    fun writeSale(
+        sale: SaleWrite,
+        settings: BillWriteSettings,
+        reserved: MutableList<String>,
+    ): WrittenBill {
+        val employee = sale.employee
+        val session = sale.session
+        val basis = sale.rebookBasis
+
+        // 1. The bill row, under a freshly drawn number. Training mode from the employee — or, on a Zahlartwechsel,
+        // from the original, whatever the seller's training mode is today; likewise the tip recipient.
+        val billNumber = generateAndReserveBillNumber().also { reserved += it }
+        val isTraining = basis?.isTraining ?: employee.trainingMode
+        val tipRecipient = basis?.tipRecipient ?: if (employee.role != EmployeeRole.ADMIN) TipRecipient.EMPLOYEE else TipRecipient.OWNER
+        val billId =
+            bills.insert(
+                NewBill(
+                    billNumber = billNumber,
+                    employeeId = employee.id,
+                    tipRecipient = tipRecipient,
+                    tableSessionId = session.id,
+                    billAmount = sale.billAmount.toDecimal(),
+                    discountAmount = Decimal.ZERO,
+                    promotionAmount = Decimal.ZERO,
+                    paidAmount = Decimal.ZERO,
+                    tips = sale.tips.toDecimal(),
+                    startTime = session.startTime,
+                    endTime = currentTimeStamp(),
+                    isTraining = isTraining,
+                    // Persisted so TsePendingSweeper can rebuild the signing client.
+                    terminalId = sale.terminal.id,
+                ),
+            )
+        logger.info("BillServiceImpl.writeSale: bill created id=$billId, number=$billNumber, training=$isTraining")
+
+        // 2. The lines
+        if (sale.orderItemIds.isEmpty()) {
+            throw PosException(PosErrorCode.ORDER_HAS_NO_ITEMS, HttpStatusCode.BadRequest, "Order items cannot be empty")
+        }
+        val items = lockedOpenItems(sale.orderItemIds, session.id)
+        orderItems.markPaid(items.map { it.id }, billId)
+
+        // 3. The discount granted on the lines
+        val totalDiscount =
+            items
+                .filter { it.discount.toBigDecimal() < BigDecimal.ONE }
+                .sumOf { it.unitPrice.toBigDecimal() - it.finalPrice.toBigDecimal() }
+
+        // 4. The payments, then the voucher legs among them
+        if (sale.payments.isEmpty()) throw validationFailed("At least one payment must be provided")
+        val booked =
+            sale.payments.map { dto ->
+                // A deactivated tender takes no new money (MD-06); its historic payments are untouched.
+                val type = requireActivePaymentType(types, dto.paymentTypeId)
+                val amount = toBigDecimal(dto.amount)
+                val id =
+                    payments.insert(
+                        NewPayment(
+                            billId = billId,
+                            paymentTypeId = type.id,
+                            amount = amount.toDecimal(),
+                            status = PaymentStatus.COMPLETED,
+                            paymentTime = currentTimeStamp(),
+                            currency = settings.currency,
+                            // Frozen here, never read live: editing the type later must not reclassify this settlement
+                            // (slice 4c, spec §3.2).
+                            createsReceivable = type.createsReceivable,
+                        ),
                     )
-            } else {
-                null
+                BookedPayment(id, type, amount)
             }
-
-        val redeemAmount = toBigDecimal(dto.redeemedAmount)
-
-        // Round-3 INV-F4: the voucher redemption is ONE event with two DB representations —
-        // the tender side (Payment.amount, netted into UMS_BRUTTO / transactions_vat) and the
-        // Bonpos side (VoucherRedeem.redeemAmount, emitted into lines.csv / lines_vat /
-        // businesscases). They are linked only by convention, so a request that pairs a
-        // voucher payment of e.g. 20.00 with redeemedAmount=15.00 passes every bill guard
-        // (paid-total uses Payment.amount only) yet splits the two export files. Reject the
-        // divergence here — this is the single choke point billing routes through.
-        if (redeemAmount.compareTo(payment.amount) != 0) {
-            throw PosException(
-                PosErrorCode.VALIDATION_FAILED,
-                HttpStatusCode.UnprocessableEntity,
-                "Voucher redeemedAmount ($redeemAmount) must equal the voucher payment amount " +
-                    "(${payment.amount}) — they are two representations of ONE redemption (round-3 INV-F4)",
+        val voucherPayments = booked.filter { it.type.isVoucher }
+        if (voucherPayments.size != sale.voucherRedeems.size) {
+            throw validationFailed(
+                "Number of voucher payments (${voucherPayments.size}) does not match number of voucher redemptions (${sale.voucherRedeems.size})",
             )
         }
+        voucherPayments.zip(sale.voucherRedeems).forEach { (payment, dto) -> redeemVoucher(payment, dto, isTraining) }
 
-        // Validate sufficient balance before deduction (under row lock)
-        if (voucher != null && !payment.bill.isTraining) {
-            if (voucher.remainingValue < redeemAmount) {
+        // 4b. Promotional vouchers (Aktionsgutscheine)
+        val promotion = applyPromotions(PromotionContext(sale, billId, items, employee.id))
+
+        // 5. The total check
+        val paidAmount = booked.fold(BigDecimal.ZERO) { sum, payment -> sum + payment.amount }
+        val totalAmount = sale.billAmount - promotion.total + sale.tips
+        if (totalAmount.compareTo(paidAmount) != 0) {
+            throw paymentTotalMismatch(totalAmount.toPlainString(), paidAmount.toPlainString())
+        }
+
+        // 6. The VAT rows, the totals, the VAT-sum invariant
+        val vatRows = vatRowsOf(VatBasis(billId, items, promotion, tipRecipient, sale.tips))
+        vatDetails.insertAll(vatRows)
+        bills.setTotals(billId, totalDiscount.toDecimal(), promotion.total.toDecimal(), paidAmount.toDecimal(), currentTimeStamp())
+        requireVatSumBalances(vatRows, paidAmount, tipRecipient, sale.tips)
+
+        // 7. The session: completed when no line is left OPEN, else the partial card
+        val card = if (sale.skipSessionCompletion) null else sessionCardAfterSale(session, employee)
+
+        // 8. The signing payload, from the rows as stored — what TsePendingSweeper rebuilds later.
+        val stored = checkNotNull(bills.findRecord(billId)) { "bill $billId vanished in its own transaction" }
+        val processData =
+            ProcessDataBuilder.buildKassenbeleg(KassenbelegInput.forSale(stored, vatDetails.byBill(billId), payments.byBill(billId)))
+        logger.info("BillServiceImpl.createBill: bill created id=$billId, number=$billNumber")
+        return WrittenBill(
+            billId = billId,
+            billNumber = billNumber,
+            signing =
+                BillSigning(
+                    billId = billId,
+                    billNumber = billNumber,
+                    processData = processData,
+                    clientId = sale.terminal.clientId,
+                    logTag = "BillServiceImpl.createBill",
+                ),
+            card = card,
+        )
+    }
+
+    /**
+     * The lines [ids] of session [sessionId], row-locked in one statement and checked in request order: 404
+     * `ITEM_NOT_IN_SESSION` for a line of another session or none, 409 `ITEM_NOT_OPEN` for a line that is not OPEN —
+     * a line named twice is PAID by its first mention, as before.
+     */
+    private fun lockedOpenItems(
+        ids: List<Long>,
+        sessionId: Long,
+    ): List<OrderItemRecord> {
+        orderItems.lockForBill(ids, sessionId)
+        val inSession = orderItems.findByIds(ids).filter { it.sessionId == sessionId }.associateBy { it.id }
+        val items = mutableListOf<OrderItemRecord>()
+        ids.forEach { itemId ->
+            val item =
+                inSession[itemId]
+                    ?: throw PosException(
+                        PosErrorCode.ITEM_NOT_IN_SESSION,
+                        HttpStatusCode.NotFound,
+                        "OrderItem $itemId not found in session $sessionId",
+                    )
+            val status = if (items.any { it.id == itemId }) ItemStatus.PAID else item.itemStatus
+            if (status != ItemStatus.OPEN) {
                 throw PosException(
-                    PosErrorCode.PAYMENT_AMOUNT_INVALID,
-                    HttpStatusCode.BadRequest,
-                    "Insufficient voucher balance: remaining=${voucher.remainingValue}, requested=$redeemAmount",
+                    PosErrorCode.ITEM_NOT_OPEN,
+                    HttpStatusCode.Conflict,
+                    "Order item $itemId must be in OPEN status, current status: $status",
                 )
             }
+            items += item
+        }
+        return items
+    }
+
+    /** What the promotions of one sale are applied to. */
+    private data class PromotionContext(
+        val sale: SaleWrite,
+        val billId: Long,
+        val items: List<OrderItemRecord>,
+        val appliedBy: UUID,
+    )
+
+    /** The promotions applied to one sale: the bill's (capped) total and each item-specific deduction by line. */
+    private data class AppliedPromotions(
+        val total: BigDecimal,
+        val itemDeductions: Map<Long, BigDecimal>,
+    )
+
+    /**
+     * Applies the sale's promotions, ITEM_SPECIFIC first, then BILL_WIDE, writing one `bill_promotion` row each; a
+     * Zahlartwechsel ([SaleWrite.rebookBasis]) checks them as of the original's close. When the deductions exceed the
+     * bill amount, the total is capped and the rows scaled to it (Round-3 INV-F3).
+     */
+    @OptIn(TestOnlyApi::class) // scaleDeductionsToCap: same-file production use of the test-visible helper
+    private fun applyPromotions(context: PromotionContext): AppliedPromotions {
+        val sale = context.sale
+        val requests = sale.promotionRequests
+        if (requests.isEmpty()) return AppliedPromotions(BigDecimal.ZERO, emptyMap())
+        val basis = sale.rebookBasis
+        val now = basis?.promotionsAsOf ?: currentTimeStamp()
+
+        // Batch-fetch all referenced promotions in one query. Missing ids still fail lazily below so the first
+        // offending entry in request order produces the same validation error as before.
+        val promotionsById = promotions.findByIds(requests.map { it.promotionId }.distinct())
+        requireCombinable(requests, promotionsById, basis)
+
+        var totalPromotionAmount = BigDecimal.ZERO
+        val itemPromotionDeductions = mutableMapOf<Long, BigDecimal>() // orderItemId -> deduction
+        // Round-3 INV-F3: keep the created rows so, if the cap engages below, their deduction can be scaled to match
+        // the capped bill.promotionAmount.
+        val applied = mutableListOf<AppliedPromotion>()
+
+        // Apply ITEM_SPECIFIC promotions first, then BILL_WIDE
+        val sorted =
+            requests.sortedBy { req ->
+                val promo = promotionsById[req.promotionId] ?: throw promotionRefused(validationFailed("Promotion not found: ${req.promotionId}"), basis)
+                if (promo.scope == PromotionScope.ITEM_SPECIFIC) 0 else 1
+            }
+
+        for (req in sorted) {
+            val promotion = promotionsById[req.promotionId] ?: throw promotionRefused(validationFailed("Promotion not found: ${req.promotionId}"), basis)
+            requireApplicable(promotion, req, sorted, now, basis)
+
+            val discountValue = promotion.discountValue.toBigDecimal()
+            val deductedAmount: BigDecimal =
+                when (promotion.scope) {
+                    PromotionScope.ITEM_SPECIFIC -> {
+                        val targetItemId =
+                            req.orderItemId ?: throw promotionRefused(validationFailed("orderItemId required for ITEM_SPECIFIC promotion"), basis)
+                        val targetItem =
+                            context.items.firstOrNull { it.id == targetItemId }
+                                ?: throw validationFailed("Order item $targetItemId not found in bill items")
+                        val targetProductId =
+                            promotion.targetProductId
+                                ?: throw promotionRefused(validationFailed("ITEM_SPECIFIC promotion ${promotion.name} has no target product"), basis)
+                        if (targetItem.productId != targetProductId) {
+                            throw promotionRefused(validationFailed("Order item product does not match promotion target product"), basis)
+                        }
+                        val finalPrice = targetItem.finalPrice.toBigDecimal()
+
+                        // Stacked item promotions never take an item below zero: each deduction is bounded by what the
+                        // promotions applied to this item EARLIER in the request left on it (ItemPromotionCap, the
+                        // till's rule too), not by the whole finalPrice — two 8.00 promotions on a 10.00 item used to
+                        // deduct 16.00 and sign a negative VAT row. The base is unchanged (a percentage is still of
+                        // finalPrice), so a bill whose promotions never overlapped deducts exactly what it did before;
+                        // one that finds nothing left deducts 0 and keeps its row.
+                        val uncapped =
+                            when (promotion.discountType) {
+                                DiscountType.FIXED_AMOUNT -> discountValue
+                                // TSER-3: a promotion deduction is a TERMINAL monetary amount, not an intermediate to
+                                // be apportioned — it lands verbatim in the printed Beleg, in
+                                // BillPromotion.deductedAmount, and via `groupTotal -= deduction` in a signed
+                                // BillVatDetail bucket. Anhang I requires the signed Umsätze to carry EXACTLY two
+                                // decimals and to match the printed Beleg, and fmtAmount truncates (DOWN), so a scale-4
+                                // deduction left a sub-cent the truncation dropped. HALF_UP here matches the printed
+                                // Beleg and makes the bucket scale-2 by construction, so DOWN and HALF_UP agree on
+                                // every surface. BILL_WIDE rounds the same way: its scale-4 deduction made the bill
+                                // total (26.7120) unpayable in cents.
+                                DiscountType.PERCENTAGE -> (finalPrice * discountValue / BigDecimal(100)).setScale(2, RoundingMode.HALF_UP)
+                                DiscountType.FREE_ITEM -> finalPrice
+                            }
+                        val alreadyDeducted = itemPromotionDeductions[targetItemId] ?: BigDecimal.ZERO
+                        val capped =
+                            ItemPromotionCap
+                                .cap(
+                                    deduction = uncapped.toDecimal(),
+                                    itemPrice = finalPrice.toDecimal(),
+                                    alreadyDeducted = alreadyDeducted.toDecimal(),
+                                ).toPlainString()
+                                .toBigDecimal()
+                        itemPromotionDeductions[targetItemId] = alreadyDeducted + capped
+                        capped
+                    }
+                    PromotionScope.BILL_WIDE -> {
+                        val remainingBillTotal = sale.billAmount - totalPromotionAmount
+                        when (promotion.discountType) {
+                            DiscountType.FIXED_AMOUNT -> minOf(discountValue, remainingBillTotal)
+                            DiscountType.PERCENTAGE -> (remainingBillTotal * discountValue / BigDecimal(100)).setScale(2, RoundingMode.HALF_UP)
+                            DiscountType.FREE_ITEM -> throw validationFailed("FREE_ITEM not supported for BILL_WIDE scope")
+                        }
+                    }
+                }
+
+            // The bill_promotion audit row
+            val rowId =
+                billPromotions.insert(
+                    NewBillPromotion(
+                        billId = context.billId,
+                        promotionId = promotion.id,
+                        orderItemId = req.orderItemId?.let { id -> context.items.first { it.id == id }.id },
+                        deductedAmount = deductedAmount.toDecimal(),
+                        appliedBy = context.appliedBy,
+                        appliedAt = currentTimeStamp(),
+                    ),
+                )
+            applied += AppliedPromotion(rowId, deductedAmount)
+            totalPromotionAmount += deductedAmount
         }
 
-        val redeem =
-            VoucherRedeem.new {
-                this.payment = payment
-                this.voucher = voucher
-                this.redeemAmount = redeemAmount
-                this.redeemedAt = currentTimeStamp()
-                this.voucherType = dto.voucherSource
-                this.voucherNumber = dto.voucherNumber
+        // Cap total deductions to bill amount
+        if (totalPromotionAmount > sale.billAmount) {
+            // Round-3 INV-F3: keep the audit rows consistent with the capped header — the export derives Rabatt lines
+            // from BillPromotion.deductedAmount and UMS_BRUTTO from bill.promotionAmount; scale the rows so
+            // Σ deductedAmount == the capped total (last row absorbs the rounding remainder for a penny-exact sum).
+            val scaled = scaleDeductionsToCap(applied.map { it.deducted }, sale.billAmount, totalPromotionAmount)
+            applied.zip(scaled).forEach { (row, amount) -> billPromotions.setDeducted(row.id, amount.toDecimal()) }
+            totalPromotionAmount = sale.billAmount
+        }
+        return AppliedPromotions(totalPromotionAmount, itemPromotionDeductions)
+    }
+
+    /**
+     * A promotion flagged `combinable = false` ("Nicht mit anderen Aktionen kombinierbar") must be the ONLY promotion
+     * on the bill. Counted by DISTINCT promotionId: the same id appearing twice is `isMultiUse` (one promotion applied
+     * to several items), which is a different axis and stays governed by the per-scope rules. Runs BEFORE any
+     * promotion is applied: no row, no deduction and no VAT-group mutation for a bill that is going to be rejected.
+     */
+    private fun requireCombinable(
+        requests: List<PromotionDto.PromotionApplyRequestDto>,
+        promotionsById: Map<Long, PromotionRecord>,
+        basis: RebookBasis?,
+    ) {
+        val distinctPromotionIds = requests.map { it.promotionId }.distinct()
+        if (distinctPromotionIds.size <= 1) return
+        val nonCombinable = distinctPromotionIds.firstNotNullOfOrNull { id -> promotionsById[id]?.takeIf { !it.combinable } } ?: return
+        throw promotionRefused(
+            PosException(
+                PosErrorCode.PROMOTION_NOT_COMBINABLE,
+                HttpStatusCode.Conflict,
+                "Promotion '${nonCombinable.name}' cannot be combined with other promotions",
+            ),
+            basis,
+        )
+    }
+
+    /**
+     * [promotion] is active (a Zahlartwechsel re-applies a promotion the guest already received, so its current active
+     * flag does not matter), valid at [now], and applied within its per-bill rules among [sorted].
+     */
+    private fun requireApplicable(
+        promotion: PromotionRecord,
+        req: PromotionDto.PromotionApplyRequestDto,
+        sorted: List<PromotionDto.PromotionApplyRequestDto>,
+        now: LocalDateTime,
+        basis: RebookBasis?,
+    ) {
+        if (basis == null && !promotion.isActive) {
+            throw validationFailed("Promotion ${promotion.name} is not active")
+        }
+        if (promotion.validFrom > now) {
+            throw promotionRefused(validationFailed("Promotion ${promotion.name} is not yet valid"), basis)
+        }
+        val validUntil = promotion.validUntil
+        if (validUntil != null && validUntil < now) {
+            throw promotionRefused(validationFailed("Promotion ${promotion.name} has expired"), basis)
+        }
+        when {
+            promotion.scope == PromotionScope.BILL_WIDE -> {
+                if (sorted.count { it.promotionId == req.promotionId } > 1) {
+                    throw promotionRefused(validationFailed("BILL_WIDE promotion ${promotion.name} can only be applied once per bill"), basis)
+                }
             }
-        // Skip voucher balance modification for training bills — training should not
-        // affect real voucher balances
-        if (voucher != null && !payment.bill.isTraining) {
-            val remainingAmount = voucher.remainingValue - redeem.redeemAmount
-            if (remainingAmount.compareTo(BigDecimal.ZERO) == 0 && voucher.fullyRedeemedAt == null) {
-                voucher.remainingValue = BigDecimal.ZERO
-                voucher.fullyRedeemedAt = currentTimeStamp()
-            } else {
-                voucher.remainingValue = remainingAmount
+            promotion.scope == PromotionScope.ITEM_SPECIFIC && !promotion.isMultiUse -> {
+                if (sorted.count { it.promotionId == req.promotionId } > 1) {
+                    throw promotionRefused(validationFailed("Single-apply promotion ${promotion.name} can only be applied once per bill"), basis)
+                }
+            }
+            promotion.scope == PromotionScope.ITEM_SPECIFIC && promotion.isMultiUse -> {
+                if (sorted.count { it.promotionId == req.promotionId && it.orderItemId == req.orderItemId } > 1) {
+                    throw promotionRefused(validationFailed("Promotion ${promotion.name} already applied to this item"), basis)
+                }
             }
         }
     }
 
+    /** What the VAT rows of one sale are computed from. */
+    private data class VatBasis(
+        val billId: Long,
+        val items: List<OrderItemRecord>,
+        val promotion: AppliedPromotions,
+        val tipRecipient: TipRecipient,
+        val tips: BigDecimal,
+    )
+
     /**
-     * Resolves the 0% ("Nicht steuerbar", UST_SCHLUESSEL 5) [Vat] entity. The standard German setup
-     * seeds this row (class "ZERO"/"C", rate 0.0). Must be called inside the active bill-creation
-     * transaction.
+     * The sale's VAT rows, grouped by the lines' VAT row in request order.
      *
-     * Its ONLY remaining caller is an OWNER tip (TrinkgeldAG) on a bill with no items at all: there
-     * is no item rate for the tip to follow, so it needs a rate of its own. An EMPLOYEE tip
-     * (TrinkgeldAN) no longer produces a [BillVatDetail] row — it is non-taxable and is not
-     * turnover, and is signed into the 5th brutto slot via ProcessDataBuilder's `nonTaxableExtra`
-     * instead (E2E-2026-09-15 N1).
+     * THE per-key promotion split (PromotionGroupApportionment): item-specific deductions stay on their item's VAT
+     * group; ALL bill-wide deductions, aggregated, are apportioned with a penny-exact largest-remainder split — per
+     * RATE first (== per UST_SCHLUESSEL, matching the export), then across same-rate VAT rows by their own
+     * post-item-deduction gross (two distinct VAT rows CAN share a rate; VatServiceImpl only enforces uniqueness on
+     * vatClass). The shares sum to EXACTLY the bill-wide deduction at scale 2, so the signed brutto stays balanced
+     * (Σ vatDetails == paidAmount, RA-1). The SAME function rebuilds this split from the stored bill_promotion rows
+     * when the bill becomes an Ausgangsrechnung (BillToInvoiceMapper).
      *
-     * @throws org.example.project.core.error.PosException if no 0% VAT rate is configured — such a
-     *   tip cannot be signed into an unbalanced Beleg, so we fail loudly rather than drop it.
+     * Tip modelling keys off the bill's tip recipient (DSFinV-K TrinkgeldAG vs TrinkgeldAN), NOT the employee's role:
+     *  - OWNER (TrinkgeldAG): the tip is taxable at the rate of the underlying supply (Anhang I p. 120 signs it in the
+     *    19 % container), so it is distributed across the item VAT groups by OwnerTipApportionment — the SAME weights
+     *    and penny-exact two-pass split `DsfinvkExportServiceImpl.apportionOwnerTip` exports and `BillToInvoiceMapper`
+     *    takes back out of the Ausgangsrechnung. A zero price does not make the supply non-taxable, so the tip never
+     *    lands in key 5 while there is an item whose rate it can follow.
+     *  - EMPLOYEE (TrinkgeldAN): non-taxable and NOT turnover, so it gets no VAT row at all. It reaches the signature
+     *    as ProcessDataBuilder's `nonTaxableExtra`, in the same 5th brutto slot the old 0% row occupied (E2E-2026-09-15
+     *    N1).
+     *  - An OWNER tip with no item weight to follow ([OwnerTipApportionment] answers null) keeps the single 0%/key-5
+     *    "Nicht steuerbar" row ([zeroRateVat]).
      */
-    private fun resolveZeroRateVat(): Vat =
-        Vat.all().firstOrNull { it.vatRate.compareTo(BigDecimal.ZERO) == 0 }
+    private fun vatRowsOf(basis: VatBasis): List<NewBillVatDetail> {
+        val vatById = vats.findAll().associateBy { it.id }
+        val rateOf = { vatId: String -> checkNotNull(vatById[vatId]) { "VAT row $vatId vanished" }.vatRate.toBigDecimal() }
+        val itemsByVat = basis.items.groupBy { it.vatId }
+        val chargedGross = itemsByVat.mapValues { (_, group) -> group.sumOf { it.finalPrice.toBigDecimal() } }
+        val itemDeductions = basis.promotion.itemDeductions
+        val promotionSplit =
+            PromotionGroupApportionment.split(
+                basis =
+                    PromotionGroupBasis(
+                        chargedGross = chargedGross,
+                        itemDeductions =
+                            itemsByVat.mapValues { (_, group) ->
+                                group.fold(BigDecimal.ZERO) { acc, item -> acc + (itemDeductions[item.id] ?: BigDecimal.ZERO) }
+                            },
+                        billWideDeduction = basis.promotion.total - itemDeductions.values.fold(BigDecimal.ZERO) { acc, v -> acc + v },
+                        rateOf = rateOf,
+                    ),
+                tieBreaker = compareBy { it },
+            )
+        val vatToTotalPrice = promotionSplit.postPromotionGross
+
+        val tipShares =
+            if (basis.tipRecipient == TipRecipient.OWNER) {
+                OwnerTipApportionment.split(
+                    tip = basis.tips,
+                    basis =
+                        OwnerTipBasis(
+                            postPromotionGross = vatToTotalPrice,
+                            chargedGross = chargedGross,
+                            itemCount = itemsByVat.mapValues { (_, group) -> BigDecimal(group.size) },
+                            rateOf = rateOf,
+                        ),
+                    tieBreaker = compareBy { it },
+                )
+            } else {
+                null
+            }
+        if (tipShares != null) {
+            return vatToTotalPrice.map { (vatId, groupTotal) ->
+                vatRow(basis.billId, groupTotal + (tipShares[vatId] ?: BigDecimal.ZERO), vatId, rateOf(vatId))
+            }
+        }
+        val rows = vatToTotalPrice.map { (vatId, total) -> vatRow(basis.billId, total, vatId, rateOf(vatId)) }
+        // An EMPLOYEE tip (TrinkgeldAN) is carried OUTSIDE the VAT breakdown and signed into the 5th brutto slot by
+        // ProcessDataBuilder. An OWNER tip with no rate to follow keeps the 0%/key-5 row.
+        if (basis.tipRecipient != TipRecipient.OWNER || basis.tips.compareTo(BigDecimal.ZERO) == 0) return rows
+        val zero = zeroRateVat(vatById.values)
+        return rows + vatRow(basis.billId, basis.tips, zero.id, zero.vatRate.toBigDecimal())
+    }
+
+    /**
+     * The 0% ("Nicht steuerbar", UST_SCHLUESSEL 5) VAT row. The standard German setup seeds it (class "ZERO"/"C",
+     * rate 0.0). Its only caller is an OWNER tip (TrinkgeldAG) with no item rate to follow.
+     *
+     * @throws PosException if no 0% VAT rate is configured — such a tip cannot be signed into an unbalanced Beleg, so
+     *   the sale fails loudly rather than drop it.
+     */
+    private fun zeroRateVat(all: Collection<VatRecord>): VatRecord =
+        all.firstOrNull { it.vatRate.toBigDecimal().compareTo(BigDecimal.ZERO) == 0 }
             ?: throw validationFailed(
                 "No 0% (Nicht steuerbar) VAT rate configured; cannot represent an owner tip on a bill with no items",
             )
 
-    private fun createBillVat(
-        bill: Bill,
-        totalAmount: BigDecimal,
-        vat: Vat,
+    /** One VAT row: [total] gross at the fractional [rate], net rounded HALF_UP to cents, VAT by subtraction. */
+    private fun vatRow(
+        billId: Long,
+        total: BigDecimal,
+        vatId: String,
+        rate: BigDecimal,
+    ): NewBillVatDetail {
+        val net = total.divide(rate.add(BigDecimal.ONE), 2, RoundingMode.HALF_UP)
+        return NewBillVatDetail(
+            billId = billId,
+            vatId = vatId,
+            vatAmount = total.subtract(net).toDecimal(),
+            netAmount = net.toDecimal(),
+            totalAmount = total.toDecimal(),
+        )
+    }
+
+    /**
+     * The VAT-sum invariant: Σ VAT rows == paid amount − the non-taxable (EMPLOYEE) tip, which is deliberately NOT a
+     * VAT row and is added back by ProcessDataBuilder.
+     *
+     * NOT merely a sanity check: NonTaxableTipCarrier keys on exactly this invariant to tell a post-change bill from a
+     * pre-upgrade one (whose tip IS a 0% row). Weakening it — or adding a bill-creation path that skips it — mis-signs
+     * those bills into WORM, where an imbalance is only ever a warning. BillTipNotAVatRowTest pins the coupling.
+     */
+    private fun requireVatSumBalances(
+        rows: List<NewBillVatDetail>,
+        paidAmount: BigDecimal,
+        tipRecipient: TipRecipient,
+        tips: BigDecimal,
     ) {
-        val vatRate = vat.vatRate.add(BigDecimal.ONE)
-        BillVatDetail.new {
-            this.bill = bill
-            this.totalAmount = totalAmount
-            this.netAmount = totalAmount.divide(vatRate, 2, RoundingMode.HALF_UP)
-            this.vatAmount = totalAmount.subtract(netAmount)
-            this.vat = vat
+        val nonTaxableTip = if (tipRecipient == TipRecipient.EMPLOYEE) tips else BigDecimal.ZERO
+        val vatSum = rows.fold(BigDecimal.ZERO) { sum, row -> sum + row.totalAmount.toBigDecimal() }
+        val expectedVatTotal = paidAmount - nonTaxableTip
+        if (vatSum.compareTo(expectedVatTotal) != 0) {
+            throw validationFailed("Sum of VAT amounts ($vatSum) must equal paid amount minus non-taxable tip ($expectedVatTotal)")
         }
     }
 
     /**
-     * How a Zahlartwechsel's new bill departs from an ordinary sale; null for an ordinary sale.
-     * The new bill re-books a sale that already happened, so it takes two facts from the original.
+     * After the sale's lines were PAID: completes [session] when none of its lines is OPEN any more, and returns the
+     * card to announce after the commit — the completion card (the table's new status, naming [biller], never
+     * training) or, while OPEN lines remain, the partial-payment card (OCCUPIED, naming the session's owner, with its
+     * training flag), so the live open amount refreshes. A counter location (VOUCHER, QUICK_SALE) gets no card.
      */
-    internal data class RebookBasis(
-        /**
-         * The original's close. The re-applied promotions are checked against this time, not now,
-         * and regardless of their current `isActive` flag — they were valid when the guest was served.
-         */
-        val promotionsAsOf: LocalDateTime,
-        /**
-         * The original's training flag, replacing the seller's current training mode. Set before the
-         * voucher legs are redeemed, because a training bill must not touch real voucher balances.
-         */
-        val isTraining: Boolean,
-        /**
-         * The original's tip recipient, replacing the one `BillRepositoryImpl.create` derives from the
-         * seller's CURRENT role — a role change since the sale must not turn an employee tip into
-         * taxed turnover (or back). Set before the VAT rows and the process data are built.
-         */
-        val tipRecipient: TipRecipient,
-    )
+    private fun sessionCardAfterSale(
+        session: TableSessionRecord,
+        biller: EmployeeRecord,
+    ): NotificationDto.TableStatusUpdateDto? {
+        val table = checkNotNull(tables.findById(session.tableId)) { "session ${session.id} points at missing table ${session.tableId}" }
+        val counter = table.locationTypeId in COUNTER_LOCATIONS
+        if (orderItems.bySession(session.id, ItemStatus.OPEN).isNotEmpty()) {
+            // Partial payment: the bill is written but OPEN lines remain. The card names the session's owner, not
+            // whoever billed part of it.
+            return if (counter) null else cards.card(session.tableId, TableStatus.OCCUPIED, owner = session.employeeId, session = session.toCardRef())
+        }
+        val completed =
+            try {
+                lifecycle.complete(session.id)
+            } catch (e: IllegalStateException) {
+                // Session has open items or is already completed - not fatal
+                if (e.message?.contains("open order items") != true) throw e
+                logger.warn("BillServiceImpl.writeSale: session completion failed with open order items, continuing")
+                return null
+            }
+        if (!completed.completed || counter) return null
+        val freed = checkNotNull(tables.findById(completed.tableId)) { "table ${completed.tableId} vanished" }
+        return cards.card(
+            tableId = freed.id,
+            status = freed.tableStatus,
+            owner = biller.id,
+            session = SessionCardRef(id = completed.id, startTime = completed.startTime, isTraining = false),
+        )
+    }
 
     /**
-     * A refusal of one of the bill's requested promotions. On a Zahlartwechsel ([rebookBasis] set)
-     * the same promotions were accepted at the original's close and are checked against that time,
-     * so a refusal now can only mean the promotion was edited since the sale — reported as
-     * `BILL_REBOOK_PROMOTION_CHANGED` rather than as the ordinary sale's refusal.
+     * A refusal of one of the bill's requested promotions. On a Zahlartwechsel ([rebookBasis] set) the same
+     * promotions were accepted at the original's close and are checked against that time, so a refusal now can only
+     * mean the promotion was edited since the sale — reported as `BILL_REBOOK_PROMOTION_CHANGED` rather than as the
+     * ordinary sale's refusal.
      */
     private fun promotionRefused(
         refusal: PosException,
@@ -1635,529 +1960,72 @@ class BillServiceImpl(
         }
 
     /**
-     * Internal utility: Creates a bill entity within an existing transaction.
-     * **IMPORTANT:** must be called within an active database transaction.
+     * Debits and records one voucher redemption on [payment], in the bill's transaction. The balance is taken off
+     * through [VoucherLedger.debit]'s compare-and-set (no row lock); a training bill ([isTraining]) records the
+     * redemption but leaves the balance.
      */
-    @OptIn(TestOnlyApi::class) // scaleDeductionsToCap: same-file production use of the test-visible helper
-    internal suspend fun createBillInternal(
-        employee: Employee,
-        session: TableSession,
-        orderItems: List<Long>,
-        billAmount: BigDecimal,
-        tips: BigDecimal,
-        paymentsRequest: List<PaymentDto.PaymentRequest>,
-        voucherRedeems: List<VoucherDto.RedeemVoucherRequestDto> = emptyList(),
-        promotionRequests: List<PromotionDto.PromotionApplyRequestDto> = emptyList(),
-        deviceId: String,
-        skipSessionCompletion: Boolean = false,
-        rebookBasis: RebookBasis? = null,
-    ): Bill {
-        // Track bill number to release on transaction completion or failure
-        var billNumberToRelease: String? = null
-
-        try {
-            // 4. Generate and reserve bill number (thread-safe)
-            val billNumber = generateAndReserveBillNumber()
-            billNumberToRelease = billNumber
-
-            // 1. Create bill entity with pre-generated bill number
-            val bill =
-                repository.create(
-                    employee = employee,
-                    tableSession = session,
-                    billAmount = billAmount,
-                    tips = tips,
-                    billNumber = billNumber,
-                )
-
-            // Propagate training mode from employee to bill — or, on a Zahlartwechsel, from the
-            // original, whatever the seller's training mode is today.
-            bill.isTraining = rebookBasis?.isTraining ?: employee.trainingMode
-            rebookBasis?.let { basis -> bill.tipRecipient = basis.tipRecipient }
-
-            logger.info(
-                "BillServiceImpl.createBillInternal: bill created id=${bill.id.value}, number=${bill.billNumber}, training=${bill.isTraining}",
-            )
-
-            // 2. Validate and associate order items
-            if (orderItems.isEmpty()) {
-                throw PosException(
-                    PosErrorCode.ORDER_HAS_NO_ITEMS,
-                    HttpStatusCode.BadRequest,
-                    "Order items cannot be empty",
-                )
-            }
-
-            // Lock all order item rows in ONE batch query to prevent concurrent bills from
-            // claiming the same items (was one SELECT ... FOR UPDATE per item). Ids are
-            // sorted so row locks are acquired in deterministic order — deadlock behavior
-            // is no worse than the previous per-id loop. Every row locked before is still
-            // locked; only the round-trip count changed.
-            val lockedItemsById =
-                OrderItem
-                    .find {
-                        (OrderItemTable.id inList orderItems.distinct().sorted()) and
-                            (OrderItemTable.sessionId eq session.id)
-                    }.forUpdate()
-                    .associateBy { it.id.value }
-
-            val items = mutableListOf<OrderItem>()
-            orderItems.forEach { itemId ->
-                val item =
-                    lockedItemsById[itemId]
-                        ?: throw PosException(
-                            PosErrorCode.ITEM_NOT_IN_SESSION,
-                            HttpStatusCode.NotFound,
-                            "OrderItem $itemId not found in session ${session.id.value}",
-                        )
-
-                if (item.itemStatus != ItemStatus.OPEN) {
-                    throw PosException(
-                        PosErrorCode.ITEM_NOT_OPEN,
-                        HttpStatusCode.Conflict,
-                        "Order item $itemId must be in OPEN status, current status: ${item.itemStatus}",
+    private fun redeemVoucher(
+        payment: BookedPayment,
+        dto: VoucherDto.RedeemVoucherRequestDto,
+        isTraining: Boolean,
+    ) {
+        val voucher =
+            if (dto.voucherSource == VoucherSourceType.INTERNAL) {
+                voucherLedger.findByNumber(dto.voucherNumber)
+                    ?: throw PosException(
+                        PosErrorCode.VOUCHER_NOT_FOUND,
+                        HttpStatusCode.NotFound,
+                        "Voucher not found: ${dto.voucherNumber}",
                     )
-                }
-
-                // Update item
-                item.bill = bill
-                item.itemStatus = ItemStatus.PAID
-                items += item
-            }
-
-            // 2b. Calculate total discount amount from items with discounts
-            val totalDiscount =
-                items
-                    .filter { it.discount < BigDecimal.ONE }
-                    .sumOf { it.unitPrice - it.finalPrice }
-            bill.discountAmount = totalDiscount
-
-            // 3. Create paymentsRequest
-            if (paymentsRequest.isEmpty()) {
-                throw validationFailed("At least one payment must be provided")
-            }
-
-            val currency = configManager.getDefaultCurrency()
-            paymentsRequest.forEach { dto ->
-                // A deactivated tender takes no new money (MD-06); its historic payments are untouched.
-                val paymentType = requireActivePaymentType(dto.paymentTypeId)
-
-                Payment.new {
-                    this.bill = bill
-                    this.paymentType = paymentType
-                    this.amount = toBigDecimal(dto.amount)
-                    this.paymentStatus = PaymentStatus.COMPLETED
-                    this.paymentTime = currentTimeStamp()
-                    this.currency = currency
-                    // Frozen here, never read live: editing the type later must not reclassify
-                    // this settlement (slice 4c, spec §3.2).
-                    this.createsReceivable = paymentType.createsReceivable
-                }
-            }
-
-            val payments = bill.payments
-
-            val voucherPayments = payments.filter { it.paymentType.isVoucher }
-            if (voucherPayments.size != voucherRedeems.size) {
-                throw validationFailed(
-                    "Number of voucher payments (${voucherPayments.size}) does not match number of voucher redemptions (${voucherRedeems.size})",
-                )
-            }
-
-            // 4. Process voucher redemptions if provided — link each to its matching voucher payment
-            voucherPayments.zip(voucherRedeems).forEach { (payment, dto) ->
-                redeemVoucher(payment, dto)
-            }
-
-            // 4b. Apply promotional vouchers (Aktionsgutscheine)
-            var totalPromotionAmount = BigDecimal.ZERO
-            val itemPromotionDeductions = mutableMapOf<Long, BigDecimal>() // orderItemId -> deduction
-            // Round-3 INV-F3: keep the created BillPromotion audit rows so, if the cap engages
-            // below, their deductedAmount can be scaled to match the capped bill.promotionAmount.
-            val createdBillPromotions = mutableListOf<BillPromotion>()
-
-            if (promotionRequests.isNotEmpty()) {
-                val now = rebookBasis?.promotionsAsOf ?: currentTimeStamp()
-
-                // Batch-fetch all referenced promotions in one query (was one findById per
-                // request entry). Missing ids still fail lazily below so the first offending
-                // entry in request order produces the same validation error as before.
-                val promotionsById =
-                    Promotion
-                        .find {
-                            PromotionTable.id inList promotionRequests.map { it.promotionId }.distinct()
-                        }.associateBy { it.id.value }
-
-                // A promotion flagged `combinable = false` ("Nicht mit anderen Aktionen
-                // kombinierbar") must be the ONLY promotion on the bill. Counted by DISTINCT
-                // promotionId: the same id appearing twice is `isMultiUse` (one promotion applied
-                // to several items), which is a different axis and stays governed by the per-scope
-                // rules below. This sits BEFORE the application loop deliberately - no
-                // BillPromotion row, no deduction and no VAT-group mutation may happen for a bill
-                // that is going to be rejected.
-                val distinctPromotionIds = promotionRequests.map { it.promotionId }.distinct()
-                if (distinctPromotionIds.size > 1) {
-                    val nonCombinable =
-                        distinctPromotionIds.firstNotNullOfOrNull { id ->
-                            promotionsById[id]?.takeIf { !it.combinable }
-                        }
-                    if (nonCombinable != null) {
-                        throw promotionRefused(
-                            PosException(
-                                PosErrorCode.PROMOTION_NOT_COMBINABLE,
-                                HttpStatusCode.Conflict,
-                                "Promotion '${nonCombinable.name}' cannot be combined with other promotions",
-                            ),
-                            rebookBasis,
-                        )
-                    }
-                }
-
-                // Apply ITEM_SPECIFIC promotions first, then BILL_WIDE
-                val sorted =
-                    promotionRequests.sortedBy { req ->
-                        val promo =
-                            promotionsById[req.promotionId]
-                                ?: throw promotionRefused(validationFailed("Promotion not found: ${req.promotionId}"), rebookBasis)
-                        if (promo.scope == PromotionScope.ITEM_SPECIFIC) 0 else 1
-                    }
-
-                for (req in sorted) {
-                    val promotion =
-                        promotionsById[req.promotionId]
-                            ?: throw promotionRefused(validationFailed("Promotion not found: ${req.promotionId}"), rebookBasis)
-
-                    // Validate active and within validity. A Zahlartwechsel re-applies a promotion the
-                    // guest already received, so its current active flag does not matter.
-                    if (rebookBasis == null && !promotion.isActive) {
-                        throw validationFailed("Promotion ${promotion.name} is not active")
-                    }
-                    if (promotion.validFrom > now) {
-                        throw promotionRefused(validationFailed("Promotion ${promotion.name} is not yet valid"), rebookBasis)
-                    }
-                    if (promotion.validUntil != null && promotion.validUntil!! < now) {
-                        throw promotionRefused(validationFailed("Promotion ${promotion.name} has expired"), rebookBasis)
-                    }
-
-                    // Validate per-bill application rules
-                    when {
-                        promotion.scope == PromotionScope.BILL_WIDE -> {
-                            val countInRequest = sorted.count { it.promotionId == req.promotionId }
-                            if (countInRequest > 1) {
-                                throw promotionRefused(validationFailed("BILL_WIDE promotion ${promotion.name} can only be applied once per bill"), rebookBasis)
-                            }
-                        }
-                        promotion.scope == PromotionScope.ITEM_SPECIFIC && !promotion.isMultiUse -> {
-                            val countInRequest = sorted.count { it.promotionId == req.promotionId }
-                            if (countInRequest > 1) {
-                                throw promotionRefused(
-                                    validationFailed("Single-apply promotion ${promotion.name} can only be applied once per bill"),
-                                    rebookBasis,
-                                )
-                            }
-                        }
-                        promotion.scope == PromotionScope.ITEM_SPECIFIC && promotion.isMultiUse -> {
-                            val duplicateItem = sorted.count { it.promotionId == req.promotionId && it.orderItemId == req.orderItemId }
-                            if (duplicateItem > 1) {
-                                throw promotionRefused(validationFailed("Promotion ${promotion.name} already applied to this item"), rebookBasis)
-                            }
-                        }
-                    }
-
-                    // Calculate deduction
-                    val deductedAmount: BigDecimal
-                    when (promotion.scope) {
-                        PromotionScope.ITEM_SPECIFIC -> {
-                            val targetItemId =
-                                req.orderItemId
-                                    ?: throw promotionRefused(validationFailed("orderItemId required for ITEM_SPECIFIC promotion"), rebookBasis)
-                            val targetItem =
-                                items.firstOrNull { it.id.value == targetItemId }
-                                    ?: throw validationFailed("Order item $targetItemId not found in bill items")
-                            val targetProduct =
-                                promotion.targetProduct
-                                    ?: throw promotionRefused(validationFailed("ITEM_SPECIFIC promotion ${promotion.name} has no target product"), rebookBasis)
-                            if (targetItem.product.id.value != targetProduct.id.value) {
-                                throw promotionRefused(validationFailed("Order item product does not match promotion target product"), rebookBasis)
-                            }
-
-                            // Stacked item promotions never take an item below zero: each deduction is
-                            // bounded by what the promotions applied to this item EARLIER in the request
-                            // left on it (ItemPromotionCap, the till's rule too), not by the whole
-                            // finalPrice — two 8.00 promotions on a 10.00 item used to deduct 16.00 and
-                            // sign a negative VAT row. The base is unchanged (a percentage is still of
-                            // finalPrice), so a bill whose promotions never overlapped deducts exactly
-                            // what it did before; one that finds nothing left deducts 0 and keeps its row.
-                            val uncapped =
-                                when (promotion.discountType) {
-                                    DiscountType.FIXED_AMOUNT -> promotion.discountValue
-                                    // TSER-3: a promotion deduction is a TERMINAL monetary amount, not an
-                                    // intermediate to be apportioned — it lands verbatim in the printed
-                                    // Beleg, in BillPromotion.deductedAmount, and via `groupTotal -=
-                                    // deduction` in a signed BillVatDetail bucket. Anhang I requires the
-                                    // signed Umsätze to carry EXACTLY two decimals and to match the printed
-                                    // Beleg, and fmtAmount truncates (DOWN), so a scale-4 deduction left a
-                                    // sub-cent the truncation dropped. HALF_UP here matches the printed
-                                    // Beleg and makes the bucket scale-2 by construction, so DOWN and
-                                    // HALF_UP agree on every surface. BILL_WIDE rounds the same way: its
-                                    // scale-4 deduction made the bill total (26.7120) unpayable in cents.
-                                    DiscountType.PERCENTAGE ->
-                                        (
-                                            targetItem.finalPrice * promotion.discountValue /
-                                                BigDecimal(
-                                                    100,
-                                                )
-                                        ).setScale(2, RoundingMode.HALF_UP)
-                                    DiscountType.FREE_ITEM -> targetItem.finalPrice
-                                }
-                            val alreadyDeducted = itemPromotionDeductions[targetItemId] ?: BigDecimal.ZERO
-                            deductedAmount =
-                                ItemPromotionCap
-                                    .cap(
-                                        deduction = uncapped.toDecimal(),
-                                        itemPrice = targetItem.finalPrice.toDecimal(),
-                                        alreadyDeducted = alreadyDeducted.toDecimal(),
-                                    ).toPlainString()
-                                    .toBigDecimal()
-                            itemPromotionDeductions[targetItemId] =
-                                (itemPromotionDeductions[targetItemId] ?: BigDecimal.ZERO) + deductedAmount
-                        }
-                        PromotionScope.BILL_WIDE -> {
-                            val remainingBillTotal = bill.billAmount - totalPromotionAmount
-                            deductedAmount =
-                                when (promotion.discountType) {
-                                    DiscountType.FIXED_AMOUNT -> minOf(promotion.discountValue, remainingBillTotal)
-                                    DiscountType.PERCENTAGE ->
-                                        (
-                                            remainingBillTotal * promotion.discountValue /
-                                                BigDecimal(
-                                                    100,
-                                                )
-                                        ).setScale(2, RoundingMode.HALF_UP)
-                                    DiscountType.FREE_ITEM -> throw validationFailed("FREE_ITEM not supported for BILL_WIDE scope")
-                                }
-                        }
-                    }
-
-                    // Create BillPromotion audit record
-                    val billPromotion =
-                        BillPromotion.new {
-                            this.bill = bill
-                            this.promotion = promotion
-                            this.orderItem = req.orderItemId?.let { id -> items.first { it.id.value == id } }
-                            this.deductedAmount = deductedAmount
-                            this.appliedBy = employee
-                            this.appliedAt = currentTimeStamp()
-                        }
-                    createdBillPromotions += billPromotion
-
-                    totalPromotionAmount += deductedAmount
-                }
-
-                // Cap total deductions to bill amount
-                if (totalPromotionAmount > bill.billAmount) {
-                    // Round-3 INV-F3: keep the audit rows consistent with the capped header — the
-                    // export derives Rabatt lines from BillPromotion.deductedAmount and UMS_BRUTTO
-                    // from bill.promotionAmount; scale the rows so Σ deductedAmount == the capped
-                    // total (last row absorbs the rounding remainder for a penny-exact sum).
-                    scaleDeductionsToCap(createdBillPromotions, bill.billAmount, totalPromotionAmount)
-                    totalPromotionAmount = bill.billAmount
-                }
-
-                bill.promotionAmount = totalPromotionAmount
-            }
-
-            // 5. Validate payment amounts
-            val paidAmount = payments.sumOf { it.amount }
-            val totalAmount = bill.billAmount - bill.promotionAmount + bill.tips
-            if (totalAmount.compareTo(paidAmount) != 0) {
-                throw paymentTotalMismatch(totalAmount.toPlainString(), paidAmount.toPlainString())
-            }
-
-            // 6. Calculate and create VAT details
-            // THE per-key promotion split (PromotionGroupApportionment): item-specific deductions stay
-            // on their item's Vat group; ALL bill-wide deductions, aggregated, are apportioned with a
-            // penny-exact largest-remainder split — per RATE first (== per UST_SCHLUESSEL, matching the
-            // export), then across same-rate Vat entities by their own post-item-deduction gross (two
-            // distinct Vat entities CAN share a rate; VatServiceImpl only enforces uniqueness on
-            // vatClass). The shares sum to EXACTLY the bill-wide deduction at scale 2, so the signed
-            // BillVatDetail brutto stays balanced (Σ vatDetails == paidAmount, RA-1). The SAME function
-            // rebuilds this split from the stored bill_promotion rows when the bill becomes an
-            // Ausgangsrechnung (BillToInvoiceMapper), so each promotion there is an allowance that
-            // reconciles with these rows to the cent.
-            val itemsByVatGroup = items.groupBy { it.vat }
-            val promotionSplit =
-                PromotionGroupApportionment.split(
-                    basis =
-                        PromotionGroupBasis(
-                            chargedGross = itemsByVatGroup.mapValues { (_, groupItems) -> groupItems.sumOf { it.finalPrice } },
-                            itemDeductions =
-                                itemsByVatGroup.mapValues { (_, groupItems) ->
-                                    groupItems.fold(BigDecimal.ZERO) { acc, item ->
-                                        acc + (itemPromotionDeductions[item.id.value] ?: BigDecimal.ZERO)
-                                    }
-                                },
-                            billWideDeduction =
-                                totalPromotionAmount - itemPromotionDeductions.values.fold(BigDecimal.ZERO) { acc, v -> acc + v },
-                            rateOf = { it.vatRate },
-                        ),
-                    tieBreaker = compareBy { it.id.value },
-                )
-            val vatToTotalPrice = promotionSplit.postPromotionGross.toMutableMap()
-
-            // Tip modelling keys off bill.tipRecipient (DSFinV-K TrinkgeldAG vs TrinkgeldAN),
-            // NOT employee.role. (These agree today — BillRepository derives tipRecipient from the
-            // closer's role — but tipRecipient is the fiscal source of truth.)
-            //  - OWNER (TrinkgeldAG): the tip is taxable at the rate of the underlying supply
-            //    (Anhang I p. 120 signs it in the 19 % container), so it is distributed across the
-            //    item VAT groups. The weights come from OwnerTipWeights: post-promotion gross, then
-            //    the charged item gross when a promotion discounted the bill to zero, then the item
-            //    count. A zero price does not make the supply non-taxable, so the tip never lands
-            //    in key 5 while there is an item whose rate it can follow.
-            //  - EMPLOYEE (TrinkgeldAN): the tip is non-taxable and is NOT turnover, so it gets no
-            //    BillVatDetail row at all. It reaches the signature as ProcessDataBuilder's
-            //    `nonTaxableExtra`, which places it in the same 5th brutto slot the old 0% row
-            //    occupied — the signed bytes are unchanged, but the tip no longer leaks into the
-            //    Z-Bon VAT groups, a "TE0%" Kassenbuch line or revenue figures (E2E-2026-09-15 N1).
-            //  - An OWNER tip on a bill with no items at all has no item rate to follow, so it
-            //    keeps the single 0%/key-5 "Nicht steuerbar" row.
-            val itemsByVat = items.groupBy { it.vat }
-            val tipShares =
-                if (bill.tipRecipient == TipRecipient.OWNER) {
-                    // THE shared split (OwnerTipApportionment): the SAME weights and penny-exact
-                    // two-pass apportionment `DsfinvkExportServiceImpl.apportionOwnerTip` exports and
-                    // `BillToInvoiceMapper` takes back out of the Ausgangsrechnung, so the signed
-                    // BillVatDetail, the DSFinV-K export and the invoice agree exactly per rate.
-                    // Per RATE first (== per UST_SCHLUESSEL), then across same-rate Vat entities.
-                    OwnerTipApportionment.split(
-                        tip = bill.tips,
-                        basis =
-                            OwnerTipBasis(
-                                postPromotionGross = vatToTotalPrice,
-                                chargedGross = itemsByVat.mapValues { (_, group) -> group.sumOf { it.finalPrice } },
-                                itemCount = itemsByVat.mapValues { (_, group) -> BigDecimal(group.size) },
-                                rateOf = { it.vatRate },
-                            ),
-                        tieBreaker = compareBy { it.id.value },
-                    )
-                } else {
-                    null
-                }
-            if (tipShares != null) {
-                vatToTotalPrice.forEach { (vat, groupTotal) ->
-                    createBillVat(bill, groupTotal + (tipShares[vat] ?: BigDecimal.ZERO), vat)
-                }
             } else {
-                vatToTotalPrice.forEach { (vat, totalPrice) ->
-                    createBillVat(bill, totalPrice, vat)
-                }
-                // EMPLOYEE tip (TrinkgeldAN): non-taxable, carried OUTSIDE the VAT breakdown and
-                // signed into the 5th brutto slot by ProcessDataBuilder. An OWNER tip on a bill
-                // with no items has no rate to follow and keeps the 0%/key-5 row.
-                if (bill.tipRecipient == TipRecipient.OWNER && bill.tips.compareTo(BigDecimal.ZERO) != 0) {
-                    createBillVat(bill, bill.tips, resolveZeroRateVat())
-                }
+                null
             }
 
-            // 7. Finalize bill
-            bill.paidAmount = paidAmount
-            bill.endTime = currentTimeStamp()
+        val redeemAmount = toBigDecimal(dto.redeemedAmount)
 
-            // 8. Validate VAT calculation. An EMPLOYEE tip is deliberately NOT part of
-            // bill.vatDetails (it is non-taxable, signed into the 5th slot), so it is excluded
-            // from the expected total here and added back by ProcessDataBuilder.
-            //
-            // NOT merely a sanity check: NonTaxableTipCarrier keys on exactly this invariant to
-            // tell a post-change bill from a pre-upgrade one (whose tip IS a 0% row). Weakening
-            // it — or adding a bill-creation path that skips it — mis-signs those bills into WORM,
-            // where an imbalance is only ever a warning. BillTipNotAVatRowTest pins the coupling.
-            val nonTaxableTip =
-                if (bill.tipRecipient == TipRecipient.EMPLOYEE) bill.tips else BigDecimal.ZERO
-            val vatSum = bill.vatDetails.sumOf { it.totalAmount }
-            val expectedVatTotal = bill.paidAmount - nonTaxableTip
-            if (vatSum.compareTo(expectedVatTotal) != 0) {
-                throw validationFailed(
-                    "Sum of VAT amounts ($vatSum) must equal paid amount minus non-taxable tip ($expectedVatTotal)",
+        // Round-3 INV-F4: the voucher redemption is ONE event with two DB representations — the tender side
+        // (Payment.amount, netted into UMS_BRUTTO / transactions_vat) and the Bonpos side (VoucherRedeem.redeemAmount,
+        // emitted into lines.csv / lines_vat / businesscases). They are linked only by convention, so a request that
+        // pairs a voucher payment of e.g. 20.00 with redeemedAmount=15.00 passes every bill guard (paid-total uses
+        // Payment.amount only) yet splits the two export files. Reject the divergence here — this is the single choke
+        // point billing routes through.
+        if (redeemAmount.compareTo(payment.amount) != 0) {
+            throw PosException(
+                PosErrorCode.VALIDATION_FAILED,
+                HttpStatusCode.UnprocessableEntity,
+                "Voucher redeemedAmount ($redeemAmount) must equal the voucher payment amount " +
+                    "(${payment.amount}) — they are two representations of ONE redemption (round-3 INV-F4)",
+            )
+        }
+
+        // Skip voucher balance modification for training bills — training should not affect real voucher balances
+        if (voucher != null && !isTraining) {
+            val debit = voucherLedger.debit(voucher.id, redeemAmount.toDecimal())
+            if (debit is VoucherDebit.Insufficient) {
+                throw PosException(
+                    PosErrorCode.PAYMENT_AMOUNT_INVALID,
+                    HttpStatusCode.BadRequest,
+                    "Insufficient voucher balance: remaining=${debit.remaining.toBigDecimal()}, requested=$redeemAmount",
                 )
             }
-
-            // 9. Complete table session if all items are processed
-            // Skipped when caller handles session lifecycle externally (e.g. the counter voucher sale)
-            val hasOpenItems = session.orderItems.any { it.itemStatus == ItemStatus.OPEN }
-            if (!skipSessionCompletion && !hasOpenItems) {
-                try {
-                    val completedSession = tableSessionRepository.completeSession(session.id.value)
-                    if (completedSession.completed &&
-                        completedSession.table.locationTypeRef.id.value !in
-                        setOf(
-                            WellKnownLocationTypes.VOUCHER,
-                            WellKnownLocationTypes.QUICK_SALE,
-                        )
-                    ) {
-                        val statusUpdate =
-                            createTableStatusUpdateDto(
-                                table = completedSession.table,
-                                status = completedSession.table.tableStatus,
-                                sessionId = completedSession.id.value,
-                                sessionStartTime = completedSession.startTime.toString(),
-                                employee = employee,
-                            )
-                        NotificationService.notifyTableStatusUpdate(statusUpdate)
-                    }
-                } catch (e: IllegalStateException) {
-                    // Session has open items or is already completed - not fatal
-                    if (e.message?.contains("open order items") == true) {
-                        logger.warn("BillServiceImpl.createBillInternal: session completion failed with open order items, continuing")
-                    } else {
-                        throw e
-                    }
-                }
-            } else if (!skipSessionCompletion && hasOpenItems) {
-                // Partial payment — bill created but OPEN items remain; emit so the live open amount refreshes.
-                // Emitted in-transaction to mirror the adjacent completion branch; SSE is a hint, corrected by the next event / authoritative fetch.
-                if (session.table.locationTypeRef.id.value !in
-                    setOf(
-                        WellKnownLocationTypes.VOUCHER,
-                        WellKnownLocationTypes.QUICK_SALE,
-                    )
-                ) {
-                    val statusUpdate =
-                        createTableStatusUpdateDto(
-                            table = session.table,
-                            status = TableStatus.OCCUPIED,
-                            // The card names the session's owner, not whoever billed part of it.
-                            employee = session.employeeId,
-                            sessionId = session.id.value,
-                            sessionStartTime = session.startTime.toString(),
-                            isTraining = session.isTraining,
-                        )
-                    NotificationService.notifyTableStatusUpdate(statusUpdate)
-                }
-            }
-
-            // Release bill number on successful transaction
-            billNumberToRelease.let { BillNumberTracker.release(it) }
-            billNumberToRelease = null
-
-            return bill
-        } catch (e: Exception) {
-            billNumberToRelease?.let { BillNumberTracker.release(it) }
-            throw e
         }
+
+        voucherLedger.recordRedemption(
+            NewVoucherRedeem(voucher?.id, payment.id, redeemAmount.toDecimal(), dto.voucherSource, dto.voucherNumber),
+        )
     }
 
     /**
-     * Issues the next bill number (RE-YYMMDD-SEQUENCE) and claims it in [BillNumberTracker].
-     * Caller MUST release the bill number after transaction completion using BillNumberTracker.release().
+     * Issues the next bill number (RE-YYMMDD-SEQUENCE) on the caller's transaction and claims it in
+     * [BillNumberTracker]. The caller releases it after the transaction ended (`BillNumberTracker.release`).
      *
-     * Uniqueness comes from the counter row [BillRepository.generatedBillNumber] locks for the rest
-     * of the transaction, not from the tracker, which is an in-process second guard. The number is
-     * drawn ONCE: every draw advances the counter, so drawing again after a refused reservation
-     * would skip a number for good. A refused reservation therefore aborts the transaction instead —
-     * the rollback returns the drawn number too.
+     * Uniqueness comes from the counter row [BillNumberAllocator.next] increments for the rest of the transaction, not
+     * from the tracker, which is an in-process second guard. The number is drawn ONCE: every draw advances the
+     * counter, so drawing again after a refused reservation would skip a number for good. A refused reservation
+     * therefore aborts the transaction instead — the rollback returns the drawn number too.
      */
-    private suspend fun generateAndReserveBillNumber(): String {
-        val billNumber = repository.generatedBillNumber()
+    private fun generateAndReserveBillNumber(): String {
+        val billNumber = numbers.next()
         if (!BillNumberTracker.reserve(billNumber)) {
             throw PosException(
                 PosErrorCode.BILL_NUMBER_COLLISION,
@@ -2169,13 +2037,20 @@ class BillServiceImpl(
         return billNumber
     }
 
-    override suspend fun getTseQrCodeData(billId: String): BillDto.TseQrCodeDataDto? =
-        dbQuery {
-            val bill = repository.findById(billId.toLong()) ?: throw billNotFound(billId)
-            bill.toTseQrCodeDataDto()
-        }
-
     // --- PosException helpers ---
+
+    /**
+     * The print's employee or bill does not exist. The response is unchanged: this was an unmapped
+     * `EntityNotFoundException`, which StatusPages answers as 500 `INTERNAL_ERROR` with [INTERNAL_ERROR_DETAIL];
+     * what is missing goes to the server log through the cause.
+     */
+    private fun printTargetMissing(what: String) =
+        PosException(
+            PosErrorCode.INTERNAL_ERROR,
+            HttpStatusCode.InternalServerError,
+            INTERNAL_ERROR_DETAIL,
+            cause = IllegalStateException("$what not found for printing"),
+        )
 
     private fun billNotFound(id: String) =
         PosException(
@@ -2221,39 +2096,53 @@ class BillServiceImpl(
             "Employee not found: $employeeId",
         )
 
+    private fun sessionNotFound(sessionId: Long) =
+        PosException(
+            PosErrorCode.TABLE_HAS_NO_SESSION,
+            HttpStatusCode.NotFound,
+            "TableSession not found: $sessionId",
+        )
+
     private fun validationFailed(msg: String) =
         PosException(
             PosErrorCode.VALIDATION_FAILED,
             HttpStatusCode.BadRequest,
             msg,
         )
+
+    private companion object {
+        /** Counter locations: their sale sends no table card (no seating to show). */
+        val COUNTER_LOCATIONS = setOf(WellKnownLocationTypes.VOUCHER, WellKnownLocationTypes.QUICK_SALE)
+    }
 }
 
 /**
- * Round-3 INV-F3: when the promotion cap engages (Σ deductedAmount > billAmount), scale the
- * per-row [BillPromotion.deductedAmount] proportionally so their Σ equals the capped total
- * [cap] EXACTLY at scale 2. The last row absorbs the rounding remainder, so the audit rows
- * (which the DSFinV-K export turns into Rabatt lines) stay reconciled with the capped
- * `bill.promotionAmount` (which drives UMS_BRUTTO). Mutates [promos] in place; caller supplies
- * the pre-cap sum as [uncappedTotal]. No-op when [uncappedTotal] is zero or [promos] is empty.
+ * Round-3 INV-F3: when the promotion cap engages (Σ deductions > billAmount), scale the per-row deductions
+ * [amounts] proportionally so their Σ equals the capped total [cap] EXACTLY at scale 2. The last row absorbs the
+ * rounding remainder, so the audit rows (which the DSFinV-K export turns into Rabatt lines) stay reconciled with the
+ * capped `bill.promotionAmount` (which drives UMS_BRUTTO). Returns the scaled amounts in order; the caller supplies
+ * the pre-cap sum as [uncappedTotal]. Returns [amounts] unchanged when [uncappedTotal] is zero or [amounts] is empty.
  */
 @TestOnlyApi
 fun scaleDeductionsToCap(
-    promos: List<BillPromotion>,
+    amounts: List<BigDecimal>,
     cap: BigDecimal,
     uncappedTotal: BigDecimal,
-) {
-    if (promos.isEmpty() || uncappedTotal.signum() == 0) return
+): List<BigDecimal> {
+    if (amounts.isEmpty() || uncappedTotal.signum() == 0) return amounts
     val scale = cap.divide(uncappedTotal, 10, RoundingMode.HALF_UP)
     var remaining = cap
-    promos.forEachIndexed { i, p ->
+    return amounts.mapIndexed { i, amount ->
         val capped =
-            if (i == promos.lastIndex) {
+            if (i == amounts.lastIndex) {
                 remaining.setScale(2, RoundingMode.HALF_UP)
             } else {
-                (p.deductedAmount * scale).setScale(2, RoundingMode.HALF_UP)
+                (amount * scale).setScale(2, RoundingMode.HALF_UP)
             }
-        p.deductedAmount = capped
         remaining -= capped
+        capped
     }
 }
+
+/** The detail StatusPages sends for an unmapped exception, kept for the not-found cases that used to be one. */
+private const val INTERNAL_ERROR_DETAIL = "See server logs with traceId."

@@ -5,20 +5,31 @@ import org.example.project.core.domain.dto.timetracking.TimeApprovalDto
 import org.example.project.core.domain.enums.timetracking.ApprovalStatus
 import org.example.project.core.domain.enums.timetracking.TimeEntryStatus
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
+import org.example.project.features.employee.domain.repository.EmployeeRepository
+import org.example.project.features.timetracking.domain.models.TimeApprovalRecord
+import org.example.project.features.timetracking.domain.models.TimeEntryRecord
 import org.example.project.features.timetracking.domain.repository.TimeApprovalRepository
+import org.example.project.features.timetracking.domain.repository.TimeBreakRepository
 import org.example.project.features.timetracking.domain.repository.TimeEntryRepository
 import org.example.project.features.timetracking.domain.service.TimeApprovalService
 import org.example.project.features.timetracking.mapper.toPendingApproval
 import org.example.project.features.timetracking.mapper.toResponse
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 import org.example.project.utils.formatter.currentTimeStamp
 import org.slf4j.LoggerFactory
 import java.util.UUID
 
+/**
+ * Monthly submission and approval on `Transactor`; no audit row (as before). Employee names are read
+ * through [EmployeeRepository] inside the transaction.
+ */
 class TimeApprovalServiceImpl(
     private val timeApprovalRepository: TimeApprovalRepository,
     private val timeEntryRepository: TimeEntryRepository,
+    private val timeBreakRepository: TimeBreakRepository,
+    private val employeeRepository: EmployeeRepository,
+    private val tx: Transactor,
 ) : TimeApprovalService {
     private val logger = LoggerFactory.getLogger(TimeApprovalServiceImpl::class.java)
 
@@ -33,7 +44,9 @@ class TimeApprovalServiceImpl(
         }
         val empId = UUID.fromString(employeeId)
 
-        val existing = dbQuery { timeApprovalRepository.findByEmployeeAndPeriod(empId, request.year, request.month) }
+        // Read outside the write transaction, as before (plan decision 7): two racing submits end in the
+        // unique violation on (employee_id, period_year, period_month).
+        val existing = tx.run { timeApprovalRepository.findByEmployeeAndPeriod(empId, request.year, request.month) }
         if (existing != null) {
             throw PosException(
                 PosErrorCode.INVALID_REQUEST,
@@ -42,7 +55,7 @@ class TimeApprovalServiceImpl(
             )
         }
 
-        val entries = dbQuery { timeEntryRepository.findByEmployeeAndMonth(empId, request.year, request.month) }
+        val entries = tx.run { timeEntryRepository.findByEmployeeAndMonth(empId, request.year, request.month) }
         if (entries.isEmpty()) {
             throw PosException(
                 PosErrorCode.RESOURCE_NOT_FOUND,
@@ -51,11 +64,11 @@ class TimeApprovalServiceImpl(
             )
         }
 
-        return dbQuery {
+        return tx.run(write = true) {
             timeEntryRepository.updateStatusByEmployeeAndMonth(empId, request.year, request.month, TimeEntryStatus.SUBMITTED)
             val approval = timeApprovalRepository.create(empId, request.year, request.month)
             val totalWork = calculateTotalWorkMinutes(entries)
-            approval.toResponse(totalWorkMinutes = totalWork)
+            approval.toNamedResponse(totalWorkMinutes = totalWork)
         }
     }
 
@@ -63,7 +76,7 @@ class TimeApprovalServiceImpl(
         managerId: String,
         request: TimeApprovalDto.ApproveRequestDto,
     ): TimeApprovalDto.ApprovalResponseDto =
-        dbQuery {
+        tx.run(write = true) {
             val approvalId = UUID.fromString(request.approvalId)
             val approval =
                 timeApprovalRepository.findById(approvalId)
@@ -82,7 +95,7 @@ class TimeApprovalServiceImpl(
             }
 
             timeEntryRepository.updateStatusByEmployeeAndMonth(
-                approval.employee.id.value,
+                approval.employeeId,
                 approval.periodYear,
                 approval.periodMonth,
                 TimeEntryStatus.APPROVED,
@@ -100,7 +113,7 @@ class TimeApprovalServiceImpl(
                     "Update failed",
                 )
 
-            updated.toResponse()
+            updated.toNamedResponse()
         }
 
     override suspend fun rejectMonth(
@@ -112,7 +125,7 @@ class TimeApprovalServiceImpl(
         } catch (e: IllegalArgumentException) {
             throw validationFailed(e.message ?: "Invalid request")
         }
-        return dbQuery {
+        return tx.run(write = true) {
             val approvalId = UUID.fromString(request.approvalId)
             val approval =
                 timeApprovalRepository.findById(approvalId)
@@ -131,7 +144,7 @@ class TimeApprovalServiceImpl(
             }
 
             timeEntryRepository.updateStatusByEmployeeAndMonth(
-                approval.employee.id.value,
+                approval.employeeId,
                 approval.periodYear,
                 approval.periodMonth,
                 TimeEntryStatus.DRAFT,
@@ -149,22 +162,23 @@ class TimeApprovalServiceImpl(
                     "Update failed",
                 )
 
-            updated.toResponse()
+            updated.toNamedResponse()
         }
     }
 
     override suspend fun getPendingApprovals(): List<TimeApprovalDto.PendingApprovalDto> =
-        dbQuery {
+        tx.run {
             val pending = timeApprovalRepository.findPendingApprovals()
             pending.map { approval ->
                 val entries =
                     timeEntryRepository.findByEmployeeAndMonth(
-                        approval.employee.id.value,
+                        approval.employeeId,
                         approval.periodYear,
                         approval.periodMonth,
                     )
                 val totalWork = calculateTotalWorkMinutes(entries)
-                approval.toPendingApproval(totalWork, entries.size)
+                val employee = employeeOf(approval)
+                approval.toPendingApproval(employee.fullName, employee.employeeNumber, totalWork, entries.size)
             }
         }
 
@@ -173,7 +187,7 @@ class TimeApprovalServiceImpl(
         year: Int,
         month: Int,
     ): TimeApprovalDto.ApprovalResponseDto =
-        dbQuery {
+        tx.run {
             val approval =
                 timeApprovalRepository.findByEmployeeAndPeriod(UUID.fromString(employeeId), year, month)
                     ?: throw PosException(
@@ -181,20 +195,35 @@ class TimeApprovalServiceImpl(
                         HttpStatusCode.NotFound,
                         "No approval found for this period",
                     )
-            approval.toResponse()
+            approval.toNamedResponse()
         }
 
-    private fun calculateTotalWorkMinutes(entries: List<org.example.project.features.timetracking.domain.models.TimeEntry>): Int =
-        entries.sumOf { entry ->
+    /** The approval's DTO with the employee's and the approver's names; call inside a transaction. */
+    private fun TimeApprovalRecord.toNamedResponse(totalWorkMinutes: Int = 0): TimeApprovalDto.ApprovalResponseDto {
+        val employee = employeeOf(this)
+        val approverName = approvedBy?.let { employeeRepository.getEmployeeById(it)?.fullName }
+        return toResponse(employee.fullName, employee.employeeNumber, approverName, totalWorkMinutes = totalWorkMinutes)
+    }
+
+    private fun employeeOf(approval: TimeApprovalRecord) =
+        checkNotNull(employeeRepository.getEmployeeById(approval.employeeId)) {
+            "time approval ${approval.id} references missing employee ${approval.employeeId}"
+        }
+
+    /** Gross minus the stamped breaks (no statutory minimum here, as before); call inside a transaction. */
+    private fun calculateTotalWorkMinutes(entries: List<TimeEntryRecord>): Int {
+        val breaks = timeBreakRepository.findByEntryIds(entries.map { it.id })
+        return entries.sumOf { entry ->
             val clockOut = entry.clockOut ?: currentTimeStamp()
             val grossMinutes = minutesBetween(entry.clockIn, clockOut)
             val breakMinutes =
-                entry.breaks.sumOf { b ->
+                breaks[entry.id].orEmpty().sumOf { b ->
                     val bEnd = b.breakEnd ?: currentTimeStamp()
                     minutesBetween(b.breakStart, bEnd)
                 }
             grossMinutes - breakMinutes
         }
+    }
 
     private fun minutesBetween(
         start: kotlinx.datetime.LocalDateTime,

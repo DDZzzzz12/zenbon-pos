@@ -1,0 +1,18 @@
+-- The detail rows behind the supplier list's two money columns (open total, year-to-date spend). Reads only:
+-- invoice and payment_allocation writes belong to slices 5 and 7. Money is reduced in Kotlin
+-- (SupplierRepositoryImpl), never by SQL SUM: the residual rule and the sum run in Decimal.
+
+-- Every unpaid invoice of the given suppliers with its three amounts; Kotlin takes the first non-null of
+-- open_amount, amount_due, tax_inclusive_total and keeps it only when positive.
+selectOpenInvoiceAmounts:
+SELECT invoice.supplier_id, invoice.open_amount, invoice.amount_due, invoice.tax_inclusive_total
+FROM invoice LEFT JOIN invoice_booking ON invoice_booking.invoice_id = invoice.id
+WHERE invoice.supplier_id IN ? AND invoice_booking.paid_at IS NULL
+ORDER BY invoice.id;
+
+-- Allocations against the given suppliers' invoices made on or after :since.
+selectYtdAllocationAmounts:
+SELECT invoice.supplier_id, payment_allocation.amount
+FROM payment_allocation JOIN invoice ON invoice.id = payment_allocation.invoice_id
+WHERE invoice.supplier_id IN ? AND payment_allocation.target_kind = 'INVOICE' AND payment_allocation.created_at >= :since
+ORDER BY payment_allocation.id;

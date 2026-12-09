@@ -1,0 +1,42 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- A create reads its id back with EngineSql.lastInsertId(). Lists are ordered by id.
+
+selectById:
+SELECT id, reservation_id, table_id, group_number, assigned_by, assigned_at
+FROM reservation_table_assignments
+WHERE id = ?;
+
+selectByReservation:
+SELECT id, reservation_id, table_id, group_number, assigned_by, assigned_at
+FROM reservation_table_assignments
+WHERE reservation_id = ?
+ORDER BY id;
+
+selectByReservations:
+SELECT id, reservation_id, table_id, group_number, assigned_by, assigned_at
+FROM reservation_table_assignments
+WHERE reservation_id IN :ids
+ORDER BY id;
+
+-- The assigned tables of the reservations of :date whose status is not in :excludedStatuses, with each
+-- reservation's start and duration; the time overlap is decided by the caller. A null
+-- :excludeReservationId excludes none (CAST: see Reservation.sq on nullable parameters; INTEGER because the SQLite
+-- dialect takes no BIGINT in a CAST, and ids stay far below 2^31).
+selectBookedTables:
+SELECT reservation_table_assignments.table_id, reservations.reservation_time, reservations.duration_minutes
+FROM reservation_table_assignments
+JOIN reservations ON reservations.id = reservation_table_assignments.reservation_id
+WHERE reservations.reservation_date = :date
+  AND reservations.status NOT IN :excludedStatuses
+  AND (CAST(:excludeReservationId AS INTEGER) IS NULL
+       OR reservation_table_assignments.reservation_id <> CAST(:excludeReservationId AS INTEGER))
+ORDER BY reservation_table_assignments.id;
+
+insert:
+INSERT INTO reservation_table_assignments(reservation_id, table_id, group_number, assigned_by, assigned_at)
+VALUES (?, ?, ?, ?, ?);
+
+deleteByReservation:
+DELETE FROM reservation_table_assignments WHERE reservation_id = ?;

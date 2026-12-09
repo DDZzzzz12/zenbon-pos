@@ -5,16 +5,17 @@ import io.ktor.client.statement.*
 import io.ktor.http.*
 import org.example.project.infrastructure.plugins.TRACE_ID_MDC_KEY
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.errorHandling.ExceptionConverter
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.slf4j.MDC
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
+@Tag("testdb")
 @DisplayName("Transaction Audit Routes")
 class TransactionAuditRoutesTest {
     @Nested
@@ -22,9 +23,9 @@ class TransactionAuditRoutesTest {
     inner class GetTransactionLogs {
         @Test
         fun `returns 200 with default params`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/audit/transactions") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -32,9 +33,9 @@ class TransactionAuditRoutesTest {
 
         @Test
         fun `supports filter params`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/audit/transactions?operation=CREATE&entityType=ORDER&limit=10") {
@@ -45,7 +46,7 @@ class TransactionAuditRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/audit/transactions")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -61,9 +62,9 @@ class TransactionAuditRoutesTest {
         @Test
         @DisplayName("the trace id survives the mapper and reaches the response body")
         fun `serves the trace id it stored`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val traceId = "3d41f0aa-6d2c-45b7-9a02-b7c1f4d8e5a9"
                 MDC.put(TRACE_ID_MDC_KEY, traceId)
                 try {
@@ -94,9 +95,9 @@ class TransactionAuditRoutesTest {
     inner class GetPaginatedLogs {
         @Test
         fun `returns 200 with default params`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/audit/transactions/paginated") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -104,9 +105,9 @@ class TransactionAuditRoutesTest {
 
         @Test
         fun `supports filter params`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/audit/transactions/paginated?operation=DELETE&entityType=PRODUCT&page=0&size=10") {
@@ -117,9 +118,9 @@ class TransactionAuditRoutesTest {
 
         @Test
         fun `accepts search, amount range, and auth-type params`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get(
@@ -130,7 +131,7 @@ class TransactionAuditRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/audit/transactions/paginated")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }

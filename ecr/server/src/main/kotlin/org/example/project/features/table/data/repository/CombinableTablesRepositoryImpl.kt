@@ -1,74 +1,45 @@
 package org.example.project.features.table.data.repository
 
-import org.example.project.features.table.database.tables.CombinableTablesTable
+import org.example.project.db.DatabaseEngine
+import org.example.project.ecr.db.EcrDatabases
 import org.example.project.features.table.domain.repository.CombinableTablesRepository
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.jdbc.*
-import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.slf4j.LoggerFactory
 import kotlin.math.max
 import kotlin.math.min
 
-class CombinableTablesRepositoryImpl : CombinableTablesRepository {
+/**
+ * [CombinableTablesRepository] on any [DatabaseEngine] (SQLite or PostgreSQL):
+ * one set of queries (`CombinableTables.sq`). Never opens a transaction; the calling service owns it.
+ */
+class CombinableTablesRepositoryImpl(
+    engine: DatabaseEngine,
+) : CombinableTablesRepository {
     private val logger = LoggerFactory.getLogger(CombinableTablesRepositoryImpl::class.java)
+    private val queries = EcrDatabases.create(engine.driver).combinableTablesQueries
 
     override fun getPartners(tableId: Long): List<Long> {
-        logger.info("CombinableTablesRepositoryImpl.getPartners: tableId=$tableId")
-        val asA =
-            CombinableTablesTable
-                .select(CombinableTablesTable.tableBId)
-                .where { CombinableTablesTable.tableAId eq tableId }
-                .map { it[CombinableTablesTable.tableBId] }
-
-        val asB =
-            CombinableTablesTable
-                .select(CombinableTablesTable.tableAId)
-                .where { CombinableTablesTable.tableBId eq tableId }
-                .map { it[CombinableTablesTable.tableAId] }
-
-        return (asA + asB).distinct()
+        val asA = queries.selectPartnersAsA(tableId).executeAsList()
+        val asB = queries.selectPartnersAsB(tableId).executeAsList()
+        return (asA + asB).distinct().sorted()
     }
 
-    override fun getAll(): List<Pair<Long, Long>> {
-        logger.info("CombinableTablesRepositoryImpl.getAll: fetching all pairs")
-        return CombinableTablesTable.selectAll().map {
-            it[CombinableTablesTable.tableAId] to it[CombinableTablesTable.tableBId]
-        }
-    }
+    override fun getAll(): List<Pair<Long, Long>> = queries.selectAll { a, b -> a to b }.executeAsList()
 
     override fun getPairsForTables(tableIds: Set<Long>): List<Pair<Long, Long>> {
-        logger.info("CombinableTablesRepositoryImpl.getPairsForTables: tableIds=${tableIds.size} tables")
         if (tableIds.isEmpty()) return emptyList()
-        return CombinableTablesTable
-            .selectAll()
-            .where {
-                (CombinableTablesTable.tableAId inList tableIds) and
-                    (CombinableTablesTable.tableBId inList tableIds)
-            }.map {
-                it[CombinableTablesTable.tableAId] to it[CombinableTablesTable.tableBId]
-            }
+        return queries.selectAmong(tableIds, tableIds) { a, b -> a to b }.executeAsList()
     }
 
     override fun setPartners(
         tableId: Long,
         partnerIds: List<Long>,
     ) {
-        logger.info("CombinableTablesRepositoryImpl.setPartners: tableId=$tableId, partners=${partnerIds.size}")
+        logger.debug("setPartners: tableId={}, partners={}", tableId, partnerIds.size)
         removeAllForTable(tableId)
-        partnerIds.forEach { partnerId ->
-            val a = min(tableId, partnerId)
-            val b = max(tableId, partnerId)
-            CombinableTablesTable.insert {
-                it[tableAId] = a
-                it[tableBId] = b
-            }
-        }
+        partnerIds.forEach { partnerId -> queries.insert(min(tableId, partnerId), max(tableId, partnerId)) }
     }
 
     override fun removeAllForTable(tableId: Long) {
-        logger.info("CombinableTablesRepositoryImpl.removeAllForTable: tableId=$tableId")
-        CombinableTablesTable.deleteWhere {
-            (tableAId eq tableId) or (tableBId eq tableId)
-        }
+        queries.deleteForTable(tableId)
     }
 }

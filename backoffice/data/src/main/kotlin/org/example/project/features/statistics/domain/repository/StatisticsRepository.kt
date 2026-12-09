@@ -13,14 +13,15 @@ package org.example.project.features.statistics.domain.repository
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.statistics.StatisticsDto
-import org.example.project.features.employee.domain.models.Employee
+import java.util.UUID
 
 /**
  * Statistics repository interface for business intelligence data access.
  *
  * Provides methods for retrieving aggregated statistics across all
  * POS system entities including sales, products, employees, tables, and financial data.
- * All methods run within a transaction context provided by the caller.
+ * All methods run within a transaction the caller opened (`Transactor.run`); none opens one. Every
+ * money figure is summed in Kotlin (`Decimal`) over rows of the shared `Statistics.sq` queries.
  */
 interface StatisticsRepository {
     // =========================== SALES STATISTICS ===========================
@@ -30,7 +31,7 @@ interface StatisticsRepository {
      *
      * Serves `GET /statistics/sales/overview`, which the POS reports screen, the admin dashboard and
      * the admin reports screen all read. Bills are attributed by their Z-Bon's close rather than
-     * their own timestamp — see [buildBillFilterClause]'s callers for the convention.
+     * their own timestamp — see `Statistics.sq` for the window.
      *
      * @param startDate Start date for the analysis period
      * @param endDate End date for the analysis period
@@ -38,14 +39,14 @@ interface StatisticsRepository {
      *        request by the service from shop config. Required and undefaulted on purpose: the DTO
      *        default and the config fallback are both "EUR", so a forgotten call site would
      *        otherwise look correct.
-     * @param employee Employee to filter personal statistics
+     * @param employeeId Employee to filter personal statistics (null = all employees)
      * @return Lightweight sales overview data
      */
     fun getSalesOverviewSummary(
         startDate: LocalDateTime,
         endDate: LocalDateTime,
         currency: String,
-        employee: Employee? = null,
+        employeeId: UUID? = null,
         trainingOnly: Boolean = false,
     ): StatisticsDto.SalesOverviewResponseDto
 
@@ -54,7 +55,7 @@ interface StatisticsRepository {
      *
      * @param startDate Start date for the analysis period
      * @param endDate End date for the analysis period
-     * @param employee Employee to filter by (null = all employees)
+     * @param employeeId Employee to filter by (null = all employees)
      * @param page Page number (0-indexed)
      * @param pageSize Number of items per page
      * @param sort Sort option for ordering results
@@ -63,7 +64,7 @@ interface StatisticsRepository {
     fun getPaginatedBills(
         startDate: LocalDateTime,
         endDate: LocalDateTime,
-        employee: Employee? = null,
+        employeeId: UUID? = null,
         page: Int = 0,
         pageSize: Int = 20,
         sort: StatisticsDto.StatisticsSortOption = StatisticsDto.StatisticsSortOption.RECENT,
@@ -76,7 +77,7 @@ interface StatisticsRepository {
      *
      * @param startDate Start date for the analysis period
      * @param endDate End date for the analysis period
-     * @param employee Employee to filter by (null = all employees)
+     * @param employeeId Employee to filter by (null = all employees)
      * @param page Page number (0-indexed)
      * @param pageSize Number of cards per page
      * @return Paginated table cards
@@ -84,7 +85,7 @@ interface StatisticsRepository {
     fun getPaginatedTableCards(
         startDate: LocalDateTime,
         endDate: LocalDateTime,
-        employee: Employee? = null,
+        employeeId: UUID? = null,
         page: Int = 0,
         pageSize: Int = 20,
         trainingOnly: Boolean = false,
@@ -97,14 +98,14 @@ interface StatisticsRepository {
      * @param tableId The table ID to get sessions for
      * @param startDate Start date for the analysis period
      * @param endDate End date for the analysis period
-     * @param employee Employee to filter by (null = all employees)
+     * @param employeeId Employee to filter by (null = all employees)
      * @return List of session summaries with embedded bills
      */
     fun getSessionSummariesForTable(
         tableId: Long,
         startDate: LocalDateTime,
         endDate: LocalDateTime,
-        employee: Employee? = null,
+        employeeId: UUID? = null,
         trainingOnly: Boolean = false,
         paymentTypes: List<String>? = null,
     ): List<StatisticsDto.TableSessionSummaryDto>
@@ -114,7 +115,7 @@ interface StatisticsRepository {
      *
      * @param startDate Start date for the analysis period
      * @param endDate End date for the analysis period
-     * @param employee Employee to filter by (null = all employees)
+     * @param employeeId Employee to filter by (null = all employees)
      * @param page Page number (0-indexed)
      * @param pageSize Number of groups per page
      * @param hrNames whether operators are named by their HR first + last name (the caller holds
@@ -124,7 +125,7 @@ interface StatisticsRepository {
     fun getPaginatedEmployeeGroups(
         startDate: LocalDateTime,
         endDate: LocalDateTime,
-        employee: Employee? = null,
+        employeeId: UUID? = null,
         page: Int = 0,
         pageSize: Int = 20,
         sort: StatisticsDto.StatisticsSortOption = StatisticsDto.StatisticsSortOption.RECENT,
@@ -138,7 +139,7 @@ interface StatisticsRepository {
      *
      * @param startDate Start date for the analysis period
      * @param endDate End date for the analysis period
-     * @param employee Employee to filter by (null = all employees)
+     * @param employeeId Employee to filter by (null = all employees)
      * @param page Page number (0-indexed)
      * @param pageSize Number of sessions per page
      * @param hrNames whether operators are named by their HR first + last name (the caller holds
@@ -148,7 +149,7 @@ interface StatisticsRepository {
     fun getPaginatedSessions(
         startDate: LocalDateTime,
         endDate: LocalDateTime,
-        employee: Employee? = null,
+        employeeId: UUID? = null,
         page: Int = 0,
         pageSize: Int = 20,
         trainingOnly: Boolean = false,
@@ -164,7 +165,7 @@ interface StatisticsRepository {
      *
      * @param startDate Start date for the analysis period
      * @param endDate End date for the analysis period
-     * @param employee Employee to filter by (null = all employees)
+     * @param employeeId Employee to filter by (null = all employees)
      * @param page Page number (0-indexed)
      * @param pageSize Number of items per page
      * @param sort Sort option for ordering results
@@ -173,7 +174,7 @@ interface StatisticsRepository {
     fun getPaymentRecords(
         startDate: LocalDateTime,
         endDate: LocalDateTime,
-        employee: Employee? = null,
+        employeeId: UUID? = null,
         page: Int = 0,
         pageSize: Int = 20,
         sort: StatisticsDto.StatisticsSortOption = StatisticsDto.StatisticsSortOption.RECENT,
@@ -194,14 +195,14 @@ interface StatisticsRepository {
      *
      * @param startDate Start date for trend analysis
      * @param endDate End date for trend analysis
-     * @param employee Employee to filter personal statistics
+     * @param employeeId Employee to filter personal statistics (null = all employees)
      * @return Sales trends data
      */
     fun getSalesTrends(
         startDate: LocalDateTime,
         endDate: LocalDateTime,
         currency: String,
-        employee: Employee? = null,
+        employeeId: UUID? = null,
         trainingOnly: Boolean = false,
     ): StatisticsDto.SalesTrendsResponseDto
 
@@ -221,7 +222,7 @@ interface StatisticsRepository {
      * @param startDate Start date for the analysis period
      * @param endDate End date for the analysis period
      * @param currency ISO 4217 code accepted for contract symmetry with [getFinancialOverview]; the
-     *        service echoes it onto the wrapper DTO. The query math stays [java.math.BigDecimal].
+     *        service echoes it onto the wrapper DTO. The money is summed in Kotlin `Decimal`.
      * @param limit Maximum number of products to return
      * @return Best sellers data
      */
@@ -239,7 +240,7 @@ interface StatisticsRepository {
      * @param startDate Start date for the analysis period
      * @param endDate End date for the analysis period
      * @param currency ISO 4217 code accepted for contract symmetry with [getFinancialOverview]; the
-     *        service echoes it onto the wrapper DTO. The query math stays [java.math.BigDecimal].
+     *        service echoes it onto the wrapper DTO. The money is summed in Kotlin `Decimal`.
      * @return Category performance data
      */
     fun getCategoryPerformance(
@@ -255,7 +256,7 @@ interface StatisticsRepository {
      * @param startDate Start date for the analysis period
      * @param endDate End date for the analysis period
      * @param currency ISO 4217 code accepted for contract symmetry; the service echoes it onto the
-     *        wrapper DTO. The query math stays [java.math.BigDecimal].
+     *        wrapper DTO. The money is summed in Kotlin `Decimal`.
      * @return One [StatisticsDto.ExtraOptionStatDto] per option, ordered by added revenue desc
      */
     fun getExtrasBreakdown(
@@ -268,13 +269,13 @@ interface StatisticsRepository {
     /**
      * Returns per-promotion uptake (count + Σ deducted) for one window.
      *
-     * Attributes by the bill's Z-Bon close time via [attributedTimeExpr] semantics, mirroring the
+     * Attributes by the bill's Z-Bon close time (the `Statistics.sq` window), mirroring the
      * catalog queries. Grouped by promotion id/name/discount type, ordered by total deducted desc.
      *
      * @param startDate Start date for the analysis period
      * @param endDate End date for the analysis period
      * @param currency ISO 4217 code accepted for contract symmetry; the service echoes it onto the
-     *        wrapper DTO. The query math stays [java.math.BigDecimal].
+     *        wrapper DTO. The money is summed in Kotlin `Decimal`.
      * @param trainingOnly When true, only training bills are counted
      * @return One [StatisticsDto.PromotionStatDto] per promotion, ordered by total deducted desc
      */
@@ -313,7 +314,7 @@ interface StatisticsRepository {
         startDate: LocalDateTime,
         endDate: LocalDateTime,
         currency: String,
-        employee: Employee? = null,
+        employeeId: UUID? = null,
         trainingOnly: Boolean = false,
     ): StatisticsDto.FinancialOverviewResponseDto
 
@@ -322,7 +323,7 @@ interface StatisticsRepository {
      *
      * @param startDate Start date for the analysis period
      * @param endDate End date for the analysis period
-     * @param employee Employee to filter by (null = all employees)
+     * @param employeeId Employee to filter by (null = all employees)
      * @param hrNames whether operators are named by their HR first + last name (the caller holds
      *   `EMPLOYEE_READ`); otherwise by the username label. Defaults to the username: fail closed.
      * @return Canceled items response with totals
@@ -330,7 +331,7 @@ interface StatisticsRepository {
     fun getCanceledItems(
         startDate: LocalDateTime,
         endDate: LocalDateTime,
-        employee: Employee? = null,
+        employeeId: UUID? = null,
         trainingOnly: Boolean = false,
         hrNames: Boolean = false,
     ): StatisticsDto.CanceledItemsResponseDto

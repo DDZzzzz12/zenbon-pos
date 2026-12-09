@@ -1,0 +1,119 @@
+import kotlin.Boolean;
+import kotlin.uuid.Uuid;
+import kotlinx.datetime.LocalDate;
+import kotlinx.datetime.LocalDateTime;
+
+-- SQLite schema of the backoffice tables; the Kotlin code is generated against it. Its PostgreSQL twin is
+-- backoffice/pgcheck/sql/postgres-schema/.../BackofficeSchema.sq (what Exposed creates on a fresh install).
+-- Storage: uuid columns are lower-case canonical TEXT (UuidTextAdapter); timestamp columns are fixed-width
+-- ISO-8601 TEXT with microseconds (LocalDateTimeTextAdapter); date columns are ISO-8601 yyyy-MM-dd TEXT
+-- (LocalDateTextAdapter); booleans are 0/1 INTEGER.
+--
+-- Columns Exposed fills client-side (clientDefault timestamps, the UUID primary keys) have no default
+-- here either: the repositories write them.
+--
+-- The three STUB tables stand in for tables other areas own (shop_info: platform setup; employees and
+-- cost_center: the employee plan). Each carries only the key column the backoffice tables reference.
+-- Because every area's SQLite schema carries its own stubs, the area schemas cannot yet be created into
+-- one shared database file; one combined schema per installation is step 4's concern.
+
+-- STUB (ShopInfoTable): only the key export_definition references.
+CREATE TABLE shop_info (
+    shop_id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT
+);
+
+-- STUB (EmployeeTable): only the key the time-tracking tables reference.
+CREATE TABLE employees (
+    employee_id TEXT AS Uuid NOT NULL PRIMARY KEY
+);
+
+-- STUB (CostCenterTable): only the key time_entry references.
+CREATE TABLE cost_center (
+    id TEXT AS Uuid NOT NULL PRIMARY KEY
+);
+
+-- export_definition (ExportDefinitionTable, a LongIdTable): a saved custom export. created_at is stamped by
+-- the application (clientDefault), so it has no default. created_by_employee_id is free text, not an FK.
+CREATE TABLE export_definition (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    shop_id INTEGER NOT NULL,
+    "name" TEXT NOT NULL,
+    subject_key TEXT NOT NULL,
+    created_by_employee_id TEXT,
+    date_from TEXT AS LocalDateTime,
+    date_to TEXT AS LocalDateTime,
+    enabled_toggles TEXT,
+    created_at TEXT AS LocalDateTime NOT NULL,
+    updated_at TEXT AS LocalDateTime,
+    CONSTRAINT fk_export_definition_shop_id__shop_id FOREIGN KEY (shop_id) REFERENCES shop_info(shop_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_export_definition_shop ON export_definition (shop_id);
+
+-- export_definition_field (ExportDefinitionFieldTable): one chosen column of a definition, CASCADE-deleted
+-- with it. Exposed quotes "position"; shared queries must too.
+CREATE TABLE export_definition_field (
+    id INTEGER NOT NULL PRIMARY KEY AUTOINCREMENT,
+    definition_id INTEGER NOT NULL,
+    field_key TEXT NOT NULL,
+    "position" INTEGER NOT NULL,
+    heading TEXT NOT NULL,
+    CONSTRAINT fk_export_definition_field_definition_id__id FOREIGN KEY (definition_id) REFERENCES export_definition(id) ON DELETE CASCADE ON UPDATE RESTRICT
+);
+
+CREATE INDEX idx_export_definition_field_definition ON export_definition_field (definition_id);
+
+-- time_entry (TimeEntryTable). Only "date" is an H2 keyword Exposed quotes; queries leave comment and status unquoted (the DDL quoting is harmless here). status holds a
+-- TimeEntryStatus name (enumerationByName, varchar(20)); created_at/updated_at are client-stamped.
+CREATE TABLE time_entry (
+    id TEXT AS Uuid NOT NULL PRIMARY KEY,
+    employee_id TEXT AS Uuid NOT NULL,
+    "date" TEXT AS LocalDate NOT NULL,
+    clock_in TEXT AS LocalDateTime NOT NULL,
+    clock_out TEXT AS LocalDateTime,
+    manual_entry INTEGER AS Boolean NOT NULL DEFAULT 0,
+    cost_center_id TEXT AS Uuid,
+    "comment" TEXT,
+    "status" TEXT NOT NULL DEFAULT 'DRAFT',
+    created_at TEXT AS LocalDateTime NOT NULL,
+    updated_at TEXT AS LocalDateTime NOT NULL,
+    CONSTRAINT fk_time_entry_employee_id__employee_id FOREIGN KEY (employee_id) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_time_entry_cost_center_id__id FOREIGN KEY (cost_center_id) REFERENCES cost_center(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+-- time_break (TimeBreakTable): a break inside a time entry.
+CREATE TABLE time_break (
+    id TEXT AS Uuid NOT NULL PRIMARY KEY,
+    time_entry_id TEXT AS Uuid NOT NULL,
+    break_start TEXT AS LocalDateTime NOT NULL,
+    break_end TEXT AS LocalDateTime,
+    CONSTRAINT fk_time_break_time_entry_id__id FOREIGN KEY (time_entry_id) REFERENCES time_entry(id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+-- time_approval (TimeApprovalTable): one month's submission per employee. status holds an ApprovalStatus
+-- name (queries leave status unquoted: not an H2 keyword); submitted_at is client-stamped.
+CREATE TABLE time_approval (
+    id TEXT AS Uuid NOT NULL PRIMARY KEY,
+    employee_id TEXT AS Uuid NOT NULL,
+    approved_by TEXT AS Uuid,
+    period_year INTEGER NOT NULL,
+    period_month INTEGER NOT NULL,
+    submitted_at TEXT AS LocalDateTime NOT NULL,
+    approved_at TEXT AS LocalDateTime,
+    "status" TEXT NOT NULL DEFAULT 'SUBMITTED',
+    rejection_reason TEXT,
+    CONSTRAINT fk_time_approval_employee_id__employee_id FOREIGN KEY (employee_id) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT,
+    CONSTRAINT fk_time_approval_approved_by__employee_id FOREIGN KEY (approved_by) REFERENCES employees(employee_id) ON DELETE RESTRICT ON UPDATE RESTRICT
+);
+
+CREATE UNIQUE INDEX uq_approval_employee_period ON time_approval (employee_id, period_year, period_month);
+
+-- wage_type (WageTypeTable). Exposed quotes "name" (an H2 keyword), not code; queries leave code unquoted. code is unique.
+CREATE TABLE wage_type (
+    id TEXT AS Uuid NOT NULL PRIMARY KEY,
+    "code" INTEGER NOT NULL,
+    "name" TEXT NOT NULL,
+    description TEXT,
+    is_default INTEGER AS Boolean NOT NULL DEFAULT 0,
+    CONSTRAINT wage_type_code_unique UNIQUE (code)
+);

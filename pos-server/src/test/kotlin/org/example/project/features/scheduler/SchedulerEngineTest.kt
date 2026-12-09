@@ -1,71 +1,68 @@
 package org.example.project.features.scheduler
 
 import kotlinx.coroutines.runBlocking
-import kotlinx.datetime.TimeZone
-import kotlinx.datetime.toLocalDateTime
 import org.example.project.core.domain.enums.scheduler.JobFrequency
 import org.example.project.core.domain.enums.scheduler.JobStatus
 import org.example.project.core.domain.enums.scheduler.ScheduledJobType
 import org.example.project.core.domain.enums.scheduler.TriggerSource
 import org.example.project.features.scheduler.data.service.SchedulerEngine
-import org.example.project.features.scheduler.database.tables.JobExecutionEntity
-import org.example.project.features.scheduler.database.tables.JobExecutions
-import org.example.project.features.scheduler.database.tables.ScheduledJobEntity
-import org.example.project.features.scheduler.database.tables.ScheduledJobs
 import org.example.project.features.scheduler.domain.models.ScheduledJob
 import org.example.project.infrastructure.di.httpClientModule
-import org.example.project.infrastructure.di.reposModule
+import org.example.project.infrastructure.di.reposModuleOn
 import org.example.project.infrastructure.di.serializationModule
 import org.example.project.infrastructure.di.servicesModule
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.jetbrains.exposed.v1.core.dao.id.EntityID
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.SchedulerStore
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import org.koin.core.context.startKoin
+import org.koin.core.context.stopKoin
 import java.time.Instant
 import java.util.UUID
 
 /**
- * Integration tests for SchedulerEngine, using the real H2 test DB.
+ * Integration tests for SchedulerEngine, on the test's own TestDb database.
  *
  * Each test sets up a fresh DB + Koin context directly (not via testApp/Ktor)
  * since these tests exercise engine internals without HTTP routes.
  *
  * Engine-level behaviour is tested by:
- * 1. Seeding state directly via Exposed entities
+ * 1. Seeding state through the real repositories ([SchedulerStore])
  * 2. Calling engine.recoverOrphans() or engine.processDueJobs() (internal methods)
  * 3. Asserting resulting DB state
  */
+@Tag("testdb")
 @DisplayName("SchedulerEngine")
 class SchedulerEngineTest {
+    private lateinit var db: TestDbScope
+    private lateinit var store: SchedulerStore
+
     @BeforeEach
     fun setUp() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
+        store = SchedulerStore(db.engine)
         startKoin {
-            modules(serializationModule, httpClientModule, reposModule, servicesModule)
+            modules(serializationModule, httpClientModule, reposModuleOn { db.engine }, servicesModule)
         }
-        TestData.createManager()
+        db.seed.manager()
     }
 
     @AfterEach
     fun tearDown() {
-        GlobalContext.getOrNull()?.get<SchedulerEngine>()?.shutdown()
-        TestDatabase.teardown()
+        try {
+            GlobalContext.getOrNull()?.get<SchedulerEngine>()?.shutdown()
+        } finally {
+            stopKoin()
+            db.close()
+        }
     }
-
-    private fun Instant.toKtLocalDateTime() =
-        kotlinx.datetime.Instant
-            .fromEpochMilliseconds(toEpochMilli())
-            .toLocalDateTime(TimeZone.UTC)
 
     private fun makeJob(
         nextRunAt: Instant = Instant.now().minusSeconds(3600), // in the past = due
@@ -91,42 +88,16 @@ class SchedulerEngineTest {
         )
 
     private fun seedJob(job: ScheduledJob) {
-        transaction {
-            ScheduledJobEntity.new(job.id) {
-                name = job.name
-                type = job.type.name
-                enabled = job.enabled
-                frequency = job.frequency.name
-                timeOfDay = job.timeOfDay
-                dayOfWeek = job.dayOfWeek
-                dayOfMonth = job.dayOfMonth
-                parametersJson = job.parametersJson
-                timezone = job.timezone
-                nextRunAt = job.nextRunAt.toKtLocalDateTime()
-                lastRunAt = null
-                lastStatus = null
-                createdAt = job.createdAt.toKtLocalDateTime()
-                updatedAt = job.updatedAt.toKtLocalDateTime()
-            }
-        }
+        store.seed(job)
     }
 
-    private fun seedRunningExecution(jobId: UUID): UUID {
-        val execId = UUID.randomUUID()
-        val startedAt = Instant.now().minusSeconds(300).toKtLocalDateTime()
-        transaction {
-            JobExecutionEntity.new(execId) {
-                this.jobId = EntityID(jobId, ScheduledJobs)
-                this.startedAt = startedAt
-                this.finishedAt = null
-                this.status = JobStatus.RUNNING.name
-                this.triggerSource = TriggerSource.SCHEDULED.name
-                this.resultMessage = null
-                this.errorMessage = null
-            }
-        }
-        return execId
-    }
+    private fun seedRunningExecution(jobId: UUID): UUID =
+        store
+            .inTransaction {
+                store.executions.insertRunning(jobId, TriggerSource.SCHEDULED, Instant.now().minusSeconds(300))
+            }.id
+
+    private fun statusesOf(jobId: UUID): List<String> = store.executionsOf(jobId).map { it.status.name }
 
     private fun getEngine(): SchedulerEngine = GlobalContext.get().get()
 
@@ -146,45 +117,30 @@ class SchedulerEngineTest {
         runBlocking { engine.recoverOrphans() }
 
         // Orphan execution should now be FAILED
-        val orphanExec = transaction { JobExecutionEntity.findById(orphanExecId) }
+        val orphanExec = store.executionsOf(job.id).firstOrNull { it.id == orphanExecId }
         assertNotNull(orphanExec, "Orphan execution should still exist in DB")
         assertEquals(
-            JobStatus.FAILED.name,
+            JobStatus.FAILED,
             orphanExec!!.status,
             "Orphan RUNNING execution should be marked FAILED",
         )
         assertNotNull(orphanExec.finishedAt, "FAILED execution should have finishedAt set")
 
         // Missed job should have a SKIPPED execution created by recoverOrphans
-        val executions =
-            transaction {
-                JobExecutionEntity.find { JobExecutions.jobId eq job.id }.toList()
-            }
+        val executions = statusesOf(job.id)
         assertTrue(
-            executions.any { it.status == JobStatus.SKIPPED.name },
-            "Expected at least one SKIPPED execution for missed job. Got: ${executions.map { it.status }}",
+            executions.any { it == JobStatus.SKIPPED.name },
+            "Expected at least one SKIPPED execution for missed job. Got: $executions",
         )
 
         // nextRunAt should be advanced to the future
-        val updatedJob = transaction { ScheduledJobEntity.findById(job.id) }
+        val updatedJob = store.job(job.id)
         assertNotNull(updatedJob)
         val nowEpochSec =
             java.time.Instant
                 .now()
                 .epochSecond
-        val nextRunEpochSec =
-            updatedJob!!.nextRunAt.let { ldt ->
-                java.time.LocalDateTime
-                    .of(
-                        ldt.year,
-                        ldt.monthNumber,
-                        ldt.dayOfMonth,
-                        ldt.hour,
-                        ldt.minute,
-                        ldt.second,
-                    ).atZone(java.time.ZoneOffset.UTC)
-                    .toEpochSecond()
-            }
+        val nextRunEpochSec = updatedJob!!.nextRunAt.epochSecond
         assertTrue(
             nextRunEpochSec > nowEpochSec,
             "nextRunAt should be advanced into the future",
@@ -205,36 +161,42 @@ class SchedulerEngineTest {
         // Allow coroutine to complete
         Thread.sleep(1000)
 
-        val executions =
-            transaction {
-                JobExecutionEntity.find { JobExecutions.jobId eq job.id }.toList()
-            }
+        val executions = statusesOf(job.id)
         assertTrue(
             executions.isNotEmpty(),
             "Expected at least one execution record after processDueJobs",
         )
 
         // nextRunAt must have advanced beyond the original value
-        val updatedJob = transaction { ScheduledJobEntity.findById(job.id) }
+        val updatedJob = store.job(job.id)
         assertNotNull(updatedJob)
         val originalEpochSec = originalNextRun.epochSecond
-        val updatedEpochSec =
-            updatedJob!!.nextRunAt.let { ldt ->
-                java.time.LocalDateTime
-                    .of(
-                        ldt.year,
-                        ldt.monthNumber,
-                        ldt.dayOfMonth,
-                        ldt.hour,
-                        ldt.minute,
-                        ldt.second,
-                    ).atZone(java.time.ZoneOffset.UTC)
-                    .toEpochSecond()
-            }
+        val updatedEpochSec = updatedJob!!.nextRunAt.epochSecond
         assertTrue(
             updatedEpochSec > originalEpochSec,
             "nextRunAt should be advanced. Original epoch: $originalEpochSec, Updated: $updatedEpochSec",
         )
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // 2a. A stored schedule that cannot be computed still records the finish
+    // ─────────────────────────────────────────────────────────────────
+    @Test
+    fun `processDueJobs records the finish when the stored schedule is invalid`() {
+        val originalNextRun = Instant.now().minusSeconds(60).truncatedTo(java.time.temporal.ChronoUnit.SECONDS)
+        val job = makeJob(nextRunAt = originalNextRun).copy(timeOfDay = "not-a-time")
+        seedJob(job)
+
+        runBlocking { getEngine().processDueJobs() }
+        Thread.sleep(1000)
+
+        val statuses = statusesOf(job.id)
+        assertEquals(1, statuses.size, "Expected exactly one execution. Got: $statuses")
+        assertTrue(statuses.single() != JobStatus.RUNNING.name, "the run must not stay RUNNING. Got: $statuses")
+        val updated = store.job(job.id)
+        assertNotNull(updated)
+        assertNotNull(updated!!.lastRunAt, "the finish must be recorded on the job card")
+        assertEquals(originalNextRun, updated.nextRunAt, "an invalid schedule must not move nextRunAt")
     }
 
     // ─────────────────────────────────────────────────────────────────
@@ -248,12 +210,12 @@ class SchedulerEngineTest {
 
         val exec = runBlocking { getEngine().runNow(job) }
 
-        val updated = transaction { ScheduledJobEntity.findById(job.id) }
+        val updated = store.job(job.id)
         assertNotNull(updated)
         assertNotNull(updated!!.lastRunAt, "manual run must set lastRunAt")
-        assertEquals(exec.status.name, updated.lastStatus)
+        assertEquals(exec.status, updated.lastStatus)
         assertEquals(
-            originalNextRun.toKtLocalDateTime(),
+            originalNextRun,
             updated.nextRunAt,
             "manual run must not touch nextRunAt",
         )
@@ -274,13 +236,10 @@ class SchedulerEngineTest {
         runBlocking { engine.processDueJobs() }
         Thread.sleep(300)
 
-        val executions =
-            transaction {
-                JobExecutionEntity.find { JobExecutions.jobId eq job.id }.toList()
-            }
+        val executions = statusesOf(job.id)
         assertTrue(
-            executions.any { it.status == JobStatus.SKIPPED.name },
-            "Expected a SKIPPED execution when overlap is detected. Got: ${executions.map { it.status }}",
+            executions.any { it == JobStatus.SKIPPED.name },
+            "Expected a SKIPPED execution when overlap is detected. Got: $executions",
         )
     }
 
@@ -309,10 +268,7 @@ class SchedulerEngineTest {
         Thread.sleep(500)
 
         // At least one execution record should be created
-        val executions =
-            transaction {
-                JobExecutionEntity.find { JobExecutions.jobId eq job.id }.toList()
-            }
+        val executions = statusesOf(job.id)
         assertTrue(
             executions.isNotEmpty(),
             "Expected at least one execution record even when executor fails",
@@ -330,25 +286,15 @@ class SchedulerEngineTest {
 
         // Seed (retention - 1) = 29 old SUCCESS executions
         val baseTime = Instant.now().minusSeconds(3600 * 48)
-        transaction {
+        store.inTransaction {
             repeat(retention - 1) { i ->
-                val t = baseTime.plusSeconds((i * 60).toLong()).toKtLocalDateTime()
-                JobExecutionEntity.new(UUID.randomUUID()) {
-                    jobId = EntityID(job.id, ScheduledJobs)
-                    startedAt = t
-                    finishedAt = t
-                    status = JobStatus.SUCCESS.name
-                    triggerSource = TriggerSource.SCHEDULED.name
-                    resultMessage = "historical-$i"
-                    errorMessage = null
-                }
+                val t = baseTime.plusSeconds((i * 60).toLong())
+                val running = store.executions.insertRunning(job.id, TriggerSource.SCHEDULED, t)
+                store.executions.markFinished(running.id, t, JobStatus.SUCCESS, "historical-$i", null)
             }
         }
 
-        val countBefore =
-            transaction {
-                JobExecutionEntity.find { JobExecutions.jobId eq job.id }.count()
-            }
+        val countBefore = store.inTransaction { store.executions.countForJob(job.id) }
         assertEquals(
             (retention - 1).toLong(),
             countBefore,
@@ -360,10 +306,7 @@ class SchedulerEngineTest {
         runBlocking { engine.processDueJobs() }
         Thread.sleep(1000)
 
-        val countAfter =
-            transaction {
-                JobExecutionEntity.find { JobExecutions.jobId eq job.id }.count()
-            }
+        val countAfter = store.inTransaction { store.executions.countForJob(job.id) }
         assertTrue(
             countAfter <= retention.toLong(),
             "Expected at most $retention executions after prune (historyRetention=$retention), got $countAfter",

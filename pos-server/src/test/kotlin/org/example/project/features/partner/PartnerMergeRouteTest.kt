@@ -13,25 +13,17 @@ import io.ktor.http.contentType
 import kotlinx.serialization.json.Json
 import org.example.project.core.domain.dto.partner.BusinessPartnerDto
 import org.example.project.core.domain.enums.auth.Capability
-import org.example.project.features.debtor.data.repository.DebtorRepositoryImpl
-import org.example.project.features.debtor.domain.models.Debtor
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.database.tables.PermissionGroupCapabilityTable
-import org.example.project.features.employee.database.tables.PermissionGroupTable
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.partner.domain.models.BusinessPartner
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.supplier.data.repository.SupplierRepositoryImpl
-import org.example.project.features.supplier.domain.models.Supplier
+import org.example.project.features.debtor.domain.repository.DebtorRepository
+import org.example.project.features.employee.domain.repository.PermissionGroupRepository
+import org.example.project.features.supplier.domain.repository.SupplierRepository
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.insertAndGetId
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.accounting.createDebtor
+import org.example.project.testutils.seed.accounting.createSupplier
+import org.example.project.testutils.seed.accounting.fx
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -52,16 +44,23 @@ import kotlin.test.assertNull
  * already covers both directions of the set arithmetic; what is unproven is the wiring, and one
  * direction demonstrates that the plugin consults the `AllOf` arm at all.
  */
+@Tag("testdb")
 @DisplayName("Partner merge route")
 class PartnerMergeRouteTest {
+    private lateinit var db: TestDbScope
+
+    private fun bind(scope: TestDbScope) {
+        db = scope
+    }
+
     private val json =
         Json {
             ignoreUnknownKeys = true
             isLenient = true
         }
 
-    private val suppliers = SupplierRepositoryImpl()
-    private val debtors = DebtorRepositoryImpl()
+    private val suppliers by lazy { db.seed.repository<SupplierRepository>() }
+    private val debtors by lazy { db.seed.repository<DebtorRepository>() }
 
     /** The two roles are created independently, so they land on two separate parties. */
     private data class TwoParties(
@@ -70,15 +69,15 @@ class PartnerMergeRouteTest {
     )
 
     private fun seedTwoParties(): TwoParties =
-        transaction {
-            val supplier = suppliers.create(name = "Metro AG", vatId = "DE123456789")
+        db.seed.write {
+            val supplier = suppliers.createSupplier(name = "Metro AG", vatId = "DE123456789")
             val debtor =
-                debtors.create(
-                    shop = ShopInfo.all().first(),
+                debtors.createDebtor(
+                    db.fx.firstShopId(),
                     name = "Metro AG",
                     vatId = "DE123456789",
                 )
-            TwoParties(supplier.partner.id.value, debtor.partner.id.value)
+            TwoParties(supplier.party.id, debtor.partnerId)
         }
 
     private fun mergeBody(parties: TwoParties) =
@@ -99,49 +98,34 @@ class PartnerMergeRouteTest {
      * would fail.
      */
     private fun seedCreditorOnlyGroup() {
-        transaction {
-            val now = currentTimeStamp()
-            val groupId =
-                PermissionGroupTable.insertAndGetId {
-                    it[code] = "CREDITOR_ONLY"
-                    it[name] = "Creditor only"
-                    it[description] = "holds CREDITOR_WRITE and deliberately not DEBTOR_WRITE"
-                    it[isSystem] = false
-                    it[isDeletable] = true
-                    it[createdAt] = now
-                    it[updatedAt] = now
-                }
-            listOf(
-                Capability.SELF_READ,
-                Capability.CREDITOR_READ,
-                Capability.CREDITOR_WRITE,
-            ).forEach { capability ->
-                PermissionGroupCapabilityTable.insert {
-                    it[group] = groupId
-                    it[this.capability] = capability.name
-                }
-            }
+        db.seed.write {
+            check(
+                db.seed.repository<PermissionGroupRepository>().createGroup(
+                    "CREDITOR_ONLY",
+                    "Creditor only",
+                    "holds CREDITOR_WRITE and deliberately not DEBTOR_WRITE",
+                    setOf(Capability.SELF_READ, Capability.CREDITOR_READ, Capability.CREDITOR_WRITE),
+                ),
+            )
         }
     }
 
     private fun employeeId(username: String): String =
-        transaction {
-            Employee
-                .find { EmployeeTable.username eq username }
-                .first()
-                .id.value
-                .toString()
-        }
+        db.seed
+            .employeeByUsername(username)
+            .id
+            .toString()
 
-    private fun baseData() {
-        TestData.createShopInfo()
-        TestData.createAdmin()
-        TestData.createManager()
+    private fun baseData(scope: TestDbScope) {
+        db = scope
+        scope.seed.shop()
+        scope.seed.admin()
+        scope.seed.manager()
     }
 
     @Test
     fun `a caller holding both write capabilities merges the two parties`() =
-        testApp(setupData = { baseData() }) { client ->
+        testDbApp(setupData = { baseData(it) }) { client, _ ->
             val parties = seedTwoParties()
             // MANAGER carries CREDITOR_WRITE and DEBTOR_WRITE both.
             val token = TestAuthHelper.loginAsManager(client)
@@ -154,42 +138,41 @@ class PartnerMergeRouteTest {
                 }
             assertEquals(HttpStatusCode.NoContent, merged.status)
 
-            transaction {
+            db.seed.write {
                 assertEquals(
                     parties.creditorPartyId,
-                    Supplier
+                    db.fx.suppliers
                         .all()
                         .single()
-                        .partner.id.value,
+                        .partner.id,
                 )
                 assertEquals(
                     parties.creditorPartyId,
-                    Debtor
+                    db.fx.debtors
                         .all()
                         .single()
-                        .partner.id.value,
+                        .partner.id,
                     "the debtor role must have moved onto the survivor",
                 )
                 assertEquals(
                     parties.creditorPartyId,
-                    BusinessPartner
+                    db.fx.partners
                         .findById(parties.debtorPartyId)
                         ?.mergedInto
-                        ?.id
-                        ?.value,
+                        ?.id,
                 )
             }
         }
 
     @Test
     fun `a caller holding only CREDITOR_WRITE is refused, and nothing moves`() =
-        testApp(
-            setupData = {
-                baseData()
-                TestData.createManager(employeeNumber = "CRD001", username = "creditoronly")
+        testDbApp(
+            setupData = { db ->
+                baseData(db)
+                db.seed.manager(employeeNumber = "CRD001", username = "creditoronly")
                 seedCreditorOnlyGroup()
             },
-        ) { client ->
+        ) { client, _ ->
             val parties = seedTwoParties()
 
             // Assign through the API rather than by hand, so the resolver's caches are invalidated
@@ -220,24 +203,26 @@ class PartnerMergeRouteTest {
 
             // A status assertion alone would also pass if the gate rejected *after* the write, so
             // the refusal has to be shown to have cost the database nothing.
-            transaction {
+            db.seed.write {
                 assertNull(
-                    BusinessPartner.findById(parties.debtorPartyId)?.mergedInto,
+                    db.fx.partners
+                        .findById(parties.debtorPartyId)
+                        ?.mergedInto,
                     "a refused merge must not have pointed the losing party anywhere",
                 )
                 assertEquals(
                     parties.creditorPartyId,
-                    Supplier
+                    db.fx.suppliers
                         .all()
                         .single()
-                        .partner.id.value,
+                        .partner.id,
                 )
                 assertEquals(
                     parties.debtorPartyId,
-                    Debtor
+                    db.fx.debtors
                         .all()
                         .single()
-                        .partner.id.value,
+                        .partner.id,
                     "the debtor role must still sit on its own party",
                 )
             }
@@ -245,7 +230,7 @@ class PartnerMergeRouteTest {
 
     @Test
     fun `reading a merged-away id answers with the survivor`() =
-        testApp(setupData = { baseData() }) { client ->
+        testDbApp(setupData = { baseData(it) }) { client, _ ->
             val parties = seedTwoParties()
             val token = TestAuthHelper.loginAsManager(client)
 

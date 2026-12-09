@@ -1,0 +1,247 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- The five money columns are numeric(19,4): the adapter reads them at that scale on every engine. No query sums,
+-- compares or orders a money column. A session's bills are newest close first, ties broken by id (descending), so
+-- two bills closed in the same microsecond still come in one order. An empty IN list is guarded in Kotlin.
+
+selectById:
+SELECT bill.id, bill.bill_number, bill.employee_id, bill.tip_recipient, bill.table_session, bill.bill_amount,
+       bill.discount_amount, bill.promotion_amount, bill.paid_amount, bill.tips, bill.start_time, bill.end_time,
+       bill.deleting_reason, bill.deleted_bill_id, bill.storno_reason, bill.rebooks_bill_id, bill.zbon_id,
+       bill.tse_transaction_id, bill.tse_signing_status, bill.is_training, bill.terminal_id, bill.clears_sales_invoice_id
+FROM bill
+WHERE bill.id = ?;
+
+selectByNumber:
+SELECT bill.id, bill.bill_number, bill.employee_id, bill.tip_recipient, bill.table_session, bill.bill_amount,
+       bill.discount_amount, bill.promotion_amount, bill.paid_amount, bill.tips, bill.start_time, bill.end_time,
+       bill.deleting_reason, bill.deleted_bill_id, bill.storno_reason, bill.rebooks_bill_id, bill.zbon_id,
+       bill.tse_transaction_id, bill.tse_signing_status, bill.is_training, bill.terminal_id, bill.clears_sales_invoice_id
+FROM bill
+WHERE bill.bill_number = ?;
+
+selectByIds:
+SELECT bill.id, bill.bill_number, bill.employee_id, bill.tip_recipient, bill.table_session, bill.bill_amount,
+       bill.discount_amount, bill.promotion_amount, bill.paid_amount, bill.tips, bill.start_time, bill.end_time,
+       bill.deleting_reason, bill.deleted_bill_id, bill.storno_reason, bill.rebooks_bill_id, bill.zbon_id,
+       bill.tse_transaction_id, bill.tse_signing_status, bill.is_training, bill.terminal_id, bill.clears_sales_invoice_id
+FROM bill
+WHERE bill.id IN ?
+ORDER BY bill.id;
+
+selectBySession:
+SELECT bill.id, bill.bill_number, bill.employee_id, bill.tip_recipient, bill.table_session, bill.bill_amount,
+       bill.discount_amount, bill.promotion_amount, bill.paid_amount, bill.tips, bill.start_time, bill.end_time,
+       bill.deleting_reason, bill.deleted_bill_id, bill.storno_reason, bill.rebooks_bill_id, bill.zbon_id,
+       bill.tse_transaction_id, bill.tse_signing_status, bill.is_training, bill.terminal_id, bill.clears_sales_invoice_id
+FROM bill
+WHERE bill.table_session = ?
+ORDER BY bill.end_time DESC, bill.id DESC;
+
+-- The bill search: every filter but the amounts, newest close first with the id as the tie-break, so an offset page
+-- neither skips nor repeats a bill. The employee and session filters use a flag (:anyEmployee = TRUE ignores
+-- :employeeId), the dates and the tip recipient (CAST(:x AS TEXT) IS NULL OR predicate), see TableSession.sq. The
+-- paid amount is never compared here: an amount bound is applied in Kotlin over the unpaged rows (searchFiltered).
+searchFiltered:
+SELECT bill.id, bill.bill_number, bill.employee_id, bill.tip_recipient, bill.table_session, bill.bill_amount,
+       bill.discount_amount, bill.promotion_amount, bill.paid_amount, bill.tips, bill.start_time, bill.end_time,
+       bill.deleting_reason, bill.deleted_bill_id, bill.storno_reason, bill.rebooks_bill_id, bill.zbon_id,
+       bill.tse_transaction_id, bill.tse_signing_status, bill.is_training, bill.terminal_id, bill.clears_sales_invoice_id
+FROM bill
+WHERE (:includeTraining OR bill.is_training = FALSE)
+  AND (:includeDeleted OR bill.deleting_reason IS NULL)
+  AND (:anyEmployee OR bill.employee_id = :employeeId)
+  AND (:anySession OR bill.table_session = :tableSessionId)
+  AND (CAST(:startDate AS TEXT) IS NULL OR bill.end_time >= :startDate)
+  AND (CAST(:endDate AS TEXT) IS NULL OR bill.end_time <= :endDate)
+  AND (CAST(:tipRecipient AS TEXT) IS NULL OR bill.tip_recipient = CAST(:tipRecipient AS TEXT))
+ORDER BY bill.end_time DESC, bill.id DESC;
+
+-- searchFiltered paged in SQL: LIMIT :limit OFFSET :offset (an unbounded page passes Int.MAX_VALUE).
+page:
+SELECT bill.id, bill.bill_number, bill.employee_id, bill.tip_recipient, bill.table_session, bill.bill_amount,
+       bill.discount_amount, bill.promotion_amount, bill.paid_amount, bill.tips, bill.start_time, bill.end_time,
+       bill.deleting_reason, bill.deleted_bill_id, bill.storno_reason, bill.rebooks_bill_id, bill.zbon_id,
+       bill.tse_transaction_id, bill.tse_signing_status, bill.is_training, bill.terminal_id, bill.clears_sales_invoice_id
+FROM bill
+WHERE (:includeTraining OR bill.is_training = FALSE)
+  AND (:includeDeleted OR bill.deleting_reason IS NULL)
+  AND (:anyEmployee OR bill.employee_id = :employeeId)
+  AND (:anySession OR bill.table_session = :tableSessionId)
+  AND (CAST(:startDate AS TEXT) IS NULL OR bill.end_time >= :startDate)
+  AND (CAST(:endDate AS TEXT) IS NULL OR bill.end_time <= :endDate)
+  AND (CAST(:tipRecipient AS TEXT) IS NULL OR bill.tip_recipient = CAST(:tipRecipient AS TEXT))
+ORDER BY bill.end_time DESC, bill.id DESC
+LIMIT :limit OFFSET :offset;
+
+-- The bills linked to the TSE transactions numbered :transactionNumber (the number alone is unique per TSE device,
+-- not globally; the repository answers only a single match).
+byTseTransactionNumber:
+SELECT bill.id, bill.bill_number, bill.employee_id, bill.tip_recipient, bill.table_session, bill.bill_amount,
+       bill.discount_amount, bill.promotion_amount, bill.paid_amount, bill.tips, bill.start_time, bill.end_time,
+       bill.deleting_reason, bill.deleted_bill_id, bill.storno_reason, bill.rebooks_bill_id, bill.zbon_id,
+       bill.tse_transaction_id, bill.tse_signing_status, bill.is_training, bill.terminal_id, bill.clears_sales_invoice_id
+FROM bill
+WHERE bill.tse_transaction_id IN (
+    SELECT tse_transaction.id FROM tse_transaction WHERE tse_transaction.transaction_number = :transactionNumber
+)
+ORDER BY bill.id;
+
+-- The relation links a bill holds itself (BillRelationLoader), by id.
+ownLinks:
+SELECT bill.id, bill.deleted_bill_id, bill.rebooks_bill_id, bill.clears_sales_invoice_id, bill.deleting_reason,
+       bill.storno_reason
+FROM bill
+WHERE bill.id IN ?
+ORDER BY bill.id;
+
+-- The Storno Belege of the given originals (deleted_bill_id), by id.
+reversals:
+SELECT bill.id, bill.bill_number, bill.deleted_bill_id
+FROM bill
+WHERE bill.deleted_bill_id IN ?
+ORDER BY bill.id;
+
+-- The Neubuchungen of the given originals (rebooks_bill_id), by id.
+rebookedBy:
+SELECT bill.id, bill.bill_number, bill.rebooks_bill_id
+FROM bill
+WHERE bill.rebooks_bill_id IN ?
+ORDER BY bill.id;
+
+-- The numbers of the given bills.
+numbers:
+SELECT bill.id, bill.bill_number
+FROM bill
+WHERE bill.id IN ?
+ORDER BY bill.id;
+
+-- A new bill: unsigned (tse_signing_status takes its PENDING default), not rebooking anything, in no Z-Bon. The
+-- generated id is read back with EngineSql.lastInsertId(). bill_number is unique (bill_bill_number_unique).
+-- clears_sales_invoice_id is set only by accounting's till clearing bill; every ecr bill writes NULL.
+insert:
+INSERT INTO bill(bill_number, employee_id, tip_recipient, table_session, bill_amount, discount_amount,
+                 promotion_amount, paid_amount, tips, start_time, end_time, is_training, terminal_id, deleted_bill_id,
+                 deleting_reason, storno_reason, clears_sales_invoice_id)
+VALUES (:billNumber, :employeeId, :tipRecipient, :tableSessionId, :billAmount, :discountAmount, :promotionAmount,
+        :paidAmount, :tips, :startTime, :endTime, :isTraining, :terminalId, :deletedBillId, :deletingReason,
+        :stornoReason, :clearsSalesInvoiceId);
+
+-- The sale's totals, written once its lines, payments and promotions are known.
+setTotals:
+UPDATE bill
+SET discount_amount = :discountAmount,
+    promotion_amount = :promotionAmount,
+    paid_amount = :paidAmount,
+    end_time = :endTime
+WHERE bill.id = :id;
+
+-- The pending sweeper's candidates: forward sales (no deleted_bill_id) still PENDING, linked to no TSE transaction,
+-- closed strictly before :before; by id.
+selectStrandedPendingSales:
+SELECT bill.id
+FROM bill
+WHERE bill.tse_signing_status = 'PENDING'
+  AND bill.tse_transaction_id IS NULL
+  AND bill.deleted_bill_id IS NULL
+  AND bill.end_time < :before
+ORDER BY bill.id;
+
+-- Any PENDING bill of terminal :terminalId (one row or none).
+selectPendingOnTerminal:
+SELECT bill.id
+FROM bill
+WHERE bill.tse_signing_status = 'PENDING'
+  AND bill.terminal_id = :terminalId
+LIMIT 1;
+
+-- The signing outcome: recordSigningLinked links the signed TSE transaction, recordSigningStatus leaves the link as
+-- it is (an attempt without a transaction never clears one).
+recordSigningLinked:
+UPDATE bill
+SET tse_transaction_id = :tseTransactionId,
+    tse_signing_status = :status
+WHERE bill.id = :id;
+
+recordSigningStatus:
+UPDATE bill
+SET tse_signing_status = :status
+WHERE bill.id = :id;
+
+-- The original of a Storno: its deleting_reason names the Storno Beleg.
+markReversed:
+UPDATE bill
+SET deleting_reason = :reason
+WHERE bill.id = :id;
+
+-- A Neubuchung names the original it rebooks.
+setRebooks:
+UPDATE bill
+SET rebooks_bill_id = :originalId
+WHERE bill.id = :id;
+
+-- The monthly-close window reads (fiscal checks). A training bill never counts. existsClosedBetween is strictly inside
+-- (:start, :end); the two counts are [:start, :end).
+existsClosedBetween:
+SELECT bill.id
+FROM bill
+WHERE bill.end_time > :start
+  AND bill.end_time < :end
+  AND bill.is_training = FALSE
+LIMIT 1;
+
+-- Bills in no Z-Bon yet and not reversed by a Storno.
+countOpenInWindow:
+SELECT COUNT(*)
+FROM bill
+WHERE bill.end_time >= :start
+  AND bill.end_time < :end
+  AND bill.zbon_id IS NULL
+  AND bill.deleting_reason IS NULL
+  AND bill.is_training = FALSE;
+
+-- Bills whose signing status is not among :signedStatuses (never empty: the repository passes a fixed list).
+countUnsignedTseInWindow:
+SELECT COUNT(*)
+FROM bill
+WHERE bill.end_time >= :start
+  AND bill.end_time < :end
+  AND bill.tse_signing_status NOT IN :signedStatuses
+  AND bill.is_training = FALSE;
+
+-- The Z-Bon closing's bills: in no closing yet, training included, started strictly after :start (no bound when
+-- :start is NULL, the first closing); by id.
+selectUnclosedSince:
+SELECT bill.id, bill.bill_number, bill.employee_id, bill.tip_recipient, bill.table_session, bill.bill_amount,
+       bill.discount_amount, bill.promotion_amount, bill.paid_amount, bill.tips, bill.start_time, bill.end_time,
+       bill.deleting_reason, bill.deleted_bill_id, bill.storno_reason, bill.rebooks_bill_id, bill.zbon_id,
+       bill.tse_transaction_id, bill.tse_signing_status, bill.is_training, bill.terminal_id, bill.clears_sales_invoice_id
+FROM bill
+WHERE bill.zbon_id IS NULL
+  AND (CAST(:start AS TEXT) IS NULL OR bill.start_time > :start)
+ORDER BY bill.id;
+
+-- Whether selectUnclosedSince would return a row: one id or none, for a caller that only asks "is anything open".
+selectAnyUnclosedSince:
+SELECT bill.id
+FROM bill
+WHERE bill.zbon_id IS NULL
+  AND (CAST(:start AS TEXT) IS NULL OR bill.start_time > :start)
+LIMIT 1;
+
+-- The closing's stamp: writes zbon_id of exactly the given bills and nothing else.
+stampZBon:
+UPDATE bill
+SET zbon_id = :zBonId
+WHERE bill.id IN :ids;
+
+-- The DSFinV-K export's and the monthly close's bills: those the given closings took in, by id.
+selectByZBons:
+SELECT bill.id, bill.bill_number, bill.employee_id, bill.tip_recipient, bill.table_session, bill.bill_amount,
+       bill.discount_amount, bill.promotion_amount, bill.paid_amount, bill.tips, bill.start_time, bill.end_time,
+       bill.deleting_reason, bill.deleted_bill_id, bill.storno_reason, bill.rebooks_bill_id, bill.zbon_id,
+       bill.tse_transaction_id, bill.tse_signing_status, bill.is_training, bill.terminal_id, bill.clears_sales_invoice_id
+FROM bill
+WHERE bill.zbon_id IN ?
+ORDER BY bill.id;

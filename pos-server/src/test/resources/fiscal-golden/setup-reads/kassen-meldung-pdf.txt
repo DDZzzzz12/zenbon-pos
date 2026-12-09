@@ -1,0 +1,4 @@
+name=kassenmeldung.pdf
+pages=1
+text-sha256=f564a99417a141ed669b531c751d221aba78d08e751d5cd42c2ce9619809b9e2
+excluded-line=Erstellt am <rundate> — POS System

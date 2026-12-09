@@ -2,7 +2,8 @@ package org.example.project.features.payment.domain
 
 import io.ktor.http.HttpStatusCode
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.payment.domain.models.PaymentType
+import org.example.project.features.payment.domain.models.PaymentTypeRecord
+import org.example.project.features.payment.domain.repository.PaymentTypeRepository
 import org.example.project.infrastructure.errors.PosException
 
 /**
@@ -16,22 +17,29 @@ import org.example.project.infrastructure.errors.PosException
  * tender, and settling a receivable invoice at the till. The till and adminApp pickers already offer
  * only active types; this is the server half of that guard (rule 8).
  *
- * Needs an ambient transaction.
+ * Runs on the caller's transaction, through [types].
  */
-fun requireActivePaymentType(paymentTypeId: Long): PaymentType {
-    val paymentType =
-        PaymentType.findById(paymentTypeId)
-            ?: throw PosException(
-                PosErrorCode.PAYMENT_TYPE_NOT_FOUND,
-                HttpStatusCode.NotFound,
-                "PaymentType not found: $paymentTypeId",
-            )
-    if (!paymentType.isActive) {
-        throw PosException(
-            PosErrorCode.PAYMENT_TYPE_INACTIVE,
-            HttpStatusCode.Conflict,
-            "Payment type '${paymentType.name}' ($paymentTypeId) is deactivated and cannot take new payments",
-        )
-    }
+fun requireActivePaymentType(
+    types: PaymentTypeRepository,
+    paymentTypeId: Long,
+): PaymentTypeRecord {
+    val paymentType = types.getPaymentTypeById(paymentTypeId) ?: throw paymentTypeNotFound(paymentTypeId)
+    if (!paymentType.isActive) throw paymentTypeInactive(paymentType.name, paymentTypeId)
     return paymentType
 }
+
+private fun paymentTypeNotFound(paymentTypeId: Long) =
+    PosException(
+        PosErrorCode.PAYMENT_TYPE_NOT_FOUND,
+        HttpStatusCode.NotFound,
+        "PaymentType not found: $paymentTypeId",
+    )
+
+private fun paymentTypeInactive(
+    name: String,
+    paymentTypeId: Long,
+) = PosException(
+    PosErrorCode.PAYMENT_TYPE_INACTIVE,
+    HttpStatusCode.Conflict,
+    "Payment type '$name' ($paymentTypeId) is deactivated and cannot take new payments",
+)

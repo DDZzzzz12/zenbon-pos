@@ -10,6 +10,8 @@ import org.example.project.core.domain.enums.tse.TseFailureBehavior
 import org.example.project.core.domain.enums.tse.TseLateSigningReason
 import org.example.project.core.domain.enums.tse.TseSigningStatus
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.postgres.PostgresEngine
+import org.example.project.db.testing.EmbeddedPostgresServer
 import org.example.project.features.audit.domain.service.TransactionAuditService
 import org.example.project.features.bill.domain.service.SaleSigningAttempt
 import org.example.project.features.bill.domain.service.SaleSigningKind
@@ -24,7 +26,9 @@ import org.example.project.features.tse.domain.repository.TseLateSigningReposito
 import org.example.project.features.tse.domain.repository.TseTransactionRepository
 import org.example.project.features.tse.domain.service.TseSigningQueueService
 import org.example.project.features.tse.domain.toLateSigningCause
+import org.example.project.features.tse.findings.TseExplanationRepositoryImpl
 import org.example.project.infrastructure.errors.PosException
+import org.example.project.utils.formatter.currentTimeStamp
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Proxy
@@ -46,6 +50,9 @@ import kotlin.test.assertEquals
  */
 @DisplayName("TseSaleSigningGateway reads TSE configuration only in the one-argument overload")
 class TseSaleSigningGatewayConfigReadTest {
+    /** A real engine over an empty database: the unreachable device ends every attempt before a row is written. */
+    private val engine by lazy { PostgresEngine(EmbeddedPostgresServer.newDatabase()) }
+
     private val configReads: MutableList<String> = Collections.synchronizedList(mutableListOf())
     private val deviceCalls: MutableList<String> = Collections.synchronizedList(mutableListOf())
 
@@ -135,13 +142,20 @@ class TseSaleSigningGatewayConfigReadTest {
         TseSaleSigningGateway(
             tseServiceFactory =
                 TseServiceFactory(
-                    tseTransactionRepository = untouched(),
                     tseSignClient = unreachableDevice(),
-                    signer = TseVorgangSigner(unreachableDevice(), untouched<TseTransactionRepository>(), untouched<TransactionAuditService>()),
+                    signer =
+                        TseVorgangSigner(
+                            unreachableDevice(),
+                            untouched<TseTransactionRepository>(),
+                            untouched<TransactionAuditService>(),
+                            TseExplanationRepositoryImpl(engine, ::currentTimeStamp),
+                            engine.transactor,
+                        ),
                 ),
             tseSigningQueueService = untouched<TseSigningQueueService>(),
             configManager = recordingConfig(configuredMode, configuredFailure),
             lateSigningRepository = untouched<TseLateSigningRepository>(),
+            transactionAudit = untouched<TransactionAuditService>(),
         )
 
     private fun recordingConfig(

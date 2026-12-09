@@ -1,13 +1,14 @@
 package org.example.project.features.document
 
 import org.example.project.core.domain.dto.document.DocumentDto
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
 import org.example.project.features.document.domain.service.DocumentManagementService
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.documents.createDocument
+import org.example.project.testutils.seed.documents.invoice
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
@@ -36,10 +37,11 @@ import kotlin.test.assertTrue
  * from `search`; if the two ever applied different predicates, page 2 of a filtered search would
  * show the wrong rows, and this equality is what would catch it.
  */
+@Tag("testdb")
 @DisplayName("Document search — invoice filters read the normalized invoice model")
 class DocumentSearchNewModelFilterTest {
     private lateinit var adminId: UUID
-    private val repo = DocumentRepositoryImpl()
+    private lateinit var repo: TestSeed
 
     /** Creates a document row. The file itself never has to exist. */
     private fun document(
@@ -47,7 +49,7 @@ class DocumentSearchNewModelFilterTest {
         fileType: String = "INVOICE",
     ): Long =
         repo
-            .create(
+            .createDocument(
                 filename = filename,
                 fileType = fileType,
                 filePath = "/nonexistent/$filename",
@@ -56,7 +58,7 @@ class DocumentSearchNewModelFilterTest {
                 uploadedBy = adminId,
                 contentHash = "hash-${System.nanoTime()}",
                 mediaType = "application/pdf",
-            ).id.value
+            ).id
 
     private fun documentService(): DocumentManagementService = GlobalContext.get().get()
 
@@ -73,22 +75,21 @@ class DocumentSearchNewModelFilterTest {
     @Test
     fun `vendor name and invoice number find a document through its new-model invoice alone`() {
         var matchId = 0L
-        testApp(
-            setupData = {
-                adminId = TestData.createAdmin().id.value
-                transaction {
-                    matchId = document("nur-neues-modell.pdf")
-                    repo.createInvoice(
-                        sourceDocumentId = matchId,
-                        invoiceNumber = "RE-NEUMODELL-1",
-                        sellerName = "Nur Neues Modell GmbH",
-                        taxInclusiveTotal = BigDecimal("238.00"),
-                    )
-                    // A second document with no invoice, so a filter that matched everything fails.
-                    document("ohne-rechnung.pdf")
-                }
+        testDbApp(
+            setupData = { db ->
+                repo = db.seed
+                adminId = db.seed.admin().id
+                matchId = document("nur-neues-modell.pdf")
+                repo.invoice(
+                    sourceDocumentId = matchId,
+                    invoiceNumber = "RE-NEUMODELL-1",
+                    sellerName = "Nur Neues Modell GmbH",
+                    taxInclusiveTotal = BigDecimal("238.00"),
+                )
+                // A second document with no invoice, so a filter that matched everything fails.
+                document("ohne-rechnung.pdf")
             },
-        ) { _ ->
+        ) { _, db ->
             val byVendor = search(DocumentDto.DocumentSearchFilterDto(vendorName = "neues modell"))
             assertEquals(
                 listOf(matchId),
@@ -119,12 +120,13 @@ class DocumentSearchNewModelFilterTest {
     @Test
     fun `a document with no invoice stays findable when no invoice filter is applied`() {
         var plainId = 0L
-        testApp(
-            setupData = {
-                adminId = TestData.createAdmin().id.value
-                transaction { plainId = document("vertrag.pdf", fileType = "CONTRACTS") }
+        testDbApp(
+            setupData = { db ->
+                repo = db.seed
+                adminId = db.seed.admin().id
+                plainId = document("vertrag.pdf", fileType = "CONTRACTS")
             },
-        ) { _ ->
+        ) { _, db ->
             val unfiltered = search(DocumentDto.DocumentSearchFilterDto())
             assertTrue(
                 unfiltered.items.any { it.id == plainId },
@@ -149,13 +151,14 @@ class DocumentSearchNewModelFilterTest {
     @Test
     fun `an invoice captured by hand is findable on the new model`() {
         var documentId = 0L
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                adminId = TestData.createAdmin().id.value
-                transaction { documentId = document("live-pfad.pdf") }
+        testDbApp(
+            setupData = { db ->
+                repo = db.seed
+                db.seed.shop()
+                adminId = db.seed.admin().id
+                documentId = document("live-pfad.pdf")
             },
-        ) { _ ->
+        ) { _, db ->
             documentService().createInvoiceForDocument(
                 documentId,
                 DocumentDto.InvoiceContentRequestDto(

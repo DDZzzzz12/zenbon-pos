@@ -1,13 +1,13 @@
 package org.example.project.features.terminal
 
 import io.ktor.http.HttpStatusCode
-import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.enums.setup.TseMode
-import org.example.project.core.domain.enums.terminal.ClientKind
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.terminal.domain.models.Terminal
+import org.example.project.features.terminal.domain.models.TerminalBinding
+import org.example.project.features.terminal.domain.models.TerminalRecord
 import org.example.project.features.terminal.domain.repository.TerminalRepository
 import org.example.project.features.terminal.domain.requireSigningTerminal
+import org.example.project.features.terminal.domain.resolveSigningClientId
 import org.example.project.infrastructure.errors.PosException
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
@@ -20,8 +20,8 @@ import kotlin.test.assertFailsWith
  * so that a future change which accidentally moved the assertion *earlier* would surface here.
  *
  * The assertion half of the unified guard (Stage 4b) is covered by `UnifiedSigningGuardTest` and by
- * `TransactionSigningGuard`'s own tests; constructing a `Terminal` Exposed entity outside a
- * transaction to re-test it here would test Exposed, not the guard.
+ * `TransactionSigningGuard`'s own tests; the record cases at the end check that a resolved
+ * [TerminalRecord] goes through it.
  */
 @DisplayName("requireSigningTerminal")
 class TerminalSigningGuardTest {
@@ -31,10 +31,22 @@ class TerminalSigningGuardTest {
      * never reach the repository; the 404 case configures a null return.
      */
     private class StubTerminalRepository(
-        private val findResult: Terminal? = null,
-        private val onFind: () -> Terminal? = { findResult },
+        private val findResult: TerminalRecord? = null,
+        private val onFind: () -> TerminalRecord? = { findResult },
     ) : TerminalRepository {
-        override fun findByDeviceId(deviceId: String): Terminal? = onFind()
+        override fun findByDeviceId(deviceId: String): TerminalRecord? = onFind()
+
+        override fun findById(id: Long): TerminalRecord? = throw NotImplementedError()
+
+        override fun findByDeviceTokenHash(deviceTokenHash: String): TerminalRecord? = throw NotImplementedError()
+
+        override fun getAll(): List<TerminalRecord> = throw NotImplementedError()
+
+        override fun getActive(): List<TerminalRecord> = throw NotImplementedError()
+
+        override fun findBoundBrowserTerminals(): List<TerminalRecord> = throw NotImplementedError()
+
+        override fun findClientIdsByDeviceIds(deviceIds: List<String>): Map<String, String> = throw NotImplementedError()
 
         override fun create(
             deviceId: String,
@@ -42,21 +54,23 @@ class TerminalSigningGuardTest {
             brand: String?,
             serialNr: String?,
             swVersion: String?,
-        ) = throw NotImplementedError()
+        ): TerminalRecord = throw NotImplementedError()
+
+        override fun createUnbound(
+            name: String?,
+            role: String,
+            fiscal: Boolean,
+        ): TerminalRecord = throw NotImplementedError()
 
         override fun update(
-            terminal: Terminal,
+            id: Long,
             model: String?,
             brand: String?,
             serialNr: String?,
             swVersion: String?,
-        ) = throw NotImplementedError()
+        ): TerminalRecord? = throw NotImplementedError()
 
         override fun updateLastSeen(deviceId: String) = throw NotImplementedError()
-
-        override fun getAll(): List<Terminal> = throw NotImplementedError()
-
-        override fun getActive(): List<Terminal> = throw NotImplementedError()
 
         override fun deactivate(terminalId: Long) = throw NotImplementedError()
 
@@ -64,38 +78,26 @@ class TerminalSigningGuardTest {
 
         override fun getNextTerminalNumber(): Int = throw NotImplementedError()
 
-        override fun createUnbound(
-            name: String?,
-            role: String,
-            fiscal: Boolean,
-        ): Terminal = throw NotImplementedError()
-
-        override fun findById(id: Long): Terminal? = throw NotImplementedError()
-
         override fun updateDetails(
-            terminal: Terminal,
+            id: Long,
             name: String?,
             location: String?,
             role: String?,
         ): Unit = throw NotImplementedError()
 
         override fun bindDevice(
-            terminal: Terminal,
-            deviceId: String,
-            model: String?,
-            brand: String?,
-            serialNr: String?,
-            swVersion: String?,
-            deviceTokenHash: String,
-            tokenExpiresAt: LocalDateTime,
-            clientKind: ClientKind,
-        ): Terminal = throw NotImplementedError()
+            id: Long,
+            binding: TerminalBinding,
+        ): TerminalRecord = throw NotImplementedError()
 
-        override fun findBoundBrowserTerminals(): List<Terminal> = throw NotImplementedError()
+        override fun clearBinding(id: Long) = throw NotImplementedError()
 
-        override fun findByDeviceTokenHash(deviceTokenHash: String): Terminal? = throw NotImplementedError()
+        override fun setTseClientRegistered(
+            id: Long,
+            registered: Boolean,
+        ) = throw NotImplementedError()
 
-        override fun clearBinding(terminal: Terminal) = throw NotImplementedError()
+        override fun clearAllTseClientRegistered(): Int = throw NotImplementedError()
     }
 
     @Test
@@ -136,5 +138,28 @@ class TerminalSigningGuardTest {
             "Client 'admin-web-abc' is not a registered POS terminal and cannot perform fiscal (TSE) operations",
             adminWeb.message,
         )
+    }
+
+    @Test
+    fun `a registered fit till is returned, an unfit one is refused by assertMaySign`() {
+        val fit = terminalRecord()
+        assertEquals(fit, requireSigningTerminal(StubTerminalRepository(findResult = fit), "device-1", TseMode.NORMAL))
+
+        val inactive = StubTerminalRepository(findResult = terminalRecord(isActive = false))
+        val ex = assertFailsWith<PosException> { requireSigningTerminal(inactive, "device-1", TseMode.NORMAL) }
+        assertEquals(PosErrorCode.VALIDATION_FAILED, ex.code)
+        assertEquals(HttpStatusCode.Forbidden, ex.httpStatus)
+        assertEquals("Terminal TER-001 is deactivated", ex.message)
+
+        val unregistered = StubTerminalRepository(findResult = terminalRecord(tseClientRegistered = false))
+        val notRegistered = assertFailsWith<PosException> { requireSigningTerminal(unregistered, "device-1", TseMode.NORMAL) }
+        assertEquals(PosErrorCode.TERMINAL_NOT_TSE_REGISTERED, notRegistered.code)
+        assertEquals(HttpStatusCode.FailedDependency, notRegistered.httpStatus)
+    }
+
+    @Test
+    fun `resolveSigningClientId gives a registered till its own id and an unknown device the stand-in when DISABLED`() {
+        assertEquals("TER-007", resolveSigningClientId(StubTerminalRepository(findResult = terminalRecord("TER-007")), "device-1", TseMode.NORMAL))
+        assertEquals("TSE-DISABLED", resolveSigningClientId(StubTerminalRepository(findResult = null), "unknown", TseMode.DISABLED))
     }
 }

@@ -5,25 +5,20 @@ import org.example.project.core.domain.dto.bill.BillDto
 import org.example.project.core.domain.dto.payment.PaymentDto
 import org.example.project.core.domain.enums.bill.TipRecipient
 import org.example.project.core.domain.enums.order.ItemStatus
-import org.example.project.features.bill.RebookFixture
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.database.tables.BillTable
-import org.example.project.features.bill.domain.models.Bill
 import org.example.project.features.bill.domain.service.BillService
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.features.employee.domain.models.EmployeeRecord
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.sales.SeededRebookFixture
+import org.example.project.testutils.seed.services.billTerminalClientId
+import org.example.project.testutils.seed.services.stornoBillId
+import org.example.project.testutils.seed.terminal
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
-import java.math.BigDecimal
 import kotlin.test.assertEquals
 
 /**
@@ -32,8 +27,9 @@ import kotlin.test.assertEquals
  * `bill.terminal?.clientId` to rebuild the signing client for a stranded PENDING bill — is not
  * permanently inert. Before this fix, each call site resolved the terminal only to derive the TSE
  * `clientId` inline and discarded the entity, so `bill.terminal` stayed NULL for every bill/reversal
- * ever created.
+ * ever created. On TestDb.
  */
+@Tag("testdb")
 @DisplayName("Bill.terminal is persisted on create/delete/rebook (repairs TsePendingSweeper)")
 class BillTerminalLinkTest {
     private val deviceId = "btl-device"
@@ -45,155 +41,96 @@ class BillTerminalLinkTest {
     @AfterEach
     fun resetBillNumberTracker() = BillNumberTracker.clearAll()
 
-    private fun seedTerminal() =
-        transaction {
-            val now = currentTimeStamp()
-            Terminal.new {
-                this.deviceId = this@BillTerminalLinkTest.deviceId
-                this.clientId = terminalClientId
-                this.registeredAt = now
-                this.lastSeenAt = now
-            }
-        }
+    private fun seedTerminal(db: TestDbScope) = db.seed.terminal(deviceId = deviceId, clientId = terminalClientId)
 
-    /** Seeds a single 20.00@19% OPEN item on a fresh table session; returns (itemId, sessionId). */
+    /**
+     * Seeds a single 20.00@19% OPEN item on a fresh table session owned by [admin]; returns (itemId, sessionId). The
+     * session is opened for the admin directly (the H2 fixture opened it for the table's cashier and re-owned it).
+     */
     private fun seedOrderItem(
-        admin: Employee,
+        db: TestDbScope,
+        admin: EmployeeRecord,
         tableSuffix: String,
     ): Pair<Long, Long> {
-        val vat19 = TestData.createDefaultVatRates().first()
-        val tws = TestData.createTableWithSession("BTL_$tableSuffix")
-        val category = TestData.createCategory("BTL Cat $tableSuffix")
-        val product =
-            TestData.createProduct(
-                categoryId = category.id.value,
-                productName = "BTL Product $tableSuffix",
-                productNumber = "BTL_$tableSuffix",
-                price = BigDecimal("20.0000"),
-            )
-        val itemId =
-            transaction {
-                val session = TableSession.findById(tws.session.id)!!
-                session.employeeId = admin
-                OrderItem
-                    .new {
-                        this.session = session
-                        this.product = product
-                        this.unitPrice = BigDecimal("20.00")
-                        this.finalPrice = BigDecimal("20.00")
-                        this.itemStatus = ItemStatus.OPEN
-                        this.vat = vat19
-                        this.discount = BigDecimal.ONE
-                        this.customPrice = false
-                        this.takeAway = false
-                        this.transferred = false
-                        this.sideNotes = null
-                    }.id.value
-            }
-        return itemId to tws.session.id.value
+        val vat19 = db.seed.defaultVatRates().first()
+        val tws = db.seed.tableWithSession("BTL_$tableSuffix", owner = admin.id)
+        val category = db.seed.category("BTL Cat $tableSuffix")
+        val product = db.seed.product(category.id, name = "BTL Product $tableSuffix", productNumber = "BTL_$tableSuffix", price = "20.0000")
+        val itemId = db.seed.orderItem(tws.sessionId, product.id, "20.00", vat19, ItemStatus.OPEN)
+        return itemId to tws.sessionId
+    }
+
+    private fun createBill(
+        admin: EmployeeRecord,
+        sessionId: Long,
+        itemId: Long,
+        cashTypeId: Long,
+    ) = runBlocking {
+        GlobalContext.get().get<BillService>().createBill(
+            employeeId = admin.id.toString(),
+            deviceId = deviceId,
+            request =
+                BillDto.CreateBillRequestDto(
+                    tableSessionId = sessionId,
+                    orderItems = listOf(itemId),
+                    billAmount = "20.00",
+                    tips = "0.00",
+                    payments = listOf(PaymentDto.PaymentRequest(amount = "20.00", paymentTypeId = cashTypeId)),
+                ),
+        )
     }
 
     @Test
     fun `createBill links the resolved terminal onto the bill`() =
-        testApp(
-            setupData = {
-                val admin = TestData.createAdmin(employeeNumber = "BTL_C", username = "btl_c")
-                val cash = TestData.createPaymentType("Cash_C", isCash = true)
-                val (itemId, sessionId) = seedOrderItem(admin, "C")
-                seedTerminal()
+        testDbApp(
+            setupData = { db ->
+                val admin = db.seed.admin(employeeNumber = "BTL_C", username = "btl_c")
+                val cash = db.seed.paymentType("Cash_C", isCash = true)
+                val (itemId, sessionId) = seedOrderItem(db, admin, "C")
+                seedTerminal(db)
 
-                val billService = GlobalContext.get().get<BillService>()
-                val response =
-                    runBlocking {
-                        billService.createBill(
-                            employeeId = admin.id.value.toString(),
-                            deviceId = deviceId,
-                            request =
-                                BillDto.CreateBillRequestDto(
-                                    tableSessionId = sessionId,
-                                    orderItems = listOf(itemId),
-                                    billAmount = "20.00",
-                                    tips = "0.00",
-                                    payments =
-                                        listOf(
-                                            PaymentDto.PaymentRequest(amount = "20.00", paymentTypeId = cash.id.value),
-                                        ),
-                                ),
-                        )
-                    }
-
-                val persistedClientId =
-                    transaction {
-                        Bill.findById(response.billId)!!.terminal?.clientId
-                    }
+                val response = createBill(admin, sessionId, itemId, cash.id)
 
                 assertEquals(
                     terminalClientId,
-                    persistedClientId,
+                    db.billTerminalClientId(response.billId),
                     "bill.terminal must be set to the terminal resolved via deviceId at creation",
                 )
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     @Test
     fun `deleteBill links the resolved terminal onto the reverse bill`() =
-        testApp(
-            setupData = {
-                val admin = TestData.createAdmin(employeeNumber = "BTL_D", username = "btl_d")
-                val cash = TestData.createPaymentType("Cash_D", isCash = true)
-                val (itemId, sessionId) = seedOrderItem(admin, "D")
-                seedTerminal()
+        testDbApp(
+            setupData = { db ->
+                val admin = db.seed.admin(employeeNumber = "BTL_D", username = "btl_d")
+                val cash = db.seed.paymentType("Cash_D", isCash = true)
+                val (itemId, sessionId) = seedOrderItem(db, admin, "D")
+                seedTerminal(db)
 
-                val billService = GlobalContext.get().get<BillService>()
-                val billId =
-                    runBlocking {
-                        billService.createBill(
-                            employeeId = admin.id.value.toString(),
-                            deviceId = deviceId,
-                            request =
-                                BillDto.CreateBillRequestDto(
-                                    tableSessionId = sessionId,
-                                    orderItems = listOf(itemId),
-                                    billAmount = "20.00",
-                                    tips = "0.00",
-                                    payments =
-                                        listOf(
-                                            PaymentDto.PaymentRequest(amount = "20.00", paymentTypeId = cash.id.value),
-                                        ),
-                                ),
-                        )
-                    }.billId
+                val billId = createBill(admin, sessionId, itemId, cash.id).billId
 
                 runBlocking {
-                    billService.deleteBill(
-                        employeeId = admin.id.value.toString(),
+                    GlobalContext.get().get<BillService>().deleteBill(
+                        employeeId = admin.id.toString(),
                         deviceId = deviceId,
                         billId = billId.toString(),
                         deletingReason = "terminal-link regression test",
                     )
                 }
 
-                val persistedClientId =
-                    transaction {
-                        Bill
-                            .find { BillTable.deletedBillId eq billId }
-                            .single()
-                            .terminal
-                            ?.clientId
-                    }
-
                 assertEquals(
                     terminalClientId,
-                    persistedClientId,
+                    db.billTerminalClientId(db.stornoBillId(billId)),
                     "the reverse bill created by deleteBill must also carry the resolved terminal",
                 )
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     @Test
     fun `rebookBill links the resolved terminal onto the Storno and the Neubuchung`() =
-        testApp { _ ->
-            val fixture = RebookFixture("btl-rebook-device")
+        testDbApp { _, db ->
+            val fixture = SeededRebookFixture(db.seed, "btl-rebook-device")
             val sale = fixture.closeSale(TipRecipient.EMPLOYEE)
 
             val rebooked =
@@ -205,10 +142,7 @@ class BillTerminalLinkTest {
                     ),
                 )
 
-            transaction {
-                val storno = Bill.find { BillTable.deletedBillId eq sale.billId }.single()
-                assertEquals("TERM-ZWT", storno.terminal?.clientId, "the Storno carries the resolved terminal")
-                assertEquals("TERM-ZWT", Bill.findById(rebooked.billId)!!.terminal?.clientId, "the Neubuchung carries it too")
-            }
+            assertEquals("TERM-ZWT", db.billTerminalClientId(db.stornoBillId(sale.billId)), "the Storno carries the resolved terminal")
+            assertEquals("TERM-ZWT", db.billTerminalClientId(rebooked.billId), "the Neubuchung carries it too")
         }
 }

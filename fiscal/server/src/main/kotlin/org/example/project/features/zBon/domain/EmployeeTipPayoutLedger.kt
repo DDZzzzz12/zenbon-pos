@@ -3,12 +3,14 @@ package org.example.project.features.zBon.domain
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchLineKind
 import org.example.project.core.domain.enums.zBon.TipPayoutMethod
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.zBon.database.tables.EmployeeTipPayoutTable
-import org.example.project.features.zBon.domain.models.ZBon
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.selectAll
+import org.example.project.features.employee.domain.models.EmployeeRecord
+import org.example.project.features.employee.domain.repository.EmployeeRepository
+import org.example.project.features.kassenbuch.domain.repository.KassenbuchRecordRepository
+import org.example.project.features.zBon.domain.models.EmployeeTipPayoutRecord
+import org.example.project.features.zBon.domain.models.EmployeeZBonSummaryRecord
+import org.example.project.features.zBon.domain.models.ZBonRecord
+import org.example.project.features.zBon.domain.repository.EmployeeTipPayoutRepository
+import org.example.project.features.zBon.domain.repository.ZBonSummaryRepository
 import java.math.BigDecimal
 import java.util.UUID
 
@@ -16,7 +18,7 @@ import java.util.UUID
  * THE rule for how much of a closing's employee tips (TrinkgeldAN) is still payable to whom.
  *
  * One definition shared by the Z-Bon detail (what the till offers to pay out) and the payout
- * booking (what it accepts), so the two cannot disagree. Every function needs an ambient
+ * booking (what it accepts), so the two cannot disagree. Every function runs in the caller's
  * transaction.
  *
  * **Tip total** = the employee's `EmployeeZBonSummary.tipAmount` — Σ tips of the bills whose stored
@@ -35,8 +37,16 @@ import java.util.UUID
  * its tips as a STANDARD 0 % line on a revenue account, so a payout against it would debit an
  * account the tip never reached — and its tips may well have been paid out by hand long ago.
  * Older closings therefore offer nothing and refuse a payout, rather than guessing.
+ *
+ * Everything is read as records: the closing's summaries through [summaries], the payout rows through [payouts], the
+ * closing's entries, their lines and the payouts' Beleg numbers through [records], the employees through [employees].
  */
-object EmployeeTipPayoutLedger {
+class EmployeeTipPayoutLedger(
+    private val summaries: ZBonSummaryRepository,
+    private val payouts: EmployeeTipPayoutRepository,
+    private val records: KassenbuchRecordRepository,
+    private val employees: EmployeeRepository,
+) {
     /**
      * One booked payout as the till lists it, with whether it has since been reversed. A
      * [TipPayoutMethod.BANK_PAYROLL] settlement has no Kassenbuch entry: [kassenbuchHeaderId] and
@@ -54,7 +64,7 @@ object EmployeeTipPayoutLedger {
 
     /** One employee's position in one closing. */
     data class Position(
-        val employee: Employee,
+        val employee: EmployeeRecord,
         val tipTotal: BigDecimal,
         val paidOut: BigDecimal,
         val records: List<Record> = emptyList(),
@@ -63,81 +73,78 @@ object EmployeeTipPayoutLedger {
     }
 
     /** Whether [zBon]'s tips can be paid out through the ledger at all — see the class KDoc. */
-    fun isPayable(zBon: ZBon): Boolean =
-        zBon.kasseBuch.any { header ->
-            header.isZbonAggregate && header.lineItems.any { it.kind == KassenbuchLineKind.EMPLOYEE_TIP }
-        }
+    fun isPayable(zBon: ZBonRecord): Boolean {
+        val aggregateIds =
+            records
+                .findHeaders(records.idsOfZBon(zBon.id))
+                .values
+                .filter { it.isZbonAggregate }
+                .map { it.id }
+        if (aggregateIds.isEmpty()) return false
+        return records.linesOf(aggregateIds).values.any { lines -> lines.any { it.kind == KassenbuchLineKind.EMPLOYEE_TIP } }
+    }
 
     /**
      * Every employee with a non-zero employee tip in [zBon], with what is still payable and the
      * payouts booked so far. Empty for a closing that is not [isPayable]. Ordered by employee number.
+     * [closingSummaries] are [zBon]'s employee summaries, read here unless the caller holds them.
      */
-    fun positions(zBon: ZBon): List<Position> {
+    fun positions(
+        zBon: ZBonRecord,
+        closingSummaries: List<EmployeeZBonSummaryRecord> = summaries.employeeSummariesOf(zBon.id),
+    ): List<Position> {
         if (!isPayable(zBon)) return emptyList()
-        val legacyClosing = ZBonOwnerTipRule.isLegacyClosing(zBon)
-        val rows = rowsOf(zBon.id.value)
+        val staff = closingSummaries.map { it.employeeId }.distinct().associateWith(::employeeOf)
+        val legacyClosing = ZBonOwnerTipRule.isLegacyClosing(zBon, closingSummaries) { staff.getValue(it).role }
+        val rows = payouts.ofClosing(zBon.id)
+        val belegNrs = belegNrsOf(rows)
         val reversedIds = rows.mapNotNull { it.reversesPayoutId }.toSet()
-        return zBon.employeeSummaries
-            .filterNot { ZBonOwnerTipRule.summaryCarriesOwnerTip(it, legacyClosing) }
-            .filter { it.tipAmount.signum() > 0 }
+        return closingSummaries
+            .filterNot { ZBonOwnerTipRule.summaryCarriesOwnerTip(staff.getValue(it.employeeId).role, legacyClosing) }
+            .filter { it.tips.signum() > 0 }
             .map { summary ->
-                val employee = summary.employee
-                val own = rows.filter { it.employeeId == employee.id.value }
+                val employee = staff.getValue(summary.employeeId)
+                val own = rows.filter { it.employeeId == employee.id }
                 val paid = own.filter { it.reversesPayoutId == null }.sumOf { it.amount }
                 val reversed = own.filter { it.reversesPayoutId != null }.sumOf { it.amount }
                 Position(
                     employee = employee,
-                    tipTotal = summary.tipAmount,
+                    tipTotal = summary.tips,
                     paidOut = paid - reversed,
                     records =
                         own
                             .filter { it.reversesPayoutId == null }
-                            .map { it.toRecord(reversed = it.id in reversedIds) },
+                            .map { it.toRecord(reversed = it.id in reversedIds, belegNrs = belegNrs) },
                 )
             }.sortedBy { it.employee.employeeNumber }
     }
 
     /** [employeeId]'s position in [zBon], or null when they hold no payable employee tip there. */
     fun positionOf(
-        zBon: ZBon,
+        zBon: ZBonRecord,
         employeeId: UUID,
-    ): Position? = positions(zBon).firstOrNull { it.employee.id.value == employeeId }
+    ): Position? = positions(zBon).firstOrNull { it.employee.id == employeeId }
 
-    private class Row(
-        val id: Long,
-        val employeeId: UUID,
-        val kassenbuchHeaderId: Long?,
-        val amount: BigDecimal,
-        val createdAt: LocalDateTime,
-        val reversesPayoutId: Long?,
-        val method: TipPayoutMethod,
-    ) {
-        fun toRecord(reversed: Boolean) =
-            Record(
-                payoutId = id,
-                kassenbuchHeaderId = kassenbuchHeaderId,
-                belegNr = kassenbuchHeaderId?.let { KassenbuchHeader.findById(it)?.belegNr.orEmpty() },
-                amount = amount,
-                createdAt = createdAt,
-                reversed = reversed,
-                method = method,
-            )
-    }
+    /** A summary's employee: the summary's foreign key makes a missing row unreachable. */
+    private fun employeeOf(id: UUID): EmployeeRecord = employees.getEmployeeById(id) ?: error("Employee $id of a Z-Bon summary not found")
 
-    private fun rowsOf(zBonId: Long): List<Row> =
-        EmployeeTipPayoutTable
-            .selectAll()
-            .where { EmployeeTipPayoutTable.zBonId eq zBonId }
-            .orderBy(EmployeeTipPayoutTable.id)
-            .map {
-                Row(
-                    id = it[EmployeeTipPayoutTable.id].value,
-                    employeeId = it[EmployeeTipPayoutTable.employeeId].value,
-                    kassenbuchHeaderId = it[EmployeeTipPayoutTable.kassenbuchHeaderId]?.value,
-                    amount = it[EmployeeTipPayoutTable.amount],
-                    createdAt = it[EmployeeTipPayoutTable.createdAt],
-                    reversesPayoutId = it[EmployeeTipPayoutTable.reversesPayoutId]?.value,
-                    method = it[EmployeeTipPayoutTable.method],
-                )
-            }
+    /** The Beleg number of every Kassenbuch entry [rows] link to, in one batch. */
+    private fun belegNrsOf(rows: List<EmployeeTipPayoutRecord>): Map<Long, String> =
+        records
+            .findHeaders(rows.mapNotNull { it.kassenbuchHeaderId })
+            .mapValues { (_, header) -> header.belegNr }
+
+    /** A linked entry that is not found reads as an empty Beleg number, as the entity lookup did. */
+    private fun EmployeeTipPayoutRecord.toRecord(
+        reversed: Boolean,
+        belegNrs: Map<Long, String>,
+    ) = Record(
+        payoutId = id,
+        kassenbuchHeaderId = kassenbuchHeaderId,
+        belegNr = kassenbuchHeaderId?.let { belegNrs[it].orEmpty() },
+        amount = amount,
+        createdAt = createdAt,
+        reversed = reversed,
+        method = method,
+    )
 }

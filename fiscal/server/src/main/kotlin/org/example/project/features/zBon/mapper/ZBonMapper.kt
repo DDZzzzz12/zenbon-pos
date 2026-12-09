@@ -1,170 +1,250 @@
 package org.example.project.features.zBon.mapper
 
 import org.example.project.core.domain.dto.report.ZBonDto
-import org.example.project.features.employee.domain.models.Employee
+import org.example.project.core.domain.enums.employee.EmployeeRole
+import org.example.project.features.employee.domain.models.EmployeeRecord
 import org.example.project.features.kassenbuch.mapper.toGroupedSummaryDto
+import org.example.project.features.payment.domain.models.VatRecord
 import org.example.project.features.terminal.domain.TerminalEmployee
+import org.example.project.features.voucher.domain.models.VoucherRecord
 import org.example.project.features.voucher.mapper.toResponse
 import org.example.project.features.voucher.mapper.toSummeryResponse
+import org.example.project.features.zBon.data.service.ZBonView
+import org.example.project.features.zBon.data.service.ZBonViews
 import org.example.project.features.zBon.domain.EmployeeTipPayoutLedger
 import org.example.project.features.zBon.domain.ZBonOwnerTipRule
-import org.example.project.features.zBon.domain.models.EmployeeZBonPaymentBreakdown
-import org.example.project.features.zBon.domain.models.EmployeeZBonSummary
-import org.example.project.features.zBon.domain.models.VatGroup
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.features.zBon.domain.models.ZBonPaymentSummary
-import org.example.project.features.zBon.domain.models.ZBonPromotionSummary
+import org.example.project.features.zBon.domain.models.EmployeeZBonSummaryRecord
+import org.example.project.features.zBon.domain.models.TaxGroupRecord
+import org.example.project.features.zBon.domain.models.ZBonPromotionSummaryRecord
+import org.example.project.features.zBon.domain.models.ZBonRecord
 import org.example.project.utils.formatter.formatDecimal
 import org.example.project.utils.formatter.toDecimalString
+import org.example.project.utils.toBigDecimal
 import java.math.BigDecimal
+import java.util.UUID
 
 /**
- * Extension function to convert ZBon entity to response DTO.
+ * The Z-Bon response of a stored closing, from its [ZBonView]. Reads only the view, so it needs no transaction. The
+ * view's Kassenbuch entries and tip positions are mapped when [ZBonViews.load] read them; otherwise the response
+ * carries none.
  *
- * Note: This function accesses related entities (shopInfo, employee) and must be called within dbQuery {} context
- * to avoid lazy loading errors.
- *
- * [currency] is the shop's configured ISO 4217 code, resolved once per request by the calling
- * service. It is only consumed by the nested Kassenbuch summaries, which carry it as a response
- * field; it is required rather than defaulted so no caller can silently fall back to "EUR".
+ * [currency] is the shop's configured ISO 4217 code, resolved once per request by the calling service. It is only
+ * consumed by the nested Kassenbuch summaries, which carry it as a response field; it is required rather than
+ * defaulted so no caller can silently fall back to "EUR".
  */
-fun ZBon.toResponseDto(
-    currency: String,
-    withKassenBuchData: Boolean = false,
-    withTipPayouts: Boolean = false,
+fun ZBonView.toResponseDto(currency: String): ZBonDto.ZBonResponseDto {
+    val legacyClosing = ZBonOwnerTipRule.isLegacyClosing(zBon, employeeSummaries) { staff.getValue(it).role }
+    return responseDto(
+        z = zBon,
+        parts =
+            ZBonResponseParts(
+                identity = shopIdentity(),
+                employeeNumber = employee.employeeNumber,
+                vatGroups = taxGroups.map { it.toResponseDto(vats.getValue(it.vatId)) },
+                paymentSummary = paymentSummaries.map { paymentSummaryDto(paymentTypeNames.getValue(it.paymentTypeId), it.currency, it.amount) },
+                promotionBreakdown = promotionSummaries.map { it.toPromotionBreakdownDto() },
+                employeeSummaries = employeeSummaries.map { it.toResponseDto(this, legacyClosing) },
+                vouchers = vouchers.map { it.toSummeryResponse(employeeNumbers.getValue(issuerOf(it))) },
+                voucherRedeems =
+                    redeems.map { redeem ->
+                        redeem.toResponse(
+                            billId = paymentBills.getValue(redeem.paymentId),
+                            voucherRemainingValue = redeem.voucherId?.let { voucherRemainingValues[it] },
+                        )
+                    },
+                kassenbuch = kassenbuch?.map { it.toGroupedSummaryDto(currency) },
+                tipPayouts = tipPositions.map { it.toStatusDto() },
+            ),
+    )
+}
+
+/** The response's body: the field order, the formatting and the employee-tip total. */
+private fun responseDto(
+    z: ZBonRecord,
+    parts: ZBonResponseParts,
 ): ZBonDto.ZBonResponseDto {
-    val legacyClosing = ZBonOwnerTipRule.isLegacyClosing(this)
-    val summaries = employeeSummaries.map { it.toResponseDto(legacyClosing) }
     // Employee tips only: an owner tip is revenue and is reported as `adminTip`, so the tip block's
     // total must equal the sum of exactly the summaries it lists (those not marked ownerTip).
-    val employeeTipSummaries = summaries.filterNot { it.ownerTip }
+    val employeeTipSummaries = parts.employeeSummaries.filterNot { it.ownerTip }
     val totalTips =
         if (employeeTipSummaries.isNotEmpty()) {
             employeeTipSummaries.sumOf { it.amount.toBigDecimalOrNull() ?: BigDecimal.ZERO }
         } else {
             null
         }
-
-    val kassenbuchData =
-        if (withKassenBuchData) {
-            this.kasseBuch.map { it.toGroupedSummaryDto(currency) }
-        } else {
-            null
-        }
-
-    val identity = shopIdentity()
+    val identity = parts.identity
 
     return ZBonDto.ZBonResponseDto(
-        id = id.value,
-        zbonNummer = zbonNummer,
-        shopInfoId = shopInfo.id.value,
+        id = z.id,
+        zbonNummer = z.zbonNummer,
+        shopInfoId = z.shopInfoId,
         shopName = identity.name,
         shopAddress = identity.address,
         shopCity = identity.city,
         shopZipCode = identity.zipCode,
         shopCountry = identity.country,
         shopTaxNumber = identity.taxNumber,
-        employeeNumber = employee.employeeNumber,
-        startTime = startTime.toString(),
-        endTime = endTime.toString(),
-        cancelledAmount = formatDecimal(cancelledAmount),
-        refundAmount = formatDecimal(refundAmount),
-        stornoBillCount = stornoBillCount,
-        rebookStornoCount = rebookStornoCount,
-        rebookStornoAmount = formatDecimal(rebookStornoAmount),
-        totalDiscounts = formatDecimal(totalDiscounts),
-        totalPromotions = formatDecimal(totalPromotions),
-        promotionBreakdown = promotionSummaries.map { it.toPromotionBreakdownDto() },
-        adminTip = formatDecimal(adminTip),
-        totalRevenue = formatDecimal(totalPosRevenue),
-        totalReceivableCleared = formatDecimal(totalReceivableCleared),
-        openingBalance = formatDecimal(openingBalance),
-        expenses = formatDecimal(expenses),
-        closingBalance = formatDecimal(closingBalance),
-        createdAt = createdAt.toString(),
-        vatGroups = vatGroups.map { it.toResponseDto() },
-        paymentSummary = paymentSummaries.map { it.toResponseDto() },
-        employeeSummaries = summaries,
-        vouchers = vouchers.map { it.toSummeryResponse() },
-        voucherRedeems = voucherRedeem.map { it.toResponse() },
+        employeeNumber = parts.employeeNumber,
+        startTime = z.startTime.toString(),
+        endTime = z.endTime.toString(),
+        cancelledAmount = formatDecimal(z.cancelledAmount),
+        refundAmount = formatDecimal(z.refundAmount),
+        stornoBillCount = z.stornoBillCount,
+        rebookStornoCount = z.rebookStornoCount,
+        rebookStornoAmount = formatDecimal(z.rebookStornoAmount),
+        totalDiscounts = formatDecimal(z.totalDiscounts),
+        totalPromotions = formatDecimal(z.totalPromotions),
+        promotionBreakdown = parts.promotionBreakdown,
+        adminTip = formatDecimal(z.adminTipRevenue),
+        totalRevenue = formatDecimal(z.totalPosRevenue),
+        totalReceivableCleared = formatDecimal(z.totalReceivableCleared),
+        openingBalance = formatDecimal(z.openingBalance),
+        expenses = formatDecimal(z.expenses),
+        closingBalance = formatDecimal(z.closingBalance),
+        createdAt = z.createdAt.toString(),
+        vatGroups = parts.vatGroups,
+        paymentSummary = parts.paymentSummary,
+        employeeSummaries = parts.employeeSummaries,
+        vouchers = parts.vouchers,
+        voucherRedeems = parts.voucherRedeems,
         totalEmployeeTips = totalTips?.let { formatDecimal(it) },
-        trainingRevenue = formatDecimal(trainingRevenue),
-        trainingBillCount = trainingBillCount,
-        kassenbuchSummaryDto = kassenbuchData,
-        // Single-report reads only: a list would pay one ledger query per closing for a figure it
-        // never shows.
-        tipPayouts =
-            if (withTipPayouts) {
-                EmployeeTipPayoutLedger.positions(this).map { it.toStatusDto() }
-            } else {
-                emptyList()
-            },
+        trainingRevenue = formatDecimal(z.trainingRevenue),
+        trainingBillCount = z.trainingBillCount,
+        kassenbuchSummaryDto = parts.kassenbuch,
+        tipPayouts = parts.tipPayouts,
     )
 }
+
+/** A voucher's issuing employee; a voucher with none is refused, as base's `getEmployee` refused it. */
+private fun issuerOf(voucher: VoucherRecord): UUID =
+    requireNotNull(voucher.employeeId) { "Cannot determine employee: order, bill, and duplicatedFromBill are all null" }
 
 /**
  * The shop identity this closing was taken under.
  *
- * A closing snapshots the shop's Stammdaten when it is created (`StammdatenSnapshot.applyTo`, audit
- * KABS-2), or when the shop is edited before the snapshot existed (`freezeUnsnapshottedClosings`).
- * `GET /api/z-bon/{id}` used to ignore that and render the CURRENT `shop_info` row, so an old Z-Bon
- * — and its PDF re-render and reprint, which are built from this DTO — silently moved to the shop's
- * new address after an edit while the DSFinV-K export of the same closing kept the old one.
+ * A closing snapshots the shop's Stammdaten when it is created (`ZBonOpening.open`, audit KABS-2), or when the shop is
+ * edited before the snapshot existed (`freezeUnsnapshottedClosings`). `GET /api/z-bon/{id}` used to ignore that and
+ * render the CURRENT `shop_info` row, so an old Z-Bon — and its PDF re-render and reprint, which are built from this
+ * DTO — silently moved to the shop's new address after an edit while the DSFinV-K export of the same closing kept the
+ * old one.
  *
- * `stammName` is the "snapshot present" discriminator, exactly as in the export. The record is taken
- * **whole** from one source, never coalesced per field: a snapshot whose optional street or tax
- * number is empty was empty at closing time, and filling it from today's row would mix two
- * identities in one header. Only a closing with no snapshot at all falls back to the live row.
- * Requires an ambient transaction (it reads `shopInfo`).
+ * `stammName` is the "snapshot present" discriminator, exactly as in the export. The record is taken **whole** from
+ * one source, never coalesced per field: a snapshot whose optional street or tax number is empty was empty at closing
+ * time, and filling it from today's row would mix two identities in one header. Only a closing with no snapshot at all
+ * falls back to the live row, the view's shop row. Needs no transaction.
  */
-fun ZBon.shopIdentity(): ZBonShopIdentity {
-    val snapshotName = stammName
-    if (snapshotName == null) {
-        return ZBonShopIdentity(
-            name = shopInfo.shopName,
-            address = shopInfo.shopAddress,
-            city = shopInfo.shopCity,
-            zipCode = shopInfo.zipCode.toString(),
-            country = shopInfo.shopCountry,
-            taxNumber = shopInfo.shopTaxNumber ?: "",
+fun ZBonView.shopIdentity(): ZBonShopIdentity =
+    identityOf(zBon) {
+        liveIdentity(
+            name = shop.shopName,
+            address = shop.shopAddress,
+            city = shop.shopCity,
+            zipCode = shop.zipCode,
+            country = shop.shopCountry,
+            taxNumber = shop.shopTaxNumber,
         )
     }
+
+/** The snapshot whole when [z] has one, else [live] (read only then). */
+private fun identityOf(
+    z: ZBonRecord,
+    live: () -> ZBonShopIdentity,
+): ZBonShopIdentity {
+    val snapshotName = z.stammName ?: return live()
     return ZBonShopIdentity(
         name = snapshotName,
-        address = stammStrasse.orEmpty(),
-        city = stammOrt.orEmpty(),
-        zipCode = stammPlz.orEmpty(),
-        country = stammLand.orEmpty(),
-        taxNumber = stammStnr.orEmpty(),
+        address = z.stammStrasse.orEmpty(),
+        city = z.stammOrt.orEmpty(),
+        zipCode = z.stammPlz.orEmpty(),
+        country = z.stammLand.orEmpty(),
+        taxNumber = z.stammStnr.orEmpty(),
     )
 }
 
+@Suppress("LongParameterList") // the six identity fields of the live shop row
+private fun liveIdentity(
+    name: String,
+    address: String,
+    city: String,
+    zipCode: Int,
+    country: String,
+    taxNumber: String?,
+) = ZBonShopIdentity(
+    name = name,
+    address = address,
+    city = city,
+    zipCode = zipCode.toString(),
+    country = country,
+    taxNumber = taxNumber ?: "",
+)
+
 /**
- * [legacyClosing]: whether the closing predates summaries carrying employee tips only
- * ([ZBonOwnerTipRule.isLegacyClosing]); only then can a summary's tip be the owner's.
+ * One employee summary over [view]'s staff and breakdowns. [legacyClosing]: whether the closing predates summaries
+ * carrying employee tips only ([ZBonOwnerTipRule.isLegacyClosing]); only then can a summary's tip be the owner's.
  */
-fun EmployeeZBonSummary.toResponseDto(legacyClosing: Boolean): ZBonDto.EmployeeZBonSummaryResponseDto {
-    val emp = employee
-    val name = emp.zBonDisplayName()
-    return ZBonDto.EmployeeZBonSummaryResponseDto(
-        id = id.value,
+private fun EmployeeZBonSummaryRecord.toResponseDto(
+    view: ZBonView,
+    legacyClosing: Boolean,
+): ZBonDto.EmployeeZBonSummaryResponseDto {
+    val emp = view.staff.getValue(employeeId)
+    return summaryDto(
+        id = id,
+        tips = tips,
+        totalRevenue = totalRevenue,
         employeeNumber = emp.employeeNumber,
-        employeeName = name,
-        role = emp.role.name,
-        amount = this.tipAmount.toDecimalString(),
-        totalRevenue = this.totalRevenue.toDecimalString(),
-        paymentBreakdown = this.paymentBreakdown.map { it.toResponseDto() },
-        ownerTip = ZBonOwnerTipRule.summaryCarriesOwnerTip(this, legacyClosing),
+        employeeName = emp.zBonDisplayName(),
+        role = emp.role,
+        paymentBreakdown =
+            view.breakdowns[id].orEmpty().map {
+                breakdownDto(view.paymentTypeNames.getValue(it.paymentTypeId), it.currency, it.amount)
+            },
+        legacyClosing = legacyClosing,
     )
 }
 
+/** The summary's body. */
+@Suppress("LongParameterList") // the summary's fields
+private fun summaryDto(
+    id: Long,
+    tips: BigDecimal,
+    totalRevenue: BigDecimal,
+    employeeNumber: String,
+    employeeName: String,
+    role: EmployeeRole,
+    paymentBreakdown: List<ZBonDto.EmployeeZBonPaymentBreakdownResponseDto>,
+    legacyClosing: Boolean,
+): ZBonDto.EmployeeZBonSummaryResponseDto =
+    ZBonDto.EmployeeZBonSummaryResponseDto(
+        id = id,
+        employeeNumber = employeeNumber,
+        employeeName = employeeName,
+        role = role.name,
+        amount = tips.toDecimalString(),
+        totalRevenue = totalRevenue.toDecimalString(),
+        paymentBreakdown = paymentBreakdown,
+        ownerTip = ZBonOwnerTipRule.summaryCarriesOwnerTip(role, legacyClosing),
+    )
+
 /**
- * How a closing names an employee. `Employee.fullName` falls back to the username when there is no
- * personnel record, and the shared login-less device account has none by design — so a station's
- * revenue used to be headed `terminal-device` on the Z-Bon. It gets the account's own internal
- * label instead. Requires an ambient transaction (it reads the personnel record).
+ * How a closing names an employee: the personnel record's "first last" when `employees.info_id` finds an
+ * `employee_info` row, else the username; a name that reads "Unknown" by the employee number. The shared login-less
+ * device account has no personnel record by design, so a station's revenue used to be headed `terminal-device` on the
+ * Z-Bon; it gets the account's own internal label instead. Not [EmployeeRecord.fullName], which reads `info_id` alone
+ * and so names an employee whose `info_id` points at no row "null null" where base fell back to the username.
+ * (`first_name` is NOT NULL, so a null [EmployeeRecord.infoFirstName] means no row was joined.)
  */
-fun Employee.zBonDisplayName(): String =
+fun EmployeeRecord.zBonDisplayName(): String =
+    zBonDisplayName(
+        username = username,
+        fullName = infoFirstName?.let { "$it $infoLastName" } ?: username,
+        employeeNumber = employeeNumber,
+    )
+
+private fun zBonDisplayName(
+    username: String,
+    fullName: String,
+    employeeNumber: String,
+): String =
     if (TerminalEmployee.isDeviceAccount(username)) {
         TerminalEmployee.DISPLAY_NAME
     } else {
@@ -174,7 +254,7 @@ fun Employee.zBonDisplayName(): String =
 /** One employee's tip-payout position as the Z-Bon detail and the payout answer carry it. */
 fun EmployeeTipPayoutLedger.Position.toStatusDto(): ZBonDto.EmployeeTipPayoutStatusDto =
     ZBonDto.EmployeeTipPayoutStatusDto(
-        employeeId = employee.id.value.toString(),
+        employeeId = employee.id.toString(),
         employeeNumber = employee.employeeNumber,
         employeeName = employee.zBonDisplayName(),
         tipTotal = tipTotal.toDecimalString(),
@@ -194,30 +274,63 @@ fun EmployeeTipPayoutLedger.Position.toStatusDto(): ZBonDto.EmployeeTipPayoutSta
             },
     )
 
-fun EmployeeZBonPaymentBreakdown.toResponseDto(): ZBonDto.EmployeeZBonPaymentBreakdownResponseDto =
+private fun breakdownDto(
+    paymentName: String,
+    currency: String,
+    amount: BigDecimal,
+): ZBonDto.EmployeeZBonPaymentBreakdownResponseDto =
     ZBonDto.EmployeeZBonPaymentBreakdownResponseDto(
-        paymentName = this.paymentType.name,
-        currency = this.currency,
-        amount = formatDecimal(this.amount),
+        paymentName = paymentName,
+        currency = currency,
+        amount = formatDecimal(amount),
     )
 
-fun VatGroup.toResponseDto(): ZBonDto.VatGroupResponseDto =
-    ZBonDto.VatGroupResponseDto(
-        vatRate = formatDecimal(this.vat.vatRate.multiply(BigDecimal(100))),
+/** A closing's VAT group; [vat] is the row's `vat` (its rate is a fraction, shown ×100). */
+fun TaxGroupRecord.toResponseDto(vat: VatRecord): ZBonDto.VatGroupResponseDto =
+    vatGroupDto(
+        vatRate = vat.vatRate.toBigDecimal(),
         vatClass = vat.vatClass,
-        netAmount = formatDecimal(this.netAmount),
-        vatAmount = formatDecimal(this.vatAmount),
-        grossAmount = formatDecimal(this.grossAmount),
+        netAmount = netAmount,
+        vatAmount = vatAmount,
+        grossAmount = grossAmount,
     )
 
-fun ZBonPaymentSummary.toResponseDto(): ZBonDto.PaymentsSummaryResponseDto =
+private fun vatGroupDto(
+    vatRate: BigDecimal,
+    vatClass: String,
+    netAmount: BigDecimal,
+    vatAmount: BigDecimal,
+    grossAmount: BigDecimal,
+): ZBonDto.VatGroupResponseDto =
+    ZBonDto.VatGroupResponseDto(
+        vatRate = formatDecimal(vatRate.multiply(BigDecimal(100))),
+        vatClass = vatClass,
+        netAmount = formatDecimal(netAmount),
+        vatAmount = formatDecimal(vatAmount),
+        grossAmount = formatDecimal(grossAmount),
+    )
+
+private fun paymentSummaryDto(
+    paymentName: String,
+    currency: String,
+    amount: BigDecimal,
+): ZBonDto.PaymentsSummaryResponseDto =
     ZBonDto.PaymentsSummaryResponseDto(
-        paymentName = this.paymentType.name,
-        currency = this.currency,
-        amount = formatDecimal(this.amount),
+        paymentName = paymentName,
+        currency = currency,
+        amount = formatDecimal(amount),
     )
 
-fun ZBonPromotionSummary.toPromotionBreakdownDto(): ZBonDto.PromotionBreakdownDto =
+fun ZBonPromotionSummaryRecord.toPromotionBreakdownDto(): ZBonDto.PromotionBreakdownDto =
+    promotionBreakdownDto(promotionId, promotionName, discountType, timesApplied, totalDeducted)
+
+private fun promotionBreakdownDto(
+    promotionId: Long,
+    promotionName: String,
+    discountType: String,
+    timesApplied: Int,
+    totalDeducted: BigDecimal,
+): ZBonDto.PromotionBreakdownDto =
     ZBonDto.PromotionBreakdownDto(
         promotionId = promotionId,
         promotionName = promotionName,
@@ -225,10 +338,3 @@ fun ZBonPromotionSummary.toPromotionBreakdownDto(): ZBonDto.PromotionBreakdownDt
         timesApplied = timesApplied,
         totalDeducted = formatDecimal(totalDeducted),
     )
-
-/**
- * Extension function to convert a list of ZBon entities to response DTOs.
- *
- * Note: This function must be called within dbQuery {} context.
- */
-fun List<ZBon>.toResponseDtos(currency: String): List<ZBonDto.ZBonResponseDto> = map { it.toResponseDto(currency) }

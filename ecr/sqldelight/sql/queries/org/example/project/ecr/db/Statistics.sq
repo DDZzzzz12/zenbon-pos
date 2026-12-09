@@ -1,0 +1,264 @@
+-- Shared queries of the statistics read model (`StatisticsRepositoryImpl` in :backoffice-server): valid on SQLite,
+-- PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE, no ON CONFLICT, no SELECT *.
+--
+-- Row queries only: no money column is summed, compared or ordered here. The repository aggregates every money figure
+-- in Kotlin (`Decimal`), on one code path for both engines (spec §4.5). COUNT(*) and the bill start-time bounds are
+-- not money and stay in SQL.
+--
+-- THE bill window: a bill is attributed by its Z-Bon's close, falling back to its own end_time while it is in no
+-- Z-Bon (the LEFT JOIN keeps those), and the window over that is (start, end], the start EXCLUSIVE, as a Z-Bon defines
+-- its own period. Every window query below repeats exactly this predicate. The employee filter uses a flag
+-- (:anyEmployee = TRUE ignores :employeeId), as Bill.sq does. Empty IN lists are guarded in Kotlin.
+
+-- The bills of a window, with everything the bill-level figures read: flags, amounts, the Z-Bon close, the session's
+-- times, the table and its location type, the operator's number and username. Every join but the Z-Bon is along a
+-- NOT NULL foreign key, so it neither drops nor duplicates a bill.
+windowBills:
+SELECT bill.id, bill.employee_id, bill.table_session, bill.tip_recipient, bill.bill_amount, bill.discount_amount,
+       bill.promotion_amount, bill.paid_amount, bill.tips, bill.start_time, bill.end_time, bill.deleting_reason,
+       bill.deleted_bill_id, bill.storno_reason, bill.clears_sales_invoice_id,
+       zbon.end_time AS zbon_end_time,
+       table_session.start_time AS session_start_time, table_session.end_time AS session_end_time,
+       r_table.table_id, r_table.table_number,
+       location_types."name" AS location_name, location_types.english_name AS location_english_name,
+       location_types.chinese_name AS location_chinese_name, location_types.sort_order AS location_sort_order,
+       location_types.is_virtual AS location_is_virtual,
+       employees.employee_number, employees.username
+FROM bill
+JOIN table_session ON table_session.table_session_id = bill.table_session
+JOIN r_table ON r_table.table_id = table_session.table_id
+JOIN location_types ON location_types.id = r_table.location_type_id
+JOIN employees ON employees.employee_id = bill.employee_id
+LEFT JOIN zbon ON zbon.zbon_id = bill.zbon_id
+WHERE COALESCE(zbon.end_time, bill.end_time) > :start
+  AND COALESCE(zbon.end_time, bill.end_time) <= :end
+  AND bill.is_training = :training
+  AND (:anyEmployee OR bill.employee_id = :employeeId)
+ORDER BY bill.id;
+
+-- The windowBills bill set with the bill figures only (no table, session or operator joins): the overview, trends,
+-- financial and Katalog-reconciliation sums read nothing else.
+windowBillFigures:
+SELECT bill.id, bill.tip_recipient, bill.bill_amount, bill.discount_amount, bill.promotion_amount, bill.paid_amount,
+       bill.tips, bill.start_time, bill.end_time, bill.deleting_reason, bill.deleted_bill_id, bill.storno_reason,
+       bill.clears_sales_invoice_id, zbon.end_time AS zbon_end_time
+FROM bill
+LEFT JOIN zbon ON zbon.zbon_id = bill.zbon_id
+WHERE COALESCE(zbon.end_time, bill.end_time) > :start
+  AND COALESCE(zbon.end_time, bill.end_time) <= :end
+  AND bill.is_training = :training
+  AND (:anyEmployee OR bill.employee_id = :employeeId)
+ORDER BY bill.id;
+
+-- The payments of the windowBills bill set, with their tender and the bill flags the takings/revenue split reads.
+windowPayments:
+SELECT payment.id, payment.bill_id, payment.amount, payment_type."name" AS type_name, payment_type.en_name AS type_en_name,
+       payment_type.ch_name AS type_ch_name, payment_type.is_cash, bill.start_time AS bill_start_time,
+       bill.deleted_bill_id, bill.deleting_reason, bill.clears_sales_invoice_id
+FROM payment
+JOIN bill ON bill.id = payment.bill_id
+JOIN payment_type ON payment_type.id = payment.payment_type_id
+LEFT JOIN zbon ON zbon.zbon_id = bill.zbon_id
+WHERE COALESCE(zbon.end_time, bill.end_time) > :start
+  AND COALESCE(zbon.end_time, bill.end_time) <= :end
+  AND bill.is_training = :training
+  AND (:anyEmployee OR bill.employee_id = :employeeId)
+ORDER BY payment.id;
+
+-- The VAT rows of the windowBills bill set, with the VAT class and rate.
+windowVatDetails:
+SELECT bill_vat_detail.id, bill_vat_detail.bill_id, vat.vat_class, vat.vat_rate, bill_vat_detail.vat_amount,
+       bill_vat_detail.net_amount, bill_vat_detail.total_amount, bill.start_time AS bill_start_time,
+       bill.deleted_bill_id, bill.deleting_reason
+FROM bill_vat_detail
+JOIN bill ON bill.id = bill_vat_detail.bill_id
+JOIN vat ON vat.id = bill_vat_detail.vat_id
+LEFT JOIN zbon ON zbon.zbon_id = bill.zbon_id
+WHERE COALESCE(zbon.end_time, bill.end_time) > :start
+  AND COALESCE(zbon.end_time, bill.end_time) <= :end
+  AND bill.is_training = :training
+  AND (:anyEmployee OR bill.employee_id = :employeeId)
+ORDER BY bill_vat_detail.id;
+
+-- Which of :billIds hold a payment of one of the tenders named :typeNames (the Zahlungsart filter).
+billIdsPaidWith:
+SELECT DISTINCT payment.bill_id
+FROM payment
+JOIN payment_type ON payment_type.id = payment.payment_type_id
+WHERE payment_type."name" IN :typeNames
+  AND payment.bill_id IN :billIds;
+
+-- The payments made in [start, end] by payment_time (the payment list), with their bill's number.
+paymentsPaidIn:
+SELECT payment.id, payment.bill_id, bill.bill_number, payment_type."name" AS type_name, payment_type.en_name AS type_en_name,
+       payment_type.ch_name AS type_ch_name, payment.amount, payment.currency, payment.payment_status,
+       payment.payment_time, payment.transaction_id, payment.refund_time
+FROM payment
+JOIN bill ON bill.id = payment.bill_id
+JOIN payment_type ON payment_type.id = payment.payment_type_id
+WHERE payment.payment_time >= :start
+  AND payment.payment_time <= :end
+  AND bill.is_training = :training
+  AND (:anyEmployee OR bill.employee_id = :employeeId)
+ORDER BY payment.id;
+
+-- The table sessions started in [start, end]; :anyCompleted = TRUE ignores :completed.
+countSessionsStartedIn:
+SELECT COUNT(*)
+FROM table_session
+WHERE table_session.start_time >= :start
+  AND table_session.start_time <= :end
+  AND table_session.is_training = :training
+  AND (:anyEmployee OR table_session.employee_id = :employeeId)
+  AND (:anyCompleted OR table_session.completed = :completed);
+
+-- One page of them, newest start first (the order the sessions view has always had).
+pageSessionsStartedIn:
+SELECT table_session.table_session_id
+FROM table_session
+WHERE table_session.start_time >= :start
+  AND table_session.start_time <= :end
+  AND table_session.is_training = :training
+  AND (:anyEmployee OR table_session.employee_id = :employeeId)
+  AND (:anyCompleted OR table_session.completed = :completed)
+ORDER BY table_session.start_time DESC
+LIMIT :limit OFFSET :offset;
+
+-- The still OPEN lines of the sessions started in [start, end] (the overview's open-item amount).
+openItemPricesInSessionsStartedIn:
+SELECT t_order_item.id, t_order_item.final_price
+FROM t_order_item
+JOIN table_session ON table_session.table_session_id = t_order_item.table_session_id
+WHERE table_session.start_time >= :start
+  AND table_session.start_time <= :end
+  AND table_session.is_training = :training
+  AND (:anyEmployee OR table_session.employee_id = :employeeId)
+  AND t_order_item.item_status = 'OPEN'
+ORDER BY t_order_item.id;
+
+-- The cancellations made in [start, end], with the line, its product, the operator and the line's bill (if any),
+-- newest first.
+cancellationsIn:
+SELECT cancellation.id, product."name" AS product_name, t_order_item.unit_price, t_order_item.final_price,
+       bill.bill_number, cancellation.user_mapping_id, employees.username, cancellation.created_at, cancellation.reason
+FROM cancellation
+JOIN t_order_item ON t_order_item.id = cancellation.order_item_id
+JOIN product ON product.id = t_order_item.product_id
+JOIN employees ON employees.employee_id = cancellation.user_mapping_id
+LEFT JOIN bill ON bill.id = t_order_item.bill_id
+WHERE cancellation.created_at >= :start
+  AND cancellation.created_at <= :end
+  AND cancellation.is_training = :training
+  AND (:anyEmployee OR cancellation.user_mapping_id = :employeeId)
+ORDER BY cancellation.created_at DESC, cancellation.id DESC;
+
+-- The Katalog lines: the order lines of the window's revenue bills (active, no receivable clearing), with their
+-- product and category.
+catalogLines:
+SELECT t_order_item.id, product.id AS product_id, product."name" AS product_name, product.price AS product_price,
+       product_category.id AS category_id, product_category."name" AS category_name, t_order_item.final_price
+FROM t_order_item
+JOIN product ON product.id = t_order_item.product_id
+JOIN product_category ON product_category.id = product.category_id
+JOIN bill ON bill.id = t_order_item.bill_id
+LEFT JOIN zbon ON zbon.zbon_id = bill.zbon_id
+WHERE COALESCE(zbon.end_time, bill.end_time) > :start
+  AND COALESCE(zbon.end_time, bill.end_time) <= :end
+  AND bill.is_training = :training
+  AND bill.deleted_bill_id IS NULL
+  AND bill.deleting_reason IS NULL
+  AND bill.clears_sales_invoice_id IS NULL
+ORDER BY t_order_item.id;
+
+-- The item promotions (bill_promotion rows tied to an order line) on the catalogLines lines, through the line's bill.
+catalogItemPromotions:
+SELECT bill_promotion.id, product.id AS product_id, product_category.id AS category_id, bill_promotion.deducted_amount
+FROM bill_promotion
+JOIN t_order_item ON t_order_item.id = bill_promotion.order_item_id
+JOIN product ON product.id = t_order_item.product_id
+JOIN product_category ON product_category.id = product.category_id
+JOIN bill ON bill.id = t_order_item.bill_id
+LEFT JOIN zbon ON zbon.zbon_id = bill.zbon_id
+WHERE COALESCE(zbon.end_time, bill.end_time) > :start
+  AND COALESCE(zbon.end_time, bill.end_time) <= :end
+  AND bill.is_training = :training
+  AND bill.deleted_bill_id IS NULL
+  AND bill.deleting_reason IS NULL
+  AND bill.clears_sales_invoice_id IS NULL
+ORDER BY bill_promotion.id;
+
+-- The item extras on the window's active bills, with the live extra name for legacy rows without a snapshot.
+extraLines:
+SELECT item_extras.id, item_extras.option_name_snapshot, item_extras.group_name_snapshot, product_extras."name" AS extra_name,
+       item_extras.quantity, item_extras.price_delta_snapshot
+FROM item_extras
+JOIN t_order_item ON t_order_item.id = item_extras.order_item_id
+JOIN bill ON bill.id = t_order_item.bill_id
+LEFT JOIN product_extras ON product_extras.id = item_extras.product_extras_id
+LEFT JOIN zbon ON zbon.zbon_id = bill.zbon_id
+WHERE COALESCE(zbon.end_time, bill.end_time) > :start
+  AND COALESCE(zbon.end_time, bill.end_time) <= :end
+  AND bill.is_training = :training
+  AND bill.deleted_bill_id IS NULL
+  AND bill.deleting_reason IS NULL
+ORDER BY item_extras.id;
+
+-- The promotions granted on the window's active bills, with the target product's name for item promotions.
+promotionLines:
+SELECT bill_promotion.id, promotion.id AS promotion_id, promotion."name" AS promotion_name, promotion.discount_type,
+       product."name" AS product_name, bill_promotion.deducted_amount
+FROM bill_promotion
+JOIN promotion ON promotion.id = bill_promotion.promotion_id
+JOIN bill ON bill.id = bill_promotion.bill_id
+LEFT JOIN product ON product.id = promotion.target_product_id
+LEFT JOIN zbon ON zbon.zbon_id = bill.zbon_id
+WHERE COALESCE(zbon.end_time, bill.end_time) > :start
+  AND COALESCE(zbon.end_time, bill.end_time) <= :end
+  AND bill.is_training = :training
+  AND bill.deleted_bill_id IS NULL
+  AND bill.deleting_reason IS NULL
+ORDER BY bill_promotion.id;
+
+-- One product's lines on active, non-training bills that started in [from, until).
+productLines:
+SELECT t_order_item.id, product.id AS product_id, product."name" AS product_name, product_category."name" AS category_name,
+       t_order_item.unit_price
+FROM t_order_item
+JOIN product ON product.id = t_order_item.product_id
+JOIN product_category ON product_category.id = product.category_id
+JOIN bill ON bill.id = t_order_item.bill_id
+WHERE product.id = :productId
+  AND bill.start_time >= :from
+  AND bill.start_time < :until
+  AND bill.is_training = FALSE
+  AND bill.deleted_bill_id IS NULL
+  AND bill.deleting_reason IS NULL
+ORDER BY t_order_item.id;
+
+-- The payments of the non-training revenue bills that started in [from, until) (the hourly distribution).
+hourlyPayments:
+SELECT payment.id, bill.start_time, payment.amount
+FROM bill
+JOIN payment ON payment.bill_id = bill.id
+WHERE bill.start_time >= :from
+  AND bill.start_time < :until
+  AND bill.is_training = FALSE
+  AND bill.deleted_bill_id IS NULL
+  AND bill.deleting_reason IS NULL
+  AND bill.clears_sales_invoice_id IS NULL
+ORDER BY payment.id;
+
+-- The earliest and the latest start of a non-training bill.
+firstBillStart:
+SELECT bill.start_time
+FROM bill
+WHERE bill.is_training = FALSE
+ORDER BY bill.start_time ASC
+LIMIT 1;
+
+lastBillStart:
+SELECT bill.start_time
+FROM bill
+WHERE bill.is_training = FALSE
+ORDER BY bill.start_time DESC
+LIMIT 1;

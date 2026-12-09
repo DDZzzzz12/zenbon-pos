@@ -5,7 +5,6 @@ import kotlinx.serialization.json.JsonObject
 import org.example.project.core.domain.enums.scheduler.ScheduledJobType
 import org.example.project.features.contract.data.service.InstalmentGenerator
 import org.example.project.features.scheduler.domain.service.ScheduledJobExecutor
-import org.example.project.utils.dbQuery
 import org.example.project.utils.formatter.currentTimeStamp
 
 /**
@@ -14,6 +13,8 @@ import org.example.project.utils.formatter.currentTimeStamp
  * This is the only place a clock enters the feature: `today` comes from [currentTimeStamp], the
  * project's timezone-aware now, and everything below takes it as an argument so the arithmetic
  * stays testable without one.
+ *
+ * The transaction is the generator's, not the executor's: the scheduler calls [execute] outside any.
  *
  * The generator is idempotent per `(contract_id, due_date)`, so a re-run after a restart reports
  * zero rather than doubling anybody's expected outgoings.
@@ -26,7 +27,8 @@ class ContractInstalmentJobExecutor(
     override val labelKey = "SCHEDULER_JOB_TYPE_CONTRACT_INSTALMENTS"
 
     override suspend fun execute(parametersJson: String): String {
-        val created = dbQuery { generator.generate(currentTimeStamp().date) }
+        val today = currentTimeStamp().date
+        val created = generator.generate(today)
         return "created $created contract instalments"
     }
 

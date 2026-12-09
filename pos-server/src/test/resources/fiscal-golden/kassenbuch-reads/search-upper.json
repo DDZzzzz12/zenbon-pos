@@ -1,0 +1,29 @@
+[
+    {
+        "headerId": 2,
+        "cashBookId": 2,
+        "belegNr": "2026-03-0002",
+        "entryType": "CASH_EXPENSE",
+        "belegtext": "Büromaterial",
+        "belegDatum": "02.03.2026",
+        "waehrung": "EUR",
+        "totalAmount": "-11.9000",
+        "lineItems": [
+            {
+                "id": 2,
+                "vorzBetrag": "-11.90",
+                "ustSatz": "19",
+                "belegtext": "Büromaterial",
+                "kind": "STANDARD",
+                "paymentTypeName": null
+            }
+        ],
+        "currentBalance": "188.1000",
+        "employeeNumber": "GOLD_ADM",
+        "isLocked": true,
+        "createdAt": "2026-03-02T14:00",
+        "hasLinkedDocuments": true,
+        "linkedDocumentCount": 1,
+        "currency": "EUR"
+    }
+]

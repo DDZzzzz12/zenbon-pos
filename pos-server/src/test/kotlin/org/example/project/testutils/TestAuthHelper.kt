@@ -5,12 +5,13 @@ import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.http.content.*
 import org.example.project.auth.data.LoginResponse
+import org.example.project.testutils.seed.TestSeed
 
 object TestAuthHelper {
     suspend fun loginAs(
         client: io.ktor.client.HttpClient,
         username: String,
-        password: String = TestData.DEFAULT_PASSWORD,
+        password: String = TestSeed.DEFAULT_PASSWORD,
         // Stamped into the issued JWT's `deviceId` claim (AuthRoutes reads X-Device-ID at login).
         // Needed by the A4 terminal-capability ceiling tests, which resolve the TRUSTED identity
         // from the JWT, not from a per-request X-Device-ID header.

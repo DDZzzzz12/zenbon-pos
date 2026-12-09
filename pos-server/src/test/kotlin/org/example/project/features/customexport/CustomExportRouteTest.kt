@@ -18,20 +18,13 @@ import kotlinx.serialization.json.Json
 import org.example.project.core.domain.dto.customexport.CustomExportDto
 import org.example.project.core.domain.enums.auth.Capability
 import org.example.project.features.customexport.data.service.CustomExportServiceImpl
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.database.tables.PermissionGroupCapabilityTable
-import org.example.project.features.employee.database.tables.PermissionGroupTable
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.supplier.data.repository.SupplierRepositoryImpl
+import org.example.project.features.employee.domain.repository.PermissionGroupRepository
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.insertAndGetId
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.documents.supplier
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -59,6 +52,7 @@ import kotlin.test.assertTrue
  * each case gets a `permission_group` row built for it, assigned through the real API so the
  * resolver's caches are invalidated exactly as they are in production.
  */
+@Tag("testdb")
 @DisplayName("Custom export routes")
 class CustomExportRouteTest {
     private val json =
@@ -67,57 +61,34 @@ class CustomExportRouteTest {
             isLenient = true
         }
 
-    private val suppliers = SupplierRepositoryImpl()
-
     /**
      * A group holding exactly [capabilities], plus `SELF_READ`.
      *
      * `SELF_READ` is in every set only so the principal can read its own profile; without it the
      * login flow, not the gate under test, is what would fail.
      */
-    private fun seedGroup(
+    private fun TestDbScope.seedGroup(
         code: String,
         description: String,
         capabilities: List<Capability>,
     ) {
-        transaction {
-            val now = currentTimeStamp()
-            val groupId =
-                PermissionGroupTable.insertAndGetId {
-                    it[this.code] = code
-                    it[name] = code
-                    it[this.description] = description
-                    it[isSystem] = false
-                    it[isDeletable] = true
-                    it[createdAt] = now
-                    it[updatedAt] = now
-                }
-            (capabilities + Capability.SELF_READ).distinct().forEach { capability ->
-                PermissionGroupCapabilityTable.insert {
-                    it[group] = groupId
-                    it[this.capability] = capability.name
-                }
+        val created =
+            seed.write {
+                seed.repository<PermissionGroupRepository>().createGroup(code, code, description, (capabilities + Capability.SELF_READ).toSet())
             }
-        }
+        check(created) { "group $code already exists" }
     }
 
-    private fun employeeId(username: String): String =
-        transaction {
-            Employee
-                .find { EmployeeTable.username eq username }
-                .first()
-                .id.value
-                .toString()
-        }
+    private fun TestDbScope.employeeId(username: String): String = seed.employeeByUsername(username).id.toString()
 
-    private fun baseData() {
-        TestData.createShopInfo()
-        TestData.createAdmin()
-        TestData.createManager()
+    private fun TestDbScope.baseData() {
+        seed.shop()
+        seed.admin()
+        seed.manager()
     }
 
     /** Assigns [groupCode] to [username] through the API, asserting the precondition held. */
-    private suspend fun assign(
+    private suspend fun TestDbScope.assign(
         client: io.ktor.client.HttpClient,
         username: String,
         groupCode: String,
@@ -139,18 +110,18 @@ class CustomExportRouteTest {
 
     @Test
     fun `a reader who may see creditors is offered the partner subject`() =
-        testApp(
-            setupData = {
-                baseData()
-                TestData.createManager(employeeNumber = "EXP001", username = "exportreader")
-                seedGroup(
+        testDbApp(
+            setupData = { db ->
+                db.baseData()
+                db.seed.manager(employeeNumber = "EXP001", username = "exportreader")
+                db.seedGroup(
                     code = "EXPORT_AND_CREDITORS",
                     description = "holds CUSTOM_EXPORT_READ and CREDITOR_READ",
                     capabilities = listOf(Capability.CUSTOM_EXPORT_READ, Capability.CREDITOR_READ),
                 )
             },
-        ) { client ->
-            val token = assign(client, "exportreader", "EXPORT_AND_CREDITORS")
+        ) { client, db ->
+            val token = db.assign(client, "exportreader", "EXPORT_AND_CREDITORS")
 
             val response = client.get("/api/custom-exports/catalogue") { bearerAuth(token) }
             assertEquals(HttpStatusCode.OK, response.status)
@@ -173,18 +144,18 @@ class CustomExportRouteTest {
      */
     @Test
     fun `a reader who may not see creditors is offered no partner field`() =
-        testApp(
-            setupData = {
-                baseData()
-                TestData.createManager(employeeNumber = "EXP002", username = "exportonly")
-                seedGroup(
+        testDbApp(
+            setupData = { db ->
+                db.baseData()
+                db.seed.manager(employeeNumber = "EXP002", username = "exportonly")
+                db.seedGroup(
                     code = "EXPORT_NO_CREDITORS",
                     description = "holds CUSTOM_EXPORT_READ and deliberately not CREDITOR_READ",
                     capabilities = listOf(Capability.CUSTOM_EXPORT_READ),
                 )
             },
-        ) { client ->
-            val token = assign(client, "exportonly", "EXPORT_NO_CREDITORS")
+        ) { client, db ->
+            val token = db.assign(client, "exportonly", "EXPORT_NO_CREDITORS")
 
             val response = client.get("/api/custom-exports/catalogue") { bearerAuth(token) }
             assertEquals(
@@ -213,18 +184,18 @@ class CustomExportRouteTest {
      */
     @Test
     fun `the catalogue publishes a related field's group and leaves a root field's null`() =
-        testApp(
-            setupData = {
-                baseData()
-                TestData.createManager(employeeNumber = "EXP005", username = "groupreader")
-                seedGroup(
+        testDbApp(
+            setupData = { db ->
+                db.baseData()
+                db.seed.manager(employeeNumber = "EXP005", username = "groupreader")
+                db.seedGroup(
                     code = "EXPORT_AND_CREDITORS_GROUPS",
                     description = "holds CUSTOM_EXPORT_READ and CREDITOR_READ",
                     capabilities = listOf(Capability.CUSTOM_EXPORT_READ, Capability.CREDITOR_READ),
                 )
             },
-        ) { client ->
-            val token = assign(client, "groupreader", "EXPORT_AND_CREDITORS_GROUPS")
+        ) { client, db ->
+            val token = db.assign(client, "groupreader", "EXPORT_AND_CREDITORS_GROUPS")
 
             val response = client.get("/api/custom-exports/catalogue") { bearerAuth(token) }
             assertEquals(HttpStatusCode.OK, response.status)
@@ -262,18 +233,18 @@ class CustomExportRouteTest {
      */
     @Test
     fun `the catalogue publishes which fields are aggregates and the cap on them`() =
-        testApp(
-            setupData = {
-                baseData()
-                TestData.createManager(employeeNumber = "EXP006", username = "aggreader")
-                seedGroup(
+        testDbApp(
+            setupData = { db ->
+                db.baseData()
+                db.seed.manager(employeeNumber = "EXP006", username = "aggreader")
+                db.seedGroup(
                     code = "EXPORT_AND_CREDITORS_AGG",
                     description = "holds CUSTOM_EXPORT_READ and CREDITOR_READ",
                     capabilities = listOf(Capability.CUSTOM_EXPORT_READ, Capability.CREDITOR_READ),
                 )
             },
-        ) { client ->
-            val token = assign(client, "aggreader", "EXPORT_AND_CREDITORS_AGG")
+        ) { client, db ->
+            val token = db.assign(client, "aggreader", "EXPORT_AND_CREDITORS_AGG")
 
             val response = client.get("/api/custom-exports/catalogue") { bearerAuth(token) }
             assertEquals(HttpStatusCode.OK, response.status)
@@ -308,18 +279,18 @@ class CustomExportRouteTest {
      */
     @Test
     fun `a caller without CUSTOM_EXPORT_READ is refused the catalogue`() =
-        testApp(
-            setupData = {
-                baseData()
-                TestData.createManager(employeeNumber = "EXP003", username = "creditorsonly")
-                seedGroup(
+        testDbApp(
+            setupData = { db ->
+                db.baseData()
+                db.seed.manager(employeeNumber = "EXP003", username = "creditorsonly")
+                db.seedGroup(
                     code = "CREDITORS_NO_EXPORT",
                     description = "holds CREDITOR_READ and deliberately neither export capability",
                     capabilities = listOf(Capability.CREDITOR_READ),
                 )
             },
-        ) { client ->
-            val token = assign(client, "creditorsonly", "CREDITORS_NO_EXPORT")
+        ) { client, db ->
+            val token = db.assign(client, "creditorsonly", "CREDITORS_NO_EXPORT")
 
             assertEquals(
                 HttpStatusCode.OK,
@@ -342,18 +313,18 @@ class CustomExportRouteTest {
      */
     @Test
     fun `a reader without CUSTOM_EXPORT_MANAGE may not save a definition`() =
-        testApp(
-            setupData = {
-                baseData()
-                TestData.createManager(employeeNumber = "EXP004", username = "readnotmanage")
-                seedGroup(
+        testDbApp(
+            setupData = { db ->
+                db.baseData()
+                db.seed.manager(employeeNumber = "EXP004", username = "readnotmanage")
+                db.seedGroup(
                     code = "EXPORT_READ_ONLY",
                     description = "holds CUSTOM_EXPORT_READ and deliberately not CUSTOM_EXPORT_MANAGE",
                     capabilities = listOf(Capability.CUSTOM_EXPORT_READ, Capability.CREDITOR_READ),
                 )
             },
-        ) { client ->
-            val token = assign(client, "readnotmanage", "EXPORT_READ_ONLY")
+        ) { client, db ->
+            val token = db.assign(client, "readnotmanage", "EXPORT_READ_ONLY")
 
             assertEquals(
                 HttpStatusCode.OK,
@@ -386,8 +357,8 @@ class CustomExportRouteTest {
 
     @Test
     fun `running a definition returns the CSV, and it is not a DATEV file`() =
-        testApp(setupData = { baseData() }) { client ->
-            transaction { suppliers.create(name = "Metro AG", vatId = "DE123456789") }
+        testDbApp(setupData = { it.baseData() }) { client, db ->
+            db.seed.supplier(name = "Metro AG", vatId = "DE123456789")
             // MANAGER carries both export capabilities and CREDITOR_READ.
             val token = TestAuthHelper.loginAsManager(client)
 
@@ -444,7 +415,7 @@ class CustomExportRouteTest {
      */
     @Test
     fun `updating a definition replaces it in place`() =
-        testApp(setupData = { baseData() }) { client ->
+        testDbApp(setupData = { it.baseData() }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val definition = saveDefinition(client, token, "Partnerliste")
 
@@ -469,7 +440,7 @@ class CustomExportRouteTest {
 
     @Test
     fun `updating an unknown definition is 404`() =
-        testApp(setupData = { baseData() }) { client ->
+        testDbApp(setupData = { it.baseData() }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
 
             val response =
@@ -484,7 +455,7 @@ class CustomExportRouteTest {
     /** The update runs the same validation as a save, and a refused edit leaves the stored one intact. */
     @Test
     fun `updating with an unknown field is 400 and changes nothing`() =
-        testApp(setupData = { baseData() }) { client ->
+        testDbApp(setupData = { it.baseData() }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val definition = saveDefinition(client, token, "Partnerliste")
             val invalid =
@@ -514,7 +485,7 @@ class CustomExportRouteTest {
     /** The server half of the editor's locked Datenbereich picker. */
     @Test
     fun `updating a definition onto another subject is 400`() =
-        testApp(setupData = { baseData() }) { client ->
+        testDbApp(setupData = { it.baseData() }) { client, db ->
             val token = TestAuthHelper.loginAsManager(client)
             val definition = saveDefinition(client, token, "Partnerliste")
             val other =
@@ -540,20 +511,20 @@ class CustomExportRouteTest {
 
     @Test
     fun `a reader without CUSTOM_EXPORT_MANAGE may not update a definition`() =
-        testApp(
-            setupData = {
-                baseData()
-                TestData.createManager(employeeNumber = "EXP005", username = "readnotedit")
-                seedGroup(
+        testDbApp(
+            setupData = { db ->
+                db.baseData()
+                db.seed.manager(employeeNumber = "EXP005", username = "readnotedit")
+                db.seedGroup(
                     code = "EXPORT_READ_NO_EDIT",
                     description = "holds CUSTOM_EXPORT_READ and deliberately not CUSTOM_EXPORT_MANAGE",
                     capabilities = listOf(Capability.CUSTOM_EXPORT_READ, Capability.CREDITOR_READ),
                 )
             },
-        ) { client ->
+        ) { client, db ->
             val manager = TestAuthHelper.loginAsManager(client)
             val definition = saveDefinition(client, manager, "Partnerliste")
-            val token = assign(client, "readnotedit", "EXPORT_READ_NO_EDIT")
+            val token = db.assign(client, "readnotedit", "EXPORT_READ_NO_EDIT")
 
             assertEquals(
                 HttpStatusCode.OK,

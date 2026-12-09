@@ -1,61 +1,83 @@
-/**
- * Implementation of the Pfand type repository using Exposed ORM.
- *
- * Returns plain entities; the service owns the transaction (dbQuery).
- *
- * @since 1.0.0
- * @author Generated with Claude Code
- */
 package org.example.project.features.pfand.data.repository
 
-import org.example.project.features.pfand.database.tables.PfandTypeTable
-import org.example.project.features.pfand.domain.models.PfandType
+import kotlinx.datetime.LocalDateTime
+import org.example.project.db.DatabaseEngine
+import org.example.project.ecr.db.EcrDatabases
+import org.example.project.ecr.db.Pfand_type
+import org.example.project.features.pfand.domain.models.PfandTypeChange
+import org.example.project.features.pfand.domain.models.PfandTypeRecord
 import org.example.project.features.pfand.domain.repository.PfandTypeRepository
+import org.example.project.money.Decimal
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.jdbc.*
-import java.math.BigDecimal
 
-class PfandTypeRepositoryImpl : PfandTypeRepository {
-    override fun list(includeInactive: Boolean): List<PfandType> =
-        if (includeInactive) {
-            PfandType.all().toList()
-        } else {
-            PfandType.find { PfandTypeTable.isActive eq true }.toList()
-        }
+/**
+ * [PfandTypeRepository] on any [DatabaseEngine] (SQLite or PostgreSQL):
+ * one set of queries (`PfandType.sq`). Never opens a transaction; the calling service owns it.
+ *
+ * [now] supplies `created_at`/`updated_at`; the column adapter truncates it to the microsecond the column keeps.
+ */
+class PfandTypeRepositoryImpl(
+    private val engine: DatabaseEngine,
+    private val now: () -> LocalDateTime = ::currentTimeStamp,
+) : PfandTypeRepository {
+    private val queries = EcrDatabases.create(engine.driver).pfandTypeQueries
 
-    override fun findById(id: Long): PfandType? = PfandType.findById(id)
+    override fun list(includeInactive: Boolean): List<PfandTypeRecord> {
+        val rows = if (includeInactive) queries.selectAll() else queries.selectActive()
+        return rows.executeAsList().map { it.toRecord() }
+    }
 
-    override fun findActiveByName(name: String): PfandType? =
-        PfandType.find { (PfandTypeTable.name eq name) and (PfandTypeTable.isActive eq true) }.firstOrNull()
+    override fun findById(id: Long): PfandTypeRecord? = queries.selectById(id).executeAsOneOrNull()?.toRecord()
+
+    override fun findActiveByName(name: String): PfandTypeRecord? =
+        queries
+            .selectActiveByName(name)
+            .executeAsList()
+            .firstOrNull()
+            ?.toRecord()
 
     override fun create(
         name: String,
-        depositValue: BigDecimal,
+        depositValue: Decimal,
         vatClass: String,
-    ): PfandType =
-        PfandType.new {
-            this.name = name
-            this.depositValue = depositValue
-            this.vatClass = vatClass
-            this.isActive = true
-            this.createdAt = currentTimeStamp()
-            this.updatedAt = currentTimeStamp()
-        }
+    ): PfandTypeRecord {
+        val stamp = now()
+        queries.insert(name, depositValue, vatClass, stamp, stamp)
+        return reread(engine.sql.lastInsertId())
+    }
 
     override fun update(
         id: Long,
-        name: String,
-        depositValue: BigDecimal,
-        vatClass: String,
-        isActive: Boolean,
-    ): PfandType? {
-        val type = PfandType.findById(id) ?: return null
-        type.name = name
-        type.depositValue = depositValue
-        type.vatClass = vatClass
-        type.isActive = isActive
-        type.updatedAt = currentTimeStamp()
-        return type
+        change: PfandTypeChange,
+    ): PfandTypeRecord? {
+        if (findById(id) == null) return null
+        queries.update(
+            name = change.name,
+            depositValue = change.depositValue,
+            vatClass = change.vatClass,
+            isActive = change.isActive,
+            updatedAt = now(),
+            id = id,
+        )
+        return reread(id)
     }
+
+    override fun deactivate(id: Long): Boolean {
+        if (findById(id) == null) return false
+        queries.deactivate(updatedAt = now(), id = id)
+        return true
+    }
+
+    private fun reread(id: Long): PfandTypeRecord = checkNotNull(findById(id)) { "Pfand type $id vanished after its write" }
+
+    private fun Pfand_type.toRecord() =
+        PfandTypeRecord(
+            id = id,
+            name = name,
+            depositValue = deposit_value,
+            vatClass = vat_class,
+            isActive = is_active,
+            createdAt = created_at,
+            updatedAt = updated_at,
+        )
 }

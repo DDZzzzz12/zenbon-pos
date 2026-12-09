@@ -1,148 +1,149 @@
 package org.example.project.features.product.data.repository
 
-import org.example.project.features.product.database.tables.ChoiceGroupOptionTable
-import org.example.project.features.product.database.tables.ChoiceGroupTable
-import org.example.project.features.product.database.tables.ProductChoiceGroupTable
-import org.example.project.features.product.database.tables.ProductExtrasTable
-import org.example.project.features.product.domain.models.ChoiceGroup
+import kotlinx.datetime.LocalDateTime
+import org.example.project.db.DatabaseEngine
+import org.example.project.ecr.db.Choice_group
+import org.example.project.ecr.db.Choice_group_option
+import org.example.project.ecr.db.EcrDatabases
+import org.example.project.features.product.domain.models.ChoiceGroupChange
+import org.example.project.features.product.domain.models.ChoiceGroupOptionRecord
+import org.example.project.features.product.domain.models.ChoiceGroupRecord
+import org.example.project.features.product.domain.models.NewChoiceGroupOption
 import org.example.project.features.product.domain.repository.ChoiceGroupRepository
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.ResultRow
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.core.greater
-import org.jetbrains.exposed.v1.core.inList
-import org.jetbrains.exposed.v1.core.neq
-import org.jetbrains.exposed.v1.jdbc.deleteWhere
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.select
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.update
 
-class ChoiceGroupRepositoryImpl : ChoiceGroupRepository {
-    override fun getAll(includeInactive: Boolean): List<ChoiceGroup> =
-        if (includeInactive) {
-            ChoiceGroup.all().toList()
-        } else {
-            ChoiceGroup.find { ChoiceGroupTable.isActive eq true }.toList()
-        }
+/**
+ * [ChoiceGroupRepository] on any [DatabaseEngine] (SQLite or PostgreSQL): one set of queries (`ChoiceGroup.sq`). Never opens a transaction; the calling service owns it.
+ *
+ * [now] supplies `updated_at`; the column adapter truncates it to the microsecond the column keeps.
+ */
+class ChoiceGroupRepositoryImpl(
+    private val engine: DatabaseEngine,
+    private val now: () -> LocalDateTime = ::currentTimeStamp,
+) : ChoiceGroupRepository {
+    private val queries = EcrDatabases.create(engine.driver).choiceGroupQueries
 
-    override fun getById(id: Int): ChoiceGroup? = ChoiceGroup.findById(id)
+    override fun list(includeInactive: Boolean): List<ChoiceGroupRecord> {
+        val rows = if (includeInactive) queries.selectAll() else queries.selectActive()
+        return rows.executeAsList().map { it.toRecord() }
+    }
 
-    override fun create(
-        name: String,
-        enName: String?,
-        chName: String?,
-        minSelections: Int,
-        maxSelections: Int,
-        isActive: Boolean,
-    ): ChoiceGroup =
-        ChoiceGroup.new {
-            this.name = name
-            this.enName = enName
-            this.chName = chName
-            this.minSelections = minSelections
-            this.maxSelections = maxSelections
-            this.isActive = isActive
-            this.updatedAt = currentTimeStamp()
-        }
+    override fun findById(id: Int): ChoiceGroupRecord? = queries.selectById(id.toLong()).executeAsOneOrNull()?.toRecord()
+
+    override fun findByIds(ids: Collection<Int>): Map<Int, ChoiceGroupRecord> {
+        if (ids.isEmpty()) return emptyMap()
+        return queries
+            .selectByIds(ids.distinct().map { it.toLong() })
+            .executeAsList()
+            .map { it.toRecord() }
+            .associateBy { it.id }
+    }
+
+    override fun create(change: ChoiceGroupChange): ChoiceGroupRecord {
+        queries.insert(
+            change.name,
+            change.enName,
+            change.chName,
+            change.minSelections.toLong(),
+            change.maxSelections.toLong(),
+            change.isActive,
+            now(),
+        )
+        return reread(engine.sql.lastInsertId().toInt())
+    }
 
     override fun update(
         id: Int,
-        name: String,
-        enName: String?,
-        chName: String?,
-        minSelections: Int,
-        maxSelections: Int,
-        isActive: Boolean,
-    ): ChoiceGroup? {
-        val g = ChoiceGroup.findById(id) ?: return null
-        g.name = name
-        g.enName = enName
-        g.chName = chName
-        g.minSelections = minSelections
-        g.maxSelections = maxSelections
-        g.isActive = isActive
-        g.updatedAt = currentTimeStamp()
-        return g
+        change: ChoiceGroupChange,
+    ): ChoiceGroupRecord? {
+        if (findById(id) == null) return null
+        queries.update(
+            name = change.name,
+            enName = change.enName,
+            chName = change.chName,
+            minSelections = change.minSelections.toLong(),
+            maxSelections = change.maxSelections.toLong(),
+            isActive = change.isActive,
+            updatedAt = now(),
+            id = id.toLong(),
+        )
+        return reread(id)
     }
 
-    override fun softDelete(id: Int): String {
-        val g = ChoiceGroup.findById(id) ?: throw NoSuchElementException("ChoiceGroup not found: $id")
-        val n = g.name
-        g.isActive = false
-        g.updatedAt = currentTimeStamp()
-        // The group is gone for good, so is every attachment to it: left behind, each product would
-        // keep listing a group that no longer exists (an empty entry in the product editor).
-        ProductChoiceGroupTable.deleteWhere { ProductChoiceGroupTable.groupId eq id }
-        return n
+    override fun softDelete(id: Int): Boolean {
+        if (findById(id) == null) return false
+        queries.deactivate(updatedAt = now(), id = id.toLong())
+        queries.deleteProductLinks(id.toLong())
+        return true
     }
 
-    override fun getUpdatedAfter(lastSyncTime: kotlinx.datetime.LocalDateTime): List<ChoiceGroup> =
-        ChoiceGroup.find { ChoiceGroupTable.updatedAt greater lastSyncTime }.toList()
+    override fun updatedAfter(since: LocalDateTime): List<ChoiceGroupRecord> = queries.selectUpdatedAfter(since = since).executeAsList().map { it.toRecord() }
 
-    override fun getOptions(groupId: Int): List<ResultRow> =
-        ChoiceGroupOptionTable
-            .selectAll()
-            .where { ChoiceGroupOptionTable.groupId eq groupId }
-            .orderBy(ChoiceGroupOptionTable.sortPosition to SortOrder.ASC)
-            .toList()
+    override fun options(groupId: Int): List<ChoiceGroupOptionRecord> = queries.selectOptions(groupId.toLong()).executeAsList().map { it.toRecord() }
+
+    override fun optionsOf(groupIds: Collection<Int>): Map<Int, List<ChoiceGroupOptionRecord>> {
+        if (groupIds.isEmpty()) return emptyMap()
+        return queries
+            .selectOptionsOf(groupIds.distinct().map { it.toLong() })
+            .executeAsList()
+            .map { it.toRecord() }
+            .groupBy { it.groupId }
+    }
 
     override fun replaceOptions(
         groupId: Int,
-        options: List<ChoiceGroupRepository.OptionRow>,
+        options: List<NewChoiceGroupOption>,
     ) {
-        ChoiceGroupOptionTable.deleteWhere { ChoiceGroupOptionTable.groupId eq groupId }
-        options.forEach { opt ->
-            ChoiceGroupOptionTable.insert {
-                it[ChoiceGroupOptionTable.groupId] = groupId
-                it[optionId] = opt.optionId
-                it[priceDelta] = opt.priceDelta
-                it[sortPosition] = opt.sortPosition
-                it[isDefault] = opt.isDefault
-                it[updatedAt] = currentTimeStamp()
-            }
+        queries.deleteOptions(groupId.toLong())
+        val stamp = now()
+        options.forEach { option ->
+            queries.insertOption(
+                groupId.toLong(),
+                option.optionId.toLong(),
+                option.priceDelta,
+                option.sortPosition.toLong(),
+                option.isDefault,
+                stamp,
+            )
         }
     }
 
-    override fun groupsBrokenByWithdrawingOption(optionId: Int): List<ChoiceGroup> {
-        val groupIds = groupIdsPlacing(optionId)
-        if (groupIds.isEmpty()) return emptyList()
-        return ChoiceGroup
-            .find { (ChoiceGroupTable.id inList groupIds) and (ChoiceGroupTable.isActive eq true) }
-            .filter { it.minSelections > 0 }
-            .filter { group -> offeredOptionCount(group.id.value, excluding = optionId) < group.minSelections }
-            .sortedBy { it.name }
-    }
+    /** Sorted by name in Kotlin (code-point order, as before on every engine), then id. */
+    override fun groupsBrokenByWithdrawingOption(optionId: Int): List<ChoiceGroupRecord> =
+        queries
+            .selectBrokenByWithdrawing(optionId.toLong())
+            .executeAsList()
+            .map { it.toRecord() }
+            .sortedWith(compareBy<ChoiceGroupRecord> { it.name }.thenBy { it.id })
 
     override fun touchGroupsContainingOption(optionId: Int): List<Int> {
-        val groupIds = groupIdsPlacing(optionId)
+        val groupIds = queries.selectGroupIdsPlacing(optionId.toLong()).executeAsList()
         if (groupIds.isEmpty()) return emptyList()
-        val now = currentTimeStamp()
-        ChoiceGroupTable.update({ ChoiceGroupTable.id inList groupIds }) { it[updatedAt] = now }
-        return groupIds
+        queries.touch(updatedAt = now(), ids = groupIds)
+        return groupIds.map { it.toInt() }
     }
 
-    private fun groupIdsPlacing(optionId: Int): List<Int> =
-        ChoiceGroupOptionTable
-            .select(ChoiceGroupOptionTable.groupId)
-            .where { ChoiceGroupOptionTable.optionId eq optionId }
-            .map { it[ChoiceGroupOptionTable.groupId].value }
-            .distinct()
+    private fun reread(id: Int): ChoiceGroupRecord = checkNotNull(findById(id)) { "Choice group $id vanished after its write" }
 
-    /** Options of [groupId] whose extra is active, not counting [excluding]. */
-    private fun offeredOptionCount(
-        groupId: Int,
-        excluding: Int,
-    ): Int =
-        ChoiceGroupOptionTable
-            .innerJoin(ProductExtrasTable)
-            .select(ChoiceGroupOptionTable.optionId)
-            .where {
-                (ChoiceGroupOptionTable.groupId eq groupId) and
-                    (ChoiceGroupOptionTable.optionId neq excluding) and
-                    (ProductExtrasTable.isActive eq true)
-            }.count()
-            .toInt()
+    private fun Choice_group.toRecord() =
+        ChoiceGroupRecord(
+            id = id.toInt(),
+            name = name,
+            enName = en_name,
+            chName = ch_name,
+            minSelections = min_selections.toInt(),
+            maxSelections = max_selections.toInt(),
+            isActive = is_active,
+            updatedAt = updated_at,
+        )
+
+    private fun Choice_group_option.toRecord() =
+        ChoiceGroupOptionRecord(
+            groupId = group_id.toInt(),
+            optionId = option_id.toInt(),
+            priceDelta = price_delta,
+            sortPosition = sort_position.toInt(),
+            isDefault = is_default,
+            updatedAt = updated_at,
+        )
 }

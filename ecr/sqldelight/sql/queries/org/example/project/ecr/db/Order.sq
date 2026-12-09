@@ -1,0 +1,126 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- Order reads carry the table's number (JOIN table_session JOIN r_table). A session's orders come by id.
+
+selectBySession:
+SELECT t_order.id, t_order.order_number, t_order.employee_id, t_order.table_session_id, r_table.table_number,
+       t_order.order_status, t_order.order_time, t_order.order_total, t_order.tse_transaction_id,
+       t_order.tse_signing_status, t_order.is_training, t_order.terminal_id, t_order.zbon_id
+FROM t_order
+JOIN table_session ON table_session.table_session_id = t_order.table_session_id
+JOIN r_table ON r_table.table_id = table_session.table_id
+WHERE t_order.table_session_id = ?
+ORDER BY t_order.id;
+
+-- How many orders were placed on the session (the statistics session summary's orderCount).
+countBySession:
+SELECT COUNT(*) FROM t_order WHERE table_session_id = ?;
+
+-- The orders of the given sessions, by id.
+selectBySessions:
+SELECT t_order.id, t_order.order_number, t_order.employee_id, t_order.table_session_id, r_table.table_number,
+       t_order.order_status, t_order.order_time, t_order.order_total, t_order.tse_transaction_id,
+       t_order.tse_signing_status, t_order.is_training, t_order.terminal_id, t_order.zbon_id
+FROM t_order
+JOIN table_session ON table_session.table_session_id = t_order.table_session_id
+JOIN r_table ON r_table.table_id = table_session.table_id
+WHERE t_order.table_session_id IN ?
+ORDER BY t_order.id;
+
+selectById:
+SELECT t_order.id, t_order.order_number, t_order.employee_id, t_order.table_session_id, r_table.table_number,
+       t_order.order_status, t_order.order_time, t_order.order_total, t_order.tse_transaction_id,
+       t_order.tse_signing_status, t_order.is_training, t_order.terminal_id, t_order.zbon_id
+FROM t_order
+JOIN table_session ON table_session.table_session_id = t_order.table_session_id
+JOIN r_table ON r_table.table_id = table_session.table_id
+WHERE t_order.id = ?;
+
+-- A new order is a DRAFT with no total yet and an unsigned (PENDING) Vorgang; the generated id is read back with
+-- EngineSql.lastInsertId(). confirm then writes the total and CONFIRMED.
+insert:
+INSERT INTO t_order(order_number, employee_id, table_session_id, order_status, order_time, order_total,
+                    tse_signing_status, is_training, terminal_id)
+VALUES (:orderNumber, :employeeId, :sessionId, 'DRAFT', :orderTime, :orderTotal, 'PENDING', :isTraining, :terminalId);
+
+confirm:
+UPDATE t_order
+SET order_total = :orderTotal,
+    order_status = 'CONFIRMED'
+WHERE t_order.id = :id;
+
+-- Any PENDING order of terminal :terminalId (one row or none).
+selectPendingOnTerminal:
+SELECT t_order.id
+FROM t_order
+WHERE t_order.tse_signing_status = 'PENDING'
+  AND t_order.terminal_id = :terminalId
+LIMIT 1;
+
+-- The signing outcome: recordSigning links the TSE transaction and stamps the status; setSigningStatus stamps the
+-- status and leaves the transaction as it is.
+recordSigning:
+UPDATE t_order
+SET tse_transaction_id = :tseTransactionId,
+    tse_signing_status = :status
+WHERE t_order.id = :id;
+
+setSigningStatus:
+UPDATE t_order
+SET tse_signing_status = :status
+WHERE t_order.id = :id;
+
+setStatus:
+UPDATE t_order
+SET order_status = :status
+WHERE t_order.id = :id;
+
+-- The Z-Bon closing's orders: every order in no closing yet placed up to :end (inclusive), older than the period
+-- included; by id.
+selectUnlinkedIdsUpTo:
+SELECT t_order.id
+FROM t_order
+WHERE t_order.zbon_id IS NULL
+  AND t_order.order_time <= :end
+ORDER BY t_order.id;
+
+-- The closing's stamp: writes zbon_id of exactly the given orders and nothing else.
+stampZBon:
+UPDATE t_order
+SET zbon_id = :zBonId
+WHERE t_order.id IN :ids;
+
+-- The DSFinV-K export's orders: those the given closings took in, by id.
+selectByZBons:
+SELECT t_order.id, t_order.order_number, t_order.employee_id, t_order.table_session_id, r_table.table_number,
+       t_order.order_status, t_order.order_time, t_order.order_total, t_order.tse_transaction_id,
+       t_order.tse_signing_status, t_order.is_training, t_order.terminal_id, t_order.zbon_id
+FROM t_order
+JOIN table_session ON table_session.table_session_id = t_order.table_session_id
+JOIN r_table ON r_table.table_id = table_session.table_id
+WHERE t_order.zbon_id IN ?
+ORDER BY t_order.id;
+
+-- The export's legacy orders that record no closing: placed in :start..:end (both inclusive), by id.
+selectUnlinkedBetween:
+SELECT t_order.id, t_order.order_number, t_order.employee_id, t_order.table_session_id, r_table.table_number,
+       t_order.order_status, t_order.order_time, t_order.order_total, t_order.tse_transaction_id,
+       t_order.tse_signing_status, t_order.is_training, t_order.terminal_id, t_order.zbon_id
+FROM t_order
+JOIN table_session ON table_session.table_session_id = t_order.table_session_id
+JOIN r_table ON r_table.table_id = table_session.table_id
+WHERE t_order.zbon_id IS NULL
+  AND t_order.order_time >= :start
+  AND t_order.order_time <= :end
+ORDER BY t_order.id;
+
+selectByIds:
+SELECT t_order.id, t_order.order_number, t_order.employee_id, t_order.table_session_id, r_table.table_number,
+       t_order.order_status, t_order.order_time, t_order.order_total, t_order.tse_transaction_id,
+       t_order.tse_signing_status, t_order.is_training, t_order.terminal_id, t_order.zbon_id
+FROM t_order
+JOIN table_session ON table_session.table_session_id = t_order.table_session_id
+JOIN r_table ON r_table.table_id = table_session.table_id
+WHERE t_order.id IN ?
+ORDER BY t_order.id;

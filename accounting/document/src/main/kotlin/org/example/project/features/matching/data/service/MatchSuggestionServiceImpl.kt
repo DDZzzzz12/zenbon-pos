@@ -3,10 +3,10 @@ package org.example.project.features.matching.data.service
 import io.ktor.http.HttpStatusCode
 import org.example.project.core.domain.dto.allocation.SuggestionDto
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
 import org.example.project.features.finance.domain.service.BookkeepingStartService
 import org.example.project.features.matching.domain.service.MatchSuggestionService
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 import org.example.project.utils.formatter.toExactDecimalString
 
 /**
@@ -15,7 +15,8 @@ import org.example.project.utils.formatter.toExactDecimalString
  * The whole method is one shape: gather the facts, run each pure ranker over them, merge, sort, map.
  * No rule lives here — every decision about *whether* something matches belongs to
  * [InvoiceMatchRanker], [ContractMatchRanker], [supplierNameSuggestions] and [isEligible], which are
- * functions over values and are tested without a database. This service only feeds them.
+ * functions over values and are tested without a database. This service only feeds them. Only the
+ * gathering reads the database, in one read `tx.run`; ranking and mapping run after it returns.
  *
  * Amounts go out through [toExactDecimalString], not `toDecimalString`: these columns are
  * `DECIMAL(19,4)` and the scale-2 formatter would round a residual on its way to the wire.
@@ -23,22 +24,22 @@ import org.example.project.utils.formatter.toExactDecimalString
 class MatchSuggestionServiceImpl(
     private val gatherer: MatchFactsGatherer,
     private val bookkeepingStart: BookkeepingStartService,
+    private val tx: Transactor,
 ) : MatchSuggestionService {
     override suspend fun suggestionsFor(transactionId: Long): SuggestionDto.ResponseDto {
-        // Outside the dbQuery below: cutoff() opens a transaction of its own, and nesting one is
-        // the pattern pos-server/CLAUDE.md forbids.
+        // The Buchungsbeginn is resolved before the tx.run below, because BookkeepingStartService.cutoff()
+        // is suspend (its own read tx.run),
+        // and a suspend call cannot sit inside a non-suspend transaction block.
         val bookedFrom = bookkeepingStart.cutoff()?.date
-        return dbQuery {
-            val facts =
-                gatherer.gather(transactionId, bookedFrom)
-                    ?: throw PosException(
-                        PosErrorCode.RESOURCE_NOT_FOUND,
-                        HttpStatusCode.NotFound,
-                        "Bank transaction $transactionId not found",
-                    )
-            val items = facts.rank().map { facts.toItem(it) }
-            SuggestionDto.ResponseDto(items = items, total = items.size)
-        }
+        val facts =
+            tx.run { gatherer.gather(transactionId, bookedFrom) }
+                ?: throw PosException(
+                    PosErrorCode.RESOURCE_NOT_FOUND,
+                    HttpStatusCode.NotFound,
+                    "Bank transaction $transactionId not found",
+                )
+        val items = facts.rank().map { facts.toItem(it) }
+        return SuggestionDto.ResponseDto(items = items, total = items.size)
     }
 
     /**

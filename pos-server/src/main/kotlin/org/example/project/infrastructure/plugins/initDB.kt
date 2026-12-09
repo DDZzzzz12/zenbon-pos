@@ -1,59 +1,58 @@
 package org.example.project.infrastructure.plugins
 
 import com.zaxxer.hikari.HikariConfig
+import kotlinx.coroutines.runBlocking
 import org.example.project.core.config.TimezoneConfig
+import org.example.project.database.BootSeeds
+import org.example.project.database.DatabaseBootConfig
+import org.example.project.database.DatabaseEngineSetting
 import org.example.project.database.DatabaseFactory
 import org.example.project.database.DatabaseMode
+import org.example.project.database.DatabasePool
+import org.example.project.database.DriftReportHolder
 import org.example.project.database.EmbeddedDatabaseManager
-import org.example.project.database.FlywayConfig
-import org.example.project.database.SchemaManager
+import org.example.project.database.boot.BootSchema
+import org.example.project.utils.config.AppConfig
 import org.example.project.utils.config.YamlConfigLoader
 import org.slf4j.LoggerFactory
 
 private val logger = LoggerFactory.getLogger("Application.initDB")
 
 /**
- * Initializes the database connection using YAML configuration with Typesafe Config.
+ * Initializes the database: pool and engine, then the schema, then the boot seeds (step 5 S6).
  *
- * Handles two scenarios:
- * - **Fresh database** (no flyway_schema_history): Creates the full schema via Exposed,
- *   then baselines Flyway at the latest version so old migrations are skipped.
- * - **Existing database**: Runs Flyway migrations incrementally, then ensures any
- *   new Exposed-defined tables/columns are also present.
+ * The order is fixed and is the point of this function:
+ * 1. [DatabaseFactory.init]: the pool (`stringtype=unspecified`, auto-commit on) and the engine over it.
+ * 2. [BootSchema.prepare]: by [org.example.project.database.boot.BootState] either the baseline schema plus Flyway's
+ *    baseline row (fresh), only the Flyway baseline row (tables without history that equal the baseline), Flyway migrate
+ *    plus a report-only drift check (existing), or a refusal to start. Nothing repairs a drifted schema.
+ * 3. [BootSeeds.bootstrapInitialData]: the seeds, each in its own write transaction. Never before step 2 is complete.
  *
- * This ensures both fresh installs (embedded PG first start) and incremental upgrades
- * (external PG with prior data) work correctly.
+ * Any failure closes the pool again, so a refused or failed boot cannot leave an initialised factory that a later
+ * (idempotent) `initDB()` call would mistake for a prepared database. `runBlocking` is safe here: this runs on the boot
+ * thread (`main`, test setup), never on a Ktor handler thread.
  */
 fun initDB(
-    dataSource: HikariConfig = createDataSource(),
+    dataSource: HikariConfig? = null,
     runMigrations: Boolean = true,
+    configLoader: () -> AppConfig = { YamlConfigLoader.load() },
 ) {
     try {
         if (!DatabaseFactory.isInitialized()) {
-            // Step 1: Connect without running Flyway
-            DatabaseFactory.init(dataSource, runMigrations = false)
-            logger.info("Database connection initialized successfully")
-
-            val ds = DatabaseFactory.getDataSource()
-            val isFreshDatabase = !hasFlywayHistory(ds)
-
-            if (isFreshDatabase) {
-                // Fresh database: Exposed creates the full current schema, then
-                // baseline Flyway so old ALTER TABLE migrations are never executed.
-                logger.info("Fresh database detected — creating schema via Exposed and baselining Flyway")
-                SchemaManager.createTablesAndBootstrap()
-
-                if (runMigrations) {
-                    FlywayConfig.baselineAtLatest(ds)
-                }
-            } else {
-                // Existing database: run Flyway to apply incremental migrations,
-                // then let Exposed add any newly defined tables/columns.
-                if (runMigrations) {
-                    logger.info("Running Flyway migrations on existing database...")
-                    FlywayConfig.migrate(ds)
-                }
-                SchemaManager.createTablesAndBootstrap()
+            // Lazy: the configuration is read only when there is something to initialise, so an idempotent repeat
+            // call during startup reads nothing. An explicit datasource (tests, mode-aware overload) is always Postgres.
+            val boot = if (dataSource == null) DatabaseEngineSetting.resolve(configLoader()) else null
+            if (boot is DatabaseBootConfig.Sqlite) {
+                bootSqlite(boot)
+                return
+            }
+            DatabaseFactory.init(dataSource ?: createDataSource())
+            try {
+                BootSchema.prepare(DatabaseFactory.getDataSource(), runMigrations)
+                runBlocking { BootSeeds.bootstrapInitialData(DatabaseFactory.engine()) }
+            } catch (e: Throwable) {
+                DatabaseFactory.close()
+                throw e
             }
 
             // Register TimezoneConfig as the global TimeProvider so that
@@ -63,7 +62,7 @@ fun initDB(
             logger.info("Database schema initialization completed")
         } else {
             // Deliberate: repeated calls during startup must not rebuild the schema. Logged
-            // because the skip is otherwise invisible — a caller handing in a *different*
+            // because the skip is otherwise invisible: a caller handing in a *different*
             // datasource gets silence and an unschema'd database, and the failure surfaces
             // wherever that database is first read rather than here.
             logger.warn(
@@ -78,21 +77,51 @@ fun initDB(
 }
 
 /**
- * Checks whether the Flyway schema history table exists in the database.
- *
- * Used to distinguish a completely fresh database (no prior migrations)
- * from one that has been managed by Flyway before.
+ * Boots the SQLite demo engine (test and demo only): the file is created from `InstallationSqliteSchema` (or refused,
+ * see [DatabaseFactory.initSqlite]), then the boot seeds run. No Flyway, no schema drift check: SQLite has no migration
+ * chain, so the drift holder is cleared and `/health` reports the engine instead. Any failure closes the engine again.
  */
-private fun hasFlywayHistory(dataSource: javax.sql.DataSource): Boolean =
+private fun bootSqlite(boot: DatabaseBootConfig.Sqlite) {
+    DatabaseFactory.initSqlite(boot.path, postgresDataDirectory = boot.postgresDataDirectory)
     try {
-        dataSource.connection.use { conn ->
-            val rs = conn.metaData.getTables(null, "public", "flyway_schema_history", arrayOf("TABLE"))
-            rs.next()
-        }
-    } catch (e: Exception) {
-        logger.debug("Could not check for Flyway history table: ${e.message}")
-        false
+        DriftReportHolder.clear()
+        runBlocking { BootSeeds.bootstrapInitialData(DatabaseFactory.engine()) }
+    } catch (e: Throwable) {
+        DatabaseFactory.close()
+        throw e
     }
+    TimezoneConfig.registerAsTimeProvider()
+    logger.warn(
+        "Database engine: SQLite (${boot.path.ifBlank { "standard location" }}). Test and demo only. Do not use this " +
+            "for a real shop.",
+    )
+    logger.info("database.embedded.* and database.postgresql.* are not used with the SQLite engine and are ignored")
+    logger.info("Database schema initialization completed")
+}
+
+/**
+ * Boot-config-aware database initialization: [DatabaseBootConfig.Sqlite] boots the SQLite demo file; a Postgres config
+ * takes the existing mode-aware path unchanged.
+ *
+ * @param boot what [DatabaseEngineSetting.resolve] returned
+ * @param embeddedManager the running embedded PG manager (required for Postgres in EMBEDDED mode)
+ */
+fun initDB(
+    boot: DatabaseBootConfig,
+    embeddedManager: EmbeddedDatabaseManager? = null,
+    runMigrations: Boolean = true,
+) {
+    when (boot) {
+        is DatabaseBootConfig.Postgres -> initDB(boot.mode, embeddedManager, runMigrations)
+        is DatabaseBootConfig.Sqlite ->
+            try {
+                if (!DatabaseFactory.isInitialized()) bootSqlite(boot)
+            } catch (e: Exception) {
+                logger.error("Failed to initialize database", e)
+                throw e
+            }
+    }
+}
 
 /**
  * Mode-aware database initialization.
@@ -170,7 +199,7 @@ fun createDataSource(): HikariConfig {
             poolName = "PosServer-HikariCP"
         }
 
-    return hikariConfig
+    return DatabasePool.configure(hikariConfig)
 }
 
 /**
@@ -184,11 +213,12 @@ fun createDataSource(): HikariConfig {
 fun createPoolConfig(): HikariConfig {
     val config = YamlConfigLoader.load().getConfig("database.postgresql")
 
-    return HikariConfig().apply {
-        maximumPoolSize = config.getInt("maximumPoolSize")
-        connectionTimeout = config.getLong("connectionTimeout")
-        idleTimeout = config.getLong("idleTimeout")
-        maxLifetime = config.getLong("maxLifetime")
-        isAutoCommit = config.getBoolean("isAutoCommit")
-    }
+    return HikariConfig()
+        .apply {
+            maximumPoolSize = config.getInt("maximumPoolSize")
+            connectionTimeout = config.getLong("connectionTimeout")
+            idleTimeout = config.getLong("idleTimeout")
+            maxLifetime = config.getLong("maxLifetime")
+            isAutoCommit = config.getBoolean("isAutoCommit")
+        }.let { DatabasePool.configure(it) }
 }

@@ -37,6 +37,11 @@ object VatDto {
         val vatRate: Double,
         /** VAT rate formatted as percentage for display (e.g., "19.00%") */
         val vatPercentage: String,
+        /**
+         * Whether order items, bills or closings reference this rate: the server then refuses to delete it and to
+         * change its rate (409). False from a server that predates the field.
+         */
+        val isReferenced: Boolean = false,
     ) {
         companion object
     }

@@ -17,7 +17,6 @@ import org.example.project.features.zBon.domain.service.ZBonService
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.infrastructure.plugins.getTokenClaims
 import org.example.project.printer.core.formatter.ZBonFormatter
-import org.example.project.utils.dbQuery
 import org.koin.ktor.ext.inject
 import org.slf4j.LoggerFactory
 
@@ -280,8 +279,8 @@ fun Route.zBonRoutes() {
 
                 val receipt = service.getReportById(id, true)
                 // PrinterService throws PosException; StatusPages handles errors.
-                val printResult = dbQuery { printerService.printZBon({ zBonFormatter.format(receipt, Language.GERMAN) }) }
-                // Thrown after dbQuery returns so the failure cannot roll back the print audit row.
+                // Not wrapped in a transaction: the printer service reads its config in its own, then prints with none open.
+                val printResult = printerService.printZBon({ zBonFormatter.format(receipt, Language.GERMAN) })
                 if (!printResult.success) {
                     throw PosException(PosErrorCode.PRINTER_UNAVAILABLE, HttpStatusCode.BadGateway, printResult.message)
                 }

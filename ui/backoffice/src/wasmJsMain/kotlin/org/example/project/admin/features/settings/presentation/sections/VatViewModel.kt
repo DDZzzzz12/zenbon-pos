@@ -122,6 +122,11 @@ class VatViewModel(
     }
 
     fun delete(vatId: String) {
+        // Order items, bills or closings reference it: the server refuses the delete (409); the section disables it.
+        if (state.rates.any { it.vatId == vatId && it.isReferenced }) {
+            log.w { "delete VAT rate refused client-side: vatId=$vatId is referenced" }
+            return
+        }
         log.i { "deleting VAT rate vatId=$vatId" }
         viewModelScope.launch {
             runCatchingApi { vatApiClient.deleteVatRate(vatId) }

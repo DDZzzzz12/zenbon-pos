@@ -4,50 +4,49 @@ import io.ktor.http.HttpStatusCode
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.example.project.core.config.IShopConfigurationManager
-import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.config.getArNumbering
 import org.example.project.core.domain.dto.salesinvoice.ArNumberingConfigDto
 import org.example.project.core.domain.dto.salesinvoice.SalesInvoiceDto
-import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.salesinvoice.EInvoiceFormatPreference
 import org.example.project.core.domain.enums.salesinvoice.RevenueOrigin
 import org.example.project.core.domain.enums.salesinvoice.SalesInvoiceStatus
-import org.example.project.core.domain.enums.tse.TseEntityType
 import org.example.project.core.error.PosErrorCode
+import org.example.project.core.locks.AccountingLocks
+import org.example.project.db.DbErrors
+import org.example.project.db.Transactor
+import org.example.project.db.WriteLock
+import org.example.project.features.allocation.data.repository.OverdueCutoff
 import org.example.project.features.allocation.data.service.AllocationWriter
 import org.example.project.features.allocation.domain.models.AllocationMatchedBy
 import org.example.project.features.allocation.domain.models.AllocationSourceKind
 import org.example.project.features.allocation.domain.models.AllocationTargetKind
 import org.example.project.features.allocation.domain.models.NewAllocation
-import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.data.service.BillWriteConflict
-import org.example.project.features.bill.database.tables.BillTable
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.bill.domain.repository.BillRepository
-import org.example.project.features.bill.domain.service.SaleSigningGateway
-import org.example.project.features.bill.domain.service.SaleSigningKind
-import org.example.project.features.bill.domain.service.SaleSigningRequest
-import org.example.project.features.debtor.domain.models.Debtor
-import org.example.project.features.document.domain.models.Document
-import org.example.project.features.document.domain.service.PdfGenerationService
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.order.database.tables.OrderItemTable
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.payment.domain.requireActivePaymentType
-import org.example.project.features.promotion.database.tables.BillPromotionTable
-import org.example.project.features.salesinvoice.data.service.BillInvoiceFactsGatherer
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
-import org.example.project.features.salesinvoice.domain.models.SalesInvoiceAllowanceCharge
-import org.example.project.features.salesinvoice.domain.models.SalesInvoiceBooking
-import org.example.project.features.salesinvoice.domain.models.SalesInvoiceLine
-import org.example.project.features.salesinvoice.domain.models.SalesInvoiceVatBreakdown
+import org.example.project.features.debtor.domain.models.DebtorRecord
+import org.example.project.features.debtor.domain.repository.DebtorRepository
+import org.example.project.features.document.domain.repository.DocumentRecordRepository
+import org.example.project.features.employee.domain.repository.EmployeeRepository
+import org.example.project.features.salesinvoice.data.repository.ONE_LIVE_PER_BILL_KEY
+import org.example.project.features.salesinvoice.domain.models.NewSalesInvoice
+import org.example.project.features.salesinvoice.domain.models.NewSalesInvoiceAllowance
+import org.example.project.features.salesinvoice.domain.models.NewSalesInvoiceLine
+import org.example.project.features.salesinvoice.domain.models.NewSalesInvoiceVatRow
+import org.example.project.features.salesinvoice.domain.models.SalesInvoiceAggregate
+import org.example.project.features.salesinvoice.domain.models.SalesInvoiceIssueSettlement
+import org.example.project.features.salesinvoice.domain.models.SalesInvoiceListFilter
+import org.example.project.features.salesinvoice.domain.models.SalesInvoiceParty
+import org.example.project.features.salesinvoice.domain.models.SalesInvoiceRecord
+import org.example.project.features.salesinvoice.domain.models.SalesInvoiceSellerSnapshot
+import org.example.project.features.salesinvoice.domain.models.SalesInvoiceTotals
+import org.example.project.features.salesinvoice.domain.models.SalesInvoiceTseSnapshot
 import org.example.project.features.salesinvoice.domain.repository.ArNumberSequenceRepository
-import org.example.project.features.salesinvoice.domain.repository.SalesInvoiceRepository
+import org.example.project.features.salesinvoice.domain.repository.SalesInvoiceRecordRepository
 import org.example.project.features.salesinvoice.domain.service.ArNumberingPolicy
+import org.example.project.features.salesinvoice.domain.service.BillInvoiceSource
 import org.example.project.features.salesinvoice.domain.service.BillInvoiceabilityFacts
 import org.example.project.features.salesinvoice.domain.service.BillInvoiceabilityGuard
 import org.example.project.features.salesinvoice.domain.service.BillToInvoiceMapper
 import org.example.project.features.salesinvoice.domain.service.DraftInvoiceContent
+import org.example.project.features.salesinvoice.domain.service.DraftTseBlock
 import org.example.project.features.salesinvoice.domain.service.InvoiceBuyer
 import org.example.project.features.salesinvoice.domain.service.InvoiceSeller
 import org.example.project.features.salesinvoice.domain.service.MappedLines
@@ -64,21 +63,22 @@ import org.example.project.features.salesinvoice.domain.service.SalesInvoiceVali
 import org.example.project.features.salesinvoice.domain.service.SalesInvoiceVatContent
 import org.example.project.features.salesinvoice.domain.service.StandaloneInvoiceContent
 import org.example.project.features.salesinvoice.domain.service.StandaloneInvoiceMapper
+import org.example.project.features.salesinvoice.domain.service.toInvoiceSeller
+import org.example.project.features.salesinvoice.einvoice.SalesInvoiceEInvoiceRules
 import org.example.project.features.salesinvoice.mapper.toDto
 import org.example.project.features.salesinvoice.mapper.toListItemDto
-import org.example.project.features.setup.domain.models.ShopInfo
+import org.example.project.features.setup.domain.repository.ShopInfoRepository
 import org.example.project.features.terminal.domain.repository.TerminalRepository
 import org.example.project.features.terminal.domain.requireSigningTerminal
 import org.example.project.infrastructure.errors.PosException
+import org.example.project.pdf.generator.renderSalesInvoicePdf
+import org.example.project.pdf.generator.renderSalesInvoiceZugferdPdf
 import org.example.project.pdf.util.FileStorageHelper
-import org.example.project.utils.builder.ProcessDataBuilder
-import org.example.project.utils.builder.tse.toTseQrCodeContent
 import org.example.project.utils.builder.tse.toTseReceiptData
-import org.example.project.utils.dbQuery
-import org.example.project.utils.errorHandling.ExceptionConverter
+import org.example.project.utils.errorHandling.AuditSpec
+import org.example.project.utils.errorHandling.OperationAuditor
 import org.example.project.utils.formatter.currentTimeStamp
 import org.example.project.utils.log.AuditEntityRef
-import org.jetbrains.exposed.v1.core.dao.id.EntityID
 import java.io.File
 import java.math.BigDecimal
 import java.util.UUID
@@ -87,25 +87,40 @@ import java.util.UUID
  * Sequences the pieces built in this slice. The only rule it owns is the **order** inside [issue]:
  * validate, then take a number, then freeze. Any other order turns a content mistake into a
  * permanent gap in a §14 sequence.
+ *
+ * The draft paths (from-bill and standalone create, edit, delete), the reads, the reprint, the issue and the cancel run
+ * on [tx] over the record repositories ([invoices], [debtors], [shops], [documents]) and the bill facts port
+ * ([billFacts]). Issue and cancel are each **one** write transaction that draws the number, freezes the invoice with a
+ * compare-and-set, renders the PDF and archives it through the blocking [archiver]; cancel is audited through
+ * [auditor]. The till settlement is one write transaction over the same repositories, the terminal and employee
+ * records ([terminals], [employees]) and ecr's bill ports behind [clearingBills]; the clearing bill is signed after
+ * commit through ecr's `BillSigner` ([ClearingBillWriter.sign]). The settlement and the cancel take
+ * `AccountingLocks.ALLOCATION_LEDGER` as the first statement of their transaction ([writeLock]), before any residual
+ * or status read and before the AR number row or ecr's bill-number month row.
  */
+@Suppress("LongParameterList")
 class SalesInvoiceServiceImpl(
-    private val repository: SalesInvoiceRepository,
     private val numbers: ArNumberSequenceRepository,
-    private val facts: BillInvoiceFactsGatherer,
-    private val pdf: PdfGenerationService,
-    private val billRepository: BillRepository,
-    private val terminalRepository: TerminalRepository,
-    private val saleSigning: SaleSigningGateway,
+    private val billFacts: BillInvoiceSource,
     private val configManager: IShopConfigurationManager,
     private val allocationWriter: AllocationWriter,
+    private val dbErrors: DbErrors,
+    private val writeLock: WriteLock,
+    private val invoices: SalesInvoiceRecordRepository,
+    private val debtors: DebtorRepository,
+    private val shops: ShopInfoRepository,
+    private val documents: DocumentRecordRepository,
+    private val tx: Transactor,
+    private val archiver: SalesInvoiceArchiver,
+    private val auditor: OperationAuditor,
+    private val terminals: TerminalRepository,
+    private val employees: EmployeeRepository,
+    private val clearingBills: ClearingBillWriter,
 ) : SalesInvoiceService {
     override suspend fun createFromBillAsDto(
         request: SalesInvoiceDto.CreateFromBillRequestDto,
         createdBy: UUID?,
-    ): SalesInvoiceDto.ResponseDto {
-        val created = createFromBill(request.billId, request.toBuyer(), createdBy)
-        return getAsDto(dbQuery { created.id.value })
-    }
+    ): SalesInvoiceDto.ResponseDto = getAsDto(createDraftFromBill(request.billId, request.toBuyer()).id)
 
     override suspend fun issueAsDto(
         invoiceId: Long,
@@ -121,7 +136,7 @@ class SalesInvoiceServiceImpl(
         reason: String?,
     ): SalesInvoiceDto.ResponseDto {
         val storno = cancel(invoiceId, cancelledBy, reason)
-        return getAsDto(dbQuery { storno.id.value })
+        return getAsDto(storno.id)
     }
 
     override suspend fun listAsDto(
@@ -132,77 +147,126 @@ class SalesInvoiceServiceImpl(
         debtorId: Long?,
         limit: Int,
         offset: Long,
-    ): SalesInvoiceDto.ListResponseDto =
-        dbQuery {
-            val parsedStatus =
-                status?.takeIf { it.isNotBlank() }?.let {
-                    runCatching { SalesInvoiceStatus.valueOf(it.uppercase()) }.getOrElse { _ ->
-                        throw PosException(
-                            PosErrorCode.VALIDATION_FAILED,
-                            HttpStatusCode.BadRequest,
-                            "Unknown status '$it'",
-                        )
-                    }
-                }
-            val (page, total) =
-                repository.list(
-                    status = parsedStatus,
-                    invoiceTypeCode = invoiceTypeCode?.takeIf { it.isNotBlank() },
-                    open = open,
-                    overdue = overdue,
-                    debtorId = debtorId,
-                    limit = limit.coerceIn(1, 200),
-                    offset = offset.coerceAtLeast(0L),
-                )
-            SalesInvoiceDto.ListResponseDto(items = page.map { it.toListItemDto() }, total = total)
+    ): SalesInvoiceDto.ListResponseDto {
+        val filter = listFilter(status, invoiceTypeCode, open, overdue, debtorId)
+        return tx.run {
+            val page = invoices.list(filter, limit = limit.coerceIn(1, 200), offset = offset.coerceAtLeast(0L))
+            SalesInvoiceDto.ListResponseDto(items = page.map { it.toListItemDto() }, total = invoices.count(filter))
         }
+    }
+
+    /**
+     * The list filter. `overdue` implies `open`: an overdue filter over drafts or cancellations is meaningless —
+     * only an issued row with a positive residual can be late — so a caller asking for overdue rows gets the open
+     * bucket narrowed, never the whole table with the flag dropped. Overdue = the due day is over
+     * ([OverdueCutoff]: `due_date < start of today`).
+     */
+    private fun listFilter(
+        status: String?,
+        invoiceTypeCode: String?,
+        open: Boolean,
+        overdue: Boolean,
+        debtorId: Long?,
+    ): SalesInvoiceListFilter {
+        val parsedStatus =
+            status?.takeIf { it.isNotBlank() }?.let {
+                runCatching { SalesInvoiceStatus.valueOf(it.uppercase()) }.getOrElse { _ ->
+                    throw PosException(
+                        PosErrorCode.VALIDATION_FAILED,
+                        HttpStatusCode.BadRequest,
+                        "Unknown status '$it'",
+                    )
+                }
+            }
+        return SalesInvoiceListFilter(
+            status = parsedStatus?.name,
+            invoiceTypeCode = invoiceTypeCode?.takeIf { it.isNotBlank() },
+            open = open || overdue,
+            overdueBefore = if (overdue) OverdueCutoff.of(currentTimeStamp()) else null,
+            debtorId = debtorId,
+        )
+    }
 
     override suspend fun getAsDto(invoiceId: Long): SalesInvoiceDto.ResponseDto =
-        dbQuery {
-            (repository.findById(invoiceId) ?: throw notFound(invoiceId)).toDto()
-        }
+        tx.run { (invoices.loadAggregate(invoiceId) ?: throw notFound(invoiceId)).toDto() }
 
     override suspend fun createStandaloneAsDto(
         request: SalesInvoiceDto.CreateStandaloneRequestDto,
         createdBy: UUID?,
     ): SalesInvoiceDto.ResponseDto =
-        dbQuery {
-            val shop = ShopInfo.all().first()
-            val debtor = request.debtorId?.let { Debtor.findById(it) }
+        tx.run(write = true) {
+            val shop = shops.first() ?: throw NoSuchElementException("No shop_info row to issue the invoice from")
+            val debtor = request.debtorId?.let(debtors::findById)
             requireActiveDebtor(debtor)
             val mapped = StandaloneInvoiceMapper.toContent(request.lines)
-            val invoice =
-                SalesInvoice.new {
-                    this.shop = shop
-                    this.revenueOrigin = RevenueOrigin.STANDALONE
-                    this.buyerName = request.buyerName.trim()
-                    this.buyerVatId = request.buyerVatId?.trim()?.ifBlank { null }
-                    this.buyerStreet = request.buyerStreet?.trim()?.ifBlank { null }
-                    this.buyerZip = request.buyerZip?.trim()?.ifBlank { null }
-                    this.buyerCity = request.buyerCity?.trim()?.ifBlank { null }
-                    this.buyerCountry = request.buyerCountry?.trim()?.ifBlank { null }
-                    this.buyerEmail = request.buyerEmail?.trim()?.ifBlank { null }
-                    this.debtor = debtor
-                    this.issueDate = currentTimeStamp()
-                    this.serviceDate = parseDateTime(request.serviceDate)
-                    this.dueDate = request.dueDate?.let { parseDateTime(it) }
-                    this.paymentTermsText = request.paymentTermsText?.trim()?.ifBlank { null }
-                    this.notes = request.notes?.trim()?.ifBlank { null }
-                }
-            writeSeller(invoice, shop)
-            writeMappedContent(invoice, mapped)
-            upsertBooking(invoice, request.revenueAccountNo, request.buCode)
-            invoice.toDto()
+            val created = invoices.createDraft(standaloneDraft(request, shop.shopId, shop.toInvoiceSeller(), debtor?.id, mapped))
+            invoices.upsertBooking(created.id, request.revenueAccountNo, request.buCode)
+            checkNotNull(invoices.loadAggregate(created.id)).toDto()
         }
+
+    /** The new STANDALONE draft: the typed buyer (trimmed, blank as NULL), the seller snapshot and the derived lines. */
+    private fun standaloneDraft(
+        request: SalesInvoiceDto.CreateStandaloneRequestDto,
+        shopId: Long,
+        seller: InvoiceSeller,
+        debtorId: Long?,
+        mapped: MappedLines,
+    ) = NewSalesInvoice(
+        shopId = shopId,
+        revenueOrigin = RevenueOrigin.STANDALONE,
+        buyer =
+            SalesInvoiceParty(
+                name = request.buyerName.trim(),
+                vatId = request.buyerVatId.trimmedOrNull(),
+                street = request.buyerStreet.trimmedOrNull(),
+                zip = request.buyerZip.trimmedOrNull(),
+                city = request.buyerCity.trimmedOrNull(),
+                country = request.buyerCountry.trimmedOrNull(),
+                email = request.buyerEmail.trimmedOrNull(),
+            ),
+        issueDate = currentTimeStamp(),
+        serviceDate = parseDateTime(request.serviceDate),
+        debtorId = debtorId,
+        seller = seller.toSnapshot(),
+        dueDate = request.dueDate?.let { parseDateTime(it) },
+        // Derived lines and summed breakdown — no client-supplied total reaches the row.
+        totals =
+            SalesInvoiceTotals(
+                lineNetTotal = mapped.lineNetTotal,
+                taxExclusiveTotal = mapped.lineNetTotal,
+                taxTotal = mapped.taxTotal,
+                taxInclusiveTotal = mapped.taxInclusiveTotal,
+            ),
+        paymentTermsText = request.paymentTermsText.trimmedOrNull(),
+        notes = request.notes.trimmedOrNull(),
+        lines =
+            mapped.lines.mapIndexed { index, line ->
+                NewSalesInvoiceLine(
+                    lineNo = index + 1,
+                    itemName = line.itemName,
+                    itemDescription = line.itemDescription,
+                    quantity = line.quantity,
+                    unitCode = line.unitCode,
+                    netUnitPrice = line.netUnitPrice,
+                    lineNetAmount = line.lineNetAmount,
+                    vatRate = line.vatRate,
+                    vatCategoryCode = line.vatCategoryCode,
+                    vatAmount = line.vatAmount,
+                    lineGrossAmount = line.lineGrossAmount,
+                    grossUnitPrice = line.grossUnitPrice,
+                )
+            },
+        vatRows = mapped.vatRows.map { NewSalesInvoiceVatRow(it.vatCategoryCode, it.vatRatePercent, it.taxableAmount, it.vatAmount) },
+    )
 
     override suspend fun updateStandaloneAsDto(
         invoiceId: Long,
         request: SalesInvoiceDto.UpdateStandaloneRequestDto,
     ): SalesInvoiceDto.ResponseDto =
-        dbQuery {
-            val invoice = repository.findById(invoiceId) ?: throw notFound(invoiceId)
+        tx.run(write = true) {
+            val invoice = invoices.findById(invoiceId) ?: throw notFound(invoiceId)
             requireStandaloneOrigin(invoice)
-            requireActiveDebtor(invoice.debtor)
+            requireActiveDebtor(invoice.debtorId?.let(debtors::findById))
             val mapped = StandaloneInvoiceMapper.toContent(request.lines)
             val content =
                 StandaloneInvoiceContent(
@@ -223,17 +287,31 @@ class SalesInvoiceServiceImpl(
                     taxTotal = mapped.taxTotal,
                     taxInclusiveTotal = mapped.taxInclusiveTotal,
                 )
-            repository.replaceDraftContent(invoice, content)
-            upsertBooking(invoice, request.revenueAccountNo, request.buCode)
-            invoice.toDto()
+            if (!invoices.replaceDraftContent(invoiceId, content)) throw immutable(invoice, "edited")
+            invoices.upsertBooking(invoiceId, request.revenueAccountNo, request.buCode)
+            checkNotNull(invoices.loadAggregate(invoiceId)).toDto()
         }
 
     override suspend fun deleteStandalone(invoiceId: Long) {
-        dbQuery {
-            val invoice = repository.findById(invoiceId) ?: throw notFound(invoiceId)
-            repository.deleteDraft(invoice)
+        tx.run(write = true) {
+            val invoice = invoices.findById(invoiceId) ?: throw notFound(invoiceId)
+            if (!invoices.deleteDraft(invoiceId)) throw immutable(invoice, "deleted")
         }
     }
+
+    /**
+     * The draft mutators are compare-and-set on DRAFT; a refusal reads as before (`SALES_INVOICE_IMMUTABLE`, 409),
+     * naming the status the caller read.
+     */
+    private fun immutable(
+        invoice: SalesInvoiceRecord,
+        attemptedAction: String,
+    ) = PosException(
+        PosErrorCode.SALES_INVOICE_IMMUTABLE,
+        HttpStatusCode.Conflict,
+        "Invoice ${invoice.id} is ${invoice.status} and cannot be $attemptedAction. " +
+            "An issued invoice changes only through a 381 Gutschrift.",
+    )
 
     /**
      * The standalone editor is only for case-C invoices. A `POS_SETTLED` draft is a snapshot of a
@@ -258,18 +336,22 @@ class SalesInvoiceServiceImpl(
             }
         }
 
-        // Suspend config reads, hoisted out of the transaction exactly as BillServiceImpl.createBill does.
+        // Suspend config reads, hoisted out of the transaction exactly as BillServiceImpl.createBill does. The signing
+        // reads the TSE mode and failure behaviour again itself (BillSigner's one-argument attempt).
         val mode = configManager.getTseMode()
         val defaultCurrency = configManager.getDefaultCurrency()
-        val failureBehavior = configManager.getTseConfig().failureBehavior
 
         // Phase 1: the clearing bill, its payment and the allocation, written together or not at all.
         // Under READ_COMMITTED the bill-number counter row serialises without a serialization
         // failure; the translation is the last line of defence that keeps a numbering conflict a 409.
+        var reserved: String? = null
         val signing =
             try {
-                dbQuery {
-                    val invoice = repository.findById(invoiceId) ?: throw notFound(invoiceId)
+                tx.run(write = true) {
+                    // First statement: the ledger key, before the open-amount read below and before the bill-number
+                    // month row, so the lock order stays ALLOCATION_LEDGER -> ecr's numbering locks.
+                    writeLock.lock(AccountingLocks.ALLOCATION_LEDGER)
+                    val invoice = invoices.findById(invoiceId) ?: throw notFound(invoiceId)
 
                     if (invoice.status != SalesInvoiceStatus.ISSUED) {
                         throw PosException(
@@ -286,37 +368,31 @@ class SalesInvoiceServiceImpl(
                                 "${invoice.revenueOrigin}. A bank transfer clears through the bank route, not the till.",
                         )
                     }
-                    val originalBill =
-                        invoice.billId?.let { Bill.findById(it.value) }
+                    val original =
+                        clearingBills.originalOf(invoice.billId)
                             ?: throw PosException(
                                 PosErrorCode.SALES_INVOICE_ORIGIN_MISMATCH,
                                 HttpStatusCode.Conflict,
                                 "Receivable invoice $invoiceId has no originating bill to supply a table session",
                             )
 
-                    val paymentType = requireActivePaymentType(request.paymentTypeId)
-                    if (paymentType.createsReceivable) {
-                        throw PosException(
-                            PosErrorCode.SALES_INVOICE_TENDER_NOT_SETTLING,
-                            HttpStatusCode.Conflict,
-                            "Tender '${paymentType.name}' opens a receivable rather than settling one",
-                        )
-                    }
+                    clearingBills.requireSettlingTender(request.paymentTypeId)
 
                     val amount = BigDecimal(request.amount)
-                    if (amount > invoice.openAmount) {
+                    val openAmount = invoice.totals.openAmount
+                    if (amount > openAmount) {
                         throw PosException(
                             PosErrorCode.SALES_INVOICE_OVERPAYMENT,
                             HttpStatusCode.Conflict,
-                            "Amount $amount exceeds the open receivable of ${invoice.openAmount}",
+                            "Amount $amount exceeds the open receivable of $openAmount",
                         )
                     }
 
                     // Terminal + fiscal-signing guard fail-fast, before any row is written.
-                    val terminal = requireSigningTerminal(terminalRepository, deviceId, mode)
+                    val terminal = requireSigningTerminal(terminals, deviceId, mode)
 
                     val employee =
-                        Employee.findById(employeeId)
+                        employees.getEmployeeById(employeeId)
                             ?: throw PosException(
                                 PosErrorCode.EMPLOYEE_NOT_FOUND,
                                 HttpStatusCode.NotFound,
@@ -324,123 +400,54 @@ class SalesInvoiceServiceImpl(
                             )
 
                     val now = currentTimeStamp()
-                    val billNumber = reserveClearingBillNumber()
-                    try {
-                        val clearingBill =
-                            Bill.new {
-                                this.employeeId = employee
-                                this.tableSession = originalBill.tableSession
-                                this.billNumber = billNumber
-                                this.billAmount = amount
-                                this.discountAmount = BigDecimal.ZERO
-                                this.promotionAmount = BigDecimal.ZERO
-                                this.tips = BigDecimal.ZERO
-                                this.paidAmount = amount
-                                this.startTime = now
-                                this.endTime = now
-                                this.isTraining = originalBill.isTraining
-                                this.clearsSalesInvoiceId = invoice.id.value
-                                this.terminal = terminal
-                            }
-
-                        Payment.new {
-                            this.bill = clearingBill
-                            this.paymentType = paymentType
-                            this.amount = amount
-                            this.paymentStatus = PaymentStatus.COMPLETED
-                            this.paymentTime = now
-                            this.currency = defaultCurrency
-                            // A clearing tender never opens a receivable — that is exactly the guard above.
-                            this.createsReceivable = false
-                        }
-
-                        // Drop open_amount through the writer so recomputeSalesInvoice owns the residual.
-                        allocationWriter.allocate(
-                            NewAllocation(
-                                sourceKind = AllocationSourceKind.TILL_RECEIPT,
-                                targetKind = AllocationTargetKind.SALES_INVOICE,
+                    val billNumber = clearingBills.reserveNumber().also { reserved = it }
+                    val clearingBillId =
+                        clearingBills.write(
+                            ClearingBill(
+                                invoiceId = invoiceId,
+                                billNumber = billNumber,
+                                employeeId = employee.id,
+                                original = original,
+                                terminalId = terminal.id,
+                                paymentTypeId = request.paymentTypeId,
                                 amount = amount,
-                                matchedBy = AllocationMatchedBy.MANUAL,
-                                billId = clearingBill.id.value,
-                                salesInvoiceId = invoice.id.value,
+                                currency = defaultCurrency,
+                                at = now,
                             ),
                         )
 
-                        val processData = ProcessDataBuilder.buildForBill(clearingBill)
-                        ClearingSigningData(
-                            billId = clearingBill.id.value,
-                            billNumber = billNumber,
-                            processData = processData,
-                            clientId = terminal.clientId,
-                        )
-                    } catch (e: Exception) {
-                        BillNumberTracker.release(billNumber)
-                        throw e
-                    }
+                    // Drop open_amount through the writer so recomputeSalesInvoice owns the residual.
+                    allocationWriter.allocate(
+                        NewAllocation(
+                            sourceKind = AllocationSourceKind.TILL_RECEIPT,
+                            targetKind = AllocationTargetKind.SALES_INVOICE,
+                            amount = amount,
+                            matchedBy = AllocationMatchedBy.MANUAL,
+                            billId = clearingBillId,
+                            salesInvoiceId = invoiceId,
+                        ),
+                    )
+
+                    ClearingBillSigning(
+                        billId = clearingBillId,
+                        billNumber = billNumber,
+                        processData = clearingBills.processDataOf(clearingBillId),
+                        clientId = terminal.clientId,
+                    )
                 }
             } catch (e: Exception) {
-                throw BillWriteConflict.toConflictOrNull(e) ?: e
+                throw clearingBills.conflictOrNull(e) ?: e
+            } finally {
+                // The transaction has ended, committed or not; the reservation may be released.
+                reserved?.let(clearingBills::release)
             }
 
-        // The row is committed; the reservation may be released.
-        BillNumberTracker.release(signing.billNumber)
-
-        // Phase 2: TSE signing, exactly as BillServiceImpl.createBill. A FAIL-mode failure still
-        // leaves the committed clearing bill behind, marked FAILED, for the pending sweeper.
-        // The mode and failure behaviour are the ones read before Phase 1.
-        val signingRequest =
-            SaleSigningRequest(
-                kind = SaleSigningKind.RECEIPT,
-                processData = signing.processData,
-                referenceId = signing.billId.toString(),
-                clientId = signing.clientId,
-                entityType = TseEntityType.BILL,
-            )
-        val decision = saleSigning.attempt(signingRequest, mode, failureBehavior)
-
-        dbQuery {
-            val bill = Bill.findById(signing.billId)!!
-            decision.transaction?.let { bill.tseTransaction = it }
-            bill.tseSigningStatus = decision.status
-        }
-
-        if (decision.enqueue) {
-            saleSigning.enqueue(signingRequest, decision)
-        }
-
-        decision.rethrow?.let {
-            throw PosException(
-                PosErrorCode.TSE_SIGNING_FAILED,
-                HttpStatusCode.ServiceUnavailable,
-                "TSE signing failed for clearing bill ${signing.billNumber}",
-            )
-        }
+        // Phase 2: TSE signing through ecr's BillSigner, outside any transaction; the outcome is recorded in its own
+        // transaction under NonCancellable. A FAIL-mode failure still leaves the committed clearing bill behind,
+        // marked FAILED, for the pending sweeper.
+        clearingBills.sign(signing)
 
         return getAsDto(invoiceId)
-    }
-
-    /** Carries the little that Phase 2 signing needs across the transaction boundary. */
-    private data class ClearingSigningData(
-        val billId: Long,
-        val billNumber: String,
-        val processData: String,
-        val clientId: String,
-    )
-
-    /**
-     * Issues the clearing bill's number and claims it in the shared tracker, as
-     * BillServiceImpl.generateAndReserveBillNumber does: drawn once, because each draw advances the
-     * month's counter row, and a refused claim aborts (and so rolls back) instead of drawing again.
-     * Requires an ambient transaction.
-     */
-    private suspend fun reserveClearingBillNumber(): String {
-        val billNumber = billRepository.generatedBillNumber()
-        if (BillNumberTracker.reserve(billNumber)) return billNumber
-        throw PosException(
-            PosErrorCode.BILL_NUMBER_COLLISION,
-            HttpStatusCode.Conflict,
-            "Clearing bill number $billNumber is already claimed by a pending transaction; retry the request",
-        )
     }
 
     /**
@@ -449,7 +456,7 @@ class SalesInvoiceServiceImpl(
      * whose debtor went inactive; this is the server half of that guard, so a direct API call cannot
      * go around it. Deleting such a draft stays possible: that is the way out.
      */
-    private fun requireActiveDebtor(debtor: Debtor?) {
+    private fun requireActiveDebtor(debtor: DebtorRecord?) {
         if (debtor == null || debtor.isActive) return
         throw PosException(
             PosErrorCode.DEBTOR_INACTIVE,
@@ -462,45 +469,24 @@ class SalesInvoiceServiceImpl(
      * How a refusal names the debtor. The Debitorennummer is optional, and the message used to read
      * "Debtor null is deactivated" for a debtor without one; the partner's name is always present.
      */
-    private fun Debtor.displayLabel(): String {
-        val name = partner.name.trim().ifBlank { "#${id.value}" }
+    private fun DebtorRecord.displayLabel(): String {
+        val name = party.name.trim().ifBlank { "#$id" }
         val number = debtorNo?.trim()?.takeIf { it.isNotEmpty() } ?: return "'$name'"
         return "$number '$name'"
     }
 
-    private fun requireStandaloneOrigin(invoice: SalesInvoice) {
+    private fun requireStandaloneOrigin(invoice: SalesInvoiceRecord) {
         if (invoice.revenueOrigin != RevenueOrigin.STANDALONE) {
             throw PosException(
                 PosErrorCode.SALES_INVOICE_ORIGIN_MISMATCH,
                 HttpStatusCode.Conflict,
-                "Invoice ${invoice.id.value} has revenue origin ${invoice.revenueOrigin.name} and " +
+                "Invoice ${invoice.id} has revenue origin ${invoice.revenueOrigin.name} and " +
                     "cannot be edited through the standalone editor; only STANDALONE invoices can.",
             )
         }
     }
 
-    /**
-     * Writes or updates the single booking row from the editor's values. Called at create/update so
-     * the editor's values win over the debtor's defaults; `issue()` then only fills a row that does
-     * not exist yet (falling back to the debtor's defaults), and 4d posts.
-     */
-    private fun upsertBooking(
-        invoice: SalesInvoice,
-        revenueAccountNo: String?,
-        buCode: String?,
-    ) {
-        val existing = invoice.booking.firstOrNull()
-        if (existing != null) {
-            existing.revenueAccountNo = revenueAccountNo?.trim()?.ifBlank { null }
-            existing.buCode = buCode?.trim()?.ifBlank { null }
-        } else if (revenueAccountNo != null || buCode != null) {
-            SalesInvoiceBooking.new {
-                this.salesInvoice = invoice
-                this.revenueAccountNo = revenueAccountNo?.trim()?.ifBlank { null }
-                this.buCode = buCode?.trim()?.ifBlank { null }
-            }
-        }
-    }
+    private fun String?.trimmedOrNull(): String? = this?.trim()?.ifBlank { null }
 
     private fun parseDateTime(raw: String): kotlinx.datetime.LocalDateTime =
         runCatching { kotlinx.datetime.LocalDateTime.parse(raw) }.getOrElse {
@@ -526,10 +512,10 @@ class SalesInvoiceServiceImpl(
      * Serves the file archived at issue. Reads bytes; renders nothing.
      */
     override suspend fun reprint(invoiceId: Long): ByteArray {
-        val storagePath = ShopConfigurationManager.getDocumentStoragePath()
+        val storagePath = configManager.getDocumentStoragePath()
         val relativePath =
-            dbQuery {
-                val invoice = repository.findById(invoiceId) ?: throw notFound(invoiceId)
+            tx.run {
+                val invoice = invoices.findById(invoiceId) ?: throw notFound(invoiceId)
                 val documentId =
                     invoice.documentId
                         ?: throw PosException(
@@ -537,11 +523,11 @@ class SalesInvoiceServiceImpl(
                             HttpStatusCode.NotFound,
                             "Invoice $invoiceId has no archived document; only an issued invoice has one",
                         )
-                Document.findById(documentId.value)?.filePath
+                documents.findById(documentId)?.filePath
                     ?: throw PosException(
                         PosErrorCode.SALES_INVOICE_NOT_ISSUABLE,
                         HttpStatusCode.NotFound,
-                        "Invoice $invoiceId references document ${documentId.value}, which does not exist",
+                        "Invoice $invoiceId references document $documentId, which does not exist",
                     )
             }
 
@@ -562,139 +548,175 @@ class SalesInvoiceServiceImpl(
         billId: Long,
         buyer: InvoiceBuyer,
         createdBy: UUID?,
-    ): SalesInvoice =
-        dbQuery {
-            val billFacts =
-                facts.gather(billId)?.copy(receivableTender = receivableTenderOf(billId))
-                    ?: throw PosException(
-                        PosErrorCode.SALES_INVOICE_BILL_NOT_INVOICEABLE,
-                        HttpStatusCode.NotFound,
-                        "Bill $billId not found",
-                    )
+    ): SalesInvoiceRecord = createDraftFromBill(billId, buyer)
 
-            // Only a standing sale may be invoiced — refused before the mapper, whose "no items"
-            // refusal would otherwise answer a Storno Beleg with a less precise reason.
-            BillInvoiceabilityGuard.requireStandingSale(billFacts.billId, billFacts.kind, billFacts.isCancelled)
-
-            // The mapper checks the bill agrees with itself; the guard checks it may be invoiced at
-            // all. Both run before a row is written, so a refusal leaves nothing behind.
-            val content = BillToInvoiceMapper.toDraftContent(billFacts, buyer)
-            BillInvoiceabilityGuard.requireInvoiceable(
-                BillInvoiceabilityFacts(
-                    billId = billFacts.billId,
-                    kind = billFacts.kind,
-                    isCancelled = billFacts.isCancelled,
-                    isTraining = billFacts.isTraining,
-                    billAmount = billFacts.billAmount,
-                    promotionAmount = billFacts.promotionAmount,
-                    vatDetailTotal = billFacts.vatRows.fold(BigDecimal.ZERO) { acc, row -> acc + row.totalAmount },
-                    ownerTip = billFacts.ownerTip,
-                    hasLiveInvoice = billFacts.hasLiveInvoice,
-                    receivableTender = billFacts.receivableTender,
-                ),
-                invoiceGross = content.taxInclusiveTotal,
-            )
-
-            writeDraft(content)
+    /**
+     * Writes a from-bill draft. A second live invoice raced past the `hasLiveInvoice` guard violates
+     * `sales_invoice_one_live_per_bill` (the insert's transaction is rolled back) and is refused with the guard's
+     * own 409, not a 500.
+     */
+    private suspend fun createDraftFromBill(
+        billId: Long,
+        buyer: InvoiceBuyer,
+    ): SalesInvoiceRecord =
+        try {
+            tx.run(write = true) { writeDraftFromBill(billId, buyer) }
+        } catch (e: Exception) {
+            if (e !is PosException && dbErrors.violates(e, ONE_LIVE_PER_BILL_KEY)) throw alreadyInvoiced(billId)
+            throw e
         }
 
-    private fun writeDraft(content: DraftInvoiceContent): SalesInvoice {
-        val invoice = newInvoiceHeader(content)
-        content.lines.forEach { line ->
-            SalesInvoiceLine.new {
-                this.salesInvoice = invoice
-                this.lineNo = line.lineNo
-                this.itemName = line.itemName
-                this.quantity = line.quantity
-                this.unitCode = "C62"
-                this.netUnitPrice = line.netUnitPrice
-                this.lineNetAmount = line.netAmount
-                this.vatRate = line.vatRatePercent
-                this.vatCategoryCode = vatCategoryFor(line.vatRatePercent)
-                this.vatAmount = line.vatAmount
-                this.lineGrossAmount = line.grossAmount
-                // A bill line is one unit at its gross price — there is no sub-cent unit to lose.
-                this.grossUnitPrice = line.grossAmount
-                this.sourceOrderItemId = EntityID(line.sourceOrderItemId, OrderItemTable)
-            }
-        }
-        content.vatRows.forEach { row ->
-            SalesInvoiceVatBreakdown.new {
-                this.salesInvoice = invoice
-                this.vatCategoryCode = vatCategoryFor(row.vatRatePercent)
-                this.vatRate = row.vatRatePercent
-                this.taxableAmount = row.taxableAmount
-                this.vatAmount = row.vatAmount
-            }
-        }
-        content.allowances.forEachIndexed { index, allowance ->
-            SalesInvoiceAllowanceCharge.new {
-                this.salesInvoice = invoice
-                this.position = index + 1
-                this.isCharge = false
-                this.amount = allowance.amount
-                this.vatCategoryCode = vatCategoryFor(allowance.vatRatePercent)
-                this.vatRate = allowance.vatRatePercent
-                this.vatAmount = allowance.vatAmount
-                this.grossAmount = allowance.grossAmount
-                this.reasonText = allowance.reason
-                this.reasonCode = allowance.reasonCode
-                this.billPromotionId = allowance.billPromotionId?.let { EntityID(it, BillPromotionTable) }
-            }
-        }
-        return invoice
+    private fun alreadyInvoiced(billId: Long) =
+        PosException(
+            PosErrorCode.SALES_INVOICE_BILL_ALREADY_INVOICED,
+            HttpStatusCode.Conflict,
+            "Bill $billId already has a live invoice. Cancel it before issuing another.",
+        )
+
+    private fun writeDraftFromBill(
+        billId: Long,
+        buyer: InvoiceBuyer,
+    ): SalesInvoiceRecord {
+        val facts =
+            billFacts.gather(billId)?.copy(receivableTender = receivableTenderOf(billId))
+                ?: throw PosException(
+                    PosErrorCode.SALES_INVOICE_BILL_NOT_INVOICEABLE,
+                    HttpStatusCode.NotFound,
+                    "Bill $billId not found",
+                )
+
+        // Only a standing sale may be invoiced — refused before the mapper, whose "no items"
+        // refusal would otherwise answer a Storno Beleg with a less precise reason.
+        BillInvoiceabilityGuard.requireStandingSale(facts.billId, facts.kind, facts.isCancelled)
+
+        // The mapper checks the bill agrees with itself; the guard checks it may be invoiced at
+        // all. Both run before a row is written, so a refusal leaves nothing behind.
+        val content = BillToInvoiceMapper.toDraftContent(facts, buyer)
+        BillInvoiceabilityGuard.requireInvoiceable(
+            BillInvoiceabilityFacts(
+                billId = facts.billId,
+                kind = facts.kind,
+                isCancelled = facts.isCancelled,
+                isTraining = facts.isTraining,
+                billAmount = facts.billAmount,
+                promotionAmount = facts.promotionAmount,
+                vatDetailTotal = facts.vatRows.fold(BigDecimal.ZERO) { acc, row -> acc + row.totalAmount },
+                ownerTip = facts.ownerTip,
+                hasLiveInvoice = facts.hasLiveInvoice,
+                receivableTender = facts.receivableTender,
+            ),
+            invoiceGross = content.taxInclusiveTotal,
+        )
+
+        val shop = shops.first() ?: throw NoSuchElementException("No shop_info row to issue the invoice from")
+        return invoices.createDraft(fromBillDraft(content, shop.shopId))
     }
 
-    private fun newInvoiceHeader(content: DraftInvoiceContent): SalesInvoice {
-        // Read before the row is constructed, so no query runs inside the entity's init block.
-        val qrPayload = content.tse?.let { qrPayloadOfBill(content.billId, it.transactionNumber) }
-        return SalesInvoice.new {
-            this.shop = ShopInfo.all().first()
-            // Case A or case B is decided by how the bill was SETTLED, not by the invoice: any
-            // completed payment leg frozen as receivable makes this a POS_RECEIVABLE (slice 4c).
-            // Re-derived at issue too, from the bill as it stands then.
-            this.revenueOrigin = originFor(content.billId)
-            this.billId = EntityID(content.billId, BillTable)
-            this.buyerName = content.buyer.name
-            this.buyerVatId = content.buyer.vatId
-            this.buyerStreet = content.buyer.street
-            this.buyerZip = content.buyer.zip
-            this.buyerCity = content.buyer.city
-            this.buyerCountry = content.buyer.country
-            this.buyerEmail = content.buyer.email
-            this.sellerName = content.seller.name
-            this.sellerVatId = content.seller.vatId
-            this.sellerTaxNumber = content.seller.taxNumber
-            this.sellerStreet = content.seller.street
-            this.sellerZip = content.seller.zip
-            this.sellerCity = content.seller.city
-            this.sellerCountry = content.seller.country
-            this.issueDate = currentTimeStamp()
-            this.serviceDate = content.serviceDate
-            this.lineNetTotal = content.lineNetTotal
-            this.allowanceTotal = content.allowanceTotal
-            this.taxExclusiveTotal = content.taxExclusiveTotal
-            this.taxTotal = content.taxTotal
-            this.taxInclusiveTotal = content.taxInclusiveTotal
-            this.notes = content.paymentNote
-            content.tse?.let { tse ->
-                this.tseSerialNumber = tse.serialNumber
-                this.tseTransactionNumber = tse.transactionNumber
-                this.tseSignatureCounter = tse.signatureCounter
-                this.tseSignature = tse.signature
-                this.tseSignatureAlgorithm = tse.signatureAlgorithm
-                this.tseLogTimeFormat = tse.logTimeFormat
-                this.tseProcessType = tse.processType
-                this.tseStartTime = tse.startTime
-                this.tseEndTime = tse.endTime
-                this.tseTimestamp = tse.timestamp
-                this.tseStartTimestamp = tse.startTimestamp
-                // The ClientID has no column of its own; the payload freezes it, and is written only
-                // for a NORMAL-mode signature (toTseQrCodeContent's guard) — see toTseReceiptData.
-                this.tseQrCodePayload = qrPayload
-            }
-        }
-    }
+    private fun fromBillDraft(
+        content: DraftInvoiceContent,
+        shopId: Long,
+    ) = NewSalesInvoice(
+        shopId = shopId,
+        // Case A or case B is decided by how the bill was SETTLED, not by the invoice: any
+        // completed payment leg frozen as receivable makes this a POS_RECEIVABLE (slice 4c).
+        // Re-derived at issue too, from the bill as it stands then.
+        revenueOrigin = originFor(content.billId),
+        billId = content.billId,
+        buyer =
+            SalesInvoiceParty(
+                name = content.buyer.name,
+                vatId = content.buyer.vatId,
+                street = content.buyer.street,
+                zip = content.buyer.zip,
+                city = content.buyer.city,
+                country = content.buyer.country,
+                email = content.buyer.email,
+            ),
+        seller = content.seller.toSnapshot(),
+        issueDate = currentTimeStamp(),
+        serviceDate = content.serviceDate,
+        totals =
+            SalesInvoiceTotals(
+                lineNetTotal = content.lineNetTotal,
+                allowanceTotal = content.allowanceTotal,
+                taxExclusiveTotal = content.taxExclusiveTotal,
+                taxTotal = content.taxTotal,
+                taxInclusiveTotal = content.taxInclusiveTotal,
+            ),
+        notes = content.paymentNote,
+        tse = content.tse?.let { tseSnapshot(content.billId, it) } ?: SalesInvoiceTseSnapshot(),
+        lines =
+            content.lines.map { line ->
+                NewSalesInvoiceLine(
+                    lineNo = line.lineNo,
+                    itemName = line.itemName,
+                    quantity = line.quantity,
+                    unitCode = "C62",
+                    netUnitPrice = line.netUnitPrice,
+                    lineNetAmount = line.netAmount,
+                    vatRate = line.vatRatePercent,
+                    vatCategoryCode = vatCategoryFor(line.vatRatePercent),
+                    vatAmount = line.vatAmount,
+                    lineGrossAmount = line.grossAmount,
+                    // A bill line is one unit at its gross price — there is no sub-cent unit to lose.
+                    grossUnitPrice = line.grossAmount,
+                    sourceOrderItemId = line.sourceOrderItemId,
+                )
+            },
+        vatRows =
+            content.vatRows.map { row ->
+                NewSalesInvoiceVatRow(vatCategoryFor(row.vatRatePercent), row.vatRatePercent, row.taxableAmount, row.vatAmount)
+            },
+        allowances =
+            content.allowances.mapIndexed { index, allowance ->
+                NewSalesInvoiceAllowance(
+                    position = index + 1,
+                    isCharge = false,
+                    amount = allowance.amount,
+                    vatCategoryCode = vatCategoryFor(allowance.vatRatePercent),
+                    vatRate = allowance.vatRatePercent,
+                    vatAmount = allowance.vatAmount,
+                    grossAmount = allowance.grossAmount,
+                    reasonText = allowance.reason,
+                    reasonCode = allowance.reasonCode,
+                    billPromotionId = allowance.billPromotionId,
+                )
+            },
+    )
+
+    /**
+     * The bill's signature block, frozen on the draft. The ClientID has no column of its own; the payload freezes
+     * it, and is written only for a NORMAL-mode signature (toTseQrCodeContent's guard) — see toTseReceiptData.
+     */
+    private fun tseSnapshot(
+        billId: Long,
+        tse: DraftTseBlock,
+    ) = SalesInvoiceTseSnapshot(
+        serialNumber = tse.serialNumber,
+        transactionNumber = tse.transactionNumber,
+        signatureCounter = tse.signatureCounter,
+        signature = tse.signature,
+        signatureAlgorithm = tse.signatureAlgorithm,
+        logTimeFormat = tse.logTimeFormat,
+        processType = tse.processType,
+        startTime = tse.startTime,
+        endTime = tse.endTime,
+        timestamp = tse.timestamp,
+        startTimestamp = tse.startTimestamp,
+        qrCodePayload = qrPayloadOfBill(billId, tse.transactionNumber),
+    )
+
+    /** Snapshotted at creation, not read live at issue: `shop_info` is editable and an issued invoice is not. */
+    private fun InvoiceSeller.toSnapshot() =
+        SalesInvoiceSellerSnapshot(
+            name = name,
+            vatId = vatId,
+            taxNumber = taxNumber,
+            street = street,
+            zip = zip,
+            city = city,
+            country = country,
+        )
 
     /**
      * The Anhang I payload of [billId]'s TSE transaction, or null — when the bill is unsigned, was
@@ -704,22 +726,19 @@ class SalesInvoiceServiceImpl(
     private fun qrPayloadOfBill(
         billId: Long,
         expectedTanr: Long?,
-    ): String? {
-        val tx = Bill.findById(billId)?.tseTransaction ?: return null
-        if (expectedTanr == null || tx.transactionNumber != expectedTanr) return null
-        return tx.toTseQrCodeContent()
-    }
+    ): String? = billFacts.tseQrPayload(billId, expectedTanr)
 
     /**
      * A draft created before the payload was snapshotted has the structured TSE columns but no
      * payload, and would therefore print the Ausfall line. Fill it at issue from the same bill
      * transaction — guarded by the TANR, so it can only ever complete the snapshot it belongs to.
      */
-    private fun backfillQrPayload(invoice: SalesInvoice) {
-        if (invoice.tseQrCodePayload != null) return
-        val billId = invoice.billId?.value ?: return
-        val tanr = invoice.tseTransactionNumber ?: return
-        invoice.tseQrCodePayload = qrPayloadOfBill(billId, tanr)
+    private fun backfilledQrPayload(invoice: SalesInvoiceRecord): String? {
+        val current = invoice.tse.qrCodePayload
+        if (current != null) return current
+        val billId = invoice.billId ?: return null
+        val tanr = invoice.tse.transactionNumber ?: return null
+        return qrPayloadOfBill(billId, tanr)
     }
 
     /**
@@ -729,218 +748,162 @@ class SalesInvoiceServiceImpl(
      */
     private fun vatCategoryFor(ratePercent: java.math.BigDecimal): String = if (ratePercent.signum() == 0) "Z" else "S"
 
-    /** Snapshotted at creation, not read live at issue: `shop_info` is editable and an issued invoice is not. */
-    private fun writeSeller(
-        invoice: SalesInvoice,
-        shop: ShopInfo,
-    ) {
-        val seller = facts.sellerFrom(shop)
-        invoice.sellerName = seller.name
-        invoice.sellerVatId = seller.vatId
-        invoice.sellerTaxNumber = seller.taxNumber
-        invoice.sellerStreet = seller.street
-        invoice.sellerZip = seller.zip
-        invoice.sellerCity = seller.city
-        invoice.sellerCountry = seller.country
-    }
-
-    /** Derived lines and summed breakdown — no client-supplied total reaches the row. */
-    private fun writeMappedContent(
-        invoice: SalesInvoice,
-        mapped: MappedLines,
-    ) {
-        invoice.lineNetTotal = mapped.lineNetTotal
-        invoice.taxExclusiveTotal = mapped.lineNetTotal
-        invoice.taxTotal = mapped.taxTotal
-        invoice.taxInclusiveTotal = mapped.taxInclusiveTotal
-        mapped.lines.forEachIndexed { index, line ->
-            SalesInvoiceLine.new {
-                this.salesInvoice = invoice
-                this.lineNo = index + 1
-                this.itemName = line.itemName
-                this.itemDescription = line.itemDescription
-                this.quantity = line.quantity
-                this.unitCode = line.unitCode
-                this.netUnitPrice = line.netUnitPrice
-                this.lineNetAmount = line.lineNetAmount
-                this.vatRate = line.vatRate
-                this.vatCategoryCode = line.vatCategoryCode
-                this.vatAmount = line.vatAmount
-                this.lineGrossAmount = line.lineGrossAmount
-                this.grossUnitPrice = line.grossUnitPrice
-            }
-        }
-        mapped.vatRows.forEach { row ->
-            SalesInvoiceVatBreakdown.new {
-                this.salesInvoice = invoice
-                this.vatCategoryCode = row.vatCategoryCode
-                this.vatRate = row.vatRatePercent
-                this.taxableAmount = row.taxableAmount
-                this.vatAmount = row.vatAmount
-            }
-        }
-    }
-
+    /**
+     * Issues a draft in **one** write transaction ([issueInTransaction]): validate, draw the §14 number, freeze, render
+     * and archive. The suspend reads (numbering config, storage root) run before it; the render and the archive run
+     * inside it as blocking calls, so the number, the `ISSUED` state and the archived document commit or roll back
+     * together — a failed render, storage write or any later exception returns the number and leaves no `ISSUED`
+     * invoice without its document. Returns the issued invoice, read after commit.
+     */
     override suspend fun issue(
         invoiceId: Long,
         issuedBy: UUID,
-    ): SalesInvoice {
+    ): SalesInvoiceRecord {
         val config = numberingConfig()
-        return numberingConflictsAs409 { issueInTransaction(invoiceId, issuedBy, config) }
+        val storageRoot = configManager.getDocumentStoragePath()
+        numberingConflictsAs409 { tx.run(write = true) { issueInTransaction(invoiceId, issuedBy, config, storageRoot) } }
+        return recordOf(invoiceId)
     }
 
-    private suspend fun issueInTransaction(
+    private fun issueInTransaction(
         invoiceId: Long,
         issuedBy: UUID,
         config: ArNumberingConfigDto,
-    ): SalesInvoice =
-        dbQuery {
-            val invoice = repository.findById(invoiceId) ?: throw notFound(invoiceId)
+        storageRoot: String,
+    ) {
+        val aggregate = invoices.loadAggregate(invoiceId) ?: throw notFound(invoiceId)
+        val invoice = aggregate.header
 
-            // 1. Validate — before anything is consumed.
-            SalesInvoiceValidator.requireIssuable(invoice.toContent())
-            // A draft created while its debtor was active must not be issued after the debtor was
-            // retired: the check sits here too, before the number, so a refusal leaves no gap.
-            requireActiveDebtor(invoice.debtor)
+        // 1. Validate — before anything is consumed.
+        SalesInvoiceValidator.requireIssuable(aggregate.toContent())
+        // A draft created while its debtor was active must not be issued after the debtor was
+        // retired: the check sits here too, before the number, so a refusal leaves no gap.
+        requireActiveDebtor(aggregate.debtor)
 
-            // 1a. A debtor who opted into ZUGFeRD is promised a machine-readable e-invoice. If the
-            //     invoice is not a valid EN 16931 document we refuse the issue rather than silently
-            //     shipping a plain PDF — and we do it BEFORE the number is consumed, so a blocked
-            //     issue leaves no gap in the §14 sequence.
-            val wantsZugferd = invoice.debtor?.einvoiceFormat == EInvoiceFormatPreference.ZUGFERD
-            if (wantsZugferd) {
-                val problem =
-                    pdf.validateSalesInvoiceEInvoice(
-                        invoice = invoice,
-                        lines = invoice.lines.toList(),
-                        vatBreakdown = invoice.vatBreakdown.toList(),
-                    )
-                if (problem != null) {
-                    throw PosException(
-                        PosErrorCode.SALES_INVOICE_EINVOICE_INVALID,
-                        HttpStatusCode.UnprocessableEntity,
-                        "e-invoice invalid: $problem",
-                    )
-                }
-            }
-
-            // 1b. A bill-derived invoice must still agree with its bill. The guard runs on the
-            //     CREATE path too, but it is re-asserted here because `replaceDraftContent` is
-            //     status-guarded only: any future editor — not just this slice's — that could touch
-            //     a POS_SETTLED draft would otherwise issue a §14 document for an arbitrary amount
-            //     carrying the TSE signature block of a receipt for a different amount. Re-running
-            //     the guard before the number is consumed keeps a rejected issuance free of gaps.
-            //     Every bill-derived origin, not only POS_SETTLED: a POS_RECEIVABLE draft renders a
-            //     bill just the same, and the bill must still be a standing sale when it is issued.
-            if (invoice.revenueOrigin != RevenueOrigin.STANDALONE) {
-                val billId = invoice.billId?.value
-                if (billId != null) {
-                    val billFacts =
-                        facts.gather(billId)
-                            ?: throw PosException(
-                                PosErrorCode.SALES_INVOICE_BILL_NOT_INVOICEABLE,
-                                HttpStatusCode.Conflict,
-                                "Bill $billId no longer exists; invoice ${invoice.id.value} cannot be issued",
-                            )
-                    BillInvoiceabilityGuard.requireInvoiceable(
-                        BillInvoiceabilityFacts(
-                            billId = billFacts.billId,
-                            kind = billFacts.kind,
-                            isCancelled = billFacts.isCancelled,
-                            isTraining = billFacts.isTraining,
-                            billAmount = billFacts.billAmount,
-                            promotionAmount = billFacts.promotionAmount,
-                            vatDetailTotal = billFacts.vatRows.fold(BigDecimal.ZERO) { acc, row -> acc + row.totalAmount },
-                            ownerTip = billFacts.ownerTip,
-                            // At issue the invoice being issued is itself a non-cancelled row for
-                            // this bill, so the gatherer's live-invoice flag would refuse it as
-                            // "already invoiced". Exclude self: the only question here is whether
-                            // some OTHER live invoice exists.
-                            hasLiveInvoice = repository.hasLiveInvoiceForBill(billId, excludingInvoiceId = invoice.id.value),
-                            receivableTender = receivableTenderOf(billId),
-                        ),
-                        invoiceGross = invoice.taxInclusiveTotal ?: BigDecimal.ZERO,
-                    )
-                }
-            }
-
-            // 2. Consume the number, inside this transaction so a later failure returns it.
-            val number =
-                numbers.nextNumber(
-                    prefix = config.prefix,
-                    year = invoice.issueDate.year,
-                    startAt = config.startValue,
-                    padding = config.padding,
+        // 1a. A debtor who opted into ZUGFeRD is promised a machine-readable e-invoice. If the
+        //     invoice is not a valid EN 16931 document we refuse the issue rather than silently
+        //     shipping a plain PDF — and we do it BEFORE the number is consumed, so a blocked
+        //     issue leaves no gap in the §14 sequence.
+        val wantsZugferd = aggregate.debtor?.einvoiceFormat == EInvoiceFormatPreference.ZUGFERD
+        if (wantsZugferd) {
+            SalesInvoiceEInvoiceRules.validate(aggregate)?.let { problem ->
+                throw PosException(
+                    PosErrorCode.SALES_INVOICE_EINVOICE_INVALID,
+                    HttpStatusCode.UnprocessableEntity,
+                    "e-invoice invalid: $problem",
                 )
-
-            // 3. Settle the money fields, then freeze.
-            if (invoice.revenueOrigin != RevenueOrigin.STANDALONE) backfillQrPayload(invoice)
-            applySettlement(invoice)
-            refreshBillPaymentNote(invoice)
-
-            // 3b. The number is the Verwendungszweck — the anchor the AR matcher matches on.
-            invoice.paymentReference = number
-
-            // 3c. A STANDALONE invoice records its booking decisions by issue at the latest; 4d
-            //     resolves the Personenkonto and posts. POS_SETTLED never posts to AR and gets no row.
-            if (invoice.revenueOrigin == RevenueOrigin.STANDALONE && invoice.booking.empty()) {
-                SalesInvoiceBooking.new {
-                    this.salesInvoice = invoice
-                    this.revenueAccountNo =
-                        invoice.debtor
-                            ?.defaultRevenueAccountNo
-                            ?.trim()
-                            ?.ifBlank { null }
-                    this.buCode =
-                        invoice.debtor
-                            ?.defaultBuCode
-                            ?.trim()
-                            ?.ifBlank { null }
-                }
             }
-
-            repository.markIssued(invoice, number, issuedBy)
-
-            // 4. Archive the PDF, inside this transaction: an invoice that is issued without its
-            //    document is the gap this slice exists to close. A ZUGFeRD debtor gets the hybrid
-            //    PDF/A-3 (validated in step 1a); everyone else gets the plain PDF, unchanged.
-            val pdfData = invoice.toPdfData(number)
-            val archived =
-                if (wantsZugferd) {
-                    pdf.generateAndStoreSalesInvoiceZugferdPdf(
-                        data = pdfData,
-                        invoice = invoice,
-                        lines = invoice.lines.toList(),
-                        vatBreakdown = invoice.vatBreakdown.toList(),
-                        employeeId = issuedBy,
-                    )
-                } else {
-                    pdf.generateAndStoreSalesInvoicePdf(
-                        data = pdfData,
-                        employeeId = issuedBy,
-                    )
-                }
-            invoice.documentId = archived.id
-            invoice
         }
+
+        // 1b. A bill-derived invoice must still agree with its bill (see requireStillInvoiceable).
+        requireStillInvoiceable(invoice)
+
+        // 2. Consume the number, inside this transaction so a later failure returns it.
+        val number =
+            numbers.nextNumber(
+                prefix = config.prefix,
+                year = invoice.issueDate.year,
+                startAt = config.startValue,
+                padding = config.padding,
+            )
+
+        // 3. Freeze — compare-and-set on DRAFT. A second issue of the same draft that read DRAFT before the first
+        //    committed waited on the number row above; it finds the row ISSUED here, is refused, and rolls back the
+        //    number it drew (no §14 gap, no second archive).
+        if (!invoices.markIssued(invoice.id, number, issuedBy)) throw immutable(invoices.findById(invoice.id) ?: invoice, "issued")
+
+        // 3a. Settle the money fields, rewrite the bill note, and record the number as the Verwendungszweck — the
+        //     anchor the AR matcher matches on.
+        invoices.applyIssueSettlement(invoice.id, issueSettlementOf(invoice, number))
+
+        // 3b. A STANDALONE invoice records its booking decisions by issue at the latest; 4d
+        //     resolves the Personenkonto and posts. POS_SETTLED never posts to AR and gets no row.
+        if (invoice.revenueOrigin == RevenueOrigin.STANDALONE && aggregate.booking == null) {
+            invoices.insertBooking(
+                invoiceId = invoice.id,
+                revenueAccountNo = aggregate.debtor?.defaultRevenueAccountNo.trimmedOrNull(),
+                buCode = aggregate.debtor?.defaultBuCode.trimmedOrNull(),
+            )
+        }
+
+        // 4. Archive the PDF, inside this transaction: an invoice that is issued without its
+        //    document is the gap this slice exists to close. A ZUGFeRD debtor gets the hybrid
+        //    PDF/A-3 (validated in step 1a); everyone else gets the plain PDF, unchanged.
+        val issued = checkNotNull(invoices.loadAggregate(invoice.id)) { "Issued invoice ${invoice.id} not found" }
+        val pdfData = issued.toPdfData(number)
+        val bytes =
+            if (wantsZugferd) {
+                renderSalesInvoiceZugferdPdf(pdfData, SalesInvoiceEInvoiceRules.ciiXml(issued))
+            } else {
+                renderSalesInvoicePdf(pdfData)
+            }
+        val document = archiver.archive(bytes, identifier = number, employeeId = issuedBy, storageRoot = storageRoot)
+        invoices.linkDocument(invoice.id, document.id)
+    }
+
+    /**
+     * A bill-derived invoice must still agree with its bill. The guard runs on the CREATE path too, but it is
+     * re-asserted at issue because `replaceDraftContent` is status-guarded only: any future editor that could touch
+     * a POS_SETTLED draft would otherwise issue a §14 document for an arbitrary amount carrying the TSE signature
+     * block of a receipt for a different amount. Re-running the guard before the number is consumed keeps a rejected
+     * issuance free of gaps. Every bill-derived origin, not only POS_SETTLED: a POS_RECEIVABLE draft renders a bill
+     * just the same, and the bill must still be a standing sale when it is issued.
+     */
+    private fun requireStillInvoiceable(invoice: SalesInvoiceRecord) {
+        if (invoice.revenueOrigin == RevenueOrigin.STANDALONE) return
+        val billId = invoice.billId ?: return
+        val facts =
+            billFacts.gather(billId)
+                ?: throw PosException(
+                    PosErrorCode.SALES_INVOICE_BILL_NOT_INVOICEABLE,
+                    HttpStatusCode.Conflict,
+                    "Bill $billId no longer exists; invoice ${invoice.id} cannot be issued",
+                )
+        BillInvoiceabilityGuard.requireInvoiceable(
+            BillInvoiceabilityFacts(
+                billId = facts.billId,
+                kind = facts.kind,
+                isCancelled = facts.isCancelled,
+                isTraining = facts.isTraining,
+                billAmount = facts.billAmount,
+                promotionAmount = facts.promotionAmount,
+                vatDetailTotal = facts.vatRows.fold(BigDecimal.ZERO) { acc, row -> acc + row.totalAmount },
+                ownerTip = facts.ownerTip,
+                // At issue the invoice being issued is itself a non-cancelled row for this bill, so the
+                // gatherer's live-invoice flag would refuse it as "already invoiced". Exclude self: the
+                // only question here is whether some OTHER live invoice exists.
+                hasLiveInvoice = invoices.hasLiveInvoiceForBill(billId, excludingInvoiceId = invoice.id),
+                receivableTender = receivableTenderOf(billId),
+            ),
+            invoiceGross = invoice.totals.taxInclusiveTotal ?: BigDecimal.ZERO,
+        )
+    }
+
+    /** The invoice as the interface returns it, read after the write transaction committed. */
+    private suspend fun recordOf(invoiceId: Long): SalesInvoiceRecord = tx.run { checkNotNull(invoices.findById(invoiceId)) }
 
     /**
      * Runs a transaction that draws a §14 number, reporting a lost numbering race as 409
-     * `SALES_INVOICE_NUMBER_COLLISION` rather than a 500 ([ArNumberConflict]). The transaction rolled
-     * back, so the number was not consumed.
+     * `SALES_INVOICE_NUMBER_COLLISION` rather than a 500 ([ArNumberConflict], through the engine's [dbErrors]). The
+     * transaction rolled back, so the number was not consumed.
      */
     private suspend fun <T> numberingConflictsAs409(block: suspend () -> T): T =
         try {
             block()
         } catch (e: Exception) {
-            throw ArNumberConflict.toConflictOrNull(e) ?: e
+            throw ArNumberConflict.toConflictOrNull(e, dbErrors) ?: e
         }
 
+    /**
+     * Cancels an issued invoice with a 381 Gutschrift in **one** write transaction ([cancelInTransaction]), audited as
+     * `CANCEL_SALES_INVOICE`. The suspend reads run before it; the Gutschrift's render and archive run inside it, so
+     * the cancellation, the Gutschrift's number and its archived document commit or roll back together.
+     */
     override suspend fun cancel(
         invoiceId: Long,
         cancelledBy: UUID,
         reason: String?,
-    ): SalesInvoice {
+    ): SalesInvoiceRecord {
         // FO-65: the reason is printed on the Gutschrift, so it is mandatory and bounded like the
         // incoming-invoice cancellation's. The check runs BEFORE the audited block on purpose: a
         // malformed request is refused with 400 before anything is consumed and leaves no audit row
@@ -949,16 +912,30 @@ class SalesInvoiceServiceImpl(
         val config = numberingConfig()
         // T9-12: a cancellation is a § 14 correction of an issued invoice, so it leaves an audit
         // row — on success and on refusal alike. The entity is the ORIGINAL invoice, the one acted on.
-        return ExceptionConverter.catchingThrows(
-            context = "cancelSalesInvoice(invoiceId=$invoiceId, cancelledBy=$cancelledBy)",
-            employeeId = cancelledBy.toString(),
-            operation = "CANCEL_SALES_INVOICE",
-            entityType = "SALES_INVOICE",
-            auditEntity = { AuditEntityRef(id = invoiceId.toString(), name = "Sales invoice $invoiceId cancelled") },
-            // A refusal names the invoice too, not the "FAILED" placeholder: the attempt belongs in
-            // that invoice's trail.
-            failedEntityId = invoiceId.toString(),
-        ) { numberingConflictsAs409 { cancelInTransaction(invoiceId, cancelledBy, validReason, config) } }
+        val (stornoId, _) =
+            auditor.audited(
+                AuditSpec<Pair<Long, String>>(
+                    context = "cancelSalesInvoice(invoiceId=$invoiceId, cancelledBy=$cancelledBy)",
+                    employeeId = cancelledBy.toString(),
+                    operation = "CANCEL_SALES_INVOICE",
+                    entityType = "SALES_INVOICE",
+                    auditEntity = { AuditEntityRef(id = invoiceId.toString(), name = "Sales invoice $invoiceId cancelled") },
+                    // A refusal names the invoice too, not the "FAILED" placeholder: the attempt belongs in
+                    // that invoice's trail.
+                    failedEntityId = invoiceId.toString(),
+                    // The success row names the Gutschrift exactly as the entity's toString() did before the
+                    // cancellation moved to records; the audit-log screen shows this text.
+                    auditState = { (stornoId, number) -> "SalesInvoice(id=$stornoId, number=$number, status=ISSUED)" },
+                ),
+            ) {
+                // Read inside the audited block (a failing read is audited, as before) but before the transaction:
+                // a suspend read cannot run inside tx.run.
+                val storageRoot = configManager.getDocumentStoragePath()
+                numberingConflictsAs409 {
+                    tx.run(write = true) { cancelInTransaction(invoiceId, cancelledBy, validReason, config, storageRoot) }
+                }
+            }
+        return recordOf(stornoId)
     }
 
     private fun validatedCancelReason(reason: String?): String {
@@ -972,232 +949,206 @@ class SalesInvoiceServiceImpl(
         return reason!!.trim()
     }
 
-    private suspend fun cancelInTransaction(
+    /** Returns the Gutschrift's id and its §14 number. */
+    private fun cancelInTransaction(
         invoiceId: Long,
         cancelledBy: UUID,
-        reason: String?,
+        reason: String,
         config: ArNumberingConfigDto,
-    ): SalesInvoice =
-        dbQuery {
-            val original = repository.findById(invoiceId) ?: throw notFound(invoiceId)
+        storageRoot: String,
+    ): Pair<Long, String> {
+        // First statement: the ledger key, so no allocation onto the original can pass its ISSUED check while this
+        // cancellation commits, and before the AR number row (lock order ALLOCATION_LEDGER -> AR number row).
+        writeLock.lock(AccountingLocks.ALLOCATION_LEDGER)
+        val original = invoices.loadAggregate(invoiceId) ?: throw notFound(invoiceId)
 
-            val storno =
-                SalesInvoice.new {
-                    this.shop = original.shop
-                    this.revenueOrigin = original.revenueOrigin
-                    this.invoiceTypeCode = "381"
-                    this.precedingSalesInvoice = original
-                    this.buyerName = original.buyerName
-                    this.buyerVatId = original.buyerVatId
-                    this.buyerStreet = original.buyerStreet
-                    this.buyerZip = original.buyerZip
-                    this.buyerCity = original.buyerCity
-                    this.buyerCountry = original.buyerCountry
-                    this.buyerEmail = original.buyerEmail
-                    // § 14 Abs. 4 Nr. 1–2 UStG: the Gutschrift names its issuer. It is the ORIGINAL's
-                    // snapshot, not today's shop_info — the credit note reverses that document, so it
-                    // must carry the same issuer even if the shop has since moved or renamed.
-                    this.sellerName = original.sellerName
-                    this.sellerVatId = original.sellerVatId
-                    this.sellerTaxNumber = original.sellerTaxNumber
-                    this.sellerStreet = original.sellerStreet
-                    this.sellerZip = original.sellerZip
-                    this.sellerCity = original.sellerCity
-                    this.sellerCountry = original.sellerCountry
-                    this.debtor = original.debtor
-                    this.issueDate = currentTimeStamp()
-                    this.serviceDate = original.serviceDate
-                    this.currency = original.currency
-                    this.lineNetTotal = original.lineNetTotal?.negate()
-                    this.allowanceTotal = original.allowanceTotal?.negate()
-                    this.chargeTotal = original.chargeTotal?.negate()
-                    this.taxExclusiveTotal = original.taxExclusiveTotal?.negate()
-                    this.taxTotal = original.taxTotal?.negate()
-                    this.taxInclusiveTotal = original.taxInclusiveTotal?.negate()
-                    this.amountDue = original.amountDue?.negate()
-                    this.openAmount = BigDecimal.ZERO
-                    this.notes = reason
-                }
-            copyTseSnapshot(from = original, to = storno)
-
-            original.lines.forEach { line ->
-                SalesInvoiceLine.new {
-                    this.salesInvoice = storno
-                    this.lineNo = line.lineNo
-                    this.itemName = line.itemName
-                    this.itemDescription = line.itemDescription
-                    this.quantity = line.quantity
-                    this.unitCode = line.unitCode
-                    this.netUnitPrice = line.netUnitPrice
-                    this.lineNetAmount = line.lineNetAmount.negate()
-                    this.vatRate = line.vatRate
-                    this.vatCategoryCode = line.vatCategoryCode
-                    this.vatAmount = line.vatAmount.negate()
-                    this.lineGrossAmount = line.lineGrossAmount.negate()
-                    this.grossUnitPrice = line.grossUnitPrice
-                }
-            }
-            original.vatBreakdown.forEach { row ->
-                SalesInvoiceVatBreakdown.new {
-                    this.salesInvoice = storno
-                    this.vatCategoryCode = row.vatCategoryCode
-                    this.vatRate = row.vatRate
-                    this.taxableAmount = row.taxableAmount.negate()
-                    this.vatAmount = row.vatAmount.negate()
-                }
-            }
-            // The allowances reverse with the lines they reduced — same reason, rate and position,
-            // every amount negated, exactly as the lines and the VAT rows above.
-            original.allowanceCharges.sortedBy { it.position }.forEach { allowance ->
-                SalesInvoiceAllowanceCharge.new {
-                    this.salesInvoice = storno
-                    this.position = allowance.position
-                    this.isCharge = allowance.isCharge
-                    this.amount = allowance.amount.negate()
-                    this.baseAmount = allowance.baseAmount?.negate()
-                    this.percentage = allowance.percentage
-                    this.vatCategoryCode = allowance.vatCategoryCode
-                    this.vatRate = allowance.vatRate
-                    this.vatAmount = allowance.vatAmount.negate()
-                    this.grossAmount = allowance.grossAmount.negate()
-                    this.reasonText = allowance.reasonText
-                    this.reasonCode = allowance.reasonCode
-                    this.billPromotionId = allowance.billPromotionId
-                }
-            }
-
-            // The original must be cancellable before the Gutschrift takes a number.
-            repository.markCancelled(original, cancelledBy, reason)
-            repository.updateOpenAmount(original, BigDecimal.ZERO)
-
-            val number =
-                numbers.nextNumber(
-                    prefix = config.prefix,
-                    year = storno.issueDate.year,
-                    startAt = config.startValue,
-                    padding = config.padding,
-                )
-            repository.markIssued(storno, number, cancelledBy)
-
-            // The Gutschrift is itself an issued §14 document, so it is archived like one. Without
-            // this an ISSUED invoice could exist with no file, which is the hole this slice closes.
-            storno.documentId =
-                pdf.generateAndStoreSalesInvoicePdf(storno.toPdfData(number), cancelledBy).id
-            storno
+        // The original must be cancellable before the Gutschrift takes a number. Compare-and-set on ISSUED, so a
+        // status that changed since the read refuses here too.
+        if (original.header.status != SalesInvoiceStatus.ISSUED ||
+            !invoices.markCancelled(invoiceId, cancelledBy, reason)
+        ) {
+            throw notCancellable(invoices.findById(invoiceId) ?: original.header)
         }
+        invoices.setOpenAmount(invoiceId, BigDecimal.ZERO)
 
-    /**
-     * The Gutschrift carries the ORIGINAL's TSE block, verbatim.
-     *
-     * A credit note of a from-bill invoice inherits its revenue origin, so its PDF expects a TSE
-     * disclosure; without the snapshot it printed "nicht verfügbar (Ausfall)" for a sale the TSE had
-     * signed — asserting an outage that never happened. The credit note reverses a document, not the
-     * till sale: no new TSE transaction exists, and the only signature that belongs to the underlying
-     * Geschäftsvorfall is the original bill's. So the credit note prints exactly what the original
-     * printed — the same signature block, or (when the original bill really went unsigned) the same
-     * Ausfall line — and a STANDALONE original, which has neither, still prints none.
-     */
-    private fun copyTseSnapshot(
-        from: SalesInvoice,
-        to: SalesInvoice,
-    ) {
-        to.tseSerialNumber = from.tseSerialNumber
-        to.tseTransactionNumber = from.tseTransactionNumber
-        to.tseSignatureCounter = from.tseSignatureCounter
-        to.tseSignature = from.tseSignature
-        to.tseSignatureAlgorithm = from.tseSignatureAlgorithm
-        to.tseLogTimeFormat = from.tseLogTimeFormat
-        to.tseProcessType = from.tseProcessType
-        to.tseStartTime = from.tseStartTime
-        to.tseEndTime = from.tseEndTime
-        to.tseTimestamp = from.tseTimestamp
-        to.tseStartTimestamp = from.tseStartTimestamp
-        to.tseQrCodePayload = from.tseQrCodePayload
+        val storno = invoices.createDraft(original.creditNote(reason))
+        val number =
+            numbers.nextNumber(
+                prefix = config.prefix,
+                year = storno.issueDate.year,
+                startAt = config.startValue,
+                padding = config.padding,
+            )
+        check(invoices.markIssued(storno.id, number, cancelledBy)) { "Gutschrift ${storno.id} was written as a draft in this transaction" }
+
+        // The Gutschrift is itself an issued §14 document, so it is archived like one. Without
+        // this an ISSUED invoice could exist with no file, which is the hole this slice closes.
+        val issued = checkNotNull(invoices.loadAggregate(storno.id)) { "Gutschrift ${storno.id} not found" }
+        val document =
+            archiver.archive(renderSalesInvoicePdf(issued.toPdfData(number)), identifier = number, employeeId = cancelledBy, storageRoot = storageRoot)
+        invoices.linkDocument(storno.id, document.id)
+        return storno.id to number
     }
 
+    private fun notCancellable(invoice: SalesInvoiceRecord) =
+        PosException(
+            PosErrorCode.SALES_INVOICE_NOT_CANCELLABLE,
+            HttpStatusCode.Conflict,
+            "Only an ISSUED invoice can be cancelled; invoice ${invoice.id} is ${invoice.status}",
+        )
+
     /**
-     * `POS_SETTLED` is paid at birth — the till already took the money, so BT-113 equals the total
-     * and BT-115 is zero. Everything else is fully open until an allocation says otherwise.
+     * The 381 Gutschrift of this invoice, as a new draft: the same buyer and the ORIGINAL's seller snapshot (§ 14
+     * Abs. 4 Nr. 1–2 UStG: the credit note names the issuer of the document it reverses, even if the shop has since
+     * moved or renamed), every amount negated, nothing open, the [reason] as its note.
+     *
+     * It carries the ORIGINAL's TSE block, verbatim. A credit note of a from-bill invoice inherits its revenue origin,
+     * so its PDF expects a TSE disclosure; without the snapshot it printed "nicht verfügbar (Ausfall)" for a sale the
+     * TSE had signed — asserting an outage that never happened. The credit note reverses a document, not the till
+     * sale: no new TSE transaction exists, and the only signature that belongs to the underlying Geschäftsvorfall is
+     * the original bill's. So the credit note prints exactly what the original printed — the same signature block, or
+     * (when the original bill really went unsigned) the same Ausfall line — and a STANDALONE original, which has
+     * neither, still prints none.
+     *
+     * The allowances reverse with the lines they reduced — same reason, rate and position, every amount negated,
+     * exactly as the lines and the VAT rows.
      */
+    private fun SalesInvoiceAggregate.creditNote(reason: String): NewSalesInvoice {
+        val original = header
+        val totals = original.totals
+        return NewSalesInvoice(
+            shopId = original.shopId,
+            revenueOrigin = original.revenueOrigin,
+            buyer = original.buyer,
+            issueDate = currentTimeStamp(),
+            serviceDate = original.serviceDate,
+            invoiceTypeCode = "381",
+            debtorId = original.debtorId,
+            precedingSalesInvoiceId = original.id,
+            seller = original.seller,
+            currency = original.currency,
+            totals =
+                SalesInvoiceTotals(
+                    lineNetTotal = totals.lineNetTotal?.negate(),
+                    allowanceTotal = totals.allowanceTotal?.negate(),
+                    chargeTotal = totals.chargeTotal?.negate(),
+                    taxExclusiveTotal = totals.taxExclusiveTotal?.negate(),
+                    taxTotal = totals.taxTotal?.negate(),
+                    taxInclusiveTotal = totals.taxInclusiveTotal?.negate(),
+                    amountDue = totals.amountDue?.negate(),
+                    openAmount = BigDecimal.ZERO,
+                ),
+            notes = reason,
+            tse = original.tse,
+            lines =
+                lines.map { line ->
+                    NewSalesInvoiceLine(
+                        lineNo = line.lineNo,
+                        itemName = line.itemName,
+                        quantity = line.quantity,
+                        netUnitPrice = line.netUnitPrice,
+                        lineNetAmount = line.lineNetAmount.negate(),
+                        vatRate = line.vatRate,
+                        vatAmount = line.vatAmount.negate(),
+                        lineGrossAmount = line.lineGrossAmount.negate(),
+                        grossUnitPrice = line.grossUnitPrice,
+                        unitCode = line.unitCode,
+                        vatCategoryCode = line.vatCategoryCode,
+                        itemDescription = line.itemDescription,
+                    )
+                },
+            vatRows =
+                vatBreakdown.map { row ->
+                    NewSalesInvoiceVatRow(
+                        vatCategoryCode = row.vatCategoryCode,
+                        vatRate = row.vatRate,
+                        taxableAmount = row.taxableAmount.negate(),
+                        vatAmount = row.vatAmount.negate(),
+                    )
+                },
+            allowances =
+                allowances.sortedBy { it.position }.map { allowance ->
+                    NewSalesInvoiceAllowance(
+                        position = allowance.position,
+                        isCharge = allowance.isCharge,
+                        amount = allowance.amount.negate(),
+                        vatCategoryCode = allowance.vatCategoryCode,
+                        vatRate = allowance.vatRate,
+                        vatAmount = allowance.vatAmount.negate(),
+                        grossAmount = allowance.grossAmount.negate(),
+                        baseAmount = allowance.baseAmount?.negate(),
+                        percentage = allowance.percentage,
+                        reasonText = allowance.reasonText,
+                        reasonCode = allowance.reasonCode,
+                        billPromotionId = allowance.billPromotionId,
+                    )
+                },
+        )
+    }
 
     /**
      * The receivable share of a bill: the sum of its completed payment legs frozen as receivable.
      */
-    private fun receivableTenderOf(billId: Long): BigDecimal =
-        Bill
-            .findById(billId)
-            ?.payments
-            ?.filter { it.paymentStatus == PaymentStatus.COMPLETED }
-            ?.filter { it.createsReceivable }
-            ?.fold(BigDecimal.ZERO) { acc, payment -> acc + payment.amount }
-            ?: BigDecimal.ZERO
+    private fun receivableTenderOf(billId: Long): BigDecimal = billFacts.receivableTender(billId)
 
     /** `POS_RECEIVABLE` when any effective leg is receivable, else `POS_SETTLED`. */
     private fun originFor(billId: Long): RevenueOrigin =
         if (receivableTenderOf(billId).signum() > 0) RevenueOrigin.POS_RECEIVABLE else RevenueOrigin.POS_SETTLED
 
     /**
-     * Splits the total between what was paid and what is owed.
+     * What issuing writes besides the number.
      *
-     * `POS_SETTLED` is fully prepaid, `STANDALONE` fully open, and `POS_RECEIVABLE` splits by the
-     * bill's receivable share — a mixed tender leaves the cash legs prepaid and only the receivable
-     * open (spec §7). The origin is re-derived from the bill first, so the invoice describes the
-     * settlement the bill has at issue.
+     * The money split: `POS_SETTLED` is fully prepaid (the till already took the money, so BT-113 equals the total
+     * and BT-115 is zero), `STANDALONE` fully open, and `POS_RECEIVABLE` splits by the bill's receivable share — a
+     * mixed tender leaves the cash legs prepaid and only the receivable open (spec §7). The origin is re-derived from
+     * the bill first, so the invoice describes the settlement the bill has at issue.
+     *
+     * A from-bill invoice's note says what was received and what is still due. The draft wrote it from the settlement
+     * the bill had then; it is rewritten from the final split. From-bill notes are never operator-edited (the
+     * standalone editor refuses those drafts), so nothing typed is lost. The [number] is the payment reference, and a
+     * bill-derived draft without a QR payload gets it backfilled ([backfilledQrPayload]).
      */
-    private fun applySettlement(invoice: SalesInvoice) {
-        val total = invoice.taxInclusiveTotal ?: BigDecimal.ZERO
-        val billId = invoice.billId?.value
-        if (billId != null) invoice.revenueOrigin = originFor(billId)
-
-        when (invoice.revenueOrigin) {
-            RevenueOrigin.POS_SETTLED -> {
-                invoice.prepaidAmount = total
-                invoice.amountDue = BigDecimal.ZERO
-                invoice.openAmount = BigDecimal.ZERO
+    private fun issueSettlementOf(
+        invoice: SalesInvoiceRecord,
+        number: String,
+    ): SalesInvoiceIssueSettlement {
+        val total = invoice.totals.taxInclusiveTotal ?: BigDecimal.ZERO
+        val billId = invoice.billId
+        val origin = if (billId != null) originFor(billId) else invoice.revenueOrigin
+        val split =
+            when (origin) {
+                RevenueOrigin.POS_SETTLED -> ReceivableSettlement.Split(prepaid = total, due = BigDecimal.ZERO)
+                RevenueOrigin.POS_RECEIVABLE -> ReceivableSettlement.split(total, receivableTenderOf(billId ?: 0L))
+                RevenueOrigin.STANDALONE -> ReceivableSettlement.Split(prepaid = BigDecimal.ZERO, due = total)
             }
-
-            RevenueOrigin.POS_RECEIVABLE -> {
-                val split = ReceivableSettlement.split(total, receivableTenderOf(billId ?: 0L))
-                invoice.prepaidAmount = split.prepaid
-                invoice.amountDue = split.due
-                invoice.openAmount = split.due
-            }
-
-            RevenueOrigin.STANDALONE -> {
-                invoice.prepaidAmount = BigDecimal.ZERO
-                invoice.amountDue = total
-                invoice.openAmount = total
-            }
-        }
+        // The backfill keys on the origin the draft carried, before the re-derivation above.
+        val qrPayload = if (invoice.revenueOrigin != RevenueOrigin.STANDALONE) backfilledQrPayload(invoice) else invoice.tse.qrCodePayload
+        return SalesInvoiceIssueSettlement(
+            revenueOrigin = origin,
+            prepaidAmount = split.prepaid,
+            amountDue = split.due,
+            openAmount = split.due,
+            notes = billPaymentNote(invoice, split) ?: invoice.notes,
+            paymentReference = number,
+            tseQrCodePayload = qrPayload,
+        )
     }
 
-    /**
-     * A from-bill invoice's note says what was received and what is still due. The draft wrote it
-     * from the settlement the bill had then; [applySettlement] has just re-derived the split, so the
-     * note is rewritten from that final split. From-bill notes are never operator-edited (the
-     * standalone editor refuses those drafts), so nothing typed is lost.
-     */
-    private fun refreshBillPaymentNote(invoice: SalesInvoice) {
-        val billId = invoice.billId?.value ?: return
-        val bill = Bill.findById(billId) ?: return
-        val total = invoice.taxInclusiveTotal ?: BigDecimal.ZERO
-        invoice.notes =
-            BillToInvoiceMapper.paymentNote(
-                paidAt = invoice.serviceDate,
-                billNumber = bill.billNumber,
-                split =
-                    ReceivableSettlement.Split(
-                        prepaid = invoice.prepaidAmount ?: total,
-                        due = invoice.amountDue ?: BigDecimal.ZERO,
-                    ),
-            )
+    /** The from-bill payment note for [split], or null for a standalone invoice or a bill without a number. */
+    private fun billPaymentNote(
+        invoice: SalesInvoiceRecord,
+        split: ReceivableSettlement.Split,
+    ): String? {
+        val billId = invoice.billId ?: return null
+        val billNumber = billFacts.billNumber(billId) ?: return null
+        return BillToInvoiceMapper.paymentNote(paidAt = invoice.serviceDate, billNumber = billNumber, split = split)
     }
 
-    private suspend fun numberingConfig(): ArNumberingConfigDto = ArNumberingPolicy.validated(ShopConfigurationManager.getArNumbering())
+    private suspend fun numberingConfig(): ArNumberingConfigDto = ArNumberingPolicy.validated(configManager.getArNumbering())
 
-    private fun SalesInvoice.toContent() =
+    private fun SalesInvoiceAggregate.toContent() =
         SalesInvoiceContent(
-            buyerName = buyerName,
+            buyerName = header.buyer.name,
             hasServiceDate = true,
             lines =
                 lines.map {
@@ -1216,10 +1167,10 @@ class SalesInvoiceServiceImpl(
                         vatAmount = it.vatAmount,
                     )
                 },
-            taxInclusiveTotal = taxInclusiveTotal,
-            taxTotal = taxTotal,
+            taxInclusiveTotal = header.totals.taxInclusiveTotal,
+            taxTotal = header.totals.taxTotal,
             allowances =
-                allowanceCharges.map {
+                allowances.map {
                     SalesInvoiceAllowanceContent(
                         isCharge = it.isCharge,
                         amount = it.amount,
@@ -1228,39 +1179,42 @@ class SalesInvoiceServiceImpl(
                         vatRate = it.vatRate,
                     )
                 },
-            lineNetTotal = lineNetTotal,
-            allowanceTotal = allowanceTotal,
-            chargeTotal = chargeTotal,
-            taxExclusiveTotal = taxExclusiveTotal,
+            lineNetTotal = header.totals.lineNetTotal,
+            allowanceTotal = header.totals.allowanceTotal,
+            chargeTotal = header.totals.chargeTotal,
+            taxExclusiveTotal = header.totals.taxExclusiveTotal,
         )
 
     /** Everything the PDF shows, read off the invoice itself — never off the bill. */
-    private fun SalesInvoice.toPdfData(number: String) =
-        SalesInvoicePdfData(
+    private fun SalesInvoiceAggregate.toPdfData(number: String): SalesInvoicePdfData {
+        val invoice = header
+        val totals = invoice.totals
+        val shop = checkNotNull(shops.findById(invoice.shopId)) { "Shop ${invoice.shopId} of invoice ${invoice.id} not found" }
+        return SalesInvoicePdfData(
             invoiceNumber = number,
-            issueDate = issueDate,
-            serviceDate = serviceDate,
-            invoiceTypeCode = invoiceTypeCode,
-            precedingInvoiceNumber = precedingSalesInvoice?.invoiceNumber,
+            issueDate = invoice.issueDate,
+            serviceDate = invoice.serviceDate,
+            invoiceTypeCode = invoice.invoiceTypeCode,
+            precedingInvoiceNumber = preceding?.invoiceNumber,
             buyer =
                 InvoiceBuyer(
-                    name = buyerName,
-                    vatId = buyerVatId,
-                    street = buyerStreet,
-                    zip = buyerZip,
-                    city = buyerCity,
-                    country = buyerCountry,
-                    email = buyerEmail,
+                    name = invoice.buyer.name,
+                    vatId = invoice.buyer.vatId,
+                    street = invoice.buyer.street,
+                    zip = invoice.buyer.zip,
+                    city = invoice.buyer.city,
+                    country = invoice.buyer.country,
+                    email = invoice.buyer.email,
                 ),
             seller =
                 InvoiceSeller(
-                    name = sellerName.orEmpty(),
-                    vatId = sellerVatId,
-                    taxNumber = sellerTaxNumber,
-                    street = sellerStreet,
-                    zip = sellerZip,
-                    city = sellerCity,
-                    country = sellerCountry,
+                    name = invoice.seller.name.orEmpty(),
+                    vatId = invoice.seller.vatId,
+                    taxNumber = invoice.seller.taxNumber,
+                    street = invoice.seller.street,
+                    zip = invoice.seller.zip,
+                    city = invoice.seller.city,
+                    country = invoice.seller.country,
                     // Not snapshotted in columns: rendered once, now, and frozen in the archived PDF.
                     // Without them the footer's "Bankverbindung" is empty and the payer is not told
                     // where to pay.
@@ -1292,7 +1246,7 @@ class SalesInvoiceServiceImpl(
                     )
                 },
             allowances =
-                allowanceCharges.sortedBy { it.position }.map {
+                allowances.sortedBy { it.position }.map {
                     SalesInvoicePdfAllowance(
                         reason = it.reasonText.orEmpty(),
                         vatRatePercent = it.vatRate,
@@ -1302,21 +1256,22 @@ class SalesInvoiceServiceImpl(
                 },
             // BT-109: the net after allowances. Without one it equals BT-106, so an invoice without a
             // promotion prints exactly what it always did.
-            netTotal = taxExclusiveTotal ?: lineNetTotal ?: BigDecimal.ZERO,
-            vatTotal = taxTotal ?: BigDecimal.ZERO,
-            grossTotal = taxInclusiveTotal ?: BigDecimal.ZERO,
-            prepaidAmount = prepaidAmount ?: BigDecimal.ZERO,
-            amountDue = amountDue ?: BigDecimal.ZERO,
-            paymentNote = notes,
-            paymentReference = paymentReference,
-            dueDate = dueDate,
-            paymentTermsText = paymentTermsText,
+            netTotal = totals.taxExclusiveTotal ?: totals.lineNetTotal ?: BigDecimal.ZERO,
+            vatTotal = totals.taxTotal ?: BigDecimal.ZERO,
+            grossTotal = totals.taxInclusiveTotal ?: BigDecimal.ZERO,
+            prepaidAmount = totals.prepaidAmount ?: BigDecimal.ZERO,
+            amountDue = totals.amountDue ?: BigDecimal.ZERO,
+            paymentNote = invoice.notes,
+            paymentReference = invoice.paymentReference,
+            dueDate = invoice.dueDate,
+            paymentTermsText = invoice.paymentTermsText,
             // A STANDALONE invoice never touched the till, so no TSE applies; only a from-bill
             // invoice (POS_SETTLED/POS_RECEIVABLE) must disclose an absent signature as an Ausfall.
-            expectsTse = revenueOrigin != RevenueOrigin.STANDALONE,
+            expectsTse = invoice.revenueOrigin != RevenueOrigin.STANDALONE,
             // The receipt's readable TSE data, from this invoice's own snapshot (AEAO Nr. 2.4.4).
-            tse = toTseReceiptData(),
+            tse = invoice.toTseReceiptData(),
         )
+    }
 
     private fun String?.nonBlank(): String? = this?.trim()?.ifBlank { null }
 

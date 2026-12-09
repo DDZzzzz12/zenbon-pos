@@ -1,0 +1,49 @@
+-- job_executions (JobExecutions). Explicit column lists in schema order; status and trigger_source hold
+-- the enum names. Newest-first orders break started_at ties by id, so every engine pages and prunes alike.
+
+insert:
+INSERT INTO job_executions (id, job_id, started_at, finished_at, status, trigger_source, result_message,
+                            error_message)
+VALUES (:id, :jobId, :startedAt, :finishedAt, :status, :triggerSource, :resultMessage, :errorMessage);
+
+markFinished:
+UPDATE job_executions
+SET finished_at = :finishedAt, status = :status, result_message = :resultMessage, error_message = :errorMessage
+WHERE id = :id;
+
+selectIdByJobAndStatus:
+SELECT id FROM job_executions WHERE job_id = :jobId AND status = :status LIMIT 1;
+
+-- The excluded type's own executions are left out (see JobExecutionRepository.countRunningExcludingType).
+countByStatusExcludingType:
+SELECT COUNT(*)
+FROM job_executions
+WHERE status = :status
+  AND job_id NOT IN (SELECT scheduled_jobs.id FROM scheduled_jobs WHERE scheduled_jobs."type" = :excludedType);
+
+-- Fails every execution still in fromStatus (RUNNING) and only those.
+failAllInStatus:
+UPDATE job_executions
+SET status = :toStatus, finished_at = :finishedAt, error_message = :errorMessage
+WHERE status = :fromStatus;
+
+selectPageForJob:
+SELECT id, job_id, started_at, finished_at, status, trigger_source, result_message, error_message
+FROM job_executions
+WHERE job_id = :jobId
+ORDER BY started_at DESC, id DESC
+LIMIT :limit OFFSET :offset;
+
+countForJob:
+SELECT COUNT(*) FROM job_executions WHERE job_id = :jobId;
+
+-- Keeps the job's newest `keep` executions (same order as selectPageForJob) and deletes the rest.
+pruneForJob:
+DELETE FROM job_executions
+WHERE job_id = :jobId
+  AND id NOT IN (
+    SELECT kept.id FROM job_executions kept
+    WHERE kept.job_id = :jobId
+    ORDER BY kept.started_at DESC, kept.id DESC
+    LIMIT :keep
+  );

@@ -1,0 +1,12 @@
+{
+    "cashBookId": 1,
+    "periodStart": "2026-03-04",
+    "periodEnd": "2026-03-04",
+    "bookBalance": "325.05",
+    "countedBalance": "324.05",
+    "difference": "-1.00",
+    "differenceHeaderId": 32,
+    "closedByEmployeeId": "<uuid#4>",
+    "closedAt": "2026-03-04T10:20",
+    "notes": null
+}

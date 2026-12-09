@@ -5,28 +5,23 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.bill.BillDto
 import org.example.project.core.domain.dto.payment.PaymentDto
 import org.example.project.core.domain.dto.promotion.PromotionDto
-import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.promotion.DiscountType
 import org.example.project.core.domain.enums.promotion.PromotionScope
 import org.example.project.core.error.PosErrorCode
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.database.tables.BillTable
-import org.example.project.features.bill.domain.models.Bill
 import org.example.project.features.bill.domain.service.BillService
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.promotion.database.tables.BillPromotionTable
-import org.example.project.features.promotion.domain.models.BillPromotion
-import org.example.project.features.promotion.domain.models.Promotion
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.decimal
+import org.example.project.testutils.seed.long
+import org.example.project.testutils.seed.sales.orderLine
+import org.example.project.testutils.seed.sales.promotion
+import org.example.project.testutils.seed.terminal
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
@@ -45,7 +40,10 @@ import kotlin.test.assertTrue
  *  2. a non-combinable promotion offered together with another one — rejected, and rejected before
  *     anything is written;
  *  3. the same non-combinable promotion on its own — applies normally.
+ *
+ * On TestDb (step 5 S4e): seeded through the repositories, read with plain SQL.
  */
+@Tag("testdb")
 @DisplayName("Promotion combinability guard")
 class PromotionCombinabilityTest {
     private val deviceId = "promo-comb-device"
@@ -68,125 +66,59 @@ class PromotionCombinabilityTest {
      * A 23.50 bill at 19 %: a 19.00 item the ITEM_SPECIFIC promotion targets plus a 4.50 item it
      * does not. [nonCombinableItemPromotion] flips only the ITEM_SPECIFIC promotion's flag.
      */
-    private fun buildFixture(
+    private fun TestSeed.buildFixture(
         prefix: String,
         nonCombinableItemPromotion: Boolean,
     ): Fixture {
-        val admin = TestData.createAdmin(employeeNumber = "${prefix}_ADM", username = "${prefix.lowercase()}_adm")
-        val vats = TestData.createDefaultVatRates()
-        val vat19 = vats.first { it.vatRate.compareTo(BigDecimal("0.1900")) == 0 }
-        val cash = TestData.createPaymentType("Cash_$prefix", isCash = true)
-        val tws = TestData.createTableWithSession("${prefix}TBL")
-        val category = TestData.createCategory("$prefix Cat")
-        val productA =
-            TestData.createProduct(
-                categoryId = category.id.value,
-                productName = "$prefix Prod A",
-                productNumber = "${prefix}_P1",
-                price = BigDecimal("19.0000"),
+        val admin = admin(employeeNumber = "${prefix}_ADM", username = "${prefix.lowercase()}_adm")
+        val vat19 = defaultVatRates().first()
+        val cash = paymentType("Cash_$prefix", isCash = true)
+        val tws = tableWithSession("${prefix}TBL", owner = admin.id)
+        val category = category("$prefix Cat")
+        val productA = product(category.id, "$prefix Prod A", "${prefix}_P1", "19.0000")
+        val productB = product(category.id, "$prefix Prod B", "${prefix}_P2", "4.5000")
+        terminal("$deviceId-$prefix", "TERM-$prefix")
+        val itemPromo =
+            promotion(
+                name = "5 EUR auf $prefix Prod A",
+                discountType = DiscountType.FIXED_AMOUNT,
+                discountValue = "5.00",
+                scope = PromotionScope.ITEM_SPECIFIC,
+                createdBy = admin.id,
+                targetProductId = productA.id,
+                combinable = !nonCombinableItemPromotion,
             )
-        val productB =
-            TestData.createProduct(
-                categoryId = category.id.value,
-                productName = "$prefix Prod B",
-                productNumber = "${prefix}_P2",
-                price = BigDecimal("4.5000"),
+        val billWidePromo =
+            promotion(
+                name = "10 % auf alles ($prefix)",
+                discountType = DiscountType.PERCENTAGE,
+                discountValue = "10.00",
+                scope = PromotionScope.BILL_WIDE,
+                createdBy = admin.id,
             )
-
-        transaction {
-            Terminal.new {
-                this.deviceId = this@PromotionCombinabilityTest.deviceId + "-" + prefix
-                this.clientId = "TERM-$prefix"
-                this.registeredAt = currentTimeStamp()
-                this.lastSeenAt = currentTimeStamp()
-            }
-        }
-
-        return transaction {
-            val now = currentTimeStamp()
-            val itemPromo =
-                Promotion.new {
-                    this.name = "5 EUR auf $prefix Prod A"
-                    this.description = null
-                    this.discountType = DiscountType.FIXED_AMOUNT
-                    this.discountValue = BigDecimal("5.00")
-                    this.scope = PromotionScope.ITEM_SPECIFIC
-                    this.targetProduct = productA
-                    this.isMultiUse = false
-                    this.combinable = !nonCombinableItemPromotion
-                    this.validFrom = now
-                    this.validUntil = null
-                    this.isActive = true
-                    this.createdBy = admin
-                    this.createdAt = now
-                }
-            val billWidePromo =
-                Promotion.new {
-                    this.name = "10 % auf alles ($prefix)"
-                    this.description = null
-                    this.discountType = DiscountType.PERCENTAGE
-                    this.discountValue = BigDecimal("10.00")
-                    this.scope = PromotionScope.BILL_WIDE
-                    this.targetProduct = null
-                    this.isMultiUse = false
-                    this.combinable = true
-                    this.validFrom = now
-                    this.validUntil = null
-                    this.isActive = true
-                    this.createdBy = admin
-                    this.createdAt = now
-                }
-
-            val session = TableSession.findById(tws.session.id)!!
-            session.employeeId = admin
-            val itemA =
-                OrderItem.new {
-                    this.session = session
-                    this.product = productA
-                    this.unitPrice = BigDecimal("19.00")
-                    this.finalPrice = BigDecimal("19.00")
-                    this.itemStatus = ItemStatus.OPEN
-                    this.vat = vat19
-                    this.discount = BigDecimal.ONE
-                    this.customPrice = false
-                    this.takeAway = false
-                    this.transferred = false
-                    this.sideNotes = null
-                }
-            val itemB =
-                OrderItem.new {
-                    this.session = session
-                    this.product = productB
-                    this.unitPrice = BigDecimal("4.50")
-                    this.finalPrice = BigDecimal("4.50")
-                    this.itemStatus = ItemStatus.OPEN
-                    this.vat = vat19
-                    this.discount = BigDecimal.ONE
-                    this.customPrice = false
-                    this.takeAway = false
-                    this.transferred = false
-                    this.sideNotes = null
-                }
-
-            Fixture(
-                adminId = admin.id.value.toString(),
-                sessionId = session.id.value,
-                itemAId = itemA.id.value,
-                itemBId = itemB.id.value,
-                cashTypeId = cash.id.value,
-                itemPromotionId = itemPromo.id.value,
-                billWidePromotionId = billWidePromo.id.value,
-            )
-        }
+        val itemA = orderLine(tws.sessionId, productA.id, vat19, "19.00")
+        val itemB = orderLine(tws.sessionId, productB.id, vat19, "4.50")
+        return Fixture(
+            adminId = admin.id.toString(),
+            sessionId = tws.sessionId,
+            itemAId = itemA,
+            itemBId = itemB,
+            cashTypeId = cash.id,
+            itemPromotionId = itemPromo,
+            billWidePromotionId = billWidePromo,
+        )
     }
+
+    private fun TestDbScope.promotionAmountOf(billId: Long): BigDecimal =
+        sql.rows("SELECT promotion_amount FROM bill WHERE id = ?", billId).single().decimal("promotion_amount")
 
     @Test
     @DisplayName("two combinable promotions still stack: ITEM_SPECIFIC first, BILL_WIDE on the remainder")
     fun combinablePromotionsStillStack() {
         var billId = 0L
-        testApp(
-            setupData = {
-                val f = buildFixture("COMBOK", nonCombinableItemPromotion = false)
+        testDbApp(
+            setupData = { db ->
+                val f = db.seed.buildFixture("COMBOK", nonCombinableItemPromotion = false)
                 val billService = GlobalContext.get().get<BillService>()
                 val response =
                     runBlocking {
@@ -220,26 +152,23 @@ class PromotionCombinabilityTest {
                     }
                 billId = response.billId
             },
-        ) { _ ->
-            transaction {
-                val bill = Bill.findById(billId)!!
-                assertEquals(
-                    0,
-                    bill.promotionAmount.compareTo(BigDecimal("6.85")),
-                    "5.00 first, then 10 % of the remaining 18.50 = 1.85; was ${bill.promotionAmount}",
-                )
-                val details = bill.vatDetails.toList()
-                assertEquals(1, details.size, "one 19 % VAT group expected, was ${details.size}")
-                val detail = details.single()
-                assertEquals(
-                    0,
-                    detail.totalAmount.compareTo(BigDecimal("16.65")),
-                    "taxable base after both promotions, was ${detail.totalAmount}",
-                )
-                assertEquals(0, detail.netAmount.compareTo(BigDecimal("13.99")), "net was ${detail.netAmount}")
-                assertEquals(0, detail.vatAmount.compareTo(BigDecimal("2.66")), "vat was ${detail.vatAmount}")
-                assertEquals(2, BillPromotion.find { BillPromotionTable.billId eq billId }.count().toInt())
-            }
+        ) { _, db ->
+            val promotionAmount = db.promotionAmountOf(billId)
+            assertEquals(
+                0,
+                promotionAmount.compareTo(BigDecimal("6.85")),
+                "5.00 first, then 10 % of the remaining 18.50 = 1.85; was $promotionAmount",
+            )
+            val details = db.sql.rows("SELECT total_amount, net_amount, vat_amount FROM bill_vat_detail WHERE bill_id = ?", billId)
+            assertEquals(1, details.size, "one 19 % VAT group expected, was ${details.size}")
+            val detail = details.single()
+            val total = detail.decimal("total_amount")
+            val net = detail.decimal("net_amount")
+            val vat = detail.decimal("vat_amount")
+            assertEquals(0, total.compareTo(BigDecimal("16.65")), "taxable base after both promotions, was $total")
+            assertEquals(0, net.compareTo(BigDecimal("13.99")), "net was $net")
+            assertEquals(0, vat.compareTo(BigDecimal("2.66")), "vat was $vat")
+            assertEquals(2L, db.sql.long("SELECT count(*) FROM bill_promotion WHERE bill_id = ?", billId))
         }
     }
 
@@ -248,9 +177,9 @@ class PromotionCombinabilityTest {
     fun nonCombinablePromotionWithAnotherIsRejected() {
         var thrown: Throwable? = null
         var sessionId = 0L
-        testApp(
-            setupData = {
-                val f = buildFixture("COMBNO", nonCombinableItemPromotion = true)
+        testDbApp(
+            setupData = { db ->
+                val f = db.seed.buildFixture("COMBNO", nonCombinableItemPromotion = true)
                 sessionId = f.sessionId
                 val billService = GlobalContext.get().get<BillService>()
                 thrown =
@@ -285,7 +214,7 @@ class PromotionCombinabilityTest {
                         }
                     }.exceptionOrNull()
             },
-        ) { _ ->
+        ) { _, db ->
             val error = assertNotNull(thrown, "createBill must reject a non-combinable promotion offered with another")
             val posException =
                 generateSequence(error) { it.cause }
@@ -299,22 +228,8 @@ class PromotionCombinabilityTest {
                 "the message must name the offending promotion, was ${posException.message}",
             )
 
-            transaction {
-                assertEquals(
-                    0,
-                    Bill
-                        .find {
-                            BillTable.tableSession eq sessionId
-                        }.count()
-                        .toInt(),
-                    "a rejected bill must not be persisted",
-                )
-                assertEquals(
-                    0,
-                    BillPromotion.all().count().toInt(),
-                    "a rejected bill must write no BillPromotion rows",
-                )
-            }
+            assertEquals(0L, db.sql.long("SELECT count(*) FROM bill WHERE table_session = ?", sessionId), "a rejected bill must not be persisted")
+            assertEquals(0L, db.sql.long("SELECT count(*) FROM bill_promotion"), "a rejected bill must write no BillPromotion rows")
         }
     }
 
@@ -322,9 +237,9 @@ class PromotionCombinabilityTest {
     @DisplayName("a non-combinable promotion applied alone still works")
     fun nonCombinablePromotionAloneApplies() {
         var billId = 0L
-        testApp(
-            setupData = {
-                val f = buildFixture("CMBSOLO", nonCombinableItemPromotion = true)
+        testDbApp(
+            setupData = { db ->
+                val f = db.seed.buildFixture("CMBSOLO", nonCombinableItemPromotion = true)
                 val billService = GlobalContext.get().get<BillService>()
                 val response =
                     runBlocking {
@@ -353,15 +268,13 @@ class PromotionCombinabilityTest {
                     }
                 billId = response.billId
             },
-        ) { _ ->
-            transaction {
-                val bill = Bill.findById(billId)!!
-                assertEquals(
-                    0,
-                    bill.promotionAmount.compareTo(BigDecimal("5.00")),
-                    "a lone non-combinable promotion applies unchanged, was ${bill.promotionAmount}",
-                )
-            }
+        ) { _, db ->
+            val promotionAmount = db.promotionAmountOf(billId)
+            assertEquals(
+                0,
+                promotionAmount.compareTo(BigDecimal("5.00")),
+                "a lone non-combinable promotion applies unchanged, was $promotionAmount",
+            )
         }
     }
 }

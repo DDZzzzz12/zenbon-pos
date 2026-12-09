@@ -13,20 +13,21 @@ import org.example.project.core.domain.dto.contract.ContractDto
 import org.example.project.features.allocation.domain.models.AllocationMatchedBy
 import org.example.project.features.allocation.domain.models.AllocationSourceKind
 import org.example.project.features.allocation.domain.models.AllocationTargetKind
-import org.example.project.features.allocation.domain.models.PaymentAllocation
-import org.example.project.features.contract.domain.models.Contract
 import org.example.project.features.contract.domain.models.ContractAlertKind
-import org.example.project.features.contract.domain.models.ContractInstalment
 import org.example.project.features.contract.domain.models.ContractInterval
-import org.example.project.features.document.domain.models.Invoice
-import org.example.project.features.setup.domain.models.ShopInfo
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.accounting.DbContract
+import org.example.project.testutils.seed.accounting.DbInstalment
+import org.example.project.testutils.seed.accounting.DbInvoice
+import org.example.project.testutils.seed.accounting.alloc
+import org.example.project.testutils.seed.accounting.fx
+import org.example.project.testutils.seed.accounting.instalment
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -45,12 +46,20 @@ import kotlin.test.assertTrue
  * compared against the band. Both seed an allocation and an invoice that disagree, so getting the
  * split backwards fails rather than passing by coincidence.
  */
+@Tag("testdb")
 @DisplayName("Contract alert routes")
 class ContractAlertRoutesTest {
-    private fun setup() {
-        TestData.createShopInfo()
-        TestData.createManager()
-        TestData.createCashier()
+    private lateinit var db: TestDbScope
+
+    private fun bind(scope: TestDbScope) {
+        db = scope
+    }
+
+    private fun setup(scope: TestDbScope) {
+        db = scope
+        scope.seed.shop()
+        scope.seed.manager()
+        scope.seed.cashier()
     }
 
     /** A negative [days] is a due date in the future — nothing is late yet. */
@@ -62,9 +71,9 @@ class ContractAlertRoutesTest {
         expected: BigDecimal? = BigDecimal("89.0000"),
         tolerancePct: BigDecimal? = null,
         toleranceAbs: BigDecimal? = null,
-    ): Contract =
-        Contract.new {
-            shop = ShopInfo.all().first()
+    ): DbContract =
+        db.fx.contracts.insert {
+            this.shopId = db.fx.firstShopId()
             this.name = name
             interval = ContractInterval.MONTHLY.name
             dueDay = 1
@@ -76,36 +85,36 @@ class ContractAlertRoutesTest {
         }
 
     private fun newInstalment(
-        contract: Contract,
+        contract: DbContract,
         dueDate: LocalDateTime = dueDaysAgo(),
         expected: BigDecimal? = BigDecimal("89.0000"),
         open: BigDecimal? = null,
-        linkedInvoice: Invoice? = null,
-    ): ContractInstalment =
-        ContractInstalment.new {
-            this.contract = contract
+        linkedInvoice: DbInvoice? = null,
+    ): DbInstalment =
+        db.fx.instalments.insert {
+            this.contractId = contract.id
             this.dueDate = dueDate
             this.expectedAmount = expected
             this.openAmount = open
-            this.invoice = linkedInvoice
+            this.invoiceId = linkedInvoice?.id
         }
 
     private fun allocate(
-        instalment: ContractInstalment,
+        instalment: DbInstalment,
         amount: BigDecimal,
-    ) = PaymentAllocation.new {
-        sourceKind = AllocationSourceKind.BANK_TRANSACTION.name
-        targetKind = AllocationTargetKind.CONTRACT_INSTALMENT.name
-        contractInstalment = instalment
-        this.amount = amount
-        matchedBy = AllocationMatchedBy.MANUAL.name
-    }
+    ) = db.alloc.insert(
+        sourceKind = AllocationSourceKind.BANK_TRANSACTION.name,
+        targetKind = AllocationTargetKind.CONTRACT_INSTALMENT.name,
+        contractInstalmentId = instalment.id,
+        amount = amount,
+        matchedBy = AllocationMatchedBy.MANUAL.name,
+    )
 
     private fun newInvoice(
         gross: BigDecimal,
         number: String,
-    ): Invoice =
-        Invoice.new {
+    ): DbInvoice =
+        db.fx.invoices.insert {
             invoiceNumber = number
             taxInclusiveTotal = gross
             createdAt = currentTimeStamp()
@@ -113,7 +122,7 @@ class ContractAlertRoutesTest {
 
     @Test
     fun `the alerts path is served rather than parsed as a contract id`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsManager(client)
 
             val response = client.get("/api/contracts/alerts") { bearerAuth(token) }
@@ -131,14 +140,14 @@ class ContractAlertRoutesTest {
 
     @Test
     fun `the alerts path without a token is 401`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             assertEquals(HttpStatusCode.Unauthorized, client.get("/api/contracts/alerts").status)
         }
     }
 
     @Test
     fun `the alerts path as a cashier is 403`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val token = TestAuthHelper.loginAsCashier(client)
             assertEquals(
                 HttpStatusCode.Forbidden,
@@ -149,9 +158,9 @@ class ContractAlertRoutesTest {
 
     @Test
     fun `a past-due unpaid instalment reports a missing payment naming its contract`() {
-        testApp(setupData = { setup() }) { client ->
+        testDbApp(setupData = { setup(it) }) { client, _ ->
             val due = dueDaysAgo()
-            transaction { newInstalment(newContract("Miete Ladenlokal", expectsInvoice = false), dueDate = due) }
+            db.seed.write { newInstalment(newContract("Miete Ladenlokal", expectsInvoice = false), dueDate = due) }
             val token = TestAuthHelper.loginAsManager(client)
 
             val alerts = fetchAlerts(client, token)
@@ -166,8 +175,8 @@ class ContractAlertRoutesTest {
 
     @Test
     fun `an invoice-bearing contract is judged on the invoice total, not on what was paid`() {
-        testApp(setupData = { setup() }) { client ->
-            transaction {
+        testDbApp(setupData = { setup(it) }) { client, _ ->
+            db.seed.write {
                 val contract = newContract("Telefon", expectsInvoice = true)
                 val invoice = newInvoice(BigDecimal("129.0000"), "RE-2026-0001")
                 val instalment = newInstalment(contract, linkedInvoice = invoice, open = BigDecimal("0.0000"))
@@ -186,8 +195,8 @@ class ContractAlertRoutesTest {
 
     @Test
     fun `an invoice-less contract is judged on what was allocated and never wants an invoice`() {
-        testApp(setupData = { setup() }) { client ->
-            transaction {
+        testDbApp(setupData = { setup(it) }) { client, _ ->
+            db.seed.write {
                 val contract = newContract("Miete Ladenlokal", expectsInvoice = false)
                 val instalment = newInstalment(contract, open = BigDecimal("0.0000"))
                 allocate(instalment, BigDecimal("129.0000"))
@@ -208,8 +217,8 @@ class ContractAlertRoutesTest {
 
     @Test
     fun `an invoice-bearing contract past due with no invoice reports both missing things`() {
-        testApp(setupData = { setup() }) { client ->
-            transaction { newInstalment(newContract("Strom", expectsInvoice = true)) }
+        testDbApp(setupData = { setup(it) }) { client, _ ->
+            db.seed.write { newInstalment(newContract("Strom", expectsInvoice = true)) }
             val token = TestAuthHelper.loginAsManager(client)
 
             val alerts = fetchAlerts(client, token)
@@ -225,8 +234,8 @@ class ContractAlertRoutesTest {
 
     @Test
     fun `the contract list carries a per-contract alert count`() {
-        testApp(setupData = { setup() }) { client ->
-            transaction {
+        testDbApp(setupData = { setup(it) }) { client, _ ->
+            db.seed.write {
                 val nagging = newContract("Strom", expectsInvoice = true)
                 newInstalment(nagging)
                 // Settled and not yet due: this one has nothing to say.

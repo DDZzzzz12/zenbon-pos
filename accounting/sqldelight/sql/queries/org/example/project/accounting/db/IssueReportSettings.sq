@@ -1,0 +1,35 @@
+-- The single issue_report_settings row (id = 1, the only value issue_report_settings_singleton_chk allows).
+-- Every write also stamps updated_at. Explicit column lists in schema order; none of these columns is
+-- quoted by Exposed on H2, so `owner` stays unquoted here although the Postgres DDL spells it quoted.
+
+selectSingleton:
+SELECT owner, repo, api_base_url, is_public, use_update_token, token_ciphertext, token_nonce, token_set_at,
+       updated_at
+FROM issue_report_settings
+WHERE id = 1;
+
+-- A fresh install never runs the migration that seeds the row (Exposed creates the schema), so the first
+-- caller creates it with the column defaults. NOT EXISTS keeps a second insert out once the row is
+-- visible; the service serialises creators with a lock, so a second creator runs this only after the
+-- first committed and (READ COMMITTED: a fresh snapshot per statement) sees its row.
+insertDefaultsIfAbsent:
+INSERT INTO issue_report_settings (id)
+SELECT 1
+WHERE NOT EXISTS (SELECT 1 FROM issue_report_settings WHERE id = 1);
+
+updateTarget:
+UPDATE issue_report_settings
+SET owner = :owner, repo = :repo, api_base_url = :apiBaseUrl, is_public = :isPublic,
+    use_update_token = :useUpdateToken, updated_at = :updatedAt
+WHERE id = 1;
+
+updateToken:
+UPDATE issue_report_settings
+SET token_ciphertext = :ciphertext, token_nonce = :nonce, token_set_at = :setAt, updated_at = :updatedAt
+WHERE id = 1;
+
+-- The pair and its timestamp go together: issue_report_settings_token_pair_chk rejects a half-cleared token.
+clearToken:
+UPDATE issue_report_settings
+SET token_ciphertext = NULL, token_nonce = NULL, token_set_at = NULL, updated_at = :updatedAt
+WHERE id = 1;

@@ -630,6 +630,8 @@ object EnglishAdminStrings {
             AdminStringKeys.SettingsSectionShopData to "Shop data",
             AdminStringKeys.SettingsSectionVatRates to "VAT rates",
             AdminStringKeys.SettingsVatHistoricalNote to "Historical rate — retained so past data still exports, cannot be newly selected",
+            AdminStringKeys.SettingsVatReferencedNote to "In use by order items, bills or closings — cannot be deleted, and its rate cannot be changed",
+            AdminStringKeys.SettingsVatRateReferenced to "This rate is in use; create a new VAT rate for a new statutory rate instead",
             AdminStringKeys.SettingsSectionVatMapping to "VAT mapping",
             AdminStringKeys.SettingsVatMappingDescription to
                 "Which VAT class each product type books under, including the to-go rule.",
@@ -891,6 +893,9 @@ object EnglishAdminStrings {
                 "Proposed: the only eligible till. Save to confirm.",
             AdminStringKeys.CashBookSigningTerminalNone to
                 "No eligible till. A till must be active, fiscal and registered with the TSE.",
+            AdminStringKeys.CashBookSigningTerminalStale to "{0} (no longer available)",
+            AdminStringKeys.CashBookSigningTerminalStaleNote to
+                "The designated till is deactivated or no longer eligible to sign, so Z-Bon readiness is blocked. Choose another till and save.",
             AdminStringKeys.CashBookSigningTerminalUnset to
                 "None (the closing till signs)",
             AdminStringKeys.KassenbuchBelegAge to "Receipt date: at most days back",

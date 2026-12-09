@@ -6,26 +6,15 @@ import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.promotion.DiscountType
 import org.example.project.core.domain.enums.promotion.PromotionScope
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.bill.domain.models.BillVatDetail
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.promotion.domain.models.BillPromotion
-import org.example.project.features.promotion.domain.models.Promotion
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -40,153 +29,154 @@ import kotlin.test.assertEquals
  * emitted — otherwise Σ lines(MENGE×STK_BR) for the reverse bill is off by the promotion amount
  * vs. its transactions.csv UMS_BRUTTO, and lines_vat likewise doesn't net per (BON_ID, key).
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K promotion — storno lines/lines_vat reverse the Rabatt line (KABS-2b)")
 class DsfinvkStornoPromotionLinesTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     private var reverseBillId = 0L
 
     private fun seed() {
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            val vats = TestData.createDefaultVatRates()
-            val cash = TestData.createPaymentType("Cash", isCash = true, isVoucher = false)
-            val tws = TestData.createTableWithSession("SPL1")
-            val category = TestData.createCategory("Storno Promo Lines Cat")
-            val product = TestData.createProduct(category.id.value, "Storno Promo Lines Product", "SPL001")
-            val now = currentTimeStamp()
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val vats = db.seed.defaultVatRates()
+        val cash = db.seed.paymentType("Cash", isCash = true, isVoucher = false)
+        val tws = db.seed.tableSession("SPL1")
+        val category = db.seed.category("Storno Promo Lines Cat")
+        val product = db.seed.createProduct(category.id, "Storno Promo Lines Product", "SPL001")
+        val now = currentTimeStamp()
 
-            Terminal.new {
-                deviceId = "unknown"
-                clientId = "TERM-SPL-TEST"
-                registeredAt = now
-                lastSeenAt = now
-            }
+        db.fiscal.terminal(
+            deviceId = "unknown",
+            clientId = "TERM-SPL-TEST",
+            registeredAt = now,
+            lastSeenAt = now,
+        )
 
-            val zBon =
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = 1L
-                }
+        val zBon =
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = now,
+                endTime = now,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = now,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = 1L,
+            )
 
-            val session = TableSession.findById(tws.session.id)!!
-            val vat19 = vats[0]
+        val session = tws.sessionId
+        val vat19 = vats[0]
 
-            // Sale: 100.00 item, BILL_WIDE promotion deducting 20.00, 80.00 cash.
-            val originalBill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "SPL-1001"
-                    this.billAmount = BigDecimal("100.00")
-                    this.promotionAmount = BigDecimal("20.00")
-                    this.paidAmount = BigDecimal("80.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
-            // Reverse bill: all amounts negated. Carries NO BillPromotion row.
-            val reverseBill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "SPL-2002"
-                    this.billAmount = BigDecimal("-100.00")
-                    this.promotionAmount = BigDecimal("-20.00")
-                    this.paidAmount = BigDecimal("-80.00")
-                    this.tips = BigDecimal.ZERO
-                    this.deletedBill = originalBill
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
-            reverseBillId = reverseBill.id.value
+        // Sale: 100.00 item, BILL_WIDE promotion deducting 20.00, 80.00 cash.
+        val originalBill =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "SPL-1001",
+                billAmount = BigDecimal("100.00"),
+                promotionAmount = BigDecimal("20.00"),
+                paidAmount = BigDecimal("80.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
+        // Reverse bill: all amounts negated. Carries NO BillPromotion row.
+        val reverseBill =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "SPL-2002",
+                billAmount = BigDecimal("-100.00"),
+                promotionAmount = BigDecimal("-20.00"),
+                paidAmount = BigDecimal("-80.00"),
+                tips = BigDecimal.ZERO,
+                deletedBillId = originalBill,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
+        reverseBillId = reverseBill
 
-            OrderItem.new {
-                this.session = session
-                this.product = product
-                this.bill = originalBill
-                this.unitPrice = BigDecimal("100.00")
-                this.finalPrice = BigDecimal("100.00")
-                this.itemStatus = ItemStatus.PAID
-                this.vat = vat19
-                this.takeAway = false
-            }
+        db.fiscal.orderItem(
+            sessionId = session,
+            productId = product.id,
+            billId = originalBill,
+            unitPrice = BigDecimal("100.00"),
+            finalPrice = BigDecimal("100.00"),
+            itemStatus = ItemStatus.PAID,
+            vatId = vat19,
+            takeAway = false,
+        )
 
-            // Post-promo VAT breakdown on the ORIGINAL bill (100.00 item − 20.00 bill-wide promo =
-            // 80.00 gross @ 19%). transactions_vat sources this via sourceBillId; the reverse bill
-            // has none of its own.
-            BillVatDetail.new {
-                this.bill = originalBill
-                this.vat = vat19
-                this.netAmount = BigDecimal("67.23")
-                this.vatAmount = BigDecimal("12.77")
-                this.totalAmount = BigDecimal("80.00")
-            }
+        // Post-promo VAT breakdown on the ORIGINAL bill (100.00 item − 20.00 bill-wide promo =
+        // 80.00 gross @ 19%). transactions_vat sources this via sourceBillId; the reverse bill
+        // has none of its own.
+        db.fiscal.billVatDetail(
+            billId = originalBill,
+            vatId = vat19,
+            netAmount = BigDecimal("67.23"),
+            vatAmount = BigDecimal("12.77"),
+            totalAmount = BigDecimal("80.00"),
+        )
 
-            Payment.new {
-                this.bill = originalBill
-                this.paymentType = cash
-                this.amount = BigDecimal("80.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.REFUNDED
-                this.paymentTime = now
-                this.refundTime = now
-                this.refundedBillId = reverseBill
-            }
+        db.fiscal.payment(
+            billId = originalBill,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("80.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.REFUNDED,
+            paymentTime = now,
+            refundTime = now,
+            refundedBillId = reverseBill,
+        )
 
-            val promotion =
-                Promotion.new {
-                    this.name = "20 EUR off bill"
-                    this.description = null
-                    this.discountType = DiscountType.FIXED_AMOUNT
-                    this.discountValue = BigDecimal("20.00")
-                    this.scope = PromotionScope.BILL_WIDE
-                    this.targetProduct = null
-                    this.isMultiUse = false
-                    this.validFrom = now
-                    this.validUntil = null
-                    this.isActive = true
-                    this.createdBy = admin
-                    this.createdAt = now
-                }
-            BillPromotion.new {
-                this.bill = originalBill
-                this.promotion = promotion
-                this.orderItem = null
-                this.deductedAmount = BigDecimal("20.00")
-                this.appliedBy = admin
-                this.appliedAt = now
-            }
-        }
+        val promotion =
+            db.fiscal.promotion(
+                name = "20 EUR off bill",
+                description = null,
+                discountType = DiscountType.FIXED_AMOUNT,
+                discountValue = BigDecimal("20.00"),
+                scope = PromotionScope.BILL_WIDE,
+                targetProductId = null,
+                isMultiUse = false,
+                validFrom = now,
+                validUntil = null,
+                isActive = true,
+                createdBy = admin.id,
+                createdAt = now,
+            )
+        db.fiscal.billPromotion(
+            billId = originalBill,
+            promotionId = promotion,
+            orderItemId = null,
+            deductedAmount = BigDecimal("20.00"),
+            appliedBy = admin.id,
+            appliedAt = now,
+        )
     }
 
     private fun export(): ByteArray =

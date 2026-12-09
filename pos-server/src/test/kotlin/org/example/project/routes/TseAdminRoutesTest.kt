@@ -11,15 +11,17 @@ import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.error.ProblemDetail
 import org.example.project.features.tse.domain.session.TseAdminSession
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.setTseMode
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 
+@Tag("testdb")
 @DisplayName("TSE Admin Routes — Auth Requirements")
 class TseAdminRoutesTest {
     @Nested
@@ -27,7 +29,7 @@ class TseAdminRoutesTest {
     inner class GetConfig {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/tse/config")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -35,11 +37,11 @@ class TseAdminRoutesTest {
         /** T9-14: the stored TimeAdmin PIN must not come back in clear text. */
         @Test
         fun `never returns the stored TimeAdmin PIN`() =
-            testApp(setupData = {
-                TestData.createAdmin()
+            testDbApp(setupData = { db ->
+                db.seed.admin()
                 // Stores timeAdminPin = "12345".
-                TestData.setTseMode(TseMode.DISABLED)
-            }) { client ->
+                db.seed.setTseMode(TseMode.DISABLED)
+            }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/tse/config") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -54,17 +56,17 @@ class TseAdminRoutesTest {
         /** QA 2026-10-06: lets the TSE screen refuse a save without a PIN before sending it. */
         @Test
         fun `reports that no TimeAdmin PIN is stored`() =
-            testApp(setupData = {
-                TestData.createAdmin()
-                TestData.setTseMode(TseMode.DISABLED)
+            testDbApp(setupData = { db ->
+                db.seed.admin()
+                db.seed.setTseMode(TseMode.DISABLED)
                 runBlocking {
                     ShopConfigurationManager.setTseConfig(TseConfigDto.TseConfig(timeAdminPin = "", mode = TseMode.DISABLED))
                 }
-            }) { client ->
+            }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val body = client.get("/api/tse/config") { bearerAuth(token) }.bodyAsText()
                 // The configuration cache is process-wide; put the usual fixture back for later tests.
-                TestData.setTseMode(TseMode.DISABLED)
+                db.seed.setTseMode(TseMode.DISABLED)
                 val config = testJson.decodeFromString<TseConfigDto.TseConfig>(body)
                 assertEquals(false, config.timeAdminPinConfigured, body)
             }
@@ -75,7 +77,7 @@ class TseAdminRoutesTest {
     inner class UpdateConfig {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.put("/api/tse/config") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -89,13 +91,13 @@ class TseAdminRoutesTest {
          */
         @Test
         fun `a missing TimeAdmin PIN is TSE_TIME_ADMIN_PIN_REQUIRED naming the field`() =
-            testApp(setupData = {
-                TestData.createAdmin()
-                TestData.setTseMode(TseMode.DISABLED)
+            testDbApp(setupData = { db ->
+                db.seed.admin()
+                db.seed.setTseMode(TseMode.DISABLED)
                 runBlocking {
                     ShopConfigurationManager.setTseConfig(TseConfigDto.TseConfig(timeAdminPin = "", mode = TseMode.DISABLED))
                 }
-            }) { client ->
+            }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.put("/api/tse/config") {
@@ -104,7 +106,7 @@ class TseAdminRoutesTest {
                     }
                 val body = response.bodyAsText()
                 // The configuration cache is process-wide; put the usual fixture back for later tests.
-                TestData.setTseMode(TseMode.DISABLED)
+                db.seed.setTseMode(TseMode.DISABLED)
                 assertEquals(HttpStatusCode.BadRequest, response.status, body)
                 val problem = testJson.decodeFromString(ProblemDetail.serializer(), body)
                 assertEquals("TSE_TIME_ADMIN_PIN_REQUIRED", problem.code, body)
@@ -117,7 +119,7 @@ class TseAdminRoutesTest {
     inner class GetStatus {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/tse/status")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -128,7 +130,7 @@ class TseAdminRoutesTest {
     inner class GetInfo {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/tse/info")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -139,7 +141,7 @@ class TseAdminRoutesTest {
     inner class HealthCheck {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/tse/health")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -150,7 +152,7 @@ class TseAdminRoutesTest {
     inner class Ping {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/tse/ping")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -161,7 +163,7 @@ class TseAdminRoutesTest {
     inner class SelfTest {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.post("/api/tse/selftest")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -172,7 +174,7 @@ class TseAdminRoutesTest {
     inner class UpdateTime {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.post("/api/tse/updatetime")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -183,7 +185,7 @@ class TseAdminRoutesTest {
     inner class ExportFull {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.post("/api/tse/export/full")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -194,7 +196,7 @@ class TseAdminRoutesTest {
     inner class ExportAndDelete {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.delete("/api/tse/export")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -202,10 +204,10 @@ class TseAdminRoutesTest {
         /** F68: the locked sitting is still a 423 — refused before the TSE is touched. */
         @Test
         fun `a locked Admin sitting surfaces 423`() =
-            testApp(setupData = {
-                TestData.createAdmin()
+            testDbApp(setupData = { db ->
+                db.seed.admin()
                 TseAdminSession.clear()
-            }) { client ->
+            }) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.delete("/api/tse/export") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.Locked, response.status, response.bodyAsText())
@@ -217,7 +219,7 @@ class TseAdminRoutesTest {
     inner class Setup {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.post("/api/tse/setup")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -238,10 +240,10 @@ class TseAdminRoutesTest {
             body: String,
             expectedStatus: HttpStatusCode,
             expectedCode: String,
-        ) = testApp(setupData = {
-            TestData.createAdmin()
-            TestData.setTseMode(TseMode.DISABLED)
-        }) { client ->
+        ) = testDbApp(setupData = { db ->
+            db.seed.admin()
+            db.seed.setTseMode(TseMode.DISABLED)
+        }) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response =
                 client.post("/api/tse/setup") {
@@ -259,7 +261,7 @@ class TseAdminRoutesTest {
     inner class FactoryReset {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.post("/api/tse/factory-reset")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -270,7 +272,7 @@ class TseAdminRoutesTest {
     inner class Restart {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.post("/api/tse/restart")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -281,7 +283,7 @@ class TseAdminRoutesTest {
     inner class Decommission {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.post("/api/tse/decommission")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -292,7 +294,7 @@ class TseAdminRoutesTest {
     inner class ListClients {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/tse/clients")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -303,7 +305,7 @@ class TseAdminRoutesTest {
     inner class ListTransactions {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/tse/transactions")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }

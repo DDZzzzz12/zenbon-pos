@@ -6,6 +6,7 @@ import org.example.project.core.domain.enums.tse.TseEntityType
 import org.example.project.core.domain.enums.tse.TseLateSigningReason
 import org.example.project.core.domain.enums.tse.TseSigningStatus
 import org.example.project.features.tse.data.service.TseSigningRetryService
+import org.example.project.features.tse.domain.models.TseEnqueueRequest
 import org.example.project.features.tse.domain.service.TseSigningQueueService
 import org.junit.jupiter.api.Test
 import java.util.concurrent.atomic.AtomicInteger
@@ -72,6 +73,8 @@ class TseSigningRetryServiceNachsignierenTest {
             reasonText: String,
             openTseTransactionNumber: Long?,
         ): TseSigningQueueDto.QueueEntryResponseDto = throw NotImplementedError()
+
+        override fun enqueueInTransaction(request: TseEnqueueRequest): TseSigningQueueDto.QueueEntryResponseDto = throw NotImplementedError()
 
         override suspend fun processEntry(queueEntryId: Long): TseSigningQueueDto.QueueEntryResponseDto = throw NotImplementedError()
 

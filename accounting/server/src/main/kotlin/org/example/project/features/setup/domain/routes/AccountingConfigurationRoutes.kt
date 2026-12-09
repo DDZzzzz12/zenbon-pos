@@ -21,12 +21,10 @@ import org.example.project.core.domain.enums.setting.RestoredPathSetting
 import org.example.project.core.error.FieldError
 import org.example.project.core.error.PosErrorCode
 import org.example.project.features.backup.domain.service.RestoredPathReviewService
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.database.tables.ConfigKey
+import org.example.project.features.setup.domain.service.AccountingConfigurationService
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.utils.FileSystemUtils
 import org.example.project.utils.OsUtils
-import org.example.project.utils.dbQuery
 import org.koin.ktor.ext.inject
 import org.slf4j.LoggerFactory
 import java.io.File
@@ -38,7 +36,7 @@ private val logger = LoggerFactory.getLogger("AccountingConfigurationRoutes")
  * document storage. Same paths and handlers as before the split of `ConfigurationRoutes`.
  */
 fun Route.accountingConfigurationRoutes() {
-    val configRepository by inject<ConfigurationRepository>()
+    val configService by inject<AccountingConfigurationService>()
     val configManager by inject<IShopConfigurationManager>()
     // A DATEV path stored here may replace a restored path still awaiting review (NOTE-a).
     val restoredPathReview by inject<RestoredPathReviewService>()
@@ -185,22 +183,7 @@ fun Route.accountingConfigurationRoutes() {
                     )
 
                 // Save the configuration
-                dbQuery {
-                    configRepository.setSetting(
-                        shopId = shopId,
-                        configKey = ConfigKey.DATEV_XML_CONFIG,
-                        value = configJson,
-                        description = "DATEV XML Schnittstelle configuration",
-                    )
-                    // Sammeldebitor lives in its own flat setting (read by the AR export via
-                    // getDatevArSammeldebitor), not inside the DATEV_XML_CONFIG blob. Blank = unconfigured.
-                    configRepository.setSetting(
-                        shopId = shopId,
-                        configKey = ConfigKey.DATEV_AR_SAMMELDEBITOR,
-                        value = request.sammeldebitor.trim(),
-                        description = "DATEV Debitoren-Sammeldebitor (Personenkonto)",
-                    )
-                }
+                configService.saveDatevXmlConfig(shopId, configJson, request.sammeldebitor.trim())
 
                 // Force refresh of configuration cache
                 configManager.refreshConfiguration()
@@ -286,14 +269,10 @@ fun Route.accountingConfigurationRoutes() {
                     }
                 val errors = request.validate()
                 if (errors.isNotEmpty()) throw invalidDatevAccountMapping(errors)
-                dbQuery {
-                    configRepository.setSetting(
-                        shopId = shopId,
-                        configKey = ConfigKey.DATEV_ACCOUNT_MAPPING,
-                        value = Json.encodeToString(DatevAccountMappingDto.MappingDto.serializer(), request),
-                        description = "DATEV account mapping (Kassenbuch line kinds)",
-                    )
-                }
+                configService.saveDatevAccountMapping(
+                    shopId,
+                    Json.encodeToString(DatevAccountMappingDto.MappingDto.serializer(), request),
+                )
                 configManager.refreshConfiguration()
                 logger.info("Updated DATEV account mapping for shopId: $shopId (kontenrahmen=${request.kontenrahmen})")
                 call.respond(
@@ -331,10 +310,7 @@ fun Route.accountingConfigurationRoutes() {
                     val additionalTypes = configManager.getAdditionalDocumentTypes()
 
                     // Get max upload size from config
-                    val configJson =
-                        dbQuery {
-                            configRepository.getSetting(shopId, ConfigKey.DOCUMENT_STORAGE_CONFIG.key)
-                        }
+                    val configJson = configService.documentStorageConfig(shopId)
                     val maxUploadSizeMb =
                         configJson
                             ?.jsonObject
@@ -437,14 +413,7 @@ fun Route.accountingConfigurationRoutes() {
                         )
 
                     // Save the configuration
-                    dbQuery {
-                        configRepository.setSetting(
-                            shopId = shopId,
-                            configKey = ConfigKey.DOCUMENT_STORAGE_CONFIG,
-                            value = configJson,
-                            description = "Document storage configuration: storage path, upload limits, and additional document types",
-                        )
-                    }
+                    configService.saveDocumentStorageConfig(shopId, configJson)
 
                     // Force refresh of configuration cache
                     configManager.refreshConfiguration()

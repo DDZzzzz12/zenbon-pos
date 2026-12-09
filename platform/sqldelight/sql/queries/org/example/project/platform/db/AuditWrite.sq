@@ -1,0 +1,22 @@
+-- Write side of the audit trail: entry_log (EntryLogTable) and transaction_audit_log
+-- (TransactionAuditLogTable). Shared SQL: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). Exposed
+-- quotes "type" and "timestamp", so they are quoted here too. The generated id is read back with
+-- EngineSql.lastInsertId() in the same transaction: shared SQL has no RETURNING.
+
+insertEntryLog:
+INSERT INTO entry_log ("type", operation, entity_id, entity_name, message, employee_id, created_at)
+VALUES (:type, :operation, :entityId, :entityName, :message, :employeeId, :createdAt);
+
+insertTransactionAudit:
+INSERT INTO transaction_audit_log (
+    transaction_id, employee_id, employee_number, authorization_type, authorizing_manager_id,
+    authorizing_manager_name, operation, entity_type, entity_id, entity_name, before_state, after_state,
+    changes_summary, device_id, ip_address, reason, amount_impact, currency_code, metadata, "timestamp",
+    fiscal_record_id, trace_id, created_at
+)
+VALUES (
+    :transactionId, :employeeId, :employeeNumber, :authorizationType, :authorizingManagerId,
+    :authorizingManagerName, :operation, :entityType, :entityId, :entityName, :beforeState, :afterState,
+    :changesSummary, :deviceId, :ipAddress, :reason, :amountImpact, :currencyCode, :metadata, :timestamp,
+    :fiscalRecordId, :traceId, :createdAt
+);

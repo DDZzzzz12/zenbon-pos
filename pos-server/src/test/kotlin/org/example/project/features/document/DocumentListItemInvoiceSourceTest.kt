@@ -1,13 +1,16 @@
 package org.example.project.features.document
 
 import org.example.project.core.domain.dto.document.DocumentDto
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
 import org.example.project.features.document.domain.service.DocumentManagementService
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.documents.bankStatementMetadata
+import org.example.project.testutils.seed.documents.createDocument
+import org.example.project.testutils.seed.documents.invoice
+import org.example.project.testutils.seed.documents.legacyInvoiceMetadata
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
@@ -33,17 +36,18 @@ import kotlin.test.assertNull
  * 3. the bank-statement columns are untouched. Bank statements still write legacy metadata and have
  *    no normalized write path, so repointing that leg would blank every bank-statement row.
  */
+@Tag("testdb")
 @DisplayName("Document list — flattened invoice columns read the normalized model")
 class DocumentListItemInvoiceSourceTest {
     private lateinit var adminId: UUID
-    private val repo = DocumentRepositoryImpl()
+    private lateinit var repo: TestSeed
 
     private fun document(
         filename: String,
         fileType: String = "INVOICE",
     ): Long =
         repo
-            .create(
+            .createDocument(
                 filename = filename,
                 fileType = fileType,
                 filePath = "/nonexistent/$filename",
@@ -52,7 +56,7 @@ class DocumentListItemInvoiceSourceTest {
                 uploadedBy = adminId,
                 contentHash = "hash-${System.nanoTime()}",
                 mediaType = "application/pdf",
-            ).id.value
+            ).id
 
     private fun documentService(): DocumentManagementService = GlobalContext.get().get()
 
@@ -65,23 +69,22 @@ class DocumentListItemInvoiceSourceTest {
     @Test
     fun `an invoice that exists only on the new model populates the list columns`() {
         var documentId = 0L
-        testApp(
-            setupData = {
-                adminId = TestData.createAdmin().id.value
-                transaction {
-                    documentId = document("nur-neues-modell.pdf")
-                    repo.createInvoice(
-                        sourceDocumentId = documentId,
-                        invoiceNumber = "RE-NEUMODELL-1",
-                        issueDate = kotlinx.datetime.LocalDateTime.parse("2026-03-14T00:00:00"),
-                        currency = "EUR",
-                        sellerName = "Nur Neues Modell GmbH",
-                        paymentIban = "DE02120300000000202051",
-                        taxInclusiveTotal = BigDecimal("238.00"),
-                    )
-                }
+        testDbApp(
+            setupData = { db ->
+                repo = db.seed
+                adminId = db.seed.admin().id
+                documentId = document("nur-neues-modell.pdf")
+                repo.invoice(
+                    sourceDocumentId = documentId,
+                    invoiceNumber = "RE-NEUMODELL-1",
+                    issueDate = kotlinx.datetime.LocalDateTime.parse("2026-03-14T00:00:00"),
+                    currency = "EUR",
+                    sellerName = "Nur Neues Modell GmbH",
+                    paymentIban = "DE02120300000000202051",
+                    taxInclusiveTotal = BigDecimal("238.00"),
+                )
             },
-        ) { _ ->
+        ) { _, db ->
             val item = listItem(documentId)
             assertEquals("238.00", item.amount, "amount must come from InvoiceTable.taxInclusiveTotal")
             assertEquals("2026-03-14T00:00", item.date, "date must come from InvoiceTable.issueDate")
@@ -95,28 +98,27 @@ class DocumentListItemInvoiceSourceTest {
     @Test
     fun `the normalized invoice wins over a legacy metadata row for the same document`() {
         var documentId = 0L
-        testApp(
-            setupData = {
-                adminId = TestData.createAdmin().id.value
-                transaction {
-                    documentId = document("beides-vorhanden.pdf")
-                    repo.createInvoiceMetadata(
-                        documentId = documentId,
-                        vendorName = "Alt Legacy GmbH",
-                        invoiceNumber = "RE-ALT",
-                        grossAmount = BigDecimal("11.11"),
-                        currency = "EUR",
-                    )
-                    repo.createInvoice(
-                        sourceDocumentId = documentId,
-                        invoiceNumber = "RE-NEU",
-                        sellerName = "Neu Normalisiert GmbH",
-                        currency = "EUR",
-                        taxInclusiveTotal = BigDecimal("222.22"),
-                    )
-                }
+        testDbApp(
+            setupData = { db ->
+                repo = db.seed
+                adminId = db.seed.admin().id
+                documentId = document("beides-vorhanden.pdf")
+                repo.legacyInvoiceMetadata(
+                    documentId = documentId,
+                    vendorName = "Alt Legacy GmbH",
+                    invoiceNumber = "RE-ALT",
+                    grossAmount = BigDecimal("11.11"),
+                    currency = "EUR",
+                )
+                repo.invoice(
+                    sourceDocumentId = documentId,
+                    invoiceNumber = "RE-NEU",
+                    sellerName = "Neu Normalisiert GmbH",
+                    currency = "EUR",
+                    taxInclusiveTotal = BigDecimal("222.22"),
+                )
             },
-        ) { _ ->
+        ) { _, db ->
             val item = listItem(documentId)
             assertEquals(
                 "Neu Normalisiert GmbH",
@@ -131,21 +133,20 @@ class DocumentListItemInvoiceSourceTest {
     @Test
     fun `a document with no invoice at all still falls back to its legacy row`() {
         var documentId = 0L
-        testApp(
-            setupData = {
-                adminId = TestData.createAdmin().id.value
-                transaction {
-                    documentId = document("nur-legacy.pdf")
-                    repo.createInvoiceMetadata(
-                        documentId = documentId,
-                        vendorName = "Nur Legacy GmbH",
-                        invoiceNumber = "RE-NUR-ALT",
-                        grossAmount = BigDecimal("33.33"),
-                        currency = "EUR",
-                    )
-                }
+        testDbApp(
+            setupData = { db ->
+                repo = db.seed
+                adminId = db.seed.admin().id
+                documentId = document("nur-legacy.pdf")
+                repo.legacyInvoiceMetadata(
+                    documentId = documentId,
+                    vendorName = "Nur Legacy GmbH",
+                    invoiceNumber = "RE-NUR-ALT",
+                    grossAmount = BigDecimal("33.33"),
+                    currency = "EUR",
+                )
             },
-        ) { _ ->
+        ) { _, db ->
             val item = listItem(documentId)
             assertEquals(
                 "Nur Legacy GmbH",
@@ -159,21 +160,20 @@ class DocumentListItemInvoiceSourceTest {
     @Test
     fun `bank statement columns still read the legacy bank metadata`() {
         var documentId = 0L
-        testApp(
-            setupData = {
-                adminId = TestData.createAdmin().id.value
-                transaction {
-                    documentId = document("kontoauszug.pdf", fileType = "BANK_STATEMENT")
-                    repo.createBankStatementMetadata(
-                        documentId = documentId,
-                        bankName = "Sparkasse Musterstadt",
-                        statementNumber = "2026/03",
-                        statementDate = kotlinx.datetime.LocalDateTime.parse("2026-03-31T00:00:00"),
-                        closingBalance = BigDecimal("1234.56"),
-                    )
-                }
+        testDbApp(
+            setupData = { db ->
+                repo = db.seed
+                adminId = db.seed.admin().id
+                documentId = document("kontoauszug.pdf", fileType = "BANK_STATEMENT")
+                repo.bankStatementMetadata(
+                    documentId = documentId,
+                    bankName = "Sparkasse Musterstadt",
+                    statementNumber = "2026/03",
+                    statementDate = kotlinx.datetime.LocalDateTime.parse("2026-03-31T00:00:00"),
+                    closingBalance = BigDecimal("1234.56"),
+                )
             },
-        ) { _ ->
+        ) { _, db ->
             val item = listItem(documentId)
             assertEquals("Sparkasse Musterstadt", item.bankName)
             assertEquals("1234.56", item.closingBalance)

@@ -17,13 +17,13 @@ import org.example.project.core.domain.dto.document.DocumentSummaryDto
 import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchLineKind
 import org.example.project.core.utils.datev.VatRateNormalizer
-import org.example.project.features.kassenbuch.database.tables.KassenbuchHeaderTable
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.kassenbuch.domain.models.KassenbuchLineItem
+import org.example.project.features.kassenbuch.domain.KassenbuchDatevText
+import org.example.project.features.kassenbuch.domain.models.KassenbuchEntryView
+import org.example.project.features.kassenbuch.domain.models.KassenbuchHeaderRecord
+import org.example.project.features.kassenbuch.domain.models.KassenbuchLineItemRecord
 import org.example.project.utils.formatter.currentTimeStamp
 import org.example.project.utils.formatter.formatVorzBetragForDatev
 import org.example.project.utils.formatter.toDecimalString
-import org.jetbrains.exposed.v1.core.eq
 import org.slf4j.LoggerFactory
 import java.math.BigDecimal
 
@@ -34,33 +34,80 @@ import java.math.BigDecimal
 private val mapperLogger = LoggerFactory.getLogger("KassenbuchMapper")
 
 /**
- * Converts a KassenbuchHeader entity to a KassenbuchEntryResponseDto.
+ * Converts a [KassenbuchEntryView] to a grouped summary DTO, for list/card displays where grouped multi-VAT entries
+ * are shown. Reads only the view, so it needs no transaction.
  *
- * Use this for detailed views and export operations where all fields are needed.
- * Includes TSE (Technical Security Element) data for German fiscal compliance.
- * Uses the first line item for amount/VAT fields.
- *
- * @receiver KassenbuchHeader entity to convert
- * @return KassenbuchEntryResponseDto for API response
+ * @param currency Shop's configured ISO 4217 code, resolved once per request by the calling
+ *   service. Required rather than defaulted so a mapper can never silently fall back to "EUR".
  */
-fun KassenbuchHeader.toKassenbuchEntryResponseDto(): KassenbuchDto.KassenbuchEntryResponseDto {
-    // Extract TSE data if available
-    val tse = tseTransaction
+fun KassenbuchEntryView.toGroupedSummaryDto(currency: String): KassenbuchDto.KassenbuchGroupedSummaryDto =
+    groupedSummaryDto(header, lines, employeeNumber, paymentTypeNames, currency)
 
+/**
+ * The grouped summary DTO of one entry, from its records: the body behind `toGroupedSummaryDto`.
+ * [paymentTypeNames] names the payment type of each line that carries one, by id.
+ */
+private fun groupedSummaryDto(
+    header: KassenbuchHeaderRecord,
+    lines: List<KassenbuchLineItemRecord>,
+    employeeNumber: String,
+    paymentTypeNames: Map<Long, String>,
+    currency: String,
+): KassenbuchDto.KassenbuchGroupedSummaryDto {
+    // Convert line items to DTOs
+    val lineItemDtos =
+        lines.map { lineItem ->
+            KassenbuchDto.KassenbuchEntryLineItemDto(
+                id = lineItem.id,
+                vorzBetrag = lineItem.vorzBetrag.toDecimalString(),
+                ustSatz = lineItem.ustSatz,
+                belegtext = KassenbuchDatevText.effectiveBelegtext(header, lineItem),
+                kind = lineItem.kind,
+                paymentTypeName = lineItem.paymentTypeId?.let { paymentTypeNames[it] },
+            )
+        }
+
+    return KassenbuchDto.KassenbuchGroupedSummaryDto(
+        headerId = header.id,
+        cashBookId = header.cashBookId,
+        belegNr = header.belegNr,
+        entryType = header.entryType,
+        belegtext = header.belegtext,
+        belegDatum = header.belegDatum,
+        waehrung = header.waehrung,
+        // toPlainString(), never toString(): BigDecimal.toString() emits scientific notation
+        // for small values ("1E-7"), which Decimal.parse rejects by design.
+        totalAmount = header.totalAmount.toPlainString(),
+        lineItems = lineItemDtos,
+        currentBalance = header.currentBalance.toPlainString(),
+        employeeNumber = employeeNumber,
+        isLocked = header.isLocked,
+        createdAt = header.createdAt.toString(),
+        hasLinkedDocuments = header.hasLinkedDocument(),
+        linkedDocumentCount = header.linkedDocumentCount(),
+        currency = currency,
+    )
+}
+
+/**
+ * Converts a [KassenbuchEntryView] to a KassenbuchEntryResponseDto, for detailed views and export operations where
+ * all fields are needed. Includes the TSE data. Uses the first line for the amount/VAT fields. Reads only the view.
+ */
+fun KassenbuchEntryView.toKassenbuchEntryResponseDto(): KassenbuchDto.KassenbuchEntryResponseDto {
     // Use first line item for legacy single-entry response
-    val firstLineItem = lineItems.firstOrNull()
+    val firstLineItem = lines.firstOrNull()
 
     return KassenbuchDto.KassenbuchEntryResponseDto(
-        id = id.value,
-        shopId = shop.id.value,
-        entryType = entryType,
-        currentBalance = currentBalance.toDecimalString(),
+        id = header.id,
+        shopId = header.shopId,
+        entryType = header.entryType,
+        currentBalance = header.currentBalance.toDecimalString(),
         // DATEV Fields
-        waehrung = waehrung,
-        vorzBetrag = firstLineItem?.vorzBetrag?.toDecimalString() ?: totalAmount.toDecimalString(),
-        belegNr = belegNr,
-        belegDatum = belegDatum,
-        belegtext = belegtext,
+        waehrung = header.waehrung,
+        vorzBetrag = firstLineItem?.vorzBetrag?.toDecimalString() ?: header.totalAmount.toDecimalString(),
+        belegNr = header.belegNr,
+        belegDatum = header.belegDatum,
+        belegtext = header.belegtext,
         // Legacy single-entry projection: the FIRST line's rate stands in for the whole entry, which
         // is only ever right for a single-line entry. On a Z-Bon closing whose only line is the
         // non-taxable Trinkgeld line (a day with a tip and no taxable turnover) this reads "0" —
@@ -69,155 +116,100 @@ fun KassenbuchHeader.toKassenbuchEntryResponseDto(): KassenbuchDto.KassenbuchEnt
         // for exactly the reason it exists: a non-taxable tip is not zero-RATED turnover. Display
         // only — every fiscal consumer reads the line items, not this field.
         uStSatz = firstLineItem?.ustSatz,
-        bu = bu,
-        gegenkonto = gegenkonto,
-        kost1 = kost1,
-        kost2 = kost2,
+        bu = header.bu,
+        gegenkonto = header.gegenkonto,
+        kost1 = header.kost1,
+        kost2 = header.kost2,
         kostmenge = firstLineItem?.kostmenge?.toString(),
         skonto = firstLineItem?.skonto?.toString(),
-        nachricht = nachricht,
-        isLocked = isLocked,
+        nachricht = header.nachricht,
+        isLocked = header.isLocked,
         // System Fields
-        employeeNumber = employee.employeeNumber,
-        createdAt = createdAt.toString(),
+        employeeNumber = employeeNumber,
+        createdAt = header.createdAt.toString(),
         // TSE Integration Fields (KassenSichV compliance)
-        tseTransactionId = tse?.id?.value,
+        tseTransactionId = tse?.id,
         tseSignature = tse?.signature,
         tseTransactionNumber = tse?.transactionNumber,
         tseSignedAt = tse?.endTime?.toString(),
         // DATEV Export Fields
-        datevAmountString = formatVorzBetragForDatev(firstLineItem?.vorzBetrag ?: totalAmount),
-        datevDateString = getDatevDateString(),
-        formattedBookingText = getFormattedBookingText(),
-        canBeExported = canBeExported(),
-        datevExportLine = toDatevExportLines().firstOrNull() ?: "",
-        lateBookingReason = lateBookingReason,
+        datevAmountString = formatVorzBetragForDatev(firstLineItem?.vorzBetrag ?: header.totalAmount),
+        datevDateString = KassenbuchDatevText.datevDateString(header),
+        formattedBookingText = KassenbuchDatevText.formattedBookingText(header),
+        canBeExported = KassenbuchDatevText.canBeExported(this),
+        datevExportLine = KassenbuchDatevText.datevExportLines(this).firstOrNull() ?: "",
+        lateBookingReason = header.lateBookingReason,
     )
 }
 
 /**
- * Converts a KassenbuchHeader entity to a grouped summary DTO.
+ * Converts a [KassenbuchEntryView] to a full grouped detail DTO, for dialog displays where complete DATEV and TSE
+ * fields are needed. Reads only the view; the transfer counter-leg is chosen from the view's
+ * [KassenbuchEntryView.transferSiblingIds] by [counterpartyHeaderIdOrNull], which warns on a broken pairing.
  *
- * Use this for list/card displays where grouped multi-VAT entries are shown.
- *
- * Reads lazy Exposed references (`cashBook`, `employee`, `lineItems`) and must therefore be called
- * inside `dbQuery {}` / `transaction {}`.
- *
- * @receiver KassenbuchHeader entity to convert
- * @param currency Shop's configured ISO 4217 code, resolved once per request by the calling
- *   service. Required rather than defaulted so a mapper can never silently fall back to "EUR".
- * @return KassenbuchGroupedSummaryDto for list display
- */
-fun KassenbuchHeader.toGroupedSummaryDto(currency: String): KassenbuchDto.KassenbuchGroupedSummaryDto {
-    // Convert line items to DTOs
-    val lineItemDtos =
-        lineItems.map { lineItem ->
-            KassenbuchDto.KassenbuchEntryLineItemDto(
-                id = lineItem.id.value,
-                vorzBetrag = lineItem.vorzBetrag.toDecimalString(),
-                ustSatz = lineItem.ustSatz,
-                belegtext = lineItem.getEffectiveBelegtext(),
-                kind = lineItem.kind,
-                paymentTypeName = lineItem.paymentType?.name,
-            )
-        }
-
-    return KassenbuchDto.KassenbuchGroupedSummaryDto(
-        headerId = id.value,
-        // Lazy Exposed reference — like employee/lineItems below, this requires the ambient
-        // transaction every caller of this mapper already provides.
-        cashBookId = cashBook.id.value,
-        belegNr = belegNr,
-        entryType = entryType,
-        belegtext = belegtext,
-        belegDatum = belegDatum,
-        waehrung = waehrung,
-        // toPlainString(), never toString(): BigDecimal.toString() emits scientific notation
-        // for small values ("1E-7"), which Decimal.parse rejects by design.
-        totalAmount = totalAmount.toPlainString(),
-        lineItems = lineItemDtos,
-        currentBalance = currentBalance.toPlainString(),
-        employeeNumber = employee.employeeNumber,
-        isLocked = isLocked,
-        createdAt = createdAt.toString(),
-        hasLinkedDocuments = hasLinkedDocument(),
-        linkedDocumentCount = getLinkedDocumentCount(),
-        currency = currency,
-    )
-}
-
-/**
- * Converts a KassenbuchHeader entity to a full grouped detail DTO.
- *
- * Use this for dialog displays where complete DATEV and TSE fields are needed.
- *
- * @receiver KassenbuchHeader entity to convert
  * @param currency Shop's configured ISO 4217 code, resolved once per request by the calling
  *   service. Required rather than defaulted so a mapper can never silently fall back to "EUR".
  * @param linkedDocument The linked document's summary (`KassenbuchDocuments.linkedDocumentOf`), or null.
  *   Required for the same reason: a default would silently drop the attachment from the detail.
- * @return KassenbuchGroupedDetailDto for detail dialog
  */
-fun KassenbuchHeader.toGroupedDetailDto(
+fun KassenbuchEntryView.toGroupedDetailDto(
     currency: String,
     linkedDocument: DocumentSummaryDto?,
     alreadyReversed: Boolean = false,
 ): KassenbuchDto.KassenbuchGroupedDetailDto {
-    // Extract TSE data if available
-    val tse = tseTransaction
-
     // Convert line items to detail DTOs
     val lineItemDtos =
-        lineItems.map { lineItem ->
-            lineItem.toLineItemDetailDto()
+        lines.map { lineItem ->
+            lineItem.toLineItemDetailDto(header, lineItem.paymentTypeId?.let { paymentTypeNames[it] })
         }
 
     return KassenbuchDto.KassenbuchGroupedDetailDto(
-        headerId = id.value,
-        belegNr = belegNr,
-        entryType = entryType,
-        belegtext = belegtext,
-        belegDatum = belegDatum,
-        waehrung = waehrung,
-        // toPlainString(), never toString() — see toGroupedSummaryDto.
-        totalAmount = totalAmount.toPlainString(),
-        currentBalance = currentBalance.toPlainString(),
-        employeeNumber = employee.employeeNumber,
-        isLocked = isLocked,
-        createdAt = createdAt.toString(),
+        headerId = header.id,
+        belegNr = header.belegNr,
+        entryType = header.entryType,
+        belegtext = header.belegtext,
+        belegDatum = header.belegDatum,
+        waehrung = header.waehrung,
+        // toPlainString(), never toString() — see groupedSummaryDto.
+        totalAmount = header.totalAmount.toPlainString(),
+        currentBalance = header.currentBalance.toPlainString(),
+        employeeNumber = employeeNumber,
+        isLocked = header.isLocked,
+        createdAt = header.createdAt.toString(),
         // Full DATEV fields
-        bu = bu,
-        gegenkonto = gegenkonto,
-        kost1 = kost1,
-        kost2 = kost2,
-        nachricht = nachricht,
+        bu = header.bu,
+        gegenkonto = header.gegenkonto,
+        kost1 = header.kost1,
+        kost2 = header.kost2,
+        nachricht = header.nachricht,
         // TSE fields
-        tseTransactionId = tse?.id?.value,
+        tseTransactionId = tse?.id,
         tseSignature = tse?.signature,
         tseTransactionNumber = tse?.transactionNumber,
         tseSignedAt = tse?.endTime?.toString(),
         // Line items
         lineItems = lineItemDtos,
         // Linked documents
-        hasLinkedDocuments = hasLinkedDocument(),
-        linkedDocumentCount = getLinkedDocumentCount(),
+        hasLinkedDocuments = header.hasLinkedDocument(),
+        linkedDocumentCount = header.linkedDocumentCount(),
         linkedDocument = linkedDocument,
-        correctsHeaderId = correctsHeader?.id?.value,
-        correctsBelegNr = correctsHeader?.belegNr,
-        correctionRole = correctionRole,
+        correctsHeaderId = correctedHeader?.id,
+        correctsBelegNr = correctedHeader?.belegNr,
+        correctionRole = header.correctionRole,
         alreadyReversed = alreadyReversed,
-        isZbonAggregate = isZbonAggregate,
-        lateBookingReason = lateBookingReason,
+        isZbonAggregate = header.isZbonAggregate,
+        lateBookingReason = header.lateBookingReason,
         currency = currency,
         // Transfer link — see counterpartyHeaderIdOrNull for what null means here.
-        transferId = transferId,
+        transferId = header.transferId,
         counterpartyHeaderId = counterpartyHeaderIdOrNull(),
         counterpartyBookName = counterpartyBook?.name,
     )
 }
 
 /**
- * The id of the other leg of this header's transfer, or `null` when there is no unambiguous one.
+ * The id of the other leg of this entry's transfer, or `null` when there is no unambiguous one: the record twin of
+ * the former entity `counterpartyHeaderIdOrNull`, with the same rule and the same WARN on [mapperLogger].
  *
  * A transfer is written as exactly two headers sharing one `transfer_id`
  * (`CashBookTransferServiceImpl.createTransfer`), so the sibling set is expected to hold exactly one
@@ -227,19 +219,13 @@ fun KassenbuchHeader.toGroupedDetailDto(
  *   leg to open would present one arbitrary half of it as *the* counter-booking.
  *
  * Both are logged at WARN because either means the transfer pairing is broken, and neither should
- * ever be reached in a healthy ledger.
- *
- * Reads the DB, so it inherits the same constraint as the rest of [toGroupedDetailDto]: callers are
- * already inside `dbQuery`/`transaction`.
+ * ever be reached in a healthy ledger. It runs only when the detail DTO is built, as it always did, so a list read
+ * of the same entry logs nothing.
  */
-private fun KassenbuchHeader.counterpartyHeaderIdOrNull(): Long? {
-    val transfer = transferId ?: return null
-    val selfId = id.value
-    val siblingIds =
-        KassenbuchHeader
-            .find { KassenbuchHeaderTable.transferId eq transfer }
-            .map { it.id.value }
-            .filter { it != selfId }
+private fun KassenbuchEntryView.counterpartyHeaderIdOrNull(): Long? {
+    val transfer = header.transferId ?: return null
+    val selfId = header.id
+    val siblingIds = transferSiblingIds
 
     if (siblingIds.size != 1) {
         mapperLogger.warn(
@@ -255,16 +241,15 @@ private fun KassenbuchHeader.counterpartyHeaderIdOrNull(): Long? {
 }
 
 /**
- * Converts a KassenbuchLineItem entity to a detail DTO.
- *
- * Includes all per-line fields and the DATEV export line.
- *
- * @receiver KassenbuchLineItem entity to convert
- * @return KassenbuchLineItemDetailDto for detail display
+ * Converts a line record of [header] to a detail DTO: every per-line field and the line's DATEV export line.
+ * [paymentTypeName] is the name of the line's payment type, null when it has none.
  */
-fun KassenbuchLineItem.toLineItemDetailDto(): KassenbuchDto.KassenbuchLineItemDetailDto =
+fun KassenbuchLineItemRecord.toLineItemDetailDto(
+    header: KassenbuchHeaderRecord,
+    paymentTypeName: String?,
+): KassenbuchDto.KassenbuchLineItemDetailDto =
     KassenbuchDto.KassenbuchLineItemDetailDto(
-        id = id.value,
+        id = id,
         lineNumber = lineNumber,
         vorzBetrag = vorzBetrag.toDecimalString(),
         ustSatz = ustSatz,
@@ -273,9 +258,15 @@ fun KassenbuchLineItem.toLineItemDetailDto(): KassenbuchDto.KassenbuchLineItemDe
         skonto = skonto?.toString(),
         subBalance = subBalance.toDecimalString(),
         kind = kind,
-        paymentTypeName = paymentType?.name,
-        datevExportLine = toDatevExportLine(),
+        paymentTypeName = paymentTypeName,
+        datevExportLine = KassenbuchDatevText.datevExportLine(header, this),
     )
+
+/** Whether the entry has a linked document (the rule the entity mapper used). */
+private fun KassenbuchHeaderRecord.hasLinkedDocument(): Boolean = linkedDocumentId != null
+
+/** 1 when the entry has a linked document, else 0 (the rule the entity mapper used). */
+private fun KassenbuchHeaderRecord.linkedDocumentCount(): Int = if (linkedDocumentId != null) 1 else 0
 
 /**
  * Converts a CreateKassenbuchEntryRequestDto with a specific EntryLineDto to KassenbuchData.

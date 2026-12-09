@@ -1,7 +1,7 @@
 /**
- * Voucher entity to DTO mapping functions.
+ * Voucher record to DTO mapping functions.
  *
- * Provides conversion methods for Voucher entities to their corresponding DTOs
+ * Provides conversion methods for voucher records to their corresponding DTOs
  * for API responses and data transfer operations. Handles voucher data transformation
  * including value calculations and redemption status.
  *
@@ -11,29 +11,29 @@
 package org.example.project.features.voucher.mapper
 
 import org.example.project.core.domain.dto.voucher.VoucherDto
-import org.example.project.features.voucher.domain.models.Voucher
+import org.example.project.features.voucher.domain.models.VoucherRecord
 import org.example.project.utils.formatter.formatDecimal
+import org.example.project.utils.toBigDecimal
 
 /**
- * Converts Voucher entity to VoucherResponseDto.
- *
- * Handles both system-generated vouchers (with orderItem) and legacy vouchers (without orderItem).
+ * Converts a [VoucherRecord] to its response. [employeeNumber] is the issuing employee's number (resolved
+ * from [VoucherRecord.employeeId] by the caller); a voucher whose line reaches no employee cannot be listed.
  */
-fun Voucher.toResponse(
+fun VoucherRecord.toResponse(
+    employeeNumber: String?,
     tableSessionId: Long? = null,
-    currency: String = "EUR",
+    currency: String,
 ): VoucherDto.VoucherResponseDto {
-    val orderItem = this.orderItem
-    val employeeNumber = orderItem.getEmployee().employeeNumber
+    requireNotNull(employeeNumber) { "Cannot determine employee: order, bill, and duplicatedFromBill are all null" }
     return VoucherDto.VoucherResponseDto(
-        id = this.id.value,
+        id = this.id,
         sessionId = tableSessionId,
         voucherNumber = this.voucherNumber,
-        orderItemId = orderItem.id.value,
+        orderItemId = this.orderItemId,
         employeeNumber = employeeNumber,
-        originalValue = formatDecimal(this.originalValue),
-        remainingValue = formatDecimal(this.remainingValue),
-        totalRedeemed = formatDecimal(this.totalRedeemed),
+        originalValue = formatDecimal(this.originalValue.toBigDecimal()),
+        remainingValue = formatDecimal(this.remainingValue.toBigDecimal()),
+        totalRedeemed = formatDecimal(this.totalRedeemed.toBigDecimal()),
         isFullyRedeemed = this.isFullyRedeemed,
         createdAt = this.createdAt.toString(),
         fullyRedeemedAt = this.fullyRedeemedAt?.toString(),

@@ -6,62 +6,86 @@ import io.ktor.http.*
 import io.ktor.server.application.*
 import io.ktor.server.auth.*
 import io.ktor.server.auth.jwt.*
+import kotlinx.coroutines.CancellationException
+import org.example.project.core.domain.dto.employee.EmployeeDto
 import org.example.project.core.domain.enums.employee.EmployeeRole
 import org.example.project.core.security.JwtConfig
 import org.example.project.core.security.TokenClaims
-import org.example.project.features.employee.data.repository.EmployeeRepositoryImpl
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
+import org.example.project.db.Transactor
+import org.example.project.features.employee.domain.models.EmployeeRecord
+import org.example.project.features.employee.domain.repository.EmployeeRepository
 import org.example.project.features.terminal.domain.TerminalEmployee
-import org.example.project.utils.dbQuery
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.dao.*
+import org.example.project.utils.formatter.hashPassword
+import org.koin.java.KoinJavaComponent.inject
 import org.slf4j.LoggerFactory
+import java.util.UUID
 import kotlin.time.ExperimentalTime
 import kotlin.time.Instant
 
 private val logger = LoggerFactory.getLogger("Security")
 
 /**
- * Creates a development user with full permissions.
+ * The development user named [username], created on first use.
  *
  * **IMPORTANT:** This should only be called in development mode.
- * Creates an admin user with all permissions for testing purposes.
  *
  * @param username Username for the dev user
- * @return Created Employee entity or null if creation fails
+ * @return the dev user's record, or null if creation fails
  */
-private fun createDevUser(username: String): Employee? =
+private suspend fun findOrCreateDevUser(username: String): EmployeeRecord? {
+    val tx by inject<Transactor>(Transactor::class.java)
+    val employeeRepository by inject<EmployeeRepository>(EmployeeRepository::class.java)
+    return tx.run { employeeRepository.getEmployeeByUsername(username) }
+        ?: createDevUser(username, tx, employeeRepository)
+}
+
+/**
+ * Creates a development user with full permissions: an ADMIN in the ADMIN permission group.
+ *
+ * **IMPORTANT:** This should only be called in development mode.
+ *
+ * @param username Username for the dev user
+ * @return Created employee record or null if creation fails
+ */
+private suspend fun createDevUser(
+    username: String,
+    tx: Transactor,
+    employeeRepository: EmployeeRepository,
+): EmployeeRecord? =
     try {
         logger.info("Development mode: Creating dev user '$username' with ADMIN role and all permissions")
 
-        // Find the highest employee number to generate a unique one
         val newEmployeeNumber = "DEV-001"
+        // Dev mode logs in without a password, so the account gets a random one nobody knows rather than
+        // an empty hash. Hashed BEFORE the transaction: bcrypt never runs inside one.
+        val passwordHash = hashPassword(UUID.randomUUID().toString())
 
         val devUser =
-            Employee.new {
-                this.username = username
-                this.employeeNumber = newEmployeeNumber
-                this.role = EmployeeRole.ADMIN
-                this.passwordHash = "" // No password needed in dev mode
-                this.pin = "0000" // Default PIN for dev
+            tx.run(write = true) {
+                // Re-checked inside the write: a concurrent first request may have created it meanwhile.
+                employeeRepository.getEmployeeByUsername(username)
+                    ?: employeeRepository
+                        .createEmployee(
+                            EmployeeDto.CreateEmployeeRequestDto(
+                                username = username,
+                                password = passwordHash,
+                                role = EmployeeRole.ADMIN.name,
+                                pin = "0000", // Default PIN for dev
+                            ),
+                            newEmployeeNumber,
+                        ).also { created ->
+                            // ...and put them IN the ADMIN group. Without a group the dev user holds NO
+                            // capabilities and every `Cap`-gated route answers 403 (`GroupCapabilityResolver`
+                            // fails closed by design). A role group's code IS the role name, which is what
+                            // makes this one call enough.
+                            employeeRepository.setPermissionGroupByCode(created.id, EmployeeRole.ADMIN.name)
+                        }
             }
 
-        // ...and put them IN the ADMIN group. `Employee.new` writes the row directly, and the only
-        // code that assigns a permission group is EmployeeRepositoryImpl — so without this the dev
-        // user held NO capabilities and every `Cap`-gated route answered 403.
-        //
-        // That is not a small window: Stage 1 turned ~181 previously-`Authenticated` rules into
-        // `Cap`, so dev mode authenticated you, logged "role=ADMIN", and then refused essentially
-        // the whole API. `GroupCapabilityResolver` fails closed by design, which is right — the
-        // missing piece was here.
-        //
-        // A role group's code IS the role name, which is what makes this one call enough.
-
-        EmployeeRepositoryImpl().setPermissionGroupByCode(devUser.id.value, EmployeeRole.ADMIN.name)
-
-        logger.info("Development user created: username=$username, employeeNumber=$newEmployeeNumber, role=ADMIN")
+        logger.info("Development user created: username=$username, employeeNumber=${devUser.employeeNumber}, role=ADMIN")
         devUser
+    } catch (e: CancellationException) {
+        throw e
     } catch (e: Exception) {
         logger.error("Failed to create development user '$username'", e)
         null
@@ -96,11 +120,7 @@ suspend fun ApplicationCall.getTokenClaims(): TokenClaims? {
             val username = userPrincipal?.name ?: "dev-user" // Default dev user
             logger.debug("No JWT principal, using dev mode with username: $username")
 
-            val user =
-                dbQuery {
-                    Employee.find { EmployeeTable.username eq username }.firstOrNull()
-                        ?: createDevUser(username)
-                }
+            val user = findOrCreateDevUser(username)
 
             return if (user != null) {
                 val devDeviceId = "dev-device-$username"
@@ -178,8 +198,10 @@ private suspend fun ApplicationCall.getDeviceTokenClaims(): TokenClaims? {
     // cap.clientId (TER-xxx) here would return null -> CARD_TERMINAL_NOT_FOUND.
     val deviceId = cap.deviceId ?: error("bound terminal ${cap.clientId} has no deviceId")
 
-    return dbQuery {
-        val employee = TerminalEmployee.requireRow()
+    val tx by inject<Transactor>(Transactor::class.java)
+    val employeeRepository by inject<EmployeeRepository>(EmployeeRepository::class.java)
+    return tx.run {
+        val employee = TerminalEmployee.requireRow(employeeRepository)
         TokenClaims(
             employeeId = employee.id.toString(),
             employeeNumber = employee.employeeNumber,

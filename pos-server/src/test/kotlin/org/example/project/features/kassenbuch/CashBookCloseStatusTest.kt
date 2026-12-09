@@ -1,20 +1,23 @@
 package org.example.project.features.kassenbuch
 
+import kotlinx.coroutines.runBlocking
 import kotlinx.datetime.LocalDate
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
+import kotlinx.datetime.LocalDateTime
+import org.example.project.features.kassenbuch.data.repository.CashBookCloseRepositoryImpl
+import org.example.project.features.kassenbuch.data.repository.CashBookRecordRepositoryImpl
+import org.example.project.features.kassenbuch.data.repository.ZBonCloseReaderImpl
 import org.example.project.features.kassenbuch.domain.CashBookCloseStatusResolver
 import org.example.project.features.kassenbuch.domain.CloseKind
-import org.example.project.features.kassenbuch.domain.models.CashBookClose
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.fiscalRows
+import org.example.project.testutils.seed.closing.kassensturz
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
+import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -24,51 +27,45 @@ import kotlin.test.assertNull
  *
  * Read-only: no test here writes through the resolver, only through fixtures it then reads back.
  */
+@Tag("testdb")
 class CashBookCloseStatusTest {
-    private lateinit var books: CashBookRepositoryImpl
-    private lateinit var shop: ShopInfo
-    private lateinit var employee: Employee
+    private lateinit var db: TestDbScope
+    private var shopId = 0L
+    private lateinit var employeeId: UUID
+    private val resolver by lazy {
+        CashBookCloseStatusResolver(
+            CashBookRecordRepositoryImpl(db.engine, ::currentTimeStamp),
+            CashBookCloseRepositoryImpl(db.engine),
+            ZBonCloseReaderImpl(db.engine),
+        )
+    }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
-        books = CashBookRepositoryImpl()
-        shop = TestData.createShopInfo()
-        employee = TestData.createAdmin()
+        db = TestDbScope.open()
+        shopId = db.seed.shop().shopId
+        employeeId = db.seed.admin().id
     }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
+
+    private fun <T> read(block: () -> T): T = runBlocking { db.engine.transactor.run(block = block) }
 
     private fun seedKassensturz(
         bookId: Long,
         periodEnd: LocalDate,
-        bookBalance: String = "500.00",
         countedBalance: String = "495.00",
-    ): CashBookClose =
-        transaction {
-            CashBookClose.new {
-                this.cashBook = books.findById(bookId)!!
-                this.periodStart = LocalDate(periodEnd.year, periodEnd.monthNumber, 1)
-                this.periodEnd = periodEnd
-                this.bookBalance = BigDecimal(bookBalance)
-                this.countedBalance = BigDecimal(countedBalance)
-                this.difference = BigDecimal(countedBalance).subtract(BigDecimal(bookBalance))
-                this.closedBy = employee
-            }
-        }
+    ) = db.seed.kassensturz(bookId, periodEnd, employeeId, bookBalance = "500.00", countedBalance = countedBalance)
 
     @Test
     fun `lastClose reads the Z-Bon for a fiscal book`() {
-        val fiscalBookId = transaction { books.fiscalBookFor(shop).id.value }
-        val zBonEndTime =
-            transaction {
-                val zBon = TestData.createZBonFullDay(shop, employee)
-                zBon.closingBalance = BigDecimal("321.50")
-                zBon.endTime
-            }
+        val fiscalBookId = db.seed.fiscalBook(shopId).id
+        val zBonId = db.fiscalRows.zBonFullDay(shopId, employeeId)
+        db.fiscalRows.updateZBon(zBonId, "closing_balance" to BigDecimal("321.50"))
+        val zBonEndTime = currentTimeStamp().let { LocalDateTime(it.year, it.month, it.day, 23, 59, 59) }
 
-        val result = transaction { CashBookCloseStatusResolver.lastClose(fiscalBookId) }
+        val result = read { resolver.lastClose(fiscalBookId) }
 
         assertNotNull(result, "a fiscal book with a Z-Bon must resolve a close status")
         assertEquals(CloseKind.Z_BON, result.closeKind, "the fiscal book must be closed via Z_BON")
@@ -81,10 +78,10 @@ class CashBookCloseStatusTest {
 
     @Test
     fun `lastClose reads cash_book_close for a non-fiscal book`() {
-        val tresor = transaction { books.create(shop, "Tresor", false, "1010").id.value }
+        val tresor = db.seed.cashBook(shopId, "Tresor", false, "1010").id
         seedKassensturz(tresor, periodEnd = LocalDate(2026, 7, 31), countedBalance = "495.00")
 
-        val result = transaction { CashBookCloseStatusResolver.lastClose(tresor) }
+        val result = read { resolver.lastClose(tresor) }
 
         assertNotNull(result, "a non-fiscal book with a Kassensturz must resolve a close status")
         assertEquals(CloseKind.KASSENSTURZ, result.closeKind, "a Tresor is closed via KASSENSTURZ")
@@ -98,20 +95,20 @@ class CashBookCloseStatusTest {
 
     @Test
     fun `lastClose is null for a book that has never been closed`() {
-        val tresor = transaction { books.create(shop, "Tresor", false, "1010").id.value }
+        val tresor = db.seed.cashBook(shopId, "Tresor", false, "1010").id
 
-        val result = transaction { CashBookCloseStatusResolver.lastClose(tresor) }
+        val result = read { resolver.lastClose(tresor) }
 
         assertNull(result, "a book with no Kassensturz and no Z-Bon must resolve to no close")
     }
 
     @Test
     fun `openPeriod starts the day after the last close`() {
-        val tresor = transaction { books.create(shop, "Tresor", false, "1010").id.value }
+        val tresor = db.seed.cashBook(shopId, "Tresor", false, "1010").id
         val periodEnd = LocalDate(2026, 7, 31)
         seedKassensturz(tresor, periodEnd = periodEnd)
 
-        val range = transaction { CashBookCloseStatusResolver.openPeriod(tresor) }
+        val range = read { resolver.openPeriod(tresor) }
 
         assertNotNull(range, "a closed book must have an open period")
         assertEquals(

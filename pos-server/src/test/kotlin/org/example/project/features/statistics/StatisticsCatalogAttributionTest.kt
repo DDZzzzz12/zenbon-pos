@@ -4,20 +4,16 @@ import kotlinx.datetime.LocalDate
 import kotlinx.datetime.atTime
 import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.order.ItemStatus
-import org.example.project.features.bill.data.service.MapperBillSummaries
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.order.database.tables.ItemExtrasTable
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.database.tables.PaymentTable
-import org.example.project.features.product.domain.models.ProductExtras
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.statistics.data.repository.StatisticsRepositoryImpl
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.billRow
+import org.example.project.testutils.seed.platform.row
+import org.example.project.testutils.seed.platform.statisticsRepository
+import org.example.project.testutils.seed.platform.tableWithSessionRef
+import org.example.project.testutils.seed.platform.zBonRef
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -33,9 +29,12 @@ import kotlin.test.assertTrue
  * calendar boundary: a bill rung at 23:30 on day D whose Z-Bon closes on D+1 is fiscally D+1's
  * business — its products, its category, and its chosen extras all belong to D+1.
  */
+@Tag("testdb")
 @DisplayName("Catalog Z-Bon attribution + reconciliation")
 class StatisticsCatalogAttributionTest {
-    private val repo = StatisticsRepositoryImpl(MapperBillSummaries(SalesInvoiceBillInvoiceLink()))
+    private lateinit var db: TestDbScope
+
+    private val repo by lazy { db.statisticsRepository() }
 
     // A Z-Bon whose window straddles midnight: opened 2026-05-31 23:00, closed 2026-06-01 22:00.
     // Its close is on June 1, so every bill it booked (the 23:30 May-31 bill included) is June 1's
@@ -54,21 +53,21 @@ class StatisticsCatalogAttributionTest {
      * three snapshotted extras rows across two options.
      */
     private fun seedCatalogFixture() {
-        val admin = TestData.createAdmin()
-        val shop = TestData.createShopInfo()
-        val category = TestData.createCategory(name = "Drinks")
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val category = db.seed.category(name = "Drinks")
         val cola =
-            TestData.createProduct(
-                categoryId = category.id.value,
-                productName = "Cola",
+            db.seed.product(
+                categoryId = category.id,
+                name = "Cola",
                 productNumber = "CAT-COLA",
-                price = BigDecimal("12.0000"),
+                price = "12.0000",
             )
-        val vat = TestData.createDefaultVatRates().first { it.vatRate == BigDecimal("0.1900") }
-        val cash = TestData.createPaymentType(name = "Cash")
-        val tws = TestData.createTableWithSession("CATATTR")
+        val vat = db.seed.defaultVatRates()[0]
+        val cash = db.seed.paymentType(name = "Cash")
+        val tws = db.seed.tableWithSessionRef("CATATTR")
         val zbon =
-            TestData.createZBon(
+            db.seed.zBonRef(
                 shop = shop,
                 employee = admin,
                 start = zbonStart,
@@ -76,77 +75,83 @@ class StatisticsCatalogAttributionTest {
                 nummer = 1L,
             )
 
-        transaction {
+        run {
             val session = tws.session
 
             // Rung 2026-05-31 23:30 — its OWN timestamp is May, but its Z-Bon closes June 1.
             val bill =
-                Bill.new {
-                    this.employeeId = session.employeeId
-                    this.tableSession = session
-                    this.billNumber = "CAT-LATE"
-                    this.billAmount = BigDecimal("24.0000")
-                    this.paidAmount = BigDecimal("24.0000")
-                    this.startTime = LocalDate(2026, 5, 31).atTime(23, 30, 0)
-                    this.endTime = LocalDate(2026, 5, 31).atTime(23, 30, 0)
-                    this.isTraining = false
-                    this.zBon = zbon
-                }
-            PaymentTable.insert {
-                it[billId] = bill.id
-                it[paymentTypeId] = cash.id
-                it[amount] = BigDecimal("24.0000")
-                it[paymentStatus] = PaymentStatus.COMPLETED
-                it[paymentTime] = LocalDate(2026, 5, 31).atTime(23, 30, 0)
-                it[currency] = "EUR"
-            }
+                db.seed.billRow(
+                    "employee_id" to session.employeeId,
+                    "table_session" to session.id,
+                    "bill_number" to "CAT-LATE",
+                    "bill_amount" to BigDecimal("24.0000"),
+                    "paid_amount" to BigDecimal("24.0000"),
+                    "start_time" to LocalDate(2026, 5, 31).atTime(23, 30, 0),
+                    "end_time" to LocalDate(2026, 5, 31).atTime(23, 30, 0),
+                    "is_training" to false,
+                    "zbon_id" to zbon.id,
+                )
+            db.seed.row(
+                "payment",
+                "bill_id" to bill.id,
+                "payment_type_id" to cash.id,
+                "amount" to BigDecimal("24.0000"),
+                "payment_status" to PaymentStatus.COMPLETED,
+                "payment_time" to LocalDate(2026, 5, 31).atTime(23, 30, 0),
+                "currency" to "EUR",
+            )
 
             val item1 =
-                OrderItem.new {
-                    this.session = session
-                    this.bill = bill
-                    this.product = cola
-                    this.unitPrice = BigDecimal("12.0000")
-                    this.finalPrice = BigDecimal("12.0000")
-                    this.itemStatus = ItemStatus.PAID
-                    this.vat = vat
-                    this.takeAway = false
-                }
+                db.seed.row(
+                    "t_order_item",
+                    "table_session_id" to session.id,
+                    "bill_id" to bill.id,
+                    "product_id" to cola.id,
+                    "unit_price" to BigDecimal("12.0000"),
+                    "final_price" to BigDecimal("12.0000"),
+                    "item_status" to ItemStatus.PAID,
+                    "vat_id" to vat,
+                    "take_away" to false,
+                )
             val item2 =
-                OrderItem.new {
-                    this.session = session
-                    this.bill = bill
-                    this.product = cola
-                    this.unitPrice = BigDecimal("12.0000")
-                    this.finalPrice = BigDecimal("12.0000")
-                    this.itemStatus = ItemStatus.PAID
-                    this.vat = vat
-                    this.takeAway = false
-                }
+                db.seed.row(
+                    "t_order_item",
+                    "table_session_id" to session.id,
+                    "bill_id" to bill.id,
+                    "product_id" to cola.id,
+                    "unit_price" to BigDecimal("12.0000"),
+                    "final_price" to BigDecimal("12.0000"),
+                    "item_status" to ItemStatus.PAID,
+                    "vat_id" to vat,
+                    "take_away" to false,
+                )
 
             // Extras: "Extra shot" chosen 2× on item1 + 3× on item2 => timesChosen 5, added revenue
             // Σ(1.50 × qty) = 1.50*2 + 1.50*3 = 7.50. "Oat milk" chosen 1× on item1 => 1 / 0.80.
-            ItemExtrasTable.insert {
-                it[orderItemId] = item1.id
-                it[optionNameSnapshot] = "Extra shot"
-                it[groupNameSnapshot] = "Coffee"
-                it[quantity] = 2
-                it[priceDeltaSnapshot] = BigDecimal("1.5000")
-            }
-            ItemExtrasTable.insert {
-                it[orderItemId] = item2.id
-                it[optionNameSnapshot] = "Extra shot"
-                it[groupNameSnapshot] = "Coffee"
-                it[quantity] = 3
-                it[priceDeltaSnapshot] = BigDecimal("1.5000")
-            }
-            ItemExtrasTable.insert {
-                it[orderItemId] = item1.id
-                it[optionNameSnapshot] = "Oat milk"
-                it[groupNameSnapshot] = "Coffee"
-                it[quantity] = 1
-                it[priceDeltaSnapshot] = BigDecimal("0.8000")
-            }
+            db.seed.row(
+                "item_extras",
+                "order_item_id" to item1.id,
+                "option_name_snapshot" to "Extra shot",
+                "group_name_snapshot" to "Coffee",
+                "quantity" to 2,
+                "price_delta_snapshot" to BigDecimal("1.5000"),
+            )
+            db.seed.row(
+                "item_extras",
+                "order_item_id" to item2.id,
+                "option_name_snapshot" to "Extra shot",
+                "group_name_snapshot" to "Coffee",
+                "quantity" to 3,
+                "price_delta_snapshot" to BigDecimal("1.5000"),
+            )
+            db.seed.row(
+                "item_extras",
+                "order_item_id" to item1.id,
+                "option_name_snapshot" to "Oat milk",
+                "group_name_snapshot" to "Coffee",
+                "quantity" to 1,
+                "price_delta_snapshot" to BigDecimal("0.8000"),
+            )
         }
     }
 
@@ -162,10 +167,13 @@ class StatisticsCatalogAttributionTest {
 
     @Test
     fun `product lines and category totals book to the Z-Bon day and reconcile with the overview`() =
-        testApp(
-            setupData = { seedCatalogFixture() },
-        ) { _ ->
-            transaction {
+        testDbApp(
+            setupData = { scope ->
+                db = scope
+                seedCatalogFixture()
+            },
+        ) { _, _ ->
+            db.seed.read {
                 // May must NOT claim the late bill: its Z-Bon closed on June 1.
                 val mayProducts = repo.getBestSellers(mayStart, mayEnd, "EUR", trainingOnly = false)
                 assertTrue(
@@ -200,10 +208,13 @@ class StatisticsCatalogAttributionTest {
 
     @Test
     fun `getExtrasBreakdown sums quantity and priceDelta times quantity per option and attributes by Z-Bon`() =
-        testApp(
-            setupData = { seedCatalogFixture() },
-        ) { _ ->
-            transaction {
+        testDbApp(
+            setupData = { scope ->
+                db = scope
+                seedCatalogFixture()
+            },
+        ) { _, _ ->
+            db.seed.read {
                 // Absent in May (booked to its Z-Bon's June close).
                 val mayExtras = repo.getExtrasBreakdown(mayStart, mayEnd, "EUR", trainingOnly = false)
                 assertTrue(mayExtras.isEmpty(), "extras attribute to the Z-Bon day, not the bill's May timestamp")
@@ -230,69 +241,75 @@ class StatisticsCatalogAttributionTest {
      */
     @Test
     fun `legacy rows with empty snapshot fall back to the live extra name and merge with snapshotted rows`() =
-        testApp(
-            setupData = {
-                val category = TestData.createCategory(name = "Drinks")
+        testDbApp(
+            setupData = { scope ->
+                db = scope
+
+                val category = db.seed.category(name = "Drinks")
                 val cola =
-                    TestData.createProduct(
-                        categoryId = category.id.value,
-                        productName = "Cola",
+                    db.seed.product(
+                        categoryId = category.id,
+                        name = "Cola",
                         productNumber = "CAT-LEG",
-                        price = BigDecimal("12.0000"),
+                        price = "12.0000",
                     )
-                val vat = TestData.createDefaultVatRates().first { it.vatRate == BigDecimal("0.1900") }
-                val tws = TestData.createTableWithSession("CATLEG")
-                transaction {
+                val vat = db.seed.defaultVatRates()[0]
+                val tws = db.seed.tableWithSessionRef("CATLEG")
+                run {
                     val session = tws.session
                     val syrup =
-                        ProductExtras.new {
-                            this.name = "Vanilla syrup"
-                            this.price = BigDecimal("0.5000")
-                            this.isActive = true
-                            this.updatedAt = currentTimeStamp()
-                        }
+                        db.seed.row(
+                            "product_extras",
+                            "name" to "Vanilla syrup",
+                            "price" to BigDecimal("0.5000"),
+                            "is_active" to true,
+                            "updated_at" to currentTimeStamp(),
+                        )
                     // An OPEN bill (no Z-Bon) — attributed to "now", which is inside a wide window below.
                     val bill =
-                        Bill.new {
-                            this.employeeId = session.employeeId
-                            this.tableSession = session
-                            this.billNumber = "CAT-LEG-1"
-                            this.billAmount = BigDecimal("12.0000")
-                            this.paidAmount = BigDecimal("12.0000")
-                            this.startTime = currentTimeStamp()
-                            this.endTime = currentTimeStamp()
-                            this.isTraining = false
-                        }
+                        db.seed.billRow(
+                            "employee_id" to session.employeeId,
+                            "table_session" to session.id,
+                            "bill_number" to "CAT-LEG-1",
+                            "bill_amount" to BigDecimal("12.0000"),
+                            "paid_amount" to BigDecimal("12.0000"),
+                            "start_time" to currentTimeStamp(),
+                            "end_time" to currentTimeStamp(),
+                            "is_training" to false,
+                        )
                     val item =
-                        OrderItem.new {
-                            this.session = session
-                            this.bill = bill
-                            this.product = cola
-                            this.unitPrice = BigDecimal("12.0000")
-                            this.finalPrice = BigDecimal("12.0000")
-                            this.itemStatus = ItemStatus.PAID
-                            this.vat = vat
-                            this.takeAway = false
-                        }
+                        db.seed.row(
+                            "t_order_item",
+                            "table_session_id" to session.id,
+                            "bill_id" to bill.id,
+                            "product_id" to cola.id,
+                            "unit_price" to BigDecimal("12.0000"),
+                            "final_price" to BigDecimal("12.0000"),
+                            "item_status" to ItemStatus.PAID,
+                            "vat_id" to vat,
+                            "take_away" to false,
+                        )
                     // Legacy row: empty snapshot (defaults), only product_extras_id set.
-                    ItemExtrasTable.insert {
-                        it[orderItemId] = item.id
-                        it[productExtrasId] = syrup.id
-                        it[quantity] = 2
-                        it[priceDeltaSnapshot] = BigDecimal("0.5000")
-                    }
+                    db.seed.row(
+                        "item_extras",
+                        "order_item_id" to item.id,
+                        "product_extras_id" to syrup.id,
+                        "quantity" to 2,
+                        "price_delta_snapshot" to BigDecimal("0.5000"),
+                    )
                     // Snapshotted row for the SAME option (name matches the live extra).
-                    ItemExtrasTable.insert {
-                        it[orderItemId] = item.id
-                        it[productExtrasId] = syrup.id
-                        it[optionNameSnapshot] = "Vanilla syrup"
-                        it[quantity] = 1
-                        it[priceDeltaSnapshot] = BigDecimal("0.5000")
-                    }
+                    db.seed.row(
+                        "item_extras",
+                        "order_item_id" to item.id,
+                        "product_extras_id" to syrup.id,
+                        "option_name_snapshot" to "Vanilla syrup",
+                        "quantity" to 1,
+                        "price_delta_snapshot" to BigDecimal("0.5000"),
+                    )
                 }
             },
-        ) { _ ->
-            transaction {
+        ) { _, _ ->
+            db.seed.read {
                 val wide =
                     repo.getExtrasBreakdown(
                         LocalDate(2020, 1, 1).atTime(0, 0, 0),

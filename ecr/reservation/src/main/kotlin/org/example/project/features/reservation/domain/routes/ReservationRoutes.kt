@@ -284,6 +284,11 @@ fun Route.reservationRoutes() {
                             "Invalid request format",
                         )
                     }
+                try {
+                    request.validate()
+                } catch (e: IllegalArgumentException) {
+                    throw PosException(PosErrorCode.VALIDATION_FAILED, HttpStatusCode.BadRequest, e.message ?: "Invalid request")
+                }
                 val data = assignmentService.bulkAutoAssign(request.reservationIds, employeeId)
                 call.respond(HttpStatusCode.OK, data)
             }

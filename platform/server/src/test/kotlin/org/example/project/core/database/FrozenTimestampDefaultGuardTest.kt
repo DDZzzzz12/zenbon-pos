@@ -298,14 +298,15 @@ class FrozenTimestampDefaultGuardTest {
                 "resolving, so this test was about to pass vacuously",
         )
 
-        // Sanity-anchor: the file that carried the original finding must be in scope, EXACTLY once.
-        // (The old repo-wide walk matched six copies of this name across nested worktrees and still
-        // considered the anchor satisfied.)
-        val anchors = sources.filter { it.name == "KassenbuchHeaderTable.kt" }
+        // Sanity-anchor: the file that now writes the rows of the original finding (`kassenbuch_header`,
+        // whose table object `KassenbuchHeaderTable` was deleted with the ecr tables in step 5 S7 T7) must
+        // be in scope, EXACTLY once. (The old repo-wide walk matched six copies of the anchor's name
+        // across nested worktrees and still considered the anchor satisfied.)
+        val anchors = sources.filter { it.name == ANCHOR }
         assertEquals(
             1,
             anchors.size,
-            "expected exactly one KassenbuchHeaderTable.kt in scope, found ${anchors.size}: " +
+            "expected exactly one $ANCHOR in scope, found ${anchors.size}: " +
                 anchors.joinToString { it.path },
         )
 
@@ -325,5 +326,10 @@ class FrozenTimestampDefaultGuardTest {
                 "instant into every row. Use .clientDefault { ... }. Offenders:\n" +
                 offenders.joinToString("\n"),
         )
+    }
+
+    private companion object {
+        /** The production source that writes `kassenbuch_header`, the table KABS-1 was found on. */
+        const val ANCHOR = "KassenbuchRecordRepositoryImpl.kt"
     }
 }

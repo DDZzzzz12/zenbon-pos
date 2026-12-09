@@ -14,10 +14,6 @@ interface ProductExtrasService {
 
     suspend fun getExtraById(id: Int): ProductExtrasDto.ProductExtrasResponseDto
 
-    suspend fun getActiveExtras(): List<ProductExtrasDto.ProductExtrasResponseDto>
-
-    suspend fun getExtrasByCategory(categoryId: Int): List<ProductExtrasDto.ProductExtrasResponseDto>
-
     suspend fun createExtra(
         employeeId: String,
         request: ProductExtrasDto.CreateProductExtrasRequestDto,
@@ -37,6 +33,7 @@ interface ProductExtrasService {
     suspend fun getExtrasUpdatedAfter(lastSyncTime: String): List<ProductExtrasDto.ProductExtrasResponseDto>
 
     suspend fun importExtrasCsv(
+        employeeId: String,
         csvContent: ByteArray,
         overwrite: Boolean,
     ): InitialSetupDto.CsvImportResultDto

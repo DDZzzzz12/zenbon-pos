@@ -1,13 +1,13 @@
 package org.example.project.features.kassenbuch
 
 import kotlinx.datetime.LocalDateTime
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
 import org.example.project.features.kassenbuch.domain.service.DatevApExportService
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.ClosingDocuments
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
@@ -31,14 +31,17 @@ import kotlin.test.assertTrue
  * passed it and reached DATEV as a schema-invalid value.
  */
 @DisplayName("DATEV AP export — an unexportable amount skips one invoice, not the run")
+@Tag("testdb")
 class DatevApExportZeroAmountTest {
+    private lateinit var db: TestDbScope
+
     private companion object {
         const val START_DATE = "2026-04-01"
         const val END_DATE = "2026-04-30"
     }
 
     private lateinit var adminId: UUID
-    private val repo = DocumentRepositoryImpl()
+    private val repo by lazy { ClosingDocuments(db.seed) }
 
     /** Creates the INVOICE document an invoice hangs off. The file itself never has to exist. */
     private fun invoiceDocument(filename: String): Long =
@@ -52,16 +55,17 @@ class DatevApExportZeroAmountTest {
                 uploadedBy = adminId,
                 contentHash = "hash-${System.nanoTime()}",
                 mediaType = "application/pdf",
-            ).id.value
+            ).id
 
     @Test
     fun `a zero-amount invoice is skipped and the rest of the period still exports`() {
-        testApp(
+        testDbApp(
             setupData = {
-                TestData.createShopInfo()
-                adminId = TestData.createAdmin().id.value
+                db = it
+                db.seed.shop()
+                adminId = db.seed.admin().id
 
-                transaction {
+                run {
                     repo.createInvoice(
                         sourceDocumentId = invoiceDocument("invoice-null.pdf"),
                         invoiceNumber = "INV-NULL-0001",
@@ -80,7 +84,7 @@ class DatevApExportZeroAmountTest {
                     )
                 }
             },
-        ) { _ ->
+        ) { _, _ ->
             val xml = exportLedgerXml()
 
             assertTrue(
@@ -100,12 +104,13 @@ class DatevApExportZeroAmountTest {
 
     @Test
     fun `a negative-amount invoice is skipped too`() {
-        testApp(
+        testDbApp(
             setupData = {
-                TestData.createShopInfo()
-                adminId = TestData.createAdmin().id.value
+                db = it
+                db.seed.shop()
+                adminId = db.seed.admin().id
 
-                transaction {
+                run {
                     repo.createInvoice(
                         sourceDocumentId = invoiceDocument("invoice-negative.pdf"),
                         invoiceNumber = "INV-NEGATIVE-0001",
@@ -124,7 +129,7 @@ class DatevApExportZeroAmountTest {
                     )
                 }
             },
-        ) { _ ->
+        ) { _, _ ->
             val xml = exportLedgerXml()
 
             assertTrue(

@@ -7,24 +7,20 @@ import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.features.document.domain.service.DocumentManagementService
 import org.example.project.features.document.domain.service.PdfGenerationService
-import org.example.project.features.employee.data.repository.EmployeeRepositoryImpl
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
+import org.example.project.features.employee.domain.models.EmployeeRecord
 import org.example.project.features.kassenbuch.data.service.KassenbuchServiceImpl
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.setup.data.repository.ShopInfoRepositoryImpl
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.terminal.data.repository.TerminalRepositoryImpl
-import org.example.project.features.tse.data.service.TseVorgangSigner
-import org.example.project.features.zBon.data.repository.ZBonRepositoryImpl
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testKassenbuchDocuments
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.features.setup.domain.models.ShopInfoRecord
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.backdateHeader
+import org.example.project.testutils.seed.closing.kassenbuchServiceOf
+import org.example.project.testutils.seed.kassenbuchDocuments
+import org.example.project.testutils.seed.kassenbuchEntry
+import org.example.project.testutils.seed.kassenbuchTseSigner
+import org.example.project.testutils.seed.tseVorgangSigner
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Proxy
 import kotlin.test.assertEquals
@@ -39,52 +35,53 @@ import kotlin.test.assertEquals
  * directly and are unaffected.
  */
 @DisplayName("Kassenbuch entry history — date order across cash books (FO-43)")
+@Tag("testdb")
 class KassenbuchEntryHistoryOrderTest {
+    private lateinit var db: TestDbScope
+
     private lateinit var service: KassenbuchServiceImpl
-    private lateinit var shop: ShopInfo
-    private lateinit var employee: Employee
+    private lateinit var shop: ShopInfoRecord
+    private lateinit var employee: EmployeeRecord
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
         service =
-            KassenbuchServiceImpl(
-                kassenbuchRepository = KassenbuchRepositoryImpl(testKassenbuchDocuments()),
-                zBonRepository = ZBonRepositoryImpl(),
-                employeeRepository = EmployeeRepositoryImpl(),
-                shopInfoRepository = ShopInfoRepositoryImpl(),
-                tseServiceFactory =
-                    org.example.project.features.tse.domain.factory.TseServiceFactory(
-                        tseTransactionRepository = stub(),
-                        tseSignClient = stub(),
-                        signer = TseVorgangSigner(stub(), stub(), stub()),
-                    ),
-                tseSigningQueueService = stub(),
-                terminalRepository = TerminalRepositoryImpl(),
+            db.seed.kassenbuchServiceOf(
+                terminalRepository = db.seed.repository(),
                 documents =
-                    testKassenbuchDocuments(
+                    db.seed.kassenbuchDocuments(
                         pdfGenerationService = stub<PdfGenerationService>(),
                         documentManagementService = stub<DocumentManagementService>(),
                     ),
                 configManager = configManager,
+                signer =
+                    db.seed.kassenbuchTseSigner(
+                        configManager,
+                        org.example.project.features.tse.domain.factory.TseServiceFactory(
+                            tseSignClient = stub(),
+                            signer = db.seed.tseVorgangSigner(stub(), stub(), stub()),
+                        ),
+                        stub(),
+                    ),
             )
-        shop = TestData.createShopInfo()
-        employee = TestData.createAdmin()
+        shop = db.seed.shop()
+        employee = db.seed.admin()
     }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
     @Test
     fun `entries of two books come back newest first although their Beleg-Nr interleave`() {
-        val tresor = transaction { CashBookRepositoryImpl().create(shop, "Tresor", isFiscal = false, datevAccount = "1010") }
+        val tresor = run { db.seed.cashBook(shop.shopId, "Tresor", isFiscal = false, datevAccount = "1010") }
 
         // Booking order (created_at), with each book's own Beleg-Nr counter: the newest entry has the
         // SMALLEST number, so a Beleg-Nr sort cannot give date order.
         seed("ladenkasse-0005", belegNr = "2026-10-0005", cashBookId = null, createdAt = at(1, 10))
-        seed("tresor-0001", belegNr = "2026-10-0001", cashBookId = tresor.id.value, createdAt = at(1, 11))
+        seed("tresor-0001", belegNr = "2026-10-0001", cashBookId = tresor.id, createdAt = at(1, 11))
         seed("ladenkasse-0006", belegNr = "2026-10-0006", cashBookId = null, createdAt = at(2, 8))
-        seed("tresor-0002", belegNr = "2026-10-0002", cashBookId = tresor.id.value, createdAt = at(2, 9))
+        seed("tresor-0002", belegNr = "2026-10-0002", cashBookId = tresor.id, createdAt = at(2, 9))
 
         val history = runBlocking { service.getEntryHistory("2026-10-01", "2026-10-02", unlinkedOnly = false, cashBookId = null) }
 
@@ -118,11 +115,11 @@ class KassenbuchEntryHistoryOrderTest {
         cashBookId: Long?,
         createdAt: LocalDateTime,
     ) {
-        transaction {
+        run {
             val header =
-                KassenbuchRepositoryImpl(testKassenbuchDocuments()).createEntry(
-                    shop = shop,
-                    employee = employee,
+                db.seed.kassenbuchEntry(
+                    shopId = shop.shopId,
+                    employeeId = employee.id,
                     headerData =
                         KassenbuchDto.KassenbuchData(
                             entryType = KassenbuchEntryType.CASH_SALE,
@@ -134,7 +131,7 @@ class KassenbuchEntryHistoryOrderTest {
                         ),
                     lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = "10.00")),
                 )
-            KassenbuchHeader.findById(header.id.value)!!.createdAt = createdAt
+            db.seed.backdateHeader(header, createdAt)
         }
     }
 

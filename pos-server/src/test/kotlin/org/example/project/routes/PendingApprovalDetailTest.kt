@@ -12,16 +12,15 @@ import org.example.project.core.domain.dto.ApiResponseDto
 import org.example.project.core.domain.dto.auth.AuthDto
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.features.auth.data.TemporarySessionStore
-import org.example.project.features.order.database.tables.OrderItemTable
-import org.example.project.features.order.domain.models.OrderItem
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.fiscalTerminal
+import org.example.project.testutils.seed.setTseMode
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -43,6 +42,7 @@ import kotlin.test.assertTrue
  * Transfer rather than cancel because only its `details` carries a target table AND an item list.
  */
 @DisplayName("Pending approvals carry the same resolved detail as the live broadcast")
+@Tag("testdb")
 class PendingApprovalDetailTest {
     private val deviceId = "pending-detail-device"
     private val terminalClientId = "TER-PND"
@@ -62,36 +62,36 @@ class PendingApprovalDetailTest {
 
     @Test
     fun `the pending list names the employee, the terminal and the products, not their ids`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createCashier(employeeNumber = cashierNumber, username = "cashier")
-                TestData.createDefaultVatRates()
-                TestData.setTseMode(TseMode.SIMULATION)
-                TestData.createFiscalRegisteredTerminal(deviceId = deviceId, clientId = terminalClientId)
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.cashier(employeeNumber = cashierNumber, username = "cashier")
+                db.seed.defaultVatRates()
+                db.seed.setTseMode(TseMode.SIMULATION)
+                db.seed.fiscalTerminal(deviceId = deviceId, clientId = terminalClientId)
             },
-        ) { client ->
+        ) { client, db ->
             // The device id is stamped into the JWT at login; that is the trusted identity the
             // approval path resolves the terminal from.
             val cashier = TestAuthHelper.loginAs(client, "cashier", deviceId = deviceId)
 
-            val category = TestData.createCategory(name = "PND_Cat")
+            val category = db.seed.category(name = "PND_Cat")
             val product =
-                TestData.createProduct(
-                    categoryId = category.id.value,
+                db.seed.createProduct(
+                    categoryId = category.id,
                     productName = "PND_Prod",
                     productNumber = "PND_P",
                 )
-            val source = TestData.createTableWithSession(tableNumber = "PND_T1")
-            val target = TestData.createTable(tableNumber = "PND_T2")
+            val source = db.seed.tableWithSession(tableNumber = "PND_T1")
+            val target = db.seed.table(tableNumber = "PND_T2")
 
             val created =
                 client.post("/api/orders") {
                     bearerAuth(cashier)
                     setBody(
                         TextContent(
-                            """{"tableInfoId": ${source.session.id.value}, "orderItems": [""" +
-                                """{"productId": ${product.id.value}, "unitPrice": "9.99", "quantity": 1}]}""",
+                            """{"tableInfoId": ${source.sessionId}, "orderItems": [""" +
+                                """{"productId": ${product.id}, "unitPrice": "9.99", "quantity": 1}]}""",
                             ContentType.Application.Json,
                         ),
                     )
@@ -101,17 +101,15 @@ class PendingApprovalDetailTest {
             // `POST /api/orders` answers 201 with an empty body, so the item ids are read back from
             // this session rather than from the create response.
             val itemIds =
-                transaction {
-                    OrderItem.find { OrderItemTable.sessionId eq source.session.id }.map { it.id.value }
-                }
+                db.sql.longs("SELECT id FROM t_order_item WHERE table_session_id = ? ORDER BY id", source.sessionId)
             assertTrue(itemIds.isNotEmpty(), "the order must have produced at least one item")
 
             val deferred =
-                client.post("/api/items/transfer/${source.table.id.value}") {
+                client.post("/api/items/transfer/${source.tableId}") {
                     bearerAuth(cashier)
                     setBody(
                         TextContent(
-                            """{"itemIds":[${itemIds.joinToString(",")}],"targetTableId":${target.id.value},"reason":"Test"}""",
+                            """{"itemIds":[${itemIds.joinToString(",")}],"targetTableId":${target.id},"reason":"Test"}""",
                             ContentType.Application.Json,
                         ),
                     )

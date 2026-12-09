@@ -5,25 +5,17 @@ import org.example.project.core.domain.dto.salesinvoice.SalesInvoiceDto
 import org.example.project.core.domain.enums.salesinvoice.RevenueOrigin
 import org.example.project.core.domain.enums.salesinvoice.SalesInvoiceStatus
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.debtor.domain.models.Debtor
-import org.example.project.features.partner.domain.models.BusinessPartner
-import org.example.project.features.salesinvoice.data.repository.ArNumberSequenceRepositoryImpl
-import org.example.project.features.salesinvoice.data.repository.SalesInvoiceRepositoryImpl
-import org.example.project.features.salesinvoice.data.service.BillInvoiceFactsGatherer
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceServiceImpl
-import org.example.project.features.salesinvoice.database.tables.SalesInvoiceBookingTable
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
-import org.example.project.features.salesinvoice.domain.models.SalesInvoiceBooking
 import org.example.project.features.salesinvoice.domain.service.InvoiceBuyer
-import org.example.project.features.setup.domain.models.ShopInfo
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.invoicing.appSalesInvoiceService
+import org.example.project.testutils.seed.invoicing.debtorWithPartner
+import org.example.project.testutils.seed.invoicing.invoicingTestApp
+import org.example.project.testutils.seed.invoicing.salesInvoices
+import org.example.project.testutils.seed.invoicing.setDebtorActive
+import org.example.project.testutils.seed.invoicing.settledBillForInvoicing
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -34,32 +26,32 @@ import kotlin.test.assertTrue
 /**
  * The case-C (STANDALONE) draft path: create, edit, delete, and the issue-time artefacts
  * (payment_reference + booking row) that 4d will consume.
+ *
+ * On TestDb since step 5 S4j: debtors are rows, reads are plain SQL, the archive goes to a temp storage directory.
  */
+@Tag("testdb")
 class SalesInvoiceStandaloneTest {
-    /**
-     * Built per test, not as a field: `testApp` starts Koin inside the test body, and the PDF
-     * service is resolved from it. Matches `SalesInvoiceFromBillTest`'s pattern exactly.
-     */
-    private fun service() =
-        SalesInvoiceServiceImpl(
-            repository = SalesInvoiceRepositoryImpl(),
-            numbers = ArNumberSequenceRepositoryImpl(),
-            facts = BillInvoiceFactsGatherer(),
-            pdf = GlobalContext.get().get(),
-            billRepository = GlobalContext.get().get(),
-            terminalRepository = GlobalContext.get().get(),
-            saleSigning = GlobalContext.get().get(),
-            configManager = GlobalContext.get().get(),
-            allocationWriter = GlobalContext.get().get(),
-        )
+    private lateinit var db: TestDbScope
+
+    /** Built per test, not as a field: the app starts Koin inside the test body, and the PDF service is resolved from it. */
+    private fun service() = appSalesInvoiceService()
 
     private var cachedIssuer: java.util.UUID? = null
 
     /** One employee per test — `issue()` needs a real issuer (its KDoc says not nullable). */
     private fun issuer(): java.util.UUID =
-        cachedIssuer ?: transaction {
-            TestData.createAdmin(employeeNumber = "SA001", username = "standaloneissuer").id.value
-        }.also { cachedIssuer = it }
+        cachedIssuer ?: db.seed
+            .admin(employeeNumber = "SA001", username = "standaloneissuer")
+            .id
+            .also { cachedIssuer = it }
+
+    private fun scenario(
+        settledBill: Boolean = false,
+        block: () -> Unit,
+    ) = invoicingTestApp(setupData = { if (settledBill) it.seed.settledBillForInvoicing() else it.seed.shop() }) { _, scope ->
+        db = scope
+        block()
+    }
 
     private fun request(lines: List<SalesInvoiceDto.StandaloneLineInputDto> = listOf(lineInput())) =
         SalesInvoiceDto.CreateStandaloneRequestDto(
@@ -81,7 +73,7 @@ class SalesInvoiceStandaloneTest {
 
     @Test
     fun `createStandalone writes a STANDALONE draft with derived totals and the seller snapshot`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        scenario {
             val dto = runBlocking { service().createStandaloneAsDto(request(), createdBy = issuer()) }
 
             assertEquals(SalesInvoiceStatus.DRAFT.name, dto.status)
@@ -97,7 +89,7 @@ class SalesInvoiceStandaloneTest {
 
     @Test
     fun `updateStandalone full-replaces the draft content`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        scenario {
             val created = runBlocking { service().createStandaloneAsDto(request(), createdBy = issuer()) }
 
             val updated =
@@ -121,7 +113,7 @@ class SalesInvoiceStandaloneTest {
 
     @Test
     fun `updateStandalone on an ISSUED invoice is refused`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        scenario {
             val created = runBlocking { service().createStandaloneAsDto(request(), createdBy = issuer()) }
             runBlocking { service().issue(created.id, issuedBy = issuer()) }
 
@@ -144,32 +136,32 @@ class SalesInvoiceStandaloneTest {
 
     @Test
     fun `deleteStandalone removes a draft and leaves nothing behind`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        scenario {
             val created = runBlocking { service().createStandaloneAsDto(request(), createdBy = issuer()) }
 
             runBlocking { service().deleteStandalone(created.id) }
 
-            transaction {
-                assertNull(SalesInvoice.findById(created.id))
+            run {
+                assertNull(db.salesInvoices.findById(created.id))
             }
         }
     }
 
     @Test
     fun `issuing a STANDALONE invoice writes payment_reference and the booking row`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        scenario {
             val created = runBlocking { service().createStandaloneAsDto(request(), createdBy = issuer()) }
 
             runBlocking { service().issue(created.id, issuedBy = issuer()) }
 
-            transaction {
-                val issued = SalesInvoice.findById(created.id)!!
+            run {
+                val issued = db.salesInvoices.findById(created.id)!!
                 assertEquals(SalesInvoiceStatus.ISSUED, issued.status)
                 assertEquals(issued.invoiceNumber, issued.paymentReference, "the number is the Verwendungszweck")
                 assertEquals(0, issued.taxInclusiveTotal!!.compareTo(issued.openAmount), "STANDALONE is fully open")
                 assertEquals(0, issued.taxInclusiveTotal!!.compareTo(issued.amountDue))
 
-                val booking = SalesInvoiceBooking.find { SalesInvoiceBookingTable.salesInvoiceId eq issued.id }.firstOrNull()
+                val booking = db.salesInvoices.bookings(issued.id).firstOrNull()
                 assertEquals("8400", booking?.revenueAccountNo)
                 assertNull(booking?.bpAccountNo, "4d resolves the Personenkonto")
                 assertNull(booking?.postedAt, "4d posts")
@@ -179,7 +171,7 @@ class SalesInvoiceStandaloneTest {
 
     @Test
     fun `a save-nothing round trip preserves payment terms, booking and line descriptions`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        scenario {
             val withAllFields =
                 request(
                     lines =
@@ -233,7 +225,7 @@ class SalesInvoiceStandaloneTest {
 
     @Test
     fun `a sub-cent unit price survives a save-nothing reopen byte-identically`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        scenario {
             val withSubCentUnit =
                 request(
                     lines =
@@ -280,22 +272,9 @@ class SalesInvoiceStandaloneTest {
 
     @Test
     fun `issuing a STANDALONE invoice with a linked debtor carries the debtor's booking defaults`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            val debtorId =
-                transaction {
-                    Debtor
-                        .new {
-                            // `partner_id` is non-null: the debtor role row needs a party.
-                            this.partner =
-                                BusinessPartner.new {
-                                    this.shop = ShopInfo.all().first()
-                                    this.name = "Musterfirma GmbH"
-                                }
-                            this.shop = ShopInfo.all().first()
-                            this.defaultRevenueAccountNo = "8405"
-                            this.defaultBuCode = "99"
-                        }.id.value
-                }
+        scenario {
+            // `partner_id` is non-null: the debtor role row needs a party.
+            val debtorId = db.seed.debtorWithPartner(defaultRevenueAccountNo = "8405", defaultBuCode = "99")
 
             val dto =
                 runBlocking {
@@ -305,30 +284,18 @@ class SalesInvoiceStandaloneTest {
 
             runBlocking { service().issue(dto.id, issuedBy = issuer()) }
 
-            transaction {
-                val booking = SalesInvoiceBooking.find { SalesInvoiceBookingTable.salesInvoiceId eq dto.id }.firstOrNull()
+            run {
+                val booking = db.salesInvoices.bookings(dto.id).firstOrNull()
                 assertEquals("8405", booking?.revenueAccountNo, "the debtor's default fills a row the editor left empty")
             }
         }
     }
 
-    private fun debtor(active: Boolean): Long =
-        transaction {
-            Debtor
-                .new {
-                    this.partner =
-                        BusinessPartner.new {
-                            this.shop = ShopInfo.all().first()
-                            this.name = "Musterfirma GmbH"
-                        }
-                    this.shop = ShopInfo.all().first()
-                    this.isActive = active
-                }.id.value
-        }
+    private fun debtor(active: Boolean): Long = db.seed.debtorWithPartner(active = active)
 
     @Test
     fun `a new invoice for a deactivated debtor is refused by the server`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        scenario {
             val inactive = debtor(active = false)
 
             val error =
@@ -338,22 +305,22 @@ class SalesInvoiceStandaloneTest {
 
             assertEquals(PosErrorCode.DEBTOR_INACTIVE, error.code)
             assertEquals(io.ktor.http.HttpStatusCode.Conflict, error.httpStatus)
-            assertEquals(0L, transaction { SalesInvoice.all().count() }, "a refused create writes no draft")
+            assertEquals(0L, db.salesInvoices.count(), "a refused create writes no draft")
         }
     }
 
     @Test
     fun `a draft whose debtor was deactivated afterwards cannot be issued and consumes no number`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        scenario {
             val debtorId = debtor(active = true)
             val draft = runBlocking { service().createStandaloneAsDto(request().copy(debtorId = debtorId), createdBy = issuer()) }
-            transaction { Debtor.findById(debtorId)!!.isActive = false }
+            db.seed.setDebtorActive(debtorId, false)
 
             val error = assertFailsWith<PosException> { runBlocking { service().issue(draft.id, issuedBy = issuer()) } }
 
             assertEquals(PosErrorCode.DEBTOR_INACTIVE, error.code)
-            transaction {
-                val stillDraft = SalesInvoice.findById(draft.id)!!
+            run {
+                val stillDraft = db.salesInvoices.findById(draft.id)!!
                 assertEquals(SalesInvoiceStatus.DRAFT, stillDraft.status)
                 assertNull(stillDraft.invoiceNumber, "a refused issue must leave no gap in the §14 sequence")
             }
@@ -366,7 +333,7 @@ class SalesInvoiceStandaloneTest {
      */
     @Test
     fun `the DEBTOR_INACTIVE message names a debtor that has no number`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        scenario {
             val inactive = debtor(active = false)
 
             val error =
@@ -387,10 +354,10 @@ class SalesInvoiceStandaloneTest {
      */
     @Test
     fun `a draft whose debtor was deactivated cannot be edited`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        scenario {
             val debtorId = debtor(active = true)
             val draft = runBlocking { service().createStandaloneAsDto(request().copy(debtorId = debtorId), createdBy = issuer()) }
-            transaction { Debtor.findById(debtorId)!!.isActive = false }
+            db.seed.setDebtorActive(debtorId, false)
 
             val error =
                 assertFailsWith<PosException> {
@@ -409,23 +376,17 @@ class SalesInvoiceStandaloneTest {
 
             assertEquals(PosErrorCode.DEBTOR_INACTIVE, error.code)
             assertEquals(io.ktor.http.HttpStatusCode.Conflict, error.httpStatus)
-            assertEquals("Musterfirma GmbH", transaction { SalesInvoice.findById(draft.id)!!.buyerName }, "nothing was rewritten")
+            assertEquals("Musterfirma GmbH", db.salesInvoices.findById(draft.id)!!.buyerName, "nothing was rewritten")
 
             runBlocking { service().deleteStandalone(draft.id) }
-            assertNull(transaction { SalesInvoice.findById(draft.id) }, "the way out — deleting the draft — stays open")
+            assertNull(db.salesInvoices.findById(draft.id), "the way out — deleting the draft — stays open")
         }
     }
 
     @Test
     fun `a POS_SETTLED invoice still gets no booking row`() {
-        testApp(setupData = { TestData.createSettledBillForInvoicing() }) {
-            val billId =
-                transaction {
-                    Bill
-                        .all()
-                        .first()
-                        .id.value
-                }
+        scenario(settledBill = true) {
+            val billId = db.sql.long("SELECT min(id) FROM bill")
             val draft =
                 runBlocking {
                     service().createFromBill(
@@ -434,12 +395,15 @@ class SalesInvoiceStandaloneTest {
                         createdBy = issuer(),
                     )
                 }
-            runBlocking { service().issue(draft.id.value, issuedBy = issuer()) }
+            runBlocking { service().issue(draft.id, issuedBy = issuer()) }
 
-            transaction {
-                val issued = SalesInvoice.findById(draft.id.value)!!
+            run {
+                val issued = db.salesInvoices.findById(draft.id)!!
                 assertEquals(0, BigDecimal.ZERO.compareTo(issued.openAmount), "POS_SETTLED is paid at birth")
-                assertTrue(SalesInvoiceBooking.find { SalesInvoiceBookingTable.salesInvoiceId eq issued.id }.empty(), "no booking row for POS_SETTLED")
+                assertTrue(
+                    db.salesInvoices.bookings(issued.id).isEmpty(),
+                    "no booking row for POS_SETTLED",
+                )
             }
         }
     }

@@ -1,112 +1,85 @@
 package org.example.project.features.customexport
 
-import org.example.project.features.customexport.database.tables.ExportDefinitionFieldTable
-import org.example.project.features.customexport.domain.models.ExportDefinition
-import org.example.project.features.customexport.domain.models.ExportDefinitionField
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.features.customexport.domain.models.ExportDefinitionFieldRecord
+import org.example.project.features.customexport.domain.models.NewExportDefinition
+import org.example.project.features.customexport.domain.repository.ExportDefinitionRepository
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-/** The saved export: a subject, its chosen columns, and the order they come out in. */
+/** The saved export: a subject, its chosen columns, and the order they come out in, on the fresh-install schema (TestDb). */
+@Tag("testdb")
 @DisplayName("Export definition tables")
 class ExportDefinitionTableTest {
+    private fun newDefinition(
+        shopId: Long,
+        name: String,
+        fields: List<ExportDefinitionFieldRecord>,
+        createdBy: String? = null,
+    ) = NewExportDefinition(
+        shopId = shopId,
+        name = name,
+        subjectKey = "business_partner",
+        createdByEmployeeId = createdBy,
+        dateFrom = null,
+        dateTo = null,
+        enabledToggles = null,
+        fields = fields,
+    )
+
     @Test
     fun `a definition round-trips with its fields in position order`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        exportTest { shop ->
+            val definitions = seed.repository<ExportDefinitionRepository>()
             val definitionId =
-                transaction {
-                    val definition =
-                        ExportDefinition.new {
-                            shop = ShopInfo.all().first()
-                            name = "Kreditoren mit USt-IdNr."
-                            subjectKey = "business_partner"
-                            createdByEmployeeId = "admin"
-                        }
-
+                seed.write {
                     // Inserted out of order on purpose: if the read below happened to return
                     // insertion order, that would prove nothing about `position`.
-                    ExportDefinitionField.new {
-                        this.definition = definition
-                        fieldKey = "city"
-                        position = 2
-                        heading = "Ort"
-                    }
-                    ExportDefinitionField.new {
-                        this.definition = definition
-                        fieldKey = "name"
-                        position = 0
-                        heading = "Firma"
-                    }
-                    ExportDefinitionField.new {
-                        this.definition = definition
-                        fieldKey = "vat_id"
-                        position = 1
-                        heading = "USt-IdNr."
-                    }
-
-                    definition.id.value
+                    definitions
+                        .create(
+                            newDefinition(
+                                shop,
+                                "Kreditoren mit USt-IdNr.",
+                                listOf(
+                                    ExportDefinitionFieldRecord("city", 2, "Ort"),
+                                    ExportDefinitionFieldRecord("name", 0, "Firma"),
+                                    ExportDefinitionFieldRecord("vat_id", 1, "USt-IdNr."),
+                                ),
+                                createdBy = "admin",
+                            ),
+                        ).id
                 }
 
-            transaction {
-                val definition = ExportDefinition.findById(definitionId)
+            seed.write {
+                val definition = definitions.findById(definitionId)
                 assertNotNull(definition, "the definition survives the transaction it was written in")
                 assertEquals("Kreditoren mit USt-IdNr.", definition.name)
                 assertEquals("business_partner", definition.subjectKey)
                 assertNull(definition.dateFrom, "an unbounded definition stores no lower bound")
                 assertNull(definition.enabledToggles, "no toggle was switched on")
-
-                // Explicit orderBy: DAO referrers carry no ordering, so this is how every read of a
-                // definition's columns must be written.
-                val headings =
-                    ExportDefinitionField
-                        .find { ExportDefinitionFieldTable.definitionId eq definition.id }
-                        .orderBy(ExportDefinitionFieldTable.position to SortOrder.ASC)
-                        .map { it.heading }
-
-                assertEquals(listOf("Firma", "USt-IdNr.", "Ort"), headings)
+                assertEquals(listOf("Firma", "USt-IdNr.", "Ort"), definition.fields.map { it.heading })
             }
         }
     }
 
     @Test
     fun `deleting a definition deletes its fields`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
+        exportTest { shop ->
+            val definitions = seed.repository<ExportDefinitionRepository>()
             val definitionId =
-                transaction {
-                    val definition =
-                        ExportDefinition.new {
-                            shop = ShopInfo.all().first()
-                            name = "Wird gelöscht"
-                            subjectKey = "business_partner"
-                        }
-                    ExportDefinitionField.new {
-                        this.definition = definition
-                        fieldKey = "name"
-                        position = 0
-                        heading = "Firma"
-                    }
-                    definition.id.value
+                seed.write {
+                    definitions.create(newDefinition(shop, "Wird gelöscht", listOf(ExportDefinitionFieldRecord("name", 0, "Firma")))).id
                 }
 
-            transaction {
-                ExportDefinition.findById(definitionId)!!.delete()
-            }
+            seed.write { assertTrue(definitions.delete(definitionId)) }
 
-            transaction {
-                assertNull(ExportDefinition.findById(definitionId))
-                val orphans =
-                    ExportDefinitionField
-                        .find { ExportDefinitionFieldTable.definitionId eq definitionId }
-                        .count()
+            seed.write {
+                assertNull(definitions.findById(definitionId))
+                val orphans = sql.long("SELECT count(*) FROM export_definition_field WHERE definition_id = ?", definitionId)
                 assertEquals(0L, orphans, "the child rows cascade with the definition they belong to")
             }
         }
@@ -114,23 +87,13 @@ class ExportDefinitionTableTest {
 
     @Test
     fun `createdAt is set on insert`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            val definitionId =
-                transaction {
-                    ExportDefinition
-                        .new {
-                            shop = ShopInfo.all().first()
-                            name = "Mit Zeitstempel"
-                            subjectKey = "business_partner"
-                        }.id.value
-                }
+        exportTest { shop ->
+            val definitions = seed.repository<ExportDefinitionRepository>()
+            val definitionId = seed.write { definitions.create(newDefinition(shop, "Mit Zeitstempel", emptyList())).id }
 
-            transaction {
-                val definition = ExportDefinition.findById(definitionId)!!
-                // `clientDefault`, not `default(value)`: the latter evaluates once at server start and
-                // stamps every row ever written with that same instant. Asserting the year is past the
-                // epoch is enough to catch an unset column; the freeze is guarded by the KDoc and by
-                // this assertion failing the moment the column stops being filled per row.
+            seed.write {
+                val definition = assertNotNull(definitions.findById(definitionId))
+                // Asserting the year is past the epoch is enough to catch an unset column.
                 assertTrue(
                     definition.createdAt.year >= 2020,
                     "createdAt is filled per row, not left at a zero value: ${definition.createdAt}",

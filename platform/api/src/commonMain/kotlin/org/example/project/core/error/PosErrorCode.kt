@@ -349,6 +349,9 @@ enum class PosErrorCode {
     TSE_OPERATION_FAILED,
     SCHEDULED_JOB_CONFIG_MANAGED,
 
+    /** 409: a manual run was requested while an execution of the same job is still RUNNING. */
+    SCHEDULED_JOB_ALREADY_RUNNING,
+
     /**
      * A fiscally relevant Stammdaten change was rejected because business is still open.
      *
@@ -908,6 +911,14 @@ enum class PosErrorCode {
      * **422 Unprocessable Entity.** Nothing was stored; the operator may try again.
      */
     PDF_PASSWORD_INCORRECT,
+
+    /**
+     * An uploaded document is byte-identical to one the archive already holds.
+     *
+     * **409 Conflict.** Nothing was stored. Until 2026-12 this was a plain `VALIDATION_FAILED` 409; a client that
+     * still matches that pair keeps working, since the status is unchanged.
+     */
+    DOCUMENT_DUPLICATE_CONTENT,
 
     /**
      * An update or delete targeted a record the system itself depends on: the PFAND or VOUCHER

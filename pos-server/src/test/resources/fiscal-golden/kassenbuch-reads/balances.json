@@ -1,0 +1,7 @@
+{
+    "getCurrentBalance(null)": "47.00",
+    "getCurrentBalance(1)": "385.05",
+    "getCurrentBalance(2)": "47.00",
+    "getFiscalBookBalanceAt(2026-03-02T16:40)": "210.4500",
+    "getFiscalBookBalanceAt(2026-03-03T00:00)": "0.0000"
+}

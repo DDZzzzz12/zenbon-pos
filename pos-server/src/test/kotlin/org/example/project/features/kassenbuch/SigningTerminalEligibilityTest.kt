@@ -3,54 +3,54 @@ package org.example.project.features.kassenbuch
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.domain.enums.terminal.TerminalRole
 import org.example.project.features.kassenbuch.domain.SigningTerminalEligibility
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.features.terminal.domain.repository.TerminalRepository
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.fiscalRows
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 
+@Tag("testdb")
 class SigningTerminalEligibilityTest {
-    private lateinit var shop: ShopInfo
+    private lateinit var db: TestDbScope
+    private var shopId = 0L
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
-        shop = TestData.createShopInfo()
+        db = TestDbScope.open()
+        shopId = db.seed.shop().shopId
     }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
+    /** A till with chosen flags (the H2 `Terminal.new`), of shop [ofShop] (null = no shop); its id. */
     private fun till(
         role: TerminalRole = TerminalRole.CASHIER,
         active: Boolean = true,
         fiscal: Boolean = true,
         registered: Boolean = true,
-        ofShop: ShopInfo? = shop,
-    ): Terminal =
-        transaction {
-            val now = currentTimeStamp()
-            Terminal.new {
-                deviceId = "dev-${System.nanoTime()}"
-                clientId = "TER-${System.nanoTime() % 100000}"
-                name = "Kasse"
-                isActive = active
-                this.fiscal = fiscal
-                tseClientRegistered = registered
-                this.role = role.name
-                shopInfo = ofShop
-                registeredAt = now
-                lastSeenAt = now
-            }
-        }
+        ofShop: Long? = shopId,
+    ): Long =
+        db.fiscalRows.terminal(
+            clientId = "TER-${System.nanoTime() % 100000}",
+            deviceId = "dev-${System.nanoTime()}",
+            name = "Kasse",
+            isActive = active,
+            fiscal = fiscal,
+            tseClientRegistered = registered,
+            role = role.name,
+            shopId = ofShop,
+        )
 
-    private fun reason(t: Terminal) = transaction { SigningTerminalEligibility.reasonIneligible(t, shop, TseMode.NORMAL) }
+    private fun reason(terminalId: Long) =
+        db.seed.read {
+            val record = db.seed.repository<TerminalRepository>().findById(terminalId)!!
+            SigningTerminalEligibility.reasonIneligible(record, shopId, TseMode.NORMAL)
+        }
 
     @Test
     fun `a fit CASHIER till of the shop is eligible`() = assertNull(reason(till()))
@@ -69,7 +69,7 @@ class SigningTerminalEligibilityTest {
 
     @Test
     fun `a till of another shop is not`() {
-        val other = TestData.createShopInfo()
+        val other = db.seed.shop().shopId
         assertEquals("belongs to another shop", reason(till(ofShop = other)))
     }
 

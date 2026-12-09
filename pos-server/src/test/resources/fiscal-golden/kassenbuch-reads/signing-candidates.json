@@ -1,0 +1,12 @@
+[
+    {
+        "terminalId": 1,
+        "name": "GOLD-1",
+        "clientId": "GOLD-1"
+    },
+    {
+        "terminalId": 2,
+        "name": "TERM-BSC",
+        "clientId": "TERM-BSC"
+    }
+]

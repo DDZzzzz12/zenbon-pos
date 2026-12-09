@@ -7,23 +7,15 @@ import io.ktor.http.HttpStatusCode
 import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchLineKind
 import org.example.project.core.domain.enums.order.ItemStatus
-import org.example.project.core.domain.enums.rTable.TableStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.bill.domain.models.BillVatDetail
-import org.example.project.features.kassenbuch.database.tables.KassenbuchHeaderTable
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.table.domain.models.RTable
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.closing.fiscalRows
+import org.example.project.testutils.seed.closing.headers
+import org.example.project.testutils.seed.closing.linesOf
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.SortOrder
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -41,25 +33,22 @@ import kotlin.test.assertTrue
  *   drink 2.00 + deposit 0.25 + leergut -0.15 = gross 2.10, all cash, all VAT 19%.
  */
 @DisplayName("Z-Bon createReport — Pfand split")
+@Tag("testdb")
 class ZBonPfandSplitTest {
     @Test
     fun `z-bon splits deposit and return into PFAND lines and reduces the STANDARD line`() =
-        testApp(
-            setupData = { setupPfandDay() },
-        ) { client ->
+        testDbApp(
+            setupData = { setupPfandDay(it) },
+        ) { client, db ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val response = client.post("/api/z-bon") { bearerAuth(token) }
             assertEquals(HttpStatusCode.Created, response.status, "body: ${response.bodyAsText()}")
 
-            transaction {
-                val header =
-                    KassenbuchHeader
-                        .all()
-                        .orderBy(KassenbuchHeaderTable.id to SortOrder.DESC)
-                        .first()
+            run {
+                val header = db.headers().maxBy { it.id }
                 assertTrue(header.isZbonAggregate)
 
-                val lines = header.lineItems.toList()
+                val lines = db.seed.linesOf(header.id)
 
                 val pfandLines = lines.filter { it.kind == KassenbuchLineKind.PFAND }
                 assertEquals(2, pfandLines.size, "expected exactly 2 PFAND lines (deposit + return)")
@@ -81,91 +70,78 @@ class ZBonPfandSplitTest {
             }
         }
 
-    private fun setupPfandDay() {
-        val admin = TestData.createAdmin()
-        TestData.createShopInfo()
-        val vats = TestData.createDefaultVatRates() // [0]=19% Normal, [1]=7% Reduced
-        val cash = TestData.createPaymentType("Cash", isCash = true)
-        val tws = TestData.createTableWithSession("PF1")
-        val category = TestData.createCategory("Pfand Cat")
-        val drink = TestData.createProduct(category.id.value, "Cola", "COLA")
-        val pfand = TestData.createProduct(category.id.value, "Pfand Einweg", "PF25")
-        val leergut = TestData.createProduct(category.id.value, "Leergut Einweg", "LG25")
+    private fun setupPfandDay(db: TestDbScope) {
+        val seed = db.seed
+        val admin = seed.admin()
+        seed.shop()
+        val vats = seed.defaultVatRates() // [0]=19% Normal, [1]=7% Reduced
+        val cash = seed.paymentType("Cash", isCash = true)
+        val tws = seed.tableWithSession("PF1")
+        val category = seed.category("Pfand Cat")
+        val drink = seed.product(category.id, "Cola", "COLA").id
+        val pfand = seed.product(category.id, "Pfand Einweg", "PF25").id
+        val leergut = seed.product(category.id, "Leergut Einweg", "LG25").id
 
-        transaction {
-            // H2 stand-in for the Postgres advisory lock used to serialize Z-Bon creation.
-            exec("CREATE ALIAS IF NOT EXISTS PG_ADVISORY_XACT_LOCK AS 'long pgAdvisoryXactLock(long key) { return key; }'")
+        // No product repository writes the two flags with a chosen value; the old fixture set them on the entity.
+        seed.rows.update("product", mapOf("is_deposit" to true), mapOf("id" to pfand))
+        seed.rows.update("product", mapOf("is_deposit_return" to true), mapOf("id" to leergut))
 
-            pfand.isDeposit = true
-            leergut.isDepositReturn = true
+        val now = currentTimeStamp()
 
-            val now = currentTimeStamp()
+        // Terminal for the token's deviceId (no X-Device-ID header at login => "unknown")
+        db.fiscalRows.terminal(clientId = "TERM-TEST", deviceId = "unknown", registeredAt = now)
 
-            // Terminal for the token's deviceId (no X-Device-ID header at login => "unknown")
-            Terminal.new {
-                deviceId = "unknown"
-                clientId = "TERM-TEST"
-                registeredAt = now
-                lastSeenAt = now
-            }
+        // Close the session and free the table so Z-Bon validation passes
+        seed.completeAndFree(tws)
 
-            // Close the session and free the table so Z-Bon validation passes
-            val session = TableSession.findById(tws.session.id)!!
-            val table = RTable.findById(tws.table.id)!!
-            session.completed = true
-            session.endTime = now
-            table.currentSession = null
-            table.tableStatus = TableStatus.FREE
+        val vat19 = vats[0]
 
-            val vat19 = vats[0]
+        val bill =
+            db.fiscalRows.bill(
+                employeeId = admin.id,
+                tableSessionId = tws.sessionId,
+                billNumber = "PFAND-1",
+                billAmount = BigDecimal("2.10"),
+                paidAmount = BigDecimal("2.10"),
+                tips = BigDecimal("0.00"),
+                startTime = now,
+                endTime = now,
+                isTraining = false,
+            )
 
-            val bill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "PFAND-1"
-                    this.billAmount = BigDecimal("2.10")
-                    this.paidAmount = BigDecimal("2.10")
-                    this.tips = BigDecimal("0.00")
-                    this.startTime = now
-                    this.endTime = now
-                    this.isTraining = false
-                }
+        db.fiscalRows.billVatDetail(
+            billId = bill,
+            vatId = vat19,
+            netAmount = BigDecimal("1.76"),
+            vatAmount = BigDecimal("0.34"),
+            totalAmount = BigDecimal("2.10"),
+        )
 
-            BillVatDetail.new {
-                this.bill = bill
-                this.vat = vat19
-                this.netAmount = BigDecimal("1.76")
-                this.vatAmount = BigDecimal("0.34")
-                this.totalAmount = BigDecimal("2.10")
-            }
+        db.fiscalRows.payment(
+            billId = bill,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("2.10"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
-            Payment.new {
-                this.bill = bill
-                this.paymentType = cash
-                this.amount = BigDecimal("2.10")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
+        fun item(
+            productId: Long,
+            price: String,
+        ) = db.fiscalRows.orderItem(
+            sessionId = tws.sessionId,
+            billId = bill,
+            productId = productId,
+            unitPrice = BigDecimal(price),
+            finalPrice = BigDecimal(price),
+            vatId = vat19,
+            itemStatus = ItemStatus.PAID,
+            takeAway = false,
+        )
 
-            fun item(
-                product: org.example.project.features.product.domain.models.Product,
-                price: String,
-            ) = OrderItem.new {
-                this.session = session
-                this.bill = bill
-                this.product = product
-                this.unitPrice = BigDecimal(price)
-                this.finalPrice = BigDecimal(price)
-                this.vat = vat19
-                this.itemStatus = ItemStatus.PAID
-                this.takeAway = false
-            }
-
-            item(drink, "2.00")
-            item(pfand, "0.25")
-            item(leergut, "-0.15")
-        }
+        item(drink, "2.00")
+        item(pfand, "0.25")
+        item(leergut, "-0.15")
     }
 }

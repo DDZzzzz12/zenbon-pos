@@ -27,17 +27,19 @@ import org.example.project.core.error.FieldError
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.utils.isTseSafeClientId
 import org.example.project.core.websocket.NotificationHub
+import org.example.project.db.Transactor
 import org.example.project.features.terminal.domain.mapper.toResponseDto
 import org.example.project.features.terminal.domain.mapper.toSummaryDto
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.terminal.domain.models.TerminalPairingCode
+import org.example.project.features.terminal.domain.models.TerminalBinding
+import org.example.project.features.terminal.domain.models.TerminalPairingCodeRecord
+import org.example.project.features.terminal.domain.models.TerminalRecord
 import org.example.project.features.terminal.domain.repository.TerminalPairingCodeRepository
 import org.example.project.features.terminal.domain.repository.TerminalRepository
 import org.example.project.features.terminal.domain.service.TerminalFiscalGateway
 import org.example.project.features.terminal.domain.service.TerminalService
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
-import org.example.project.utils.errorHandling.ExceptionConverter
+import org.example.project.utils.errorHandling.AuditSpec
+import org.example.project.utils.errorHandling.OperationAuditor
 import org.example.project.utils.formatter.currentTimeStamp
 import org.example.project.utils.formatter.getTimeZone
 import org.example.project.utils.log.AuditEntityRef
@@ -56,6 +58,9 @@ import kotlin.time.ExperimentalTime
  * @param fiscalGateway The TSE device, the TSE admin sitting, the ecr signing state and the
  *   DSFinV-K Stammdaten freeze, called at exactly the points (and in the transactions) where this
  *   service called them inline before the gateway was extracted
+ * @param tx Opens this service's transactions. A block never calls the TSE, the capability cache or
+ *   the SSE hub: those run between transactions, and every invalidation and push after the commit
+ * @param auditor Writes each operation's audit and entry-log rows, field for field as before the migration
  */
 class TerminalServiceImpl(
     private val repository: TerminalRepository,
@@ -64,6 +69,8 @@ class TerminalServiceImpl(
     private val configManager: IShopConfigurationManager,
     private val capabilityResolver: TerminalCapabilityResolver,
     private val browserStationPolicy: BrowserStationPolicy,
+    private val tx: Transactor,
+    private val auditor: OperationAuditor,
 ) : TerminalService {
     private val logger = LoggerFactory.getLogger(TerminalServiceImpl::class.java)
 
@@ -89,12 +96,14 @@ class TerminalServiceImpl(
                     message = "Unknown terminal role: ${request.role}",
                     fields = listOf(FieldError(field = "role", code = "UNKNOWN")),
                 )
-        return ExceptionConverter.catchingThrows(
-            context = "createTerminal(name=${request.name}, role=${request.role}, employeeId=$employeeId)",
-            employeeId = employeeId,
+        return auditor.audited(
+            AuditSpec(
+                context = "createTerminal(name=${request.name}, role=${request.role}, employeeId=$employeeId)",
+                employeeId = employeeId,
+            ),
         ) {
             val fiscal = request.fiscal ?: role.defaultFiscal
-            dbQuery {
+            tx.run(write = true) {
                 val created = repository.createUnbound(request.name, role.name, fiscal)
                 created.toResponseDto()
             }
@@ -118,11 +127,13 @@ class TerminalServiceImpl(
         terminalDbId: Long,
         registerTseClient: Boolean,
     ): TerminalDto.PairingCodeResponseDto =
-        ExceptionConverter.catchingThrows(
-            context = "generatePairingCode(terminalDbId=$terminalDbId, registerTseClient=$registerTseClient, employeeId=$employeeId)",
-            employeeId = employeeId,
+        auditor.audited(
+            AuditSpec(
+                context = "generatePairingCode(terminalDbId=$terminalDbId, registerTseClient=$registerTseClient, employeeId=$employeeId)",
+                employeeId = employeeId,
+            ),
         ) {
-            val terminal = dbQuery { findTerminalForCode(terminalDbId) }
+            val terminal = tx.run { findTerminalForCode(terminalDbId) }
             // TSE calls happen here, outside any transaction.
             var listedOnTse: Boolean? = null
             if (registerTseClient) {
@@ -134,7 +145,7 @@ class TerminalServiceImpl(
 
             var deviceIdToInvalidate: String? = null
             val response =
-                dbQuery {
+                tx.run(write = true) {
                     val current = findTerminalForCode(terminalDbId)
                     val epoch =
                         if (needsSitting) {
@@ -145,7 +156,7 @@ class TerminalServiceImpl(
                     // The device just confirmed the client: record it now, so a pairing that later
                     // finds the sitting locked (and the list unreadable) does not mistake it for new.
                     if (listedOnTse == true && !current.tseClientRegistered) {
-                        current.tseClientRegistered = true
+                        repository.setTseClientRegistered(current.id, true)
                         deviceIdToInvalidate = current.deviceId
                     }
                     mintPairingCode(current, epoch, registerTseClient)
@@ -166,19 +177,19 @@ class TerminalServiceImpl(
         )
     }
 
-    private fun findTerminalForCode(terminalDbId: Long): Terminal =
+    private fun findTerminalForCode(terminalDbId: Long): TerminalRecord =
         repository.findById(terminalDbId)
             ?: throw PosException(PosErrorCode.TERMINAL_NOT_FOUND, HttpStatusCode.NotFound, "Terminal $terminalDbId not found")
 
-    /** Invalidates any outstanding code for [terminal] and mints a fresh, globally-unique one. Runs inside the caller's dbQuery. */
+    /** Invalidates any outstanding code for [terminal] and mints a fresh, globally-unique one. Runs inside the caller's transaction. */
     @OptIn(ExperimentalTime::class)
     private fun mintPairingCode(
-        terminal: Terminal,
+        terminal: TerminalRecord,
         epoch: Long?,
         registerTseClient: Boolean,
     ): TerminalDto.PairingCodeResponseDto {
         val now = currentTimeStamp()
-        pairingCodeRepository.consumeAllForTerminal(terminal, now)
+        pairingCodeRepository.consumeAllForTerminal(terminal.id, now)
 
         // 6-digit codes carry no DB-level uniqueness constraint; loop until the candidate isn't
         // currently live for ANY terminal, so pairDevice's code -> terminal resolution stays
@@ -201,9 +212,9 @@ class TerminalServiceImpl(
                 .toInstant(getTimeZone())
                 .plus(DateTimePeriod(minutes = pairingCodeTtlMinutes), getTimeZone())
                 .toLocalDateTime(getTimeZone())
-        pairingCodeRepository.create(terminal, code, expiresAt, epoch, registerTseClient)
+        pairingCodeRepository.create(terminal.id, code, expiresAt, epoch, registerTseClient)
         return TerminalDto.PairingCodeResponseDto(
-            terminalDbId = terminal.id.value,
+            terminalDbId = terminal.id,
             terminalId = terminal.clientId,
             code = code,
             expiresAt = expiresAt.toString(),
@@ -221,17 +232,14 @@ class TerminalServiceImpl(
     override suspend fun pairDevice(
         request: TerminalDto.PairDeviceRequestDto,
     ): TerminalDto.PairDeviceResponseDto =
-        ExceptionConverter.catchingThrows(
-            context = "pairDevice(deviceId=${request.deviceId})",
-            deviceId = request.deviceId,
-        ) {
+        auditor.audited(AuditSpec(context = "pairDevice(deviceId=${request.deviceId})", deviceId = request.deviceId)) {
             val token = DeviceTokenGenerator.newToken()
             val tokenHash = DeviceTokenGenerator.hash(token)
 
             val (validatedTerminal, registerTse) =
-                dbQuery {
-                    val pairing = requireRedeemablePairing(request.code)
-                    pairing.terminal to pairing.registerTseClient
+                tx.run {
+                    val (pairing, terminal) = requireRedeemablePairing(request.code)
+                    terminal to pairing.registerTseClient
                 }
             // Refused BEFORE any TSE registration or binding: a refusal consumes nothing (the code stays
             // redeemable once the role is enabled) and, being neither PAIRING_CODE_INVALID nor _EXPIRED,
@@ -242,18 +250,17 @@ class TerminalServiceImpl(
             )
             if (registerTse) ensureTseClientForPairing(validatedTerminal)
 
-            // Captured INSIDE the mutating dbQuery below (must be, to read the pre-mutation terminal
+            // Captured INSIDE the mutating transaction below (must be, to read the pre-mutation terminal
             // state), but only ACTED on after that transaction has committed — see the invalidate()
-            // calls after the dbQuery block for why.
+            // calls after the tx.run block for why.
             var previousDeviceIdOnTerminal: String? = null
             var movedFromDeviceId: String? = null
 
             val responseDto =
-                dbQuery {
+                tx.run(write = true) {
                     // Re-validated: the code may have been redeemed, expired or lost its sitting
                     // while the TSE was being asked.
-                    val pairing = requireRedeemablePairing(request.code)
-                    val terminal = pairing.terminal
+                    val (pairing, terminal) = requireRedeemablePairing(request.code)
                     if (terminal.id != validatedTerminal.id) {
                         throw PosException(PosErrorCode.PAIRING_CODE_INVALID, HttpStatusCode.BadRequest, "Invalid pairing code")
                     }
@@ -266,7 +273,7 @@ class TerminalServiceImpl(
                     val currentOwner = repository.findByDeviceId(request.deviceId)
                     if (currentOwner != null && currentOwner.id != terminal.id) {
                         movedFromDeviceId = currentOwner.deviceId
-                        repository.clearBinding(currentOwner)
+                        repository.clearBinding(currentOwner.id)
                     }
                     // Device token expiry: same computation as the pairing-code TTL, but a much longer
                     // window — this only time-bounds a leaked token; re-pairing rotates it.
@@ -276,25 +283,31 @@ class TerminalServiceImpl(
                             .plus(DateTimePeriod(days = 90), getTimeZone())
                             .toLocalDateTime(getTimeZone())
                     repository.bindDevice(
-                        terminal = terminal,
-                        deviceId = request.deviceId,
-                        model = request.model,
-                        brand = request.brand,
-                        serialNr = request.serialNr,
-                        swVersion = request.swVersion,
-                        deviceTokenHash = tokenHash,
-                        tokenExpiresAt = tokenExpiresAt,
-                        clientKind = ClientKind.effective(request.clientKind, request.deviceId),
+                        terminal.id,
+                        TerminalBinding(
+                            deviceId = request.deviceId,
+                            model = request.model,
+                            brand = request.brand,
+                            serialNr = request.serialNr,
+                            swVersion = request.swVersion,
+                            deviceTokenHash = tokenHash,
+                            tokenExpiresAt = tokenExpiresAt,
+                            clientKind = ClientKind.effective(request.clientKind, request.deviceId),
+                        ),
                     )
                     // Same flag write as registerTerminalTse; the device ids it affects are
                     // invalidated below with the binding's.
-                    if (pairing.registerTseClient) terminal.tseClientRegistered = true
-                    pairingCodeRepository.markConsumed(pairing, currentTimeStamp())
-                    terminal.toResponseDto()
+                    if (pairing.registerTseClient) repository.setTseClientRegistered(terminal.id, true)
+                    // Single-use in SQL: a concurrent redemption that consumed the code first changes no row,
+                    // and the throw rolls back the bind above (slice D decision 6).
+                    if (!pairingCodeRepository.markConsumed(pairing.id, currentTimeStamp())) {
+                        throw PosException(PosErrorCode.PAIRING_CODE_INVALID, HttpStatusCode.BadRequest, "Invalid pairing code")
+                    }
+                    reread(terminal.id).toResponseDto()
                 }
             // Invalidate every deviceId touched by this pairing — AFTER the transaction above has
             // committed: the newly-bound device, the terminal's previous device (rebind), and the old
-            // owner's device (device-move). Invalidating from INSIDE the dbQuery (pre-commit) would let
+            // owner's device (device-move). Invalidating from INSIDE the transaction (pre-commit) would let
             // a concurrent request that cache-misses in that window read the still-uncommitted (stale)
             // row under READ_COMMITTED and re-cache it — with no later invalidate to correct it.
             capabilityResolver.invalidate(request.deviceId)
@@ -303,8 +316,8 @@ class TerminalServiceImpl(
             TerminalDto.PairDeviceResponseDto(terminal = responseDto, deviceToken = token)
         }
 
-    /** The unconsumed, unexpired code for [code], still inside its sitting, for an active terminal. Runs inside a dbQuery. */
-    private fun requireRedeemablePairing(code: String): TerminalPairingCode {
+    /** The unconsumed, unexpired code for [code], still inside its sitting, for an active terminal. Runs inside a transaction. */
+    private fun requireRedeemablePairing(code: String): Pair<TerminalPairingCodeRecord, TerminalRecord> {
         val pairing =
             pairingCodeRepository.findUnconsumedByCode(code)
                 ?: throw PosException(PosErrorCode.PAIRING_CODE_INVALID, HttpStatusCode.BadRequest, "Invalid pairing code")
@@ -320,10 +333,13 @@ class TerminalServiceImpl(
                 "Pairing code's admin sitting ended",
             )
         }
-        if (!pairing.terminal.isActive) {
+        val terminal =
+            repository.findById(pairing.terminalId)
+                ?: throw PosException(PosErrorCode.PAIRING_CODE_INVALID, HttpStatusCode.BadRequest, "Invalid pairing code")
+        if (!terminal.isActive) {
             throw PosException(PosErrorCode.TERMINAL_NEEDS_PAIRING, HttpStatusCode.Conflict, "Terminal is deactivated")
         }
-        return pairing
+        return pairing to terminal
     }
 
     /**
@@ -332,7 +348,7 @@ class TerminalServiceImpl(
      * sitting is locked, so the code was issued for a client the database already records as
      * registered — → the flag stands. Every refusal becomes [PosErrorCode.PAIRING_TSE_REGISTRATION_FAILED].
      */
-    private suspend fun ensureTseClientForPairing(terminal: Terminal) {
+    private suspend fun ensureTseClientForPairing(terminal: TerminalRecord) {
         try {
             requireTseCanRegister(terminal)
         } catch (e: PosException) {
@@ -361,7 +377,7 @@ class TerminalServiceImpl(
     }
 
     /** 409 unless the TSE can take a client registration now: fiscal terminal, NORMAL mode, commissioned. */
-    private suspend fun requireTseCanRegister(terminal: Terminal) {
+    private suspend fun requireTseCanRegister(terminal: TerminalRecord) {
         if (!terminal.fiscal) {
             throw PosException(
                 PosErrorCode.TERMINAL_NOT_FISCAL,
@@ -412,13 +428,12 @@ class TerminalServiceImpl(
         employeeId: String,
         terminalDbId: Long,
     ): TerminalDto.TerminalSummaryDto =
-        ExceptionConverter.catchingThrows(
-            context = "revokeBinding(terminalDbId=$terminalDbId, employeeId=$employeeId)",
-            employeeId = employeeId,
+        auditor.audited(
+            AuditSpec(context = "revokeBinding(terminalDbId=$terminalDbId, employeeId=$employeeId)", employeeId = employeeId),
         ) {
             var oldDeviceId: String? = null
             val summary =
-                dbQuery {
+                tx.run(write = true) {
                     val terminal =
                         repository.findById(terminalDbId)
                             ?: throw PosException(
@@ -435,9 +450,9 @@ class TerminalServiceImpl(
                         )
                     }
                     oldDeviceId = terminal.deviceId
-                    repository.clearBinding(terminal)
-                    pairingCodeRepository.consumeAllForTerminal(terminal, currentTimeStamp())
-                    terminal.toSummaryDto()
+                    repository.clearBinding(terminal.id)
+                    pairingCodeRepository.consumeAllForTerminal(terminal.id, currentTimeStamp())
+                    reread(terminal.id).toSummaryDto()
                 }
             // Invalidate AFTER the transaction above has committed — see pairDevice for why invalidating
             // pre-commit is a race that leaves a revoked terminal's cached capability stale forever.
@@ -451,12 +466,14 @@ class TerminalServiceImpl(
         deviceId: String,
         request: TerminalDto.RegisterTerminalRequestDto,
     ): TerminalDto.TerminalResponseDto =
-        ExceptionConverter.catchingThrows(
-            context = "registerOrUpdate(deviceId=$deviceId, employeeId=$employeeId)",
-            employeeId = employeeId,
-            deviceId = deviceId,
+        auditor.audited(
+            AuditSpec(
+                context = "registerOrUpdate(deviceId=$deviceId, employeeId=$employeeId)",
+                employeeId = employeeId,
+                deviceId = deviceId,
+            ),
         ) {
-            dbQuery {
+            tx.run(write = true) {
                 val existing =
                     repository.findByDeviceId(deviceId)
                         ?: throw PosException(
@@ -466,7 +483,7 @@ class TerminalServiceImpl(
                         )
                 val updated =
                     repository.update(
-                        terminal = existing,
+                        id = existing.id,
                         model = request.model,
                         brand = request.brand,
                         serialNr = request.serialNr,
@@ -486,15 +503,15 @@ class TerminalServiceImpl(
             return
         }
         try {
-            dbQuery {
-                val terminal = repository.findByDeviceId(deviceId) ?: return@dbQuery
+            tx.run(write = true) {
+                val terminal = repository.findByDeviceId(deviceId) ?: return@run
                 val previous = terminal.terminalSwVersion
-                if (previous == version) return@dbQuery
+                if (previous == version) return@run
                 // A closing without its own Stammdaten snapshot exports slaves.csv from this very
                 // row — freeze what those closings emit today before the value moves. Closings that
                 // already carry a snapshot are left untouched.
                 fiscalGateway.freezeStammdatenBeforeTerminalRewrite()
-                repository.update(terminal, model = null, brand = null, serialNr = null, swVersion = version)
+                repository.update(terminal.id, model = null, brand = null, serialNr = null, swVersion = version)
                 logger.info("Terminal ${terminal.clientId} reports software version $version (was ${previous ?: "-"})")
             }
         } catch (e: CancellationException) {
@@ -505,24 +522,24 @@ class TerminalServiceImpl(
     }
 
     override suspend fun getTerminalByDeviceId(deviceId: String): TerminalDto.TerminalResponseDto =
-        dbQuery {
+        tx.run {
             val terminal = repository.findByDeviceId(deviceId) ?: throw terminalNotFoundByDevice(deviceId)
             terminal.toResponseDto()
         }
 
     override suspend fun getCurrentTerminalByDevice(deviceId: String): TerminalDto.TerminalResponseDto =
-        dbQuery {
+        tx.run {
             val terminal = repository.findByDeviceId(deviceId) ?: throw terminalNotFoundByDevice(deviceId)
             terminal.toResponseDto()
         }
 
     override suspend fun getAllTerminals(): List<TerminalDto.TerminalSummaryDto> =
-        dbQuery {
+        tx.run {
             repository.getAll().withPairingExpiry()
         }
 
     override suspend fun getActiveTerminals(): List<TerminalDto.TerminalSummaryDto> =
-        dbQuery {
+        tx.run {
             repository.getActive().withPairingExpiry()
         }
 
@@ -533,13 +550,13 @@ class TerminalServiceImpl(
      * runs on every render of the back office's terminal list, and a per-row lookup would be an N+1.
      * Must be called inside a transaction.
      */
-    private fun List<Terminal>.withPairingExpiry(): List<TerminalDto.TerminalSummaryDto> {
+    private fun List<TerminalRecord>.withPairingExpiry(): List<TerminalDto.TerminalSummaryDto> {
         val expiries =
             pairingCodeRepository.findLiveExpiryByTerminal(
-                terminalIds = map { it.id.value },
+                terminalIds = map { it.id },
                 now = currentTimeStamp(),
             )
-        return map { terminal -> terminal.toSummaryDto(expiries[terminal.id.value]?.toString()) }
+        return map { terminal -> terminal.toSummaryDto(expiries[terminal.id]?.toString()) }
     }
 
     override suspend fun updateTerminal(
@@ -564,10 +581,9 @@ class TerminalServiceImpl(
         var roleChanged = false
         var deviceIdToInvalidate: String? = null
         val dto =
-            ExceptionConverter.catchingThrows(
-                context = "updateTerminal(id=$terminalId, employeeId=$employeeId)",
-                employeeId = employeeId,
-                entryLogConfig =
+            auditor.mutate(
+                spec = AuditSpec(context = "updateTerminal(id=$terminalId, employeeId=$employeeId)", employeeId = employeeId),
+                entryLog =
                     EntryLogConfig<TerminalDto.TerminalResponseDto>(
                         logType = ChangeEntityType.TERMINAL,
                         logOperation = LogOperation.UPDATE,
@@ -580,30 +596,26 @@ class TerminalServiceImpl(
                         },
                     ),
             ) {
-                dbQuery {
-                    val terminal =
-                        repository.findById(terminalId)
-                            ?: throw PosException(
-                                PosErrorCode.TERMINAL_NOT_FOUND,
-                                HttpStatusCode.NotFound,
-                                "Terminal $terminalId not found",
-                            )
-                    // Read the stored role BEFORE updateDetails overwrites it — afterwards there is
-                    // nothing left to compare the request against.
-                    roleChanged = role != null && terminal.role != role.name
-                    repository.updateDetails(terminal, request.name, request.location, role?.name)
-                    deviceIdToInvalidate = terminal.deviceId
-                    terminal.toResponseDto()
-                }
+                val terminal =
+                    repository.findById(terminalId)
+                        ?: throw PosException(
+                            PosErrorCode.TERMINAL_NOT_FOUND,
+                            HttpStatusCode.NotFound,
+                            "Terminal $terminalId not found",
+                        )
+                // Read the stored role BEFORE updateDetails overwrites it — afterwards there is
+                // nothing left to compare the request against.
+                roleChanged = role != null && terminal.role != role.name
+                repository.updateDetails(terminal.id, request.name, request.location, role?.name)
+                deviceIdToInvalidate = terminal.deviceId
+                reread(terminal.id).toResponseDto()
             }
         if (!roleChanged) return dto
-        // Invalidate AFTER catchingThrows() has fully returned. Because entryLogConfig is set here,
-        // catchingThrows wraps our block() in its OWN ambient dbQuery (so the entry-log write is
-        // atomic with the mutation); the inner dbQuery above only JOINS that ambient transaction —
-        // it does not commit on its own return. Invalidating from inside would run before the real
-        // commit, letting a concurrent cache-miss re-cache the OLD role with no later invalidate to
-        // correct it — and the ceiling in RouteAuthorizationPlugin would keep enforcing that old
-        // role's limits on a terminal demoted for a reason.
+        // Invalidate AFTER mutate() has returned: its write transaction (the update and its entry-log
+        // row) commits only then. Invalidating before the commit would let a concurrent cache-miss
+        // re-cache the OLD role with no later invalidate to correct it — and the ceiling in
+        // RouteAuthorizationPlugin would keep enforcing that old role's limits on a terminal demoted
+        // for a reason.
         capabilityResolver.invalidate(deviceIdToInvalidate)
         // requiresRepairing = false on purpose: the binding is untouched, so the device resets only
         // the session built on it, re-resolves its role and (for an ORDER_STATION) redoes the
@@ -626,15 +638,18 @@ class TerminalServiceImpl(
         var deviceIdToInvalidate: String? = null
         var deactivatedTerminalDbId: Long? = null
         var deactivatedClientId: String? = null
-        ExceptionConverter.catchingThrows(
-            context = "deactivateTerminal(id=$terminalId, employeeId=$employeeId)",
-            employeeId = employeeId,
-            // Taking a till out of service decides who may sign; it left no audit row (QA rt14).
-            operation = "DEACTIVATE_TERMINAL",
-            entityType = "TERMINAL",
-            auditEntity = { AuditEntityRef(id = terminalId.toString(), name = deactivatedClientId) },
-            failedEntityId = terminalId.toString(),
-            entryLogConfig =
+        auditor.mutate(
+            spec =
+                AuditSpec(
+                    context = "deactivateTerminal(id=$terminalId, employeeId=$employeeId)",
+                    employeeId = employeeId,
+                    // Taking a till out of service decides who may sign; it left no audit row (QA rt14).
+                    operation = "DEACTIVATE_TERMINAL",
+                    entityType = "TERMINAL",
+                    auditEntity = { AuditEntityRef(id = terminalId.toString(), name = deactivatedClientId) },
+                    failedEntityId = terminalId.toString(),
+                ),
+            entryLog =
                 EntryLogConfig<Unit>(
                     logType = ChangeEntityType.TERMINAL,
                     logOperation = LogOperation.DELETE,
@@ -643,24 +658,20 @@ class TerminalServiceImpl(
                     },
                 ),
         ) {
-            dbQuery {
-                repository.deactivate(terminalId)
-                // A deactivated terminal must not be resurrected by an outstanding pairing code —
-                // consume any still-live codes for it now.
-                repository.findById(terminalId)?.let { terminal ->
-                    pairingCodeRepository.consumeAllForTerminal(terminal, currentTimeStamp())
-                    deviceIdToInvalidate = terminal.deviceId
-                    deactivatedTerminalDbId = terminal.id.value
-                    deactivatedClientId = terminal.clientId
-                }
+            repository.deactivate(terminalId)
+            // A deactivated terminal must not be resurrected by an outstanding pairing code —
+            // consume any still-live codes for it now.
+            repository.findById(terminalId)?.let { terminal ->
+                pairingCodeRepository.consumeAllForTerminal(terminal.id, currentTimeStamp())
+                deviceIdToInvalidate = terminal.deviceId
+                deactivatedTerminalDbId = terminal.id
+                deactivatedClientId = terminal.clientId
             }
         }
-        // Invalidate AFTER catchingThrows() has fully returned. Because entryLogConfig is set here,
-        // catchingThrows wraps our block() in its OWN ambient dbQuery (so the entry-log write is
-        // atomic with the mutation); the inner dbQuery above only JOINS that ambient transaction —
-        // it does not commit on its own return. Invalidating from inside (as before) ran before the
-        // real commit, letting a concurrent cache-miss re-cache the still-active (pre-deactivation)
-        // capability with no later invalidate to correct it.
+        // Invalidate AFTER mutate() has returned: its write transaction (the deactivation and its
+        // entry-log row) commits only then. Invalidating before the commit would let a concurrent
+        // cache-miss re-cache the still-active (pre-deactivation) capability with no later invalidate
+        // to correct it.
         capabilityResolver.invalidate(deviceIdToInvalidate)
         emitTerminalSessionTerminated(
             deviceId = deviceIdToInvalidate,
@@ -674,17 +685,20 @@ class TerminalServiceImpl(
         terminalId: Long,
     ): TerminalDto.TerminalSummaryDto {
         // Ensure the terminal exists before reactivating.
-        val clientId = dbQuery { (Terminal.findById(terminalId) ?: throw terminalNotFound(terminalId)).clientId }
+        val clientId = tx.run { (repository.findById(terminalId) ?: throw terminalNotFound(terminalId)).clientId }
 
         // Reactivate (audit-logged), mirroring deactivateTerminal.
-        ExceptionConverter.catchingThrows(
-            context = "reactivateTerminal(id=$terminalId, employeeId=$employeeId)",
-            employeeId = employeeId,
-            operation = "REACTIVATE_TERMINAL",
-            entityType = "TERMINAL",
-            auditEntity = { AuditEntityRef(id = terminalId.toString(), name = clientId) },
-            failedEntityId = terminalId.toString(),
-            entryLogConfig =
+        auditor.mutate(
+            spec =
+                AuditSpec(
+                    context = "reactivateTerminal(id=$terminalId, employeeId=$employeeId)",
+                    employeeId = employeeId,
+                    operation = "REACTIVATE_TERMINAL",
+                    entityType = "TERMINAL",
+                    auditEntity = { AuditEntityRef(id = terminalId.toString(), name = clientId) },
+                    failedEntityId = terminalId.toString(),
+                ),
+            entryLog =
                 EntryLogConfig<Unit>(
                     logType = ChangeEntityType.TERMINAL,
                     logOperation = LogOperation.UPDATE,
@@ -693,7 +707,7 @@ class TerminalServiceImpl(
                     },
                 ),
         ) {
-            dbQuery { repository.reactivate(terminalId) }
+            repository.reactivate(terminalId)
         }
 
         // Best-effort TSE re-verify: reconcile tseClientRegistered against TSE reality.
@@ -702,11 +716,11 @@ class TerminalServiceImpl(
         if (tseMode != TseMode.DISABLED) {
             runCatching { fetchRegisteredClientIds() }
                 .onSuccess { registeredClientIds ->
-                    dbQuery {
-                        val terminal = Terminal.findById(terminalId) ?: return@dbQuery
+                    tx.run(write = true) {
+                        val terminal = repository.findById(terminalId) ?: return@run
                         val shouldBeRegistered = terminal.clientId in registeredClientIds
                         if (terminal.tseClientRegistered != shouldBeRegistered) {
-                            terminal.tseClientRegistered = shouldBeRegistered
+                            repository.setTseClientRegistered(terminal.id, shouldBeRegistered)
                         }
                     }
                 }.onFailure { e ->
@@ -717,17 +731,15 @@ class TerminalServiceImpl(
         }
 
         // Invalidate AFTER the re-verify block above (which may flip tseClientRegistered in its own
-        // dbQuery) — invalidating any earlier would let that later write re-cache a stale capability.
-        return dbQuery {
-            val terminal = Terminal.findById(terminalId) ?: throw terminalNotFound(terminalId)
-            capabilityResolver.invalidate(terminal.deviceId)
-            terminal.toSummaryDto()
-        }
+        // transaction) — invalidating any earlier would let that later write re-cache a stale capability.
+        val terminal = tx.run { repository.findById(terminalId) ?: throw terminalNotFound(terminalId) }
+        capabilityResolver.invalidate(terminal.deviceId)
+        return terminal.toSummaryDto()
     }
 
     override suspend fun updateLastSeen(deviceId: String) {
         try {
-            dbQuery { repository.updateLastSeen(deviceId) }
+            tx.run(write = true) { repository.updateLastSeen(deviceId) }
         } catch (e: NoSuchElementException) {
             throw terminalNotFoundByDevice(deviceId)
         }
@@ -742,8 +754,8 @@ class TerminalServiceImpl(
 
         // Find terminal by database ID
         val terminal =
-            dbQuery {
-                Terminal.findById(terminalId) ?: throw terminalNotFound(terminalId)
+            tx.run {
+                repository.findById(terminalId) ?: throw terminalNotFound(terminalId)
             }
 
         // The flag is the database's belief, not the device's. After a restore or a TSE swap it says
@@ -754,10 +766,10 @@ class TerminalServiceImpl(
         if (terminal.tseClientRegistered) {
             if (terminal.clientId in fetchRegisteredClientIds()) {
                 logger.info("Terminal ${terminal.clientId} is already TSE-registered (confirmed by the device)")
-                return dbQuery { terminal.toSummaryDto() }
+                return terminal.toSummaryDto()
             }
             logger.warn("Terminal ${terminal.clientId} was flagged TSE-registered but the device does not know it; registering")
-            dbQuery { terminal.tseClientRegistered = false }
+            tx.run(write = true) { repository.setTseClientRegistered(terminal.id, false) }
         }
 
         if (!isTseSafeClientId(terminal.clientId)) {
@@ -777,10 +789,10 @@ class TerminalServiceImpl(
             logger.info("TSE client registered successfully: ${terminal.clientId}")
             var deviceIdToInvalidate: String? = null
             val summary =
-                dbQuery {
-                    terminal.tseClientRegistered = true
+                tx.run(write = true) {
+                    repository.setTseClientRegistered(terminal.id, true)
                     deviceIdToInvalidate = terminal.deviceId
-                    terminal.toSummaryDto()
+                    reread(terminal.id).toSummaryDto()
                 }
             // Invalidate AFTER the transaction above has committed — see pairDevice for why
             // invalidating pre-commit is a race that leaves a stale (unregistered) capability cached.
@@ -801,17 +813,19 @@ class TerminalServiceImpl(
     ): TerminalDto.TerminalSummaryDto {
         var deviceIdToInvalidate: String? = null
         val summary =
-            ExceptionConverter.catchingThrows(
-                context = "deregisterTerminalTse(id=$terminalId, employeeId=$employeeId)",
-                employeeId = employeeId,
-                operation = "DEREGISTER_TSE_CLIENT",
-                entityType = "TERMINAL",
-                auditEntity = { dto: TerminalDto.TerminalSummaryDto -> AuditEntityRef(id = dto.id.toString(), name = dto.terminalId) },
-                // A refusal names the terminal too, not the "FAILED" placeholder.
-                failedEntityId = terminalId.toString(),
+            auditor.audited(
+                AuditSpec(
+                    context = "deregisterTerminalTse(id=$terminalId, employeeId=$employeeId)",
+                    employeeId = employeeId,
+                    operation = "DEREGISTER_TSE_CLIENT",
+                    entityType = "TERMINAL",
+                    auditEntity = { dto: TerminalDto.TerminalSummaryDto -> AuditEntityRef(id = dto.id.toString(), name = dto.terminalId) },
+                    // A refusal names the terminal too, not the "FAILED" placeholder.
+                    failedEntityId = terminalId.toString(),
+                ),
             ) {
                 if (configManager.getTseMode() == TseMode.DISABLED) throw tseDisabled()
-                val terminal = dbQuery { Terminal.findById(terminalId) ?: throw terminalNotFound(terminalId) }
+                val terminal = tx.run { repository.findById(terminalId) ?: throw terminalNotFound(terminalId) }
                 requireRetired(terminal)
                 // Needs the Admin sitting: a locked one answers 423 here, before anything changes.
                 val registeredClientIds = fetchRegisteredClientIds()
@@ -827,10 +841,10 @@ class TerminalServiceImpl(
                         "TSE deregistration returned unsuccessful for ${terminal.clientId}: ${result.message}",
                     )
                 }
-                dbQuery {
-                    terminal.tseClientRegistered = false
+                tx.run(write = true) {
+                    repository.setTseClientRegistered(terminal.id, false)
                     deviceIdToInvalidate = terminal.deviceId
-                    terminal.toSummaryDto()
+                    reread(terminal.id).toSummaryDto()
                 }
             }
         // Invalidate AFTER the transaction above has committed, exactly as registerTerminalTse does.
@@ -843,9 +857,9 @@ class TerminalServiceImpl(
      * nothing of it still waiting for a signature. An active or bound terminal could sign again a
      * moment later, and would then fail with CLIENT_NOT_REGISTERED.
      */
-    private suspend fun requireRetired(terminal: Terminal) {
+    private suspend fun requireRetired(terminal: TerminalRecord) {
         val refusal =
-            dbQuery {
+            tx.run {
                 when {
                     terminal.isActive -> "Terminal ${terminal.clientId} is still active — deactivate it first"
                     terminal.deviceId != null -> "Terminal ${terminal.clientId} is still bound to a device — revoke the binding first"
@@ -904,20 +918,20 @@ class TerminalServiceImpl(
 
         // Cross-reference with all terminals and update flags
         val result =
-            dbQuery {
+            tx.run(write = true) {
                 val allTerminals = repository.getAll()
 
                 var updatedCount = 0
                 for (terminal in allTerminals) {
                     val shouldBeRegistered = terminal.clientId in registeredClientIds
                     if (terminal.tseClientRegistered != shouldBeRegistered) {
-                        terminal.tseClientRegistered = shouldBeRegistered
+                        repository.setTseClientRegistered(terminal.id, shouldBeRegistered)
                         updatedCount++
                     }
                 }
 
                 logger.info("TSE sync complete: updated $updatedCount terminal(s) out of ${allTerminals.size}")
-                allTerminals.map { it.toSummaryDto() }
+                repository.getAll().map { it.toSummaryDto() }
             }
         // Bulk change across potentially every terminal — drop the whole cache rather than
         // invalidating per-deviceId.
@@ -940,11 +954,11 @@ class TerminalServiceImpl(
         if (removed.isEmpty()) return
         // Plain read transaction, fully committed before any invalidate or push below.
         val affected =
-            dbQuery {
+            tx.run {
                 repository
                     .findBoundBrowserTerminals()
                     .filter { TerminalRole.fromCode(it.role) in removed }
-                    .map { it.deviceId to it.id.value }
+                    .map { it.deviceId to it.id }
             }
         affected.forEach { (deviceId, terminalDbId) ->
             capabilityResolver.invalidate(deviceId)
@@ -985,6 +999,9 @@ class TerminalServiceImpl(
             )
         NotificationHub.sendToDevice(deviceId, message)
     }
+
+    /** The terminal [id] as it is now, after a write in the caller's transaction (where it must still exist). */
+    private fun reread(id: Long): TerminalRecord = checkNotNull(repository.findById(id)) { "Terminal $id not found after writing it" }
 
     private fun terminalNotFound(id: Long) =
         PosException(

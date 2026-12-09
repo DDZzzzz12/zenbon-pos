@@ -11,14 +11,14 @@
 package org.example.project.features.payment.mapper
 
 import org.example.project.core.domain.dto.payment.PaymentTypeDto
-import org.example.project.features.payment.domain.models.PaymentType
+import org.example.project.features.payment.domain.models.PaymentTypeRecord
 
 /**
- * Converts PaymentType entity to PaymentTypeResponseDto.
+ * Converts PaymentTypeRecord to PaymentTypeResponseDto.
  */
-fun PaymentType.toResponse(): PaymentTypeDto.PaymentTypeResponseDto =
+fun PaymentTypeRecord.toResponse(): PaymentTypeDto.PaymentTypeResponseDto =
     PaymentTypeDto.PaymentTypeResponseDto(
-        id = this.id.value,
+        id = this.id,
         name = this.name,
         en = this.enName,
         ch = this.chName,
@@ -30,19 +30,19 @@ fun PaymentType.toResponse(): PaymentTypeDto.PaymentTypeResponseDto =
     )
 
 /**
- * Converts PaymentType entity to PaymentTypeSummaryDto.
+ * Converts PaymentTypeRecord to PaymentTypeSummaryDto.
  */
-fun PaymentType.toSummary(): PaymentTypeDto.PaymentTypeSummaryDto =
+fun PaymentTypeRecord.toSummary(): PaymentTypeDto.PaymentTypeSummaryDto =
     PaymentTypeDto.PaymentTypeSummaryDto(
-        id = this.id.value,
+        id = this.id,
         name = this.name,
         isActive = this.isActive,
     )
 
 /**
- * Converts a list of PaymentType entities to PaymentTypeListResponseDto.
+ * Converts a list of PaymentTypeRecords to PaymentTypeListResponseDto.
  */
-fun List<PaymentType>.toListResponse(): PaymentTypeDto.PaymentTypeListResponseDto {
+fun List<PaymentTypeRecord>.toListResponse(): PaymentTypeDto.PaymentTypeListResponseDto {
     val responseDtos = this.map { it.toResponse() }
     return PaymentTypeDto.PaymentTypeListResponseDto(
         paymentTypes = responseDtos,
@@ -53,6 +53,6 @@ fun List<PaymentType>.toListResponse(): PaymentTypeDto.PaymentTypeListResponseDt
 }
 
 /**
- * Converts a list of PaymentType entities to summary DTOs.
+ * Converts a list of PaymentTypeRecords to summary DTOs.
  */
-fun List<PaymentType>.toSummaryList(): List<PaymentTypeDto.PaymentTypeSummaryDto> = this.map { it.toSummary() }
+fun List<PaymentTypeRecord>.toSummaryList(): List<PaymentTypeDto.PaymentTypeSummaryDto> = this.map { it.toSummary() }

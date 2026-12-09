@@ -27,8 +27,8 @@ import kotlin.test.assertTrue
  * this covers the unique one, plus the backfill's encoding rules.
  *
  * **PostgreSQL only.** The migration uses `encode`/`decode` and a `DO` block, and the H2 suite
- * builds its schema from the Exposed objects without running Flyway — so a green
- * `:pos-server:test` says nothing about any of this. Run it with `:pos-server:postgresTest`.
+ * builds its schema from the fresh-install baseline (`postgres-baseline.sql`) without running the
+ * migrations — so a green `:pos-server:test` says nothing about any of this. Run it with `:pos-server:postgresTest`.
  *
  * The SQL is read from the migration itself rather than restated here: a copy would keep passing
  * after the real script drifted, which is exactly what this guards.
@@ -61,7 +61,9 @@ class TseSerialHexUniqueIndexTest {
             checkNotNull(File(dir.toURI()).listFiles { f: File -> f.name.endsWith(".sql") }) {
                 "db/migration is not a readable directory"
             }
-        val carriers = scripts.sortedBy { it.name }.map { it to it.readText() }.filter { (_, sql) -> INDEX_NAME in sql }
+        // The migration that adds the column and creates the index (V82); V142 only re-creates it as a constraint.
+        val carriers =
+            scripts.sortedBy { it.name }.map { it to it.readText() }.filter { (_, sql) -> INDEX_NAME in sql && COLUMN_DDL in sql }
         assertEquals(
             1,
             carriers.size,

@@ -3,20 +3,21 @@ package org.example.project.features.product.domain.repository
 import kotlinx.datetime.LocalDateTime
 import org.example.project.features.product.domain.models.ProductExtrasAssignment
 
+/**
+ * Extras assigned to products. Every method runs in the caller's transaction; none opens one.
+ * Lists are ordered `product_id, extras_id` (updated-after: `updated_at` first).
+ */
 interface ProductExtrasAssignmentRepository {
-    fun getAll(includeInactive: Boolean? = null): List<ProductExtrasAssignment>
+    /** Pairs of active products unless [includeInactive] is true. */
+    fun list(includeInactive: Boolean? = null): List<ProductExtrasAssignment>
 
-    fun getByProductId(productId: Long): List<ProductExtrasAssignment>
+    fun listForProduct(productId: Long): List<ProductExtrasAssignment>
 
-    fun create(
+    /** Stamps `updated_at`; true if a row was inserted, false if the pair already existed. */
+    fun createIfAbsent(
         productId: Long,
         extrasId: Int,
-    ): ProductExtrasAssignment
-
-    fun createIfNotExists(
-        productId: Long,
-        extrasId: Int,
-    ): ProductExtrasAssignment?
+    ): Boolean
 
     /**
      * Detaches one extra from one product.
@@ -29,10 +30,11 @@ interface ProductExtrasAssignmentRepository {
         extrasId: Int,
     ): Boolean
 
-    fun deleteByProductIds(
-        productIds: List<Long>,
+    /** Detaches [extrasId] from each of [productIds]; returns the count removed (0 for an empty set, without a query). */
+    fun deleteForProducts(
+        productIds: Collection<Long>,
         extrasId: Int,
-    )
+    ): Int
 
-    fun getUpdatedAfter(lastSyncTime: LocalDateTime): List<ProductExtrasAssignment>
+    fun updatedAfter(since: LocalDateTime): List<ProductExtrasAssignment>
 }

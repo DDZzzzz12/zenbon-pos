@@ -395,7 +395,7 @@ private fun AuthenticatedApp(
     }
     LaunchedEffect(nav) {
         openFragmentDestination(nav, window.location.hash)
-        nav.bindToBrowserNavigation(getBackStackEntryRoute = AdminUrlSlugs::slugOf)
+        nav.bindToBrowserNavigation(getBackStackEntryRoute = AdminUrlSlugs::fragmentOf)
     }
 
     val firstTerminalVm: FirstTerminalSetupViewModel = koinViewModel()

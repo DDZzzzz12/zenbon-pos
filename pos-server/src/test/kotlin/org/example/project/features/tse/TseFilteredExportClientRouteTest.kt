@@ -10,9 +10,10 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.SeededTippedDay
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -26,6 +27,7 @@ import kotlin.test.assertTrue
  * The accepted cases do reach the export, which on this host has no TSE and fails with a
  * TSE-specific status; what matters is that it is not the 400 of the client check.
  */
+@Tag("testdb")
 @DisplayName("POST /api/tse/export/{time,transaction}-filtered — clientId")
 class TseFilteredExportClientRouteTest {
     private val timeBody = """{"startDay":"2026-09-01","endDay":"2026-09-01"%s}"""
@@ -46,13 +48,13 @@ class TseFilteredExportClientRouteTest {
 
     @Test
     fun `an unknown client is a 400 on both filtered exports`() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createFiscalRegisteredTerminal(deviceId = "dev-1", clientId = "TER-001")
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                SeededTippedDay.fiscalTerminal(db.seed, "dev-1", "TER-001")
             },
-        ) { client ->
+        ) { client, _ ->
             val token = TestAuthHelper.loginAsAdmin(client)
             for ((path, body) in listOf("time-filtered" to timeBody, "transaction-filtered" to txBody)) {
                 val response = client.export(token, path, body.format(withClient("TER-999")))
@@ -64,13 +66,13 @@ class TseFilteredExportClientRouteTest {
 
     @Test
     fun `a terminal's client, a blank one and an absent one all pass the client check`() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createFiscalRegisteredTerminal(deviceId = "dev-1", clientId = "TER-001")
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                SeededTippedDay.fiscalTerminal(db.seed, "dev-1", "TER-001")
             },
-        ) { client ->
+        ) { client, _ ->
             val token = TestAuthHelper.loginAsAdmin(client)
             for ((path, body) in listOf("time-filtered" to timeBody, "transaction-filtered" to txBody)) {
                 for (clientId in listOf("TER-001", "  ", null)) {

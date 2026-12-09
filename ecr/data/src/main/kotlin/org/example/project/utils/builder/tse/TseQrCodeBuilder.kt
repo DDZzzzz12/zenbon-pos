@@ -7,18 +7,18 @@ import kotlinx.datetime.toInstant
 import org.example.project.core.domain.dto.bill.BillDto
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.export.dsfinvk.qrcode.DsfinvkQrCodeGenerator
-import org.example.project.features.tse.domain.models.TseTransaction
+import org.example.project.features.tse.domain.models.TseTransactionRecord
 import org.example.project.utils.formatter.getTimeZone
 import org.example.project.utils.formatter.serialHex
 
-fun TseTransaction.toTseQrCodeContent(): String? {
+fun TseTransactionRecord.toTseQrCodeContent(): String? {
     if (this.tseMode != TseMode.NORMAL) return null
     val dto = this.toQrCodeDataDto() ?: return null
     val qrData = dto.toQrCodeData()
     return DsfinvkQrCodeGenerator.generateQrCodeContent(qrData)
 }
 
-fun TseTransaction.resolvedStartLogTimeSeconds(): Long? = resolveStartLogTimeSeconds(this.tseStartTimestamp, this.tseTimestamp, this.startTime)
+fun TseTransactionRecord.resolvedStartLogTimeSeconds(): Long? = resolveStartLogTimeSeconds(this.tseStartTimestamp, this.tseTimestamp, this.startTime)
 
 /**
  * Vorgangsbeginn in Unix seconds: the TSE's StartTransaction log time, else its FinishTransaction
@@ -41,7 +41,7 @@ fun resolveEndLogTimeSeconds(
     endTime: LocalDateTime?,
 ): Long? = tseTimestamp ?: endTime?.toInstant(getTimeZone())?.epochSeconds
 
-fun TseTransaction.toQrCodeDataDto(): BillDto.TseQrCodeDataDto? {
+fun TseTransactionRecord.toQrCodeDataDto(): BillDto.TseQrCodeDataDto? {
     val txNumber = this.transactionNumber ?: return null
     val sigCounter = this.signatureCounter ?: return null
     val signature = this.signature ?: return null

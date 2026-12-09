@@ -8,15 +8,17 @@ import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonPrimitive
 import org.example.project.core.domain.constants.WellKnownLocationTypes
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.routesrest.combinablePair
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
+@Tag("testdb")
 @DisplayName("Combinable Tables Routes")
 class CombinableTablesRoutesTest {
     @Nested
@@ -24,16 +26,16 @@ class CombinableTablesRoutesTest {
     inner class GetAllCombinablePairs {
         @Test
         fun `returns 200 with all pairs`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    val t1 = TestData.createTable("T1", 4)
-                    val t2 = TestData.createTable("T2", 4)
-                    val t3 = TestData.createTable("T3", 4)
-                    TestData.createCombinablePair(t1.id.value, t2.id.value)
-                    TestData.createCombinablePair(t2.id.value, t3.id.value)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    val t1 = db.seed.table("T1", 4)
+                    val t2 = db.seed.table("T2", 4)
+                    val t3 = db.seed.table("T3", 4)
+                    db.seed.combinablePair(t1.id, t2.id)
+                    db.seed.combinablePair(t2.id, t3.id)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/tables/combinable") {
@@ -46,14 +48,14 @@ class CombinableTablesRoutesTest {
 
         @Test
         fun `returns empty when no pairs configured`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createTable("T1", 4)
-                    TestData.createTable("T2", 4)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.table("T1", 4)
+                    db.seed.table("T2", 4)
                     // No combinable pairs created
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/tables/combinable") {
@@ -66,7 +68,7 @@ class CombinableTablesRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/tables/combinable")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -77,16 +79,16 @@ class CombinableTablesRoutesTest {
     inner class GetPartnersForTable {
         @Test
         fun `returns partner IDs for table`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    val t1 = TestData.createTable("T1", 4)
-                    val t2 = TestData.createTable("T2", 4)
-                    val t3 = TestData.createTable("T3", 4)
-                    TestData.createCombinablePair(t1.id.value, t2.id.value)
-                    TestData.createCombinablePair(t1.id.value, t3.id.value)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    val t1 = db.seed.table("T1", 4)
+                    val t2 = db.seed.table("T2", 4)
+                    val t3 = db.seed.table("T3", 4)
+                    db.seed.combinablePair(t1.id, t2.id)
+                    db.seed.combinablePair(t1.id, t3.id)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/tables/1/combinable") {
@@ -99,14 +101,14 @@ class CombinableTablesRoutesTest {
 
         @Test
         fun `returns empty when no partners`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createTable("T1", 4)
-                    TestData.createTable("T2", 4)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.table("T1", 4)
+                    db.seed.table("T2", 4)
                     // No pairs for T1
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/tables/1/combinable") {
@@ -119,9 +121,9 @@ class CombinableTablesRoutesTest {
 
         @Test
         fun `returns 400 for invalid table ID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/tables/invalid/combinable") {
@@ -132,7 +134,7 @@ class CombinableTablesRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/tables/1/combinable")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -143,14 +145,14 @@ class CombinableTablesRoutesTest {
     inner class SetCombinablePartners {
         @Test
         fun `returns 200 when manager sets partners`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    TestData.createTable("T1", 4)
-                    TestData.createTable("T2", 4)
-                    TestData.createTable("T3", 4)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    db.seed.table("T1", 4)
+                    db.seed.table("T2", 4)
+                    db.seed.table("T3", 4)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 // Set T2 and T3 as partners of T1
                 val requestBody = "[2, 3]"
@@ -164,13 +166,13 @@ class CombinableTablesRoutesTest {
 
         @Test
         fun `returns 403 when cashier attempts`() =
-            testApp(
-                setupData = {
-                    TestData.createCashier()
-                    TestData.createTable("T1", 4)
-                    TestData.createTable("T2", 4)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.cashier()
+                    db.seed.table("T1", 4)
+                    db.seed.table("T2", 4)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val requestBody = "[2]"
                 val response =
@@ -183,12 +185,12 @@ class CombinableTablesRoutesTest {
 
         @Test
         fun `returns error when combining with self`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    TestData.createTable("T1", 4)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    db.seed.table("T1", 4)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 // Trying to combine T1 (id=1) with itself
                 val requestBody = "[1]"
@@ -202,13 +204,13 @@ class CombinableTablesRoutesTest {
 
         @Test
         fun `returns error when combining with virtual table`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    TestData.createTable("T1", 4, WellKnownLocationTypes.INDOOR)
-                    TestData.createTable("VOUCHER", 0, WellKnownLocationTypes.VOUCHER)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    db.seed.table("T1", 4, WellKnownLocationTypes.INDOOR)
+                    db.seed.table("VOUCHER", 0, WellKnownLocationTypes.VOUCHER)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 // Trying to combine T1 (id=1) with VOUCHER table (id=2) — VOUCHER is virtual
                 val requestBody = "[2]"
@@ -222,16 +224,16 @@ class CombinableTablesRoutesTest {
 
         @Test
         fun `replaces existing partners on subsequent call`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    val t1 = TestData.createTable("T1", 4)
-                    val t2 = TestData.createTable("T2", 4)
-                    val t3 = TestData.createTable("T3", 4)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    val t1 = db.seed.table("T1", 4)
+                    val t2 = db.seed.table("T2", 4)
+                    val t3 = db.seed.table("T3", 4)
                     // Initial pair: T1 <-> T2
-                    TestData.createCombinablePair(t1.id.value, t2.id.value)
+                    db.seed.combinablePair(t1.id, t2.id)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
 
                 // Replace T1's partners with only T3
@@ -262,14 +264,14 @@ class CombinableTablesRoutesTest {
 
         @Test
         fun `can set empty partner list to remove all partners`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    val t1 = TestData.createTable("T1", 4)
-                    val t2 = TestData.createTable("T2", 4)
-                    TestData.createCombinablePair(t1.id.value, t2.id.value)
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    val t1 = db.seed.table("T1", 4)
+                    val t2 = db.seed.table("T2", 4)
+                    db.seed.combinablePair(t1.id, t2.id)
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
 
                 // Clear T1's partners
@@ -293,9 +295,9 @@ class CombinableTablesRoutesTest {
 
         @Test
         fun `returns 400 for invalid table ID`() =
-            testApp(
-                setupData = { TestData.createManager() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.manager() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response =
                     client.put("/api/tables/invalid/combinable") {
@@ -307,7 +309,7 @@ class CombinableTablesRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.put("/api/tables/1/combinable") {
                         setBody(TextContent("[2]", ContentType.Application.Json))

@@ -1,0 +1,47 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- The name column is always written quoted, and in expressions qualified: location_types."name" (NAME is an
+-- SQL:2003 keyword; Exposed creates the column quoted, so on H2 an unquoted reference does not find it).
+-- Names are not unique, so the generated id is read back with EngineSql.lastInsertId() in the same transaction.
+
+selectAll:
+SELECT id, location_types."name", english_name, chinese_name, is_virtual, is_takeaway, sort_order, is_system, created_at, updated_at
+FROM location_types
+ORDER BY sort_order, id;
+
+selectById:
+SELECT id, location_types."name", english_name, chinese_name, is_virtual, is_takeaway, sort_order, is_system, created_at, updated_at
+FROM location_types
+WHERE id = ?;
+
+insert:
+INSERT INTO location_types("name", english_name, chinese_name, is_virtual, is_takeaway, sort_order, is_system, created_at, updated_at)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+
+-- A null parameter leaves its column unchanged.
+update:
+UPDATE location_types
+SET "name" = COALESCE(:name, location_types."name"),
+    english_name = COALESCE(:englishName, english_name),
+    chinese_name = COALESCE(:chineseName, chinese_name),
+    is_virtual = COALESCE(:isVirtual, is_virtual),
+    is_takeaway = COALESCE(:isTakeaway, is_takeaway),
+    sort_order = COALESCE(:sortOrder, sort_order),
+    updated_at = :updatedAt
+WHERE id = :id;
+
+deleteById:
+DELETE FROM location_types WHERE id = ?;
+
+countAll:
+SELECT COUNT(*) FROM location_types;
+
+countTablesUsing:
+SELECT COUNT(*) FROM r_table WHERE location_type_id = ?;
+
+countRoomElementsUsing:
+SELECT COUNT(*) FROM room_element WHERE location_type_id = ?;
+
+markSystem:
+UPDATE location_types SET is_system = TRUE WHERE id IN ? AND is_system = FALSE;

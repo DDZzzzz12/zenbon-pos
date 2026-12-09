@@ -4,11 +4,14 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import org.example.project.core.domain.dto.audit.TransactionAuditDto
 import org.example.project.core.domain.enums.scheduler.ScheduledJobType
+import org.example.project.core.locks.AccountingLocks
+import org.example.project.db.Transactor
+import org.example.project.db.WriteLock
 import org.example.project.features.audit.domain.service.TransactionAuditService
 import org.example.project.features.matching.data.service.ReversalProcessor
 import org.example.project.features.matching.data.service.VoidedAllocation
 import org.example.project.features.scheduler.domain.service.ScheduledJobExecutor
-import org.example.project.utils.dbQuery
+import org.example.project.utils.formatter.currentTimeStamp
 import org.slf4j.LoggerFactory
 
 /**
@@ -20,7 +23,10 @@ import org.slf4j.LoggerFactory
  *
  * The whole sweep runs in one transaction — the voids, the residuals they restore and the markers
  * that stop them repeating have to commit together, or a crash halfway would leave reversals stamped
- * with their allocations still standing.
+ * with their allocations still standing. The executor owns that write transaction ([tx]) and is the
+ * sweep's one lock owner: its first statement takes `AccountingLocks.ALLOCATION_LEDGER`, so the voids'
+ * residual recomputes cannot interleave with an allocation, a reversal or a cancellation. The processor
+ * stays transaction-free (its tests run it in their own transaction).
  *
  * Every voided allocation then gets a `VOID_RETURNED_DEBIT_ALLOCATION` audit row, written after that
  * transaction commits because the audit writer opens its own. Before this the only trace of a
@@ -31,6 +37,8 @@ import org.slf4j.LoggerFactory
 class ReversalJobExecutor(
     private val processor: ReversalProcessor,
     private val auditService: TransactionAuditService,
+    private val tx: Transactor,
+    private val writeLock: WriteLock,
 ) : ScheduledJobExecutor {
     private val logger = LoggerFactory.getLogger(ReversalJobExecutor::class.java)
 
@@ -39,7 +47,12 @@ class ReversalJobExecutor(
     override val labelKey = "SCHEDULER_JOB_TYPE_REVERSAL_SWEEP"
 
     override suspend fun execute(parametersJson: String): String {
-        val voided = dbQuery { processor.sweepAndReport() }
+        val now = currentTimeStamp()
+        val voided =
+            tx.run(write = true) {
+                writeLock.lock(AccountingLocks.ALLOCATION_LEDGER)
+                processor.sweepAndReport(now)
+            }
         voided.forEach { record(it) }
         return "voided ${voided.size} allocations of returned debits"
     }

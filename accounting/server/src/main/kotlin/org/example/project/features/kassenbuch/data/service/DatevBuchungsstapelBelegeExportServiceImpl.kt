@@ -1,6 +1,8 @@
 package org.example.project.features.kassenbuch.data.service
 
 import io.ktor.http.HttpStatusCode
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.LocalTime
 import org.example.project.core.config.IShopConfigurationManager
@@ -13,6 +15,7 @@ import org.example.project.core.domain.enums.datev.Kontenrahmen
 import org.example.project.core.domain.enums.setting.DatevExportSource
 import org.example.project.core.domain.enums.setting.RestoredPathSetting
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
 import org.example.project.export.datevbuchungsstapel.DatevBeleglink
 import org.example.project.export.datevbuchungsstapel.DatevBuchungsstapelExportBuilder
 import org.example.project.export.datevbuchungsstapel.model.BuchungsstapelFileConfig
@@ -21,13 +24,10 @@ import org.example.project.export.datevxml.DatevBeleglinkDocumentGenerator
 import org.example.project.export.datevxml.DatevXmlFieldValidator
 import org.example.project.features.datevexportlog.domain.models.DatevExportType
 import org.example.project.features.datevexportlog.domain.service.DatevExportLogService
-import org.example.project.features.kassenbuch.domain.repository.KassenbuchRepository
 import org.example.project.features.kassenbuch.domain.service.DatevBuchungsstapelBelegeExportService
 import org.example.project.features.kassenbuch.domain.service.TransientExportResult
-import org.example.project.features.setup.domain.repository.ShopInfoRepository
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.utils.FileSystemUtils
-import org.example.project.utils.dbQuery
 import org.slf4j.LoggerFactory
 import java.io.File
 import java.io.IOException
@@ -40,13 +40,16 @@ import kotlinx.datetime.LocalDate as KotlinLocalDate
  * Produces the DATEV Buchungsstapel-mit-Belegen ZIP: EXTF_Buchungsstapel.csv (with
  * col 20 Beleglink = BEDI "<GUID>") + a Beleg-only document.xml + the Beleg PDFs.
  * Kassenbuch-only. Throws [PosException] on error.
+ *
+ * The entries are read in one read transaction ([KassenbuchExportSource.snapshot]); the Beleg PDFs are read and
+ * rendered, and the CSV, document.xml and ZIP built, after it, with no transaction open.
  */
 class DatevBuchungsstapelBelegeExportServiceImpl(
-    private val kassenbuchRepository: KassenbuchRepository,
-    private val shopInfoRepository: ShopInfoRepository,
+    private val source: KassenbuchExportSource,
     private val configManager: IShopConfigurationManager,
     private val exportLogService: DatevExportLogService,
     private val belegResolver: KassenbuchBelegResolver,
+    private val tx: Transactor,
 ) : DatevBuchungsstapelBelegeExportService {
     private val logger = LoggerFactory.getLogger(DatevBuchungsstapelBelegeExportServiceImpl::class.java)
 
@@ -64,71 +67,59 @@ class DatevBuchungsstapelBelegeExportServiceImpl(
     ): BuchungsstapelBelegeData {
         val mapping = DatevBuchungsstapelMappingGate.requireConfigured(configManager.getDatevAccountMapping())
         val cfg = loadConfig(startDate, endDate, mapping.kontenrahmen)
-        var rowCount = 0
-        var warnings = emptyList<String>()
-        var unassignedContra: UnassignedSummary? = null
-        val zip =
-            dbQuery {
-                val shop =
-                    shopInfoRepository.findById(1L)
-                        ?: throw PosException(PosErrorCode.RESOURCE_NOT_FOUND, HttpStatusCode.NotFound, "Default shop not found")
-                val headers = kassenbuchRepository.getEntriesByDateRange(shop, startDate, endDate, cashBookIds = cashBookIds)
-                if (headers.isEmpty()) {
-                    throw PosException(
-                        PosErrorCode.RESOURCE_NOT_FOUND,
-                        HttpStatusCode.NotFound,
-                        "No Kassenbuch entries for $startDate..$endDate",
-                    )
-                }
-                val documentStoragePath = configManager.getDocumentStoragePath()
-                val resolved = belegResolver.resolve(headers, documentStoragePath) { convertBelegDatumToIso(it.belegDatum) }
-                val guidByFileName = resolved.pdfs.associate { it.fileName to DatevBeleglink.guidFor(it.fileName) }
-
-                val rows =
-                    headers.flatMap { header ->
-                        val fileName = resolved.belegFileNameByHeaderId[header.id.value]
-                        val belegLink = fileName?.let { DatevBeleglink.cellValue(guidByFileName.getValue(it)) }
-                        KassenbuchBuchungsstapelRowMapper.mapHeader(header, belegLink, mapping)
-                    }
-                if (rows.isEmpty()) {
-                    throw PosException(
-                        PosErrorCode.RESOURCE_NOT_FOUND,
-                        HttpStatusCode.NotFound,
-                        "No exportable rows in $startDate..$endDate",
-                    )
-                }
-                rowCount = rows.size
-                unassignedContra = KassenbuchUnassignedContra.collect(headers, mapping)
-                warnings =
-                    SplitTransferWarnings.detect(headers) +
-                    BuchungsstapelPeriodWarnings.detect(
-                        rows = rows,
-                        requestedStart = cfg.startDate,
-                        requestedEnd = cfg.endDate,
-                        wirtschaftsjahrBeginn = cfg.wirtschaftsjahrBeginn,
-                    )
-
-                val csvBytes = DatevBuchungsstapelExportBuilder.build(cfg, rows)
-
-                val documentXml =
-                    DatevBeleglinkDocumentGenerator.generate(
-                        belege =
-                            resolved.pdfs.map {
-                                DatevBeleglinkDocumentGenerator.BelegRef(
-                                    guid = guidByFileName.getValue(it.fileName),
-                                    pdfFileName = it.fileName,
-                                )
-                            },
-                        description = "DATEV Buchungsstapel mit Belegen $startDate bis $endDate",
-                        consultantNumber = cfg.consultantNumber,
-                        clientNumber = cfg.clientNumber,
-                        clientName = DatevXmlFieldValidator.clientName(shop.shopName, logger),
-                        generatingSystem = "POS-KMP",
-                    )
-
-                DatevBuchungsstapelBelegeZipBuilder.build(csvBytes, documentXml, resolved.pdfs)
+        val snapshot =
+            tx.run { source.snapshot(startDate, endDate, cashBookIds, emptyMessage = "No Kassenbuch entries for $startDate..$endDate") }
+        val views = snapshot.entries.map { it.view }
+        val documentStoragePath = configManager.getDocumentStoragePath()
+        val resolved =
+            withContext(Dispatchers.IO) {
+                belegResolver.resolve(snapshot.entries, documentStoragePath) { convertBelegDatumToIso(it.belegDatum) }
             }
-        return BuchungsstapelBelegeData(zipData = zip, rowCount = rowCount, warnings = warnings, unassignedContra = unassignedContra)
+        val guidByFileName = resolved.pdfs.associate { it.fileName to DatevBeleglink.guidFor(it.fileName) }
+
+        val rows =
+            views.flatMap { view ->
+                val fileName = resolved.belegFileNameByHeaderId[view.header.id]
+                val belegLink = fileName?.let { DatevBeleglink.cellValue(guidByFileName.getValue(it)) }
+                KassenbuchBuchungsstapelRowMapper.mapHeader(view, belegLink, mapping)
+            }
+        if (rows.isEmpty()) {
+            throw PosException(
+                PosErrorCode.RESOURCE_NOT_FOUND,
+                HttpStatusCode.NotFound,
+                "No exportable rows in $startDate..$endDate",
+            )
+        }
+        val unassignedContra = KassenbuchUnassignedContra.collect(views, mapping)
+        val warnings =
+            SplitTransferWarnings.detect(views.map { it.header }) +
+                BuchungsstapelPeriodWarnings.detect(
+                    rows = rows,
+                    requestedStart = cfg.startDate,
+                    requestedEnd = cfg.endDate,
+                    wirtschaftsjahrBeginn = cfg.wirtschaftsjahrBeginn,
+                )
+
+        val csvBytes = DatevBuchungsstapelExportBuilder.build(cfg, rows)
+
+        val documentXml =
+            DatevBeleglinkDocumentGenerator.generate(
+                belege =
+                    resolved.pdfs.map {
+                        DatevBeleglinkDocumentGenerator.BelegRef(
+                            guid = guidByFileName.getValue(it.fileName),
+                            pdfFileName = it.fileName,
+                        )
+                    },
+                description = "DATEV Buchungsstapel mit Belegen $startDate bis $endDate",
+                consultantNumber = cfg.consultantNumber,
+                clientNumber = cfg.clientNumber,
+                clientName = DatevXmlFieldValidator.clientName(snapshot.shopName, logger),
+                generatingSystem = "POS-KMP",
+            )
+
+        val zip = withContext(Dispatchers.IO) { DatevBuchungsstapelBelegeZipBuilder.build(csvBytes, documentXml, resolved.pdfs) }
+        return BuchungsstapelBelegeData(zipData = zip, rowCount = rows.size, warnings = warnings, unassignedContra = unassignedContra)
     }
 
     override suspend fun export(

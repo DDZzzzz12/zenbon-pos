@@ -2,24 +2,19 @@ package org.example.project.features.order
 
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.enums.auth.Capability
-import org.example.project.core.domain.enums.order.ItemStatus
-import org.example.project.features.audit.domain.models.TransactionAuditLog
 import org.example.project.features.auth.data.TemporarySessionStore
 import org.example.project.features.auth.domain.service.ApprovalRequestService
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.order.domain.models.OrderItem
 import org.example.project.features.order.domain.service.OrderItemService
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.sales.orderLine
+import org.example.project.testutils.seed.terminal
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
-import java.math.BigDecimal
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.time.Instant
@@ -34,7 +29,11 @@ import kotlin.time.Instant
  * `ExceptionConverter` derived the type only from a temporary session on the device, and a remote
  * approval leaves none, so it fell through to `DIRECT`. The manual (kap-15) has always promised
  * `APPROVAL_REQUEST` with the manager's id and name.
+ *
+ * On TestDb (step 5 S4e): the audit row is read with plain SQL, the manager's name from `EmployeeRecord.fullName`
+ * (what `Employee.fullName` returned).
  */
+@Tag("testdb")
 @DisplayName("Remote-approved Storno — audited as APPROVAL_REQUEST with the approving manager")
 class ApprovedCancelAuditTest {
     private val deviceId = "approved-cancel-audit-device"
@@ -46,13 +45,21 @@ class ApprovedCancelAuditTest {
         TemporarySessionStore.removeDeferredAction(requestId)
     }
 
+    /** The one CANCEL_ORDER_ITEMS audit row. */
+    private fun TestDbScope.cancelAuditRow(): Map<String, Any?> =
+        sql
+            .rows(
+                "SELECT employee_id, authorization_type, authorizing_manager_id, authorizing_manager_name " +
+                    "FROM transaction_audit_log WHERE operation = 'CANCEL_ORDER_ITEMS'",
+            ).single()
+
     @Test
     fun `a Storno executed after a manager's approval names that manager`() =
-        testApp(
-            setupData = {
-                val f = fixture("ACA1")
-                val manager = TestData.createManager(employeeNumber = "ACA1_MGR", username = "aca1_mgr")
-                val managerId = manager.id.value.toString()
+        testDbApp(
+            setupData = { db ->
+                val f = db.seed.fixture("ACA1")
+                val manager = db.seed.manager(employeeNumber = "ACA1_MGR", username = "aca1_mgr")
+                val managerId = manager.id.toString()
 
                 // What requirePermissionOrDefer stores when it answers 202.
                 TemporarySessionStore.addRequest(
@@ -90,29 +97,27 @@ class ApprovedCancelAuditTest {
                     GlobalContext.get().get<ApprovalRequestService>().approveRequest(requestId, managerId)
                 }
 
-                transaction {
-                    val row = TransactionAuditLog.all().single { it.operation == "CANCEL_ORDER_ITEMS" }
-                    assertEquals(f.cashierId, row.employeeId, "the cashier is still the actor")
-                    assertEquals(
-                        "APPROVAL_REQUEST",
-                        row.authorizationType,
-                        "a remote approval must not be recorded as the cashier's own authority",
-                    )
-                    assertEquals(managerId, row.authorizingManagerId, "the approving manager is named")
-                    assertEquals(
-                        Employee.findById(manager.id)!!.fullName,
-                        row.authorizingManagerName,
-                        "the name is resolved the same way a temporary session records it",
-                    )
-                }
+                val row = db.cancelAuditRow()
+                assertEquals(f.cashierId, row["employee_id"], "the cashier is still the actor")
+                assertEquals(
+                    "APPROVAL_REQUEST",
+                    row["authorization_type"],
+                    "a remote approval must not be recorded as the cashier's own authority",
+                )
+                assertEquals(managerId, row["authorizing_manager_id"], "the approving manager is named")
+                assertEquals(
+                    db.seed.employeeByUsername("aca1_mgr").fullName,
+                    row["authorizing_manager_name"],
+                    "the name is resolved the same way a temporary session records it",
+                )
             },
-        ) { }
+        ) { _, _ -> }
 
     @Test
     fun `a Storno by someone entitled to it stays DIRECT`() =
-        testApp(
-            setupData = {
-                val f = fixture("ACA2")
+        testDbApp(
+            setupData = { db ->
+                val f = db.seed.fixture("ACA2")
                 runBlocking {
                     GlobalContext.get().get<OrderItemService>().cancelOrderItems(
                         item = f.itemIds,
@@ -123,14 +128,12 @@ class ApprovedCancelAuditTest {
                     )
                 }
 
-                transaction {
-                    val row = TransactionAuditLog.all().single { it.operation == "CANCEL_ORDER_ITEMS" }
-                    assertEquals("DIRECT", row.authorizationType)
-                    assertNull(row.authorizingManagerId)
-                    assertNull(row.authorizingManagerName)
-                }
+                val row = db.cancelAuditRow()
+                assertEquals("DIRECT", row["authorization_type"])
+                assertNull(row["authorizing_manager_id"])
+                assertNull(row["authorizing_manager_name"])
             },
-        ) { }
+        ) { _, _ -> }
 
     private class Fixture(
         val itemIds: List<Long>,
@@ -139,49 +142,15 @@ class ApprovedCancelAuditTest {
     )
 
     /** One open 4,00 € line on a fresh table, owned by a cashier, with this device registered. */
-    private fun fixture(tag: String): Fixture {
-        val cashier = TestData.createCashier(employeeNumber = "${tag}_CSH", username = "${tag.lowercase()}_csh")
-        TestData.createShopInfo()
-        val vats = TestData.createDefaultVatRates()
-        val tws = TestData.createTableWithSession(tag)
-        val category = TestData.createCategory("$tag Cat")
-        val product =
-            TestData.createProduct(
-                categoryId = category.id.value,
-                productName = "$tag Product",
-                productNumber = tag,
-                price = BigDecimal("4.0000"),
-            )
-        transaction {
-            val now = currentTimeStamp()
-            Terminal.new {
-                this.deviceId = this@ApprovedCancelAuditTest.deviceId
-                this.clientId = "TERM-$tag"
-                this.registeredAt = now
-                this.lastSeenAt = now
-            }
-        }
-        val itemIds =
-            transaction {
-                val session = TableSession.findById(tws.session.id)!!
-                session.employeeId = cashier
-                listOf(
-                    OrderItem
-                        .new {
-                            this.session = session
-                            this.product = product
-                            this.unitPrice = BigDecimal("4.00")
-                            this.finalPrice = BigDecimal("4.00")
-                            this.itemStatus = ItemStatus.OPEN
-                            this.vat = vats.first()
-                            this.discount = BigDecimal.ONE
-                            this.customPrice = false
-                            this.takeAway = false
-                            this.transferred = false
-                            this.sideNotes = null
-                        }.id.value,
-                )
-            }
-        return Fixture(itemIds, cashier.id.value.toString(), tws.table.id.value)
+    private fun TestSeed.fixture(tag: String): Fixture {
+        val cashier = cashier(employeeNumber = "${tag}_CSH", username = "${tag.lowercase()}_csh")
+        shop()
+        val vats = defaultVatRates()
+        val tws = tableWithSession(tag, owner = cashier.id)
+        val category = category("$tag Cat")
+        val product = product(category.id, "$tag Product", tag, "4.0000")
+        terminal(deviceId, "TERM-$tag")
+        val itemIds = listOf(orderLine(tws.sessionId, product.id, vats.first(), "4.00"))
+        return Fixture(itemIds, cashier.id.toString(), tws.tableId)
     }
 }

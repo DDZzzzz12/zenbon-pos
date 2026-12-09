@@ -1,0 +1,7 @@
+table_id|table_status|current_table_session_id
+1|FREE|∅
+2|FREE|∅
+3|FREE|∅
+4|FREE|∅
+5|FREE|∅
+6|FREE|∅

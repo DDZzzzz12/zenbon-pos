@@ -1,14 +1,13 @@
 package org.example.project.features.customexport.domain.catalogue.subjects
 
 import org.example.project.core.domain.enums.auth.Capability
-import org.example.project.features.customer.database.tables.CustomerTable
 import org.example.project.features.customexport.domain.catalogue.ExportSubject
 
 /**
  * Kunden — the CRM/loyalty records, as the flat list a shop uses for a mailing or hands to whoever
  * asks how many customers it has.
  *
- * The root is [CustomerTable]. Registering that table does more than create this subject: `debtor`
+ * The root is `customers`. Registering that table does more than create this subject: `debtor`
  * already points at it, so **Geschäftspartner** gains a "Kunde" group for free over
  * `debtor:by:partner_id.customers:via:customer_id`, and the loyalty record of an invoiced party can
  * be read next to its Debitorennummer without a line being written in [PartnerSubject]. That is the
@@ -37,8 +36,8 @@ object CustomerSubject {
         ExportSubject(
             key = "kunde",
             label = "Kunden",
-            root = CustomerTable,
-            dateColumn = CustomerTable.createdAt,
+            root = "customers",
+            dateColumn = "created_at",
             shopColumn = null,
         )
 }

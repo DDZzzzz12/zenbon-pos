@@ -21,6 +21,7 @@ package org.example.project.pdf.generator
 
 import org.example.project.core.domain.dto.report.ZBonDto
 import org.example.project.core.domain.enums.setup.Language
+import org.example.project.core.utils.GermanCountryName
 import org.example.project.core.utils.formatLocalDateTime
 import org.example.project.core.utils.partitionZBonKassenbuch
 import org.example.project.core.utils.printedAmount
@@ -90,7 +91,7 @@ fun generateZBonReportPdfBytes(zBon: ZBonDto.ZBonResponseDto): ByteArray {
     shopAddress.alignment = Element.ALIGN_CENTER
     document.add(shopAddress)
 
-    val shopCountry = Paragraph(zBon.shopCountry, normalFont)
+    val shopCountry = Paragraph(GermanCountryName.of(zBon.shopCountry), normalFont)
     shopCountry.alignment = Element.ALIGN_CENTER
     document.add(shopCountry)
 

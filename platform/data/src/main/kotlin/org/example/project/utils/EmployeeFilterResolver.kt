@@ -15,7 +15,6 @@ package org.example.project.utils
 
 import io.ktor.http.HttpStatusCode
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.employee.domain.models.Employee
 import org.example.project.infrastructure.errors.PosException
 import java.util.UUID
 
@@ -49,20 +48,23 @@ import java.util.UUID
  * `ElevationScope` ever does lend a reporting capability, it flows through without another special
  * case.
  *
- * Must be invoked inside a `dbQuery` block since it performs Exposed lookups.
+ * The decision runs on ids: existence is answered by [exists], on the caller's transaction.
  *
  * @param employeeId Logged-in employee's ID from JWT
  * @param filterEmployeeId Optional employee ID filter, honoured only when [seesEveryone]
  * @param seesEveryone Whether this caller holds the capability that means "everyone's rows"
- * @return Target Employee (null = all employees)
- * @throws PosException if the requesting employee is not found, the filter UUID is invalid,
- *   or the filter target does not exist.
+ * @param exists Whether an employee with this id exists (runs on the caller's transaction)
+ * @return Target employee id (null = all employees)
+ * @throws PosException 401 `AUTH_INVALID_CREDENTIALS` for a blank or malformed [employeeId], 404
+ *   `EMPLOYEE_NOT_FOUND` for an unknown requester or filter target, 400 `VALIDATION_FAILED` for a
+ *   malformed filter.
  */
-fun resolveTargetEmployee(
+fun resolveTargetEmployeeId(
     employeeId: String,
     filterEmployeeId: String?,
     seesEveryone: Boolean,
-): Employee? {
+    exists: (UUID) -> Boolean,
+): UUID? {
     val employeeIdStr =
         employeeId.takeIf { it.isNotBlank() }
             ?: throw PosException(
@@ -82,17 +84,16 @@ fun resolveTargetEmployee(
             )
         }
 
-    val requestingEmployee =
-        Employee.findById(requestingEmployeeUuid)
-            ?: throw employeeNotFound(requestingEmployeeUuid.toString())
+    if (!exists(requestingEmployeeUuid)) throw employeeNotFound(requestingEmployeeUuid.toString())
 
     return when {
         filterEmployeeId != null && seesEveryone -> {
             val filterUuid = parseUuid(filterEmployeeId, "employee_id")
-            Employee.findById(filterUuid) ?: throw employeeNotFound(filterEmployeeId)
+            if (!exists(filterUuid)) throw employeeNotFound(filterEmployeeId)
+            filterUuid
         }
         seesEveryone -> null
-        else -> requestingEmployee
+        else -> requestingEmployeeUuid
     }
 }
 

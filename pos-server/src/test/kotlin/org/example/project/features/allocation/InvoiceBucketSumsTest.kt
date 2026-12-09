@@ -1,18 +1,18 @@
 package org.example.project.features.allocation
 
 import kotlinx.datetime.LocalDateTime
-import org.example.project.features.allocation.data.repository.AllocationQueueRepositoryImpl
-import org.example.project.features.allocation.data.repository.AllocationRepositoryImpl
 import org.example.project.features.allocation.data.service.AllocationWriter
 import org.example.project.features.allocation.domain.models.AllocationMatchedBy
 import org.example.project.features.allocation.domain.models.AllocationSourceKind
 import org.example.project.features.allocation.domain.models.AllocationTargetKind
 import org.example.project.features.allocation.domain.models.NewAllocation
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.features.allocation.domain.repository.AllocationQueueRepository
+import org.example.project.testutils.seed.accounting.AccountingScopeTest
+import org.example.project.testutils.seed.accounting.allocation
+import org.example.project.testutils.seed.accounting.changed
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -29,122 +29,117 @@ import kotlin.test.assertEquals
  * that column alone would report freshly parsed invoices as worth nothing while listing them as
  * open.
  */
+@Tag("testdb")
 @DisplayName("Invoice bucket sums")
-class InvoiceBucketSumsTest {
-    private val queue = AllocationQueueRepositoryImpl()
-    private val writer = AllocationWriter(AllocationRepositoryImpl())
+class InvoiceBucketSumsTest : AccountingScopeTest() {
+    private val queue by lazy { repository<AllocationQueueRepository>() }
+    private val writer by lazy { repository<AllocationWriter>() }
 
     private fun setup() {
-        TestData.createShopInfo()
-        TestData.createManager()
+        seed.manager()
     }
 
     @Test
     fun `the open sum counts a null residual at the full gross`() {
-        testApp(setupData = { setup() }) { _ ->
-            transaction {
-                AllocationFixtures.newInvoice(BigDecimal("100.0000"), number = "RE-1")
-                AllocationFixtures.newInvoice(BigDecimal("250.5000"), number = "RE-2")
-            }
+        setup()
+        tx {
+            alloc.newInvoice(BigDecimal("100.0000"), number = "RE-1")
+            alloc.newInvoice(BigDecimal("250.5000"), number = "RE-2")
+        }
 
-            transaction {
-                assertEquals(
-                    0,
-                    BigDecimal("350.5000").compareTo(
-                        queue.sumOpenInvoices(supplierId = null, overdueAsOf = null, bookedFrom = null),
-                    ),
-                )
-            }
+        tx {
+            assertEquals(
+                0,
+                BigDecimal("350.5000").compareTo(
+                    queue.sumOpenInvoices(supplierId = null, overdueAsOf = null, bookedFrom = null),
+                ),
+            )
         }
     }
 
     @Test
     fun `a part payment reduces the open sum by what was allocated`() {
-        testApp(setupData = { setup() }) { _ ->
-            transaction {
-                val tx = AllocationFixtures.newResolvedBankTransaction(BigDecimal("40.0000"))
-                val invoice = AllocationFixtures.newInvoice(BigDecimal("100.0000"))
-                writer.allocate(
-                    NewAllocation(
-                        sourceKind = AllocationSourceKind.BANK_TRANSACTION,
-                        targetKind = AllocationTargetKind.INVOICE,
-                        amount = BigDecimal("40.0000"),
-                        matchedBy = AllocationMatchedBy.MANUAL,
-                        bankTransactionId = tx.id.value,
-                        invoiceId = invoice.id.value,
-                    ),
-                )
-            }
+        setup()
+        tx {
+            val tx = alloc.newResolvedBankTransaction(BigDecimal("40.0000"))
+            val invoice = alloc.newInvoice(BigDecimal("100.0000"))
+            writer.allocate(
+                NewAllocation(
+                    sourceKind = AllocationSourceKind.BANK_TRANSACTION,
+                    targetKind = AllocationTargetKind.INVOICE,
+                    amount = BigDecimal("40.0000"),
+                    matchedBy = AllocationMatchedBy.MANUAL,
+                    bankTransactionId = tx.id,
+                    invoiceId = invoice.id,
+                ),
+            )
+        }
 
-            transaction {
-                assertEquals(
-                    0,
-                    BigDecimal("60.0000").compareTo(
-                        queue.sumOpenInvoices(supplierId = null, overdueAsOf = null, bookedFrom = null),
-                    ),
-                )
-            }
+        tx {
+            assertEquals(
+                0,
+                BigDecimal("60.0000").compareTo(
+                    queue.sumOpenInvoices(supplierId = null, overdueAsOf = null, bookedFrom = null),
+                ),
+            )
         }
     }
 
     @Test
     fun `the overdue sum is a subset of the open sum, not a bucket beside it`() {
-        testApp(setupData = { setup() }) { _ ->
-            transaction {
-                AllocationFixtures.newInvoice(BigDecimal("100.0000"), number = "spät").apply {
-                    dueDate = LocalDateTime(2020, 1, 1, 0, 0)
-                }
-                AllocationFixtures.newInvoice(BigDecimal("70.0000"), number = "noch nicht").apply {
-                    dueDate = LocalDateTime(2099, 1, 1, 0, 0)
-                }
+        setup()
+        tx {
+            alloc.newInvoice(BigDecimal("100.0000"), number = "spät").changed {
+                dueDate = LocalDateTime(2020, 1, 1, 0, 0)
             }
-
-            transaction {
-                val open = queue.sumOpenInvoices(supplierId = null, overdueAsOf = null, bookedFrom = null)
-                val overdue = queue.sumOpenInvoices(supplierId = null, overdueAsOf = currentTimeStamp(), bookedFrom = null)
-
-                assertEquals(0, BigDecimal("170.0000").compareTo(open))
-                assertEquals(0, BigDecimal("100.0000").compareTo(overdue))
+            alloc.newInvoice(BigDecimal("70.0000"), number = "noch nicht").changed {
+                dueDate = LocalDateTime(2099, 1, 1, 0, 0)
             }
+        }
+
+        tx {
+            val open = queue.sumOpenInvoices(supplierId = null, overdueAsOf = null, bookedFrom = null)
+            val overdue = queue.sumOpenInvoices(supplierId = null, overdueAsOf = currentTimeStamp(), bookedFrom = null)
+
+            assertEquals(0, BigDecimal("170.0000").compareTo(open))
+            assertEquals(0, BigDecimal("100.0000").compareTo(overdue))
         }
     }
 
     @Test
     fun `the overdue sum counts an invoice only after its due day`() {
-        testApp(setupData = { setup() }) { _ ->
-            transaction {
-                AllocationFixtures.newInvoice(BigDecimal("10.0000"), number = "gestern").apply {
-                    dueDate = LocalDateTime(2026, 3, 14, 0, 0)
-                }
-                AllocationFixtures.newInvoice(BigDecimal("20.0000"), number = "heute").apply {
-                    dueDate = LocalDateTime(2026, 3, 15, 0, 0)
-                }
-                AllocationFixtures.newInvoice(BigDecimal("40.0000"), number = "morgen").apply {
-                    dueDate = LocalDateTime(2026, 3, 16, 0, 0)
-                }
+        setup()
+        tx {
+            alloc.newInvoice(BigDecimal("10.0000"), number = "gestern").changed {
+                dueDate = LocalDateTime(2026, 3, 14, 0, 0)
             }
+            alloc.newInvoice(BigDecimal("20.0000"), number = "heute").changed {
+                dueDate = LocalDateTime(2026, 3, 15, 0, 0)
+            }
+            alloc.newInvoice(BigDecimal("40.0000"), number = "morgen").changed {
+                dueDate = LocalDateTime(2026, 3, 16, 0, 0)
+            }
+        }
 
-            transaction {
-                val now = LocalDateTime(2026, 3, 15, 9, 0)
-                assertEquals(0, BigDecimal("10.0000").compareTo(queue.sumOpenInvoices(supplierId = null, overdueAsOf = now, bookedFrom = null)))
-                assertEquals(0, BigDecimal("70.0000").compareTo(queue.sumOpenInvoices(supplierId = null, overdueAsOf = null, bookedFrom = null)))
-            }
+        tx {
+            val now = LocalDateTime(2026, 3, 15, 9, 0)
+            assertEquals(0, BigDecimal("10.0000").compareTo(queue.sumOpenInvoices(supplierId = null, overdueAsOf = now, bookedFrom = null)))
+            assertEquals(0, BigDecimal("70.0000").compareTo(queue.sumOpenInvoices(supplierId = null, overdueAsOf = null, bookedFrom = null)))
         }
     }
 
     /** An empty bucket is zero, never null — a tile reading "—" where it should read "0,00 €". */
     @Test
     fun `an empty bucket sums to zero rather than null`() {
-        testApp(setupData = { setup() }) { _ ->
-            transaction {
-                assertEquals(
-                    0,
-                    BigDecimal.ZERO.compareTo(
-                        queue.sumOpenInvoices(supplierId = null, overdueAsOf = null, bookedFrom = null),
-                    ),
-                )
-                assertEquals(0, BigDecimal.ZERO.compareTo(queue.sumOverpaidInvoices(bookedFrom = null)))
-            }
+        setup()
+        tx {
+            assertEquals(
+                0,
+                BigDecimal.ZERO.compareTo(
+                    queue.sumOpenInvoices(supplierId = null, overdueAsOf = null, bookedFrom = null),
+                ),
+            )
+            assertEquals(0, BigDecimal.ZERO.compareTo(queue.sumOverpaidInvoices(bookedFrom = null)))
         }
     }
 
@@ -155,32 +150,31 @@ class InvoiceBucketSumsTest {
      */
     @Test
     fun `the overpaid sum is positive`() {
-        testApp(setupData = { setup() }) { _ ->
-            transaction {
-                val tx = AllocationFixtures.newResolvedBankTransaction(BigDecimal("120.0000"))
-                val invoice = AllocationFixtures.newInvoice(BigDecimal("100.0000"))
-                writer.allocate(
-                    NewAllocation(
-                        sourceKind = AllocationSourceKind.BANK_TRANSACTION,
-                        targetKind = AllocationTargetKind.INVOICE,
-                        amount = BigDecimal("120.0000"),
-                        matchedBy = AllocationMatchedBy.MANUAL,
-                        bankTransactionId = tx.id.value,
-                        invoiceId = invoice.id.value,
-                    ),
-                )
-            }
+        setup()
+        tx {
+            val tx = alloc.newResolvedBankTransaction(BigDecimal("120.0000"))
+            val invoice = alloc.newInvoice(BigDecimal("100.0000"))
+            writer.allocate(
+                NewAllocation(
+                    sourceKind = AllocationSourceKind.BANK_TRANSACTION,
+                    targetKind = AllocationTargetKind.INVOICE,
+                    amount = BigDecimal("120.0000"),
+                    matchedBy = AllocationMatchedBy.MANUAL,
+                    bankTransactionId = tx.id,
+                    invoiceId = invoice.id,
+                ),
+            )
+        }
 
-            transaction {
-                assertEquals(0, BigDecimal("20.0000").compareTo(queue.sumOverpaidInvoices(bookedFrom = null)))
-                // And it has left the open bucket entirely, so the two tiles never double-count.
-                assertEquals(
-                    0,
-                    BigDecimal.ZERO.compareTo(
-                        queue.sumOpenInvoices(supplierId = null, overdueAsOf = null, bookedFrom = null),
-                    ),
-                )
-            }
+        tx {
+            assertEquals(0, BigDecimal("20.0000").compareTo(queue.sumOverpaidInvoices(bookedFrom = null)))
+            // And it has left the open bucket entirely, so the two tiles never double-count.
+            assertEquals(
+                0,
+                BigDecimal.ZERO.compareTo(
+                    queue.sumOpenInvoices(supplierId = null, overdueAsOf = null, bookedFrom = null),
+                ),
+            )
         }
     }
 }

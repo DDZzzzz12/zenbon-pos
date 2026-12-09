@@ -18,12 +18,9 @@ import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.decodeFromJsonElement
-import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.domain.enums.product.ProductType
 import org.example.project.core.domain.models.setup.VatMappingConfig
 import org.example.project.core.domain.models.setup.getRulesFor
-import org.example.project.features.payment.domain.models.Vat
-import org.example.project.features.product.domain.models.Product
 import org.slf4j.LoggerFactory
 
 /**
@@ -45,40 +42,32 @@ object VatMappingUtil {
         }
 
     /**
-     * Determines the appropriate VAT class for a product based on type and conditions.
-     *
-     * The VAT mapping is loaded from the shop configuration which can be
-     * customized per shop. Falls back to sensible defaults if configuration
-     * is unavailable or invalid.
-     *
-     * @param productType The type of product (FOOD, DRINKS, etc.)
-     * @param toGo Whether the product is for takeaway/to-go
-     * @param reduced Whether the reduced VAT rate should be applied
-     * @return The VAT entity corresponding to the determined VAT class
-     * @throws IllegalStateException if the determined VAT class is not configured in the system
+     * The VAT selection: the class the shop's mapping gives [productType] (eaten in or [toGo], [reduced] or not),
+     * looked up by its id through [lookup]. A mapping that does not parse, or a class [lookup] does not find, falls
+     * back to the hard-coded classes, as before. The order and voucher paths pass the VAT repository's `findById`;
+     * the `Vat`-entity overloads went with fiscal follow-up 40.
      */
-    suspend fun determineVat(
+    fun <V : Any> determineVat(
         productType: ProductType,
         toGo: Boolean,
-        reduced: Boolean = false,
-        configManager: IShopConfigurationManager,
-    ): Vat =
+        reduced: Boolean,
+        vatMappingJson: JsonElement,
+        lookup: (String) -> V?,
+    ): V =
         try {
-            // Get VAT mapping configuration from database
-            val vatMappingJson = configManager.getVatMapping()
             val vatConfig = toVatMappingConfig(vatMappingJson)
 
             // Get rules for this product type
             val rules = vatConfig.getRulesFor(productType)
             val vatClass = rules.determineVatClass(isToGo = toGo, isReduced = reduced)
 
-            // Find the VAT entity
-            Vat.findById(vatClass)
+            // Find the VAT row
+            lookup(vatClass)
                 ?: error("VAT class '$vatClass' not configured for product type ${productType.name}")
         } catch (e: Exception) {
             logger.error("Failed to determine VAT for product type ${productType.name}, using fallback", e)
             // Fallback to default VAT logic
-            determineFallbackVat(productType, toGo, reduced)
+            determineFallbackVat(productType, toGo, reduced, lookup)
         }
 
     /**
@@ -93,21 +82,26 @@ object VatMappingUtil {
      * goods) and assign products accordingly (audit BPOS-10; Steuerberater sign-off
      * recommended; a deposit↔main-item link is the future structural fix).
      *
-     * Must be called within a transaction (reads the product's PfandType relation).
+     * [pfandVatClass] is the deposit product's PfandType VAT class (null when it has no PfandType), looked up
+     * through [lookup]: the class, else class A with a warning.
      */
-    fun determineDepositVat(product: Product): Vat {
+    fun <V : Any> determineDepositVat(
+        pfandVatClass: String?,
+        productNumber: String,
+        lookup: (String) -> V?,
+    ): V {
         val cls =
-            product.pfandType?.vatClass
+            pfandVatClass
                 ?: "A".also {
                     logger.warn(
                         "Deposit product {} has no PfandType — VAT falls back to class A (19%); " +
                             "verify against the Warenumschließung rule (Anhang C)",
-                        product.productNumber,
+                        productNumber,
                     )
                 }
-        return Vat.findById(cls)
-            ?: Vat.findById("A")
-            ?: error("VAT class '$cls' not configured for deposit product ${product.productNumber}")
+        return lookup(cls)
+            ?: lookup("A")
+            ?: error("VAT class '$cls' not configured for deposit product $productNumber")
     }
 
     /**
@@ -145,37 +139,38 @@ object VatMappingUtil {
      * @param productType The type of product
      * @param toGo Whether the product is for takeaway
      * @param reduced Whether reduced rate should apply
-     * @return The VAT entity
+     * @return The VAT row [lookup] finds for the fallback class
      */
-    private fun determineFallbackVat(
+    private fun <V : Any> determineFallbackVat(
         productType: ProductType,
         toGo: Boolean,
         reduced: Boolean,
-    ): Vat {
+        lookup: (String) -> V?,
+    ): V {
         logger.warn("Using fallback VAT determination for ${productType.name}")
 
         return when (productType) {
             ProductType.FOOD -> {
                 if (toGo or reduced) {
-                    Vat.Companion.findById("B") ?: error("VAT REDUCED_7 not configured")
+                    lookup("B") ?: error("VAT REDUCED_7 not configured")
                 } else {
-                    Vat.Companion.findById("A") ?: error("VAT STANDARD_19 not configured")
+                    lookup("A") ?: error("VAT STANDARD_19 not configured")
                 }
             }
             ProductType.DRINKS -> {
-                Vat.Companion.findById("A") ?: error("VAT STANDARD_19 not configured")
+                lookup("A") ?: error("VAT STANDARD_19 not configured")
             }
             ProductType.RETAIL -> {
-                Vat.Companion.findById("A") ?: error("Default VAT not configured")
+                lookup("A") ?: error("Default VAT not configured")
             }
             ProductType.SERVICE -> {
-                Vat.Companion.findById("A") ?: error("VAT STANDARD_19 not configured")
+                lookup("A") ?: error("VAT STANDARD_19 not configured")
             }
             ProductType.VOUCHER -> {
-                Vat.Companion.findById("C") ?: error("VAT ZERO not configured")
+                lookup("C") ?: error("VAT ZERO not configured")
             }
             ProductType.OTHERS -> {
-                Vat.Companion.findById("C") ?: error("VAT ZERO not configured")
+                lookup("C") ?: error("VAT ZERO not configured")
             }
         }
     }

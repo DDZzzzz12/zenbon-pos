@@ -6,29 +6,32 @@ import io.ktor.http.*
 import io.ktor.http.content.*
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.voucher.VoucherDto
-import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.bill.StornoReason
 import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.voucher.VoucherStatus
 import org.example.project.core.domain.models.setup.VoucherSourceType
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.voucher.domain.models.Voucher
-import org.example.project.features.voucher.domain.models.VoucherRedeem
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.decimal
+import org.example.project.testutils.seed.fiscal.billRow
+import org.example.project.testutils.seed.fiscal.paymentRow
+import org.example.project.testutils.seed.long
+import org.example.project.testutils.seed.routes.terminalPrincipal
+import org.example.project.testutils.seed.sales.orderLine
+import org.example.project.testutils.seed.services.asLocalDateTime
+import org.example.project.testutils.seed.testDbApp
+import org.example.project.testutils.seed.uuid
 import org.example.project.testutils.testJson
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
 
 @DisplayName("Voucher Routes")
+@Tag("testdb")
 class VoucherRoutesTest {
     /**
      * Seeds three vouchers that pin two server-side fixes with no prior test coverage:
@@ -45,134 +48,88 @@ class VoucherRoutesTest {
      * redeemed. V2 (25.00, ACTIVE): fully redeemed (25.00), remaining 0.00, `fullyRedeemedAt` set.
      * V3 (100.00, INVALIDATED): never redeemed, remaining 100.00.
      */
-    private fun seedVoucherStatisticsFixture(): VoucherFixture {
+    private fun seedVoucherStatisticsFixture(db: TestDbScope): VoucherFixture {
         val baseTime = LocalDateTime(2026, 1, 1, 10, 0, 0)
         val redeemedAt1 = baseTime
         val redeemedAt2 = LocalDateTime(2026, 1, 1, 10, 30, 0)
         val fullyRedeemedAt = LocalDateTime(2026, 1, 1, 10, 45, 0)
 
-        val admin = TestData.createAdmin()
-        TestData.createShopInfo()
-        val vats = TestData.createDefaultVatRates()
-        val voucherType = TestData.createPaymentType("Voucher", isCash = false, isVoucher = true)
-        val category = TestData.createCategory("Voucher Stats Cat")
-        val product = TestData.createProduct(category.id.value, "Voucher Stats Product", "VSP001")
-        val tws = TestData.createTableWithSession("VS1")
+        val admin = db.seed.admin()
+        db.seed.shop()
+        val vats = db.seed.defaultVatRates()
+        val voucherType = db.seed.paymentType("Voucher", isCash = false, isVoucher = true)
+        val category = db.seed.category("Voucher Stats Cat")
+        val product = db.seed.createProduct(category.id, "Voucher Stats Product", "VSP001")
+        val tws = db.seed.tableWithSession("VS1")
 
-        transaction {
-            val session = TableSession.findById(tws.session.id)!!
-            val vat19 = vats[0]
+        val vat19 = vats[0]
 
-            // The bill the vouchers were sold on. Every real voucher line is reachable from its order
-            // (table voucher) or its bill (counter sale); VoucherResponseDto resolves the issuing
-            // employee through that link, so a line with neither cannot be listed.
-            val issueBill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "VSTAT-ISSUE"
-                    this.billAmount = BigDecimal("175.00")
-                    this.paidAmount = BigDecimal("175.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = baseTime
-                    this.endTime = baseTime
-                }
+        // The bill the vouchers were sold on. Every real voucher line is reachable from its order
+        // (table voucher) or its bill (counter sale); VoucherResponseDto resolves the issuing
+        // employee through that link, so a line with neither cannot be listed.
+        val issueBill = db.seed.billRow(admin.id, tws.sessionId, "VSTAT-ISSUE", billAmount = "175.00", startTime = baseTime)
 
-            fun newVoucherOrderItem(price: BigDecimal) =
-                OrderItem.new {
-                    this.session = session
-                    this.bill = issueBill
-                    this.product = product
-                    this.unitPrice = price
-                    this.finalPrice = price
-                    this.itemStatus = ItemStatus.PAID
-                    this.vat = vat19
-                    this.takeAway = false
-                }
-
-            fun newRedemptionPayment(
-                billNumber: String,
-                amount: BigDecimal,
-                time: LocalDateTime,
-            ): Payment {
-                val bill =
-                    Bill.new {
-                        this.employeeId = admin
-                        this.tableSession = session
-                        this.billNumber = billNumber
-                        this.billAmount = amount
-                        this.paidAmount = amount
-                        this.tips = BigDecimal.ZERO
-                        this.startTime = time
-                        this.endTime = time
-                    }
-                return Payment.new {
-                    this.bill = bill
-                    this.paymentType = voucherType
-                    this.amount = amount
-                    this.currency = "EUR"
-                    this.paymentStatus = PaymentStatus.COMPLETED
-                    this.paymentTime = time
-                }
-            }
-
-            // V1: 50.00 issued, redeemed 20.00 then 10.00 -> remaining 20.00, still ACTIVE.
-            val v1 =
-                Voucher.new {
-                    this.orderItem = newVoucherOrderItem(BigDecimal("50.00"))
-                    this.voucherNumber = "VSTAT-V1"
-                    this.originalValue = BigDecimal("50.00")
-                    this.remainingValue = BigDecimal("20.00")
-                    this.createdAt = baseTime
-                    this.status = VoucherStatus.ACTIVE
-                }
-            VoucherRedeem.new {
-                this.voucher = v1
-                this.payment = newRedemptionPayment("VSTAT-B1", BigDecimal("20.00"), redeemedAt1)
-                this.redeemAmount = BigDecimal("20.00")
-                this.redeemedAt = redeemedAt1
-                this.voucherType = VoucherSourceType.INTERNAL
-                this.voucherNumber = "VSTAT-V1"
-            }
-            VoucherRedeem.new {
-                this.voucher = v1
-                this.payment = newRedemptionPayment("VSTAT-B2", BigDecimal("10.00"), redeemedAt2)
-                this.redeemAmount = BigDecimal("10.00")
-                this.redeemedAt = redeemedAt2
-                this.voucherType = VoucherSourceType.INTERNAL
-                this.voucherNumber = "VSTAT-V1"
-            }
-
-            // V2: 25.00 issued, fully redeemed -> remaining 0.00, fullyRedeemedAt set.
-            val v2 =
-                Voucher.new {
-                    this.orderItem = newVoucherOrderItem(BigDecimal("25.00"))
-                    this.voucherNumber = "VSTAT-V2"
-                    this.originalValue = BigDecimal("25.00")
-                    this.remainingValue = BigDecimal("0.00")
-                    this.createdAt = baseTime
-                    this.status = VoucherStatus.ACTIVE
-                    this.fullyRedeemedAt = fullyRedeemedAt
-                }
-            VoucherRedeem.new {
-                this.voucher = v2
-                this.payment = newRedemptionPayment("VSTAT-B3", BigDecimal("25.00"), fullyRedeemedAt)
-                this.redeemAmount = BigDecimal("25.00")
-                this.redeemedAt = fullyRedeemedAt
-                this.voucherType = VoucherSourceType.INTERNAL
-                this.voucherNumber = "VSTAT-V2"
-            }
-
-            // V3: 100.00 issued, invalidated, never redeemed -> remaining 100.00.
-            Voucher.new {
-                this.orderItem = newVoucherOrderItem(BigDecimal("100.00"))
-                this.voucherNumber = "VSTAT-V3"
-                this.originalValue = BigDecimal("100.00")
-                this.remainingValue = BigDecimal("100.00")
-                this.createdAt = baseTime
-                this.status = VoucherStatus.INVALIDATED
-            }
+        fun newVoucherOrderItem(price: String): Long {
+            val id = db.seed.orderLine(tws.sessionId, product.id, vat19, unitPrice = price, status = ItemStatus.PAID)
+            db.seed.rows.update("t_order_item", mapOf("bill_id" to issueBill), mapOf("id" to id))
+            return id
         }
+
+        fun newRedemptionPayment(
+            billNumber: String,
+            amount: String,
+            time: LocalDateTime,
+        ): Long {
+            val bill = db.seed.billRow(admin.id, tws.sessionId, billNumber, billAmount = amount, startTime = time)
+            return db.seed.paymentRow(bill, voucherType.id, amount, time)
+        }
+
+        fun voucher(
+            orderItemId: Long,
+            number: String,
+            original: String,
+            remaining: String,
+            status: VoucherStatus,
+            fullyRedeemed: LocalDateTime? = null,
+        ): Long =
+            db.seed.rows.insert(
+                "voucher",
+                "order_item_id" to orderItemId,
+                "voucher_number" to number,
+                "original_value" to original,
+                "remaining_value" to remaining,
+                "created_at" to baseTime,
+                "status" to status,
+                "fully_redeemed_at" to fullyRedeemed,
+            )
+
+        fun redeem(
+            voucherId: Long,
+            paymentId: Long,
+            amount: String,
+            at: LocalDateTime,
+            number: String,
+        ) = db.seed.rows.insert(
+            "voucher_redeem",
+            "voucher_id" to voucherId,
+            "payment_id" to paymentId,
+            "redeem_amount" to amount,
+            "redeemed_at" to at,
+            "voucher_type" to VoucherSourceType.INTERNAL,
+            "voucher_number" to number,
+        )
+
+        // V1: 50.00 issued, redeemed 20.00 then 10.00 -> remaining 20.00, still ACTIVE.
+        val v1 = voucher(newVoucherOrderItem("50.00"), "VSTAT-V1", "50.00", "20.00", VoucherStatus.ACTIVE)
+        redeem(v1, newRedemptionPayment("VSTAT-B1", "20.00", redeemedAt1), "20.00", redeemedAt1, "VSTAT-V1")
+        redeem(v1, newRedemptionPayment("VSTAT-B2", "10.00", redeemedAt2), "10.00", redeemedAt2, "VSTAT-V1")
+
+        // V2: 25.00 issued, fully redeemed -> remaining 0.00, fullyRedeemedAt set.
+        val v2 = voucher(newVoucherOrderItem("25.00"), "VSTAT-V2", "25.00", "0.00", VoucherStatus.ACTIVE, fullyRedeemedAt)
+        redeem(v2, newRedemptionPayment("VSTAT-B3", "25.00", fullyRedeemedAt), "25.00", fullyRedeemedAt, "VSTAT-V2")
+
+        // V3: 100.00 issued, invalidated, never redeemed -> remaining 100.00.
+        voucher(newVoucherOrderItem("100.00"), "VSTAT-V3", "100.00", "100.00", VoucherStatus.INVALIDATED)
 
         return VoucherFixture(voucherNumber = "VSTAT-V1", redeemedAt1 = redeemedAt1, redeemedAt2 = redeemedAt2)
     }
@@ -188,9 +145,9 @@ class VoucherRoutesTest {
     inner class GetStatistics {
         @Test
         fun `returns 200 with statistics`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/vouchers/statistics") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -198,9 +155,9 @@ class VoucherRoutesTest {
 
         @Test
         fun `active count and remaining value share the same ACTIVE and not-fully-redeemed predicate`() =
-            testApp(
-                setupData = { seedVoucherStatisticsFixture() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> seedVoucherStatisticsFixture(db) },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/vouchers/statistics") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status, "body: ${response.bodyAsText()}")
@@ -227,7 +184,7 @@ class VoucherRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/vouchers/statistics")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -243,9 +200,9 @@ class VoucherRoutesTest {
     inner class ActiveAndSearch {
         @Test
         fun `active lists only vouchers still carrying a balance`() =
-            testApp(
-                setupData = { seedVoucherStatisticsFixture() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> seedVoucherStatisticsFixture(db) },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/vouchers/active?limit=50&offset=0") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status, "body: ${response.bodyAsText()}")
@@ -260,9 +217,9 @@ class VoucherRoutesTest {
 
         @Test
         fun `search matches the voucher number case-insensitively`() =
-            testApp(
-                setupData = { seedVoucherStatisticsFixture() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> seedVoucherStatisticsFixture(db) },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/vouchers/search?q=vstat-v3&limit=50&offset=0") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status, "body: ${response.bodyAsText()}")
@@ -276,9 +233,9 @@ class VoucherRoutesTest {
 
         @Test
         fun `search without a term is refused with 400`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 assertEquals(HttpStatusCode.BadRequest, client.get("/api/vouchers/search") { bearerAuth(token) }.status)
                 assertEquals(HttpStatusCode.BadRequest, client.get("/api/vouchers/search?q=%20") { bearerAuth(token) }.status)
@@ -286,12 +243,12 @@ class VoucherRoutesTest {
 
         @Test
         fun `a terminal device is refused the shop-wide list`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createTerminal()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.terminalPrincipal()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsTerminal(client)
                 assertEquals(HttpStatusCode.Forbidden, client.get("/api/vouchers/active") { bearerAuth(token) }.status)
                 assertEquals(HttpStatusCode.Forbidden, client.get("/api/vouchers/search?q=V") { bearerAuth(token) }.status)
@@ -303,7 +260,7 @@ class VoucherRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 assertEquals(HttpStatusCode.Unauthorized, client.get("/api/vouchers/active").status)
                 assertEquals(HttpStatusCode.Unauthorized, client.get("/api/vouchers/search?q=V").status)
             }
@@ -314,9 +271,9 @@ class VoucherRoutesTest {
     inner class GetCreatedByDate {
         @Test
         fun `returns 400 when dates missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/vouchers/created-by-date") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -324,9 +281,9 @@ class VoucherRoutesTest {
 
         @Test
         fun `returns 400 when startDate missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/vouchers/created-by-date?endDate=2026-12-31") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -334,9 +291,9 @@ class VoucherRoutesTest {
 
         @Test
         fun `returns 400 when endDate missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/vouchers/created-by-date?startDate=2026-01-01") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -344,9 +301,9 @@ class VoucherRoutesTest {
 
         @Test
         fun `returns 200 with valid date range`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get(
@@ -357,7 +314,7 @@ class VoucherRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/vouchers/created-by-date?startDate=2026-01-01T00:00:00&endDate=2026-12-31T23:59:59")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -373,28 +330,30 @@ class VoucherRoutesTest {
          */
         @Test
         fun `a reversed redemption is listed with its Storno and does not stand`() =
-            testApp(
-                setupData = {
-                    seedVoucherStatisticsFixture()
-                    transaction {
-                        val redeem = VoucherRedeem.all().single { it.payment.bill.billNumber == "VSTAT-B2" }
-                        val original = redeem.payment.bill
-                        redeem.reversedByBill =
-                            Bill.new {
-                                this.employeeId = original.employeeId
-                                this.tableSession = original.tableSession
-                                this.billNumber = "VSTAT-B2-STORNO"
-                                this.billAmount = original.billAmount.negate()
-                                this.paidAmount = original.paidAmount.negate()
-                                this.tips = BigDecimal.ZERO
-                                this.startTime = original.startTime
-                                this.endTime = original.endTime
-                                this.deletedBill = original
-                                this.stornoReason = StornoReason.ZAHLARTWECHSEL
-                            }
-                    }
+            testDbApp(
+                setupData = { db ->
+                    seedVoucherStatisticsFixture(db)
+                    val original = db.sql.rows("SELECT * FROM bill WHERE bill_number = ?", "VSTAT-B2").single()
+                    val storno =
+                        db.seed.billRow(
+                            employeeId = original.uuid("employee_id"),
+                            sessionId = original.long("table_session"),
+                            billNumber = "VSTAT-B2-STORNO",
+                            billAmount = (original.decimal("bill_amount")).negate().toPlainString(),
+                            paidAmount = (original.decimal("paid_amount")).negate().toPlainString(),
+                            startTime = original["start_time"].asLocalDateTime()!!,
+                            endTime = original["end_time"].asLocalDateTime()!!,
+                            extra = listOf("deleted_bill_id" to original.long("id"), "storno_reason" to StornoReason.ZAHLARTWECHSEL),
+                        )
+                    val redeemId =
+                        db.sql.long(
+                            "SELECT r.id FROM voucher_redeem r JOIN payment p ON p.id = r.payment_id JOIN bill b ON b.id = p.bill_id " +
+                                "WHERE b.bill_number = ?",
+                            "VSTAT-B2",
+                        )
+                    db.seed.rows.update("voucher_redeem", mapOf("reversed_by_bill_id" to storno), mapOf("id" to redeemId))
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get(
@@ -422,9 +381,9 @@ class VoucherRoutesTest {
 
         @Test
         fun `returns 400 when dates missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/vouchers/redeemed-by-date") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -432,9 +391,9 @@ class VoucherRoutesTest {
 
         @Test
         fun `returns 200 with valid date range`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get(
@@ -445,7 +404,7 @@ class VoucherRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/vouchers/redeemed-by-date?startDate=2026-01-01T00:00:00&endDate=2026-12-31T23:59:59")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -456,7 +415,7 @@ class VoucherRoutesTest {
     inner class CreateVoucher {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response =
                     client.post("/api/vouchers") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -466,9 +425,9 @@ class VoucherRoutesTest {
 
         @Test
         fun `returns 400 for invalid request`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/vouchers") {
@@ -484,7 +443,7 @@ class VoucherRoutesTest {
     inner class GetRedemptionHistory {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/vouchers/number/V001/redemption-history")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -492,9 +451,9 @@ class VoucherRoutesTest {
         @Test
         fun `remainingValueAfter is accumulated oldest-first from originalValue`() {
             lateinit var fixture: VoucherFixture
-            testApp(
-                setupData = { fixture = seedVoucherStatisticsFixture() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> fixture = seedVoucherStatisticsFixture(db) },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/vouchers/number/${fixture.voucherNumber}/redemption-history") {
@@ -529,7 +488,7 @@ class VoucherRoutesTest {
     inner class ValidateVoucher {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response =
                     client.post("/api/vouchers/validate") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -539,9 +498,9 @@ class VoucherRoutesTest {
 
         @Test
         fun `returns 400 for invalid request`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/vouchers/validate") {

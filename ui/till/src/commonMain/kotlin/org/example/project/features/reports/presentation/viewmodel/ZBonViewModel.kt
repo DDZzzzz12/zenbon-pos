@@ -359,8 +359,13 @@ class ZBonViewModel(
      * Load Z-Bon PDF bytes for viewing in DocumentViewerPanel.
      *
      * @param zbonId ID of the Z-Bon to view as PDF
+     * @param zbonNummer its Z-Nr, which names the file (`ZBon_<Z-Nr>.pdf`): the number an operator and an auditor know
+     *   the closing by, never the surrogate id
      */
-    fun viewZBonPdf(zbonId: Long) {
+    fun viewZBonPdf(
+        zbonId: Long,
+        zbonNummer: Long,
+    ) {
         logger.i { "ZBonViewModel.viewZBonPdf: downloading PDF for zbonId=$zbonId" }
         viewModelScope.launch {
             runCatchingApi { zBonApiClient.downloadZBonPdf(zbonId) }
@@ -369,7 +374,7 @@ class ZBonViewModel(
                     _zBonState.update {
                         it.copy(
                             pdfBytes = bytes,
-                            pdfFileName = "ZBon_$zbonId.pdf",
+                            pdfFileName = "ZBon_$zbonNummer.pdf",
                         )
                     }
                 }.onError { uiError ->

@@ -4,26 +4,15 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.kassenbuch.data.repository.CashBookRepositoryImpl
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.payment.domain.models.Payment
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.features.zBon.domain.models.ZBonPaymentSummary
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShopOrNull
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -45,147 +34,148 @@ import kotlin.test.assertTrue
  * differ from the raw cash tender) plus a card sale, and asserts `payment.csv` and
  * `cashpointclosing.csv` always reconcile against the SAME [ZBonPaymentSummary] source.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K export — cash reconciliation")
 class DsfinvkCashReconciliationTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
     fun `Z_SE_BARZAHLUNGEN reconciles to the Bar rows of payment csv, not the till balance`() {
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
-            val cash = TestData.createPaymentType("Cash", isCash = true)
-            val card = TestData.createPaymentType("Card", isCash = false)
-            val tws = TestData.createTableWithSession("CASHREC1")
-            val now = currentTimeStamp()
+        val admin = db.seed.admin()
+        val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
+        val cash = db.seed.paymentType("Cash", isCash = true)
+        val card = db.seed.paymentType("Card", isCash = false)
+        val tws = db.seed.tableSession("CASHREC1")
+        val now = currentTimeStamp()
 
-            Terminal.new {
-                deviceId = "unknown"
-                clientId = "TERM-CASHREC-TEST"
-                registeredAt = now
-                lastSeenAt = now
-            }
+        db.fiscal.terminal(
+            deviceId = "unknown",
+            clientId = "TERM-CASHREC-TEST",
+            registeredAt = now,
+            lastSeenAt = now,
+        )
 
-            val zBon =
-                ZBon.new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = 1L
-                }
-            val session = TableSession.findById(tws.session.id)!!
+        val zBon =
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = now,
+                endTime = now,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = now,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = 1L,
+            )
+        val session = tws.sessionId
 
-            // Cash sale WITH a cash tip: paidAmount (cash tendered) = billAmount + tip.
-            val cashSale =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "CASHREC-A"
-                    this.billAmount = BigDecimal("18.50")
-                    this.paidAmount = BigDecimal("20.50")
-                    this.tips = BigDecimal("2.00")
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
-            Payment.new {
-                this.bill = cashSale
-                this.paymentType = cash
-                this.amount = BigDecimal("20.50")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
+        // Cash sale WITH a cash tip: paidAmount (cash tendered) = billAmount + tip.
+        val cashSale =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "CASHREC-A",
+                billAmount = BigDecimal("18.50"),
+                paidAmount = BigDecimal("20.50"),
+                tips = BigDecimal("2.00"),
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
+        db.fiscal.payment(
+            billId = cashSale,
+            paymentTypeId = cash.id,
+            amount = BigDecimal("20.50"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
-            // Card sale (non-cash) — must NOT bleed into Z_SE_BARZAHLUNGEN but must count
-            // towards Z_SE_ZAHLUNGEN.
-            val cardSale =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "CASHREC-B"
-                    this.billAmount = BigDecimal("12.00")
-                    this.paidAmount = BigDecimal("12.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
-            Payment.new {
-                this.bill = cardSale
-                this.paymentType = card
-                this.amount = BigDecimal("12.00")
-                this.currency = "EUR"
-                this.paymentStatus = PaymentStatus.COMPLETED
-                this.paymentTime = now
-            }
+        // Card sale (non-cash) — must NOT bleed into Z_SE_BARZAHLUNGEN but must count
+        // towards Z_SE_ZAHLUNGEN.
+        val cardSale =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "CASHREC-B",
+                billAmount = BigDecimal("12.00"),
+                paidAmount = BigDecimal("12.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
+        db.fiscal.payment(
+            billId = cardSale,
+            paymentTypeId = card.id,
+            amount = BigDecimal("12.00"),
+            currency = "EUR",
+            paymentStatus = PaymentStatus.COMPLETED,
+            paymentTime = now,
+        )
 
-            // payment.csv (Z_Zahlart) derives from the per-closing payment summaries, not the
-            // raw Payment rows — the cash summary is the FULL cash tender including the tip.
-            ZBonPaymentSummary.new {
-                this.zBon = zBon
-                this.paymentType = cash
-                this.currency = "EUR"
-                this.amount = BigDecimal("20.50")
-            }
-            ZBonPaymentSummary.new {
-                this.zBon = zBon
-                this.paymentType = card
-                this.currency = "EUR"
-                this.amount = BigDecimal("12.00")
-            }
+        // payment.csv (Z_Zahlart) derives from the per-closing payment summaries, not the
+        // raw Payment rows — the cash summary is the FULL cash tender including the tip.
+        db.fiscal.zBonPaymentSummary(
+            zBonId = zBon,
+            paymentTypeId = cash.id,
+            currency = "EUR",
+            amount = BigDecimal("20.50"),
+        )
+        db.fiscal.zBonPaymentSummary(
+            zBonId = zBon,
+            paymentTypeId = card.id,
+            currency = "EUR",
+            amount = BigDecimal("12.00"),
+        )
 
-            // Kassenbuch till header: deliberately NOT equal to the raw cash tender (20.50) —
-            // this models "cash in drawer after tips" (e.g. tips routed out of the drawer to
-            // staff), which is what the pre-fix code wrongly used as Z_SE_BARZAHLUNGEN.
-            // It IS the Z-Bon aggregate entry (as its belegtext says), so it carries the flag
-            // production sets — since the H2 fix, non-aggregate cash movements are Beleg+Bar
-            // and legitimately roll into payment.csv; the aggregate stays excluded.
-            KassenbuchHeader.new {
-                this.shop = shop
-                this.cashBook = CashBookRepositoryImpl().fiscalBookFor(shop)
-                this.employee = admin
-                this.isZbonAggregate = true
-                this.entryType = KassenbuchEntryType.CASH_SALE
-                this.belegNr = "2026-07-0001"
-                this.belegDatum = "11.07.2026"
-                this.belegtext = "Z-Bon Kassenbuch aggregate"
-                this.waehrung = "EUR"
-                this.bu = null
-                this.gegenkonto = null
-                this.kost1 = null
-                this.kost2 = null
-                this.nachricht = null
-                this.totalAmount = BigDecimal("18.50")
-                this.currentBalance = BigDecimal("18.50")
-                this.zBon = zBon
-                this.createdAt = now
-            }
-        }
+        // Kassenbuch till header: deliberately NOT equal to the raw cash tender (20.50) —
+        // this models "cash in drawer after tips" (e.g. tips routed out of the drawer to
+        // staff), which is what the pre-fix code wrongly used as Z_SE_BARZAHLUNGEN.
+        // It IS the Z-Bon aggregate entry (as its belegtext says), so it carries the flag
+        // production sets — since the H2 fix, non-aggregate cash movements are Beleg+Bar
+        // and legitimately roll into payment.csv; the aggregate stays excluded.
+        db.fiscal.kassenbuchHeader(
+            shopId = shop.shopId,
+            cashBookId = db.seed.fiscalBook(shop.shopId).id,
+            employeeId = admin.id,
+            isZbonAggregate = true,
+            entryType = KassenbuchEntryType.CASH_SALE,
+            belegNr = "2026-07-0001",
+            belegDatum = "11.07.2026",
+            belegtext = "Z-Bon Kassenbuch aggregate",
+            waehrung = "EUR",
+            bu = null,
+            gegenkonto = null,
+            kost1 = null,
+            kost2 = null,
+            nachricht = null,
+            totalAmount = BigDecimal("18.50"),
+            currentBalance = BigDecimal("18.50"),
+            zBonId = zBon,
+            createdAt = now,
+        )
 
         val zip =
             runBlocking {

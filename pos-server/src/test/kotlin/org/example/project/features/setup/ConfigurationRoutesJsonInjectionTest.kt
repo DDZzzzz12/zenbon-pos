@@ -12,9 +12,9 @@ import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.File
 import kotlin.test.assertEquals
@@ -32,6 +32,7 @@ import kotlin.test.assertEquals
  * A Windows path pasted with an escaped quote reaches the second case by accident. These tests
  * pin the serializer-based write path for each affected endpoint.
  */
+@Tag("testdb")
 @DisplayName("Configuration PUTs — operator free text cannot corrupt the stored JSON")
 class ConfigurationRoutesJsonInjectionTest {
     /** Closes the JSON string, injects `"enabled":true`, and reopens it so the blob still parses. */
@@ -39,12 +40,12 @@ class ConfigurationRoutesJsonInjectionTest {
 
     @Test
     fun `datev-xml - a quote in kassenName round-trips and cannot flip enabled`() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
             },
-        ) { client ->
+        ) { client, _ ->
             val token = TestAuthHelper.loginAsAdmin(client)
             val body =
                 buildJsonObject {
@@ -75,12 +76,12 @@ class ConfigurationRoutesJsonInjectionTest {
 
     @Test
     fun `document-storage - a quote in path round-trips instead of silently reverting`() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
             },
-        ) { client ->
+        ) { client, _ ->
             // A real, writable directory whose name contains a quote — the route rejects paths that
             // do not exist, so the accidental-trigger case needs a genuine one on disk.
             val root = File(System.getProperty("java.io.tmpdir"), "posconf-${System.nanoTime()}")
@@ -114,12 +115,12 @@ class ConfigurationRoutesJsonInjectionTest {
 
     @Test
     fun `document-storage - a quote in a document type round-trips without losing path`() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
             },
-        ) { client ->
+        ) { client, _ ->
             // additionalDocumentTypes was interpolated element-by-element as "\"$it\"". The DTO's
             // validate() rejects blanks, path separators and >50 chars — but not a quote.
             val root = File(System.getProperty("java.io.tmpdir"), "posconf-${System.nanoTime()}")

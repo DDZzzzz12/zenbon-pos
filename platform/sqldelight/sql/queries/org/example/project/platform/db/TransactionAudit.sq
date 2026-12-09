@@ -1,0 +1,87 @@
+-- Read side of transaction_audit_log (TransactionAuditLogTable). Writes live in AuditWrite.sq. Shared SQL:
+-- valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). "timestamp" is quoted as Exposed quotes it and every
+-- column is table-qualified. Every optional filter is (CAST(:x AS TEXT) IS NULL OR predicate), and equality
+-- against a nullable parameter is written `= CAST(:x AS TEXT)`: SQLDelight rewrites a bare `= :x` to `IS ?`
+-- when x is null, which PostgreSQL rejects. pageFiltered and countFiltered share one WHERE (SQLDelight has no
+-- shared fragments, so the two copies must stay identical). Amount bounds compare numerically: amount_impact
+-- is DECIMAL(10,2) on PostgreSQL and decimal text on SQLite, so a text comparison would put 9.00 above 10.00.
+-- SQLDelight's CAST accepts no NUMERIC/DECIMAL type, so `+ 0.0` makes both sides numeric on both engines
+-- (SQLite coerces the text to a number; PostgreSQL keeps numeric). SQLDelight types the bound REAL, so the
+-- comparison runs in float8; 2-decimal values convert identically on both sides, so inclusive bounds hold.
+
+byTransactionId:
+SELECT transaction_audit_log.id, transaction_audit_log.transaction_id, transaction_audit_log.employee_id, transaction_audit_log.employee_number, transaction_audit_log.authorization_type, transaction_audit_log.authorizing_manager_id, transaction_audit_log.authorizing_manager_name, transaction_audit_log.operation, transaction_audit_log.entity_type, transaction_audit_log.entity_id, transaction_audit_log.entity_name, transaction_audit_log.before_state, transaction_audit_log.after_state, transaction_audit_log.changes_summary, transaction_audit_log.device_id, transaction_audit_log.ip_address, transaction_audit_log.reason, transaction_audit_log.amount_impact, transaction_audit_log.currency_code, transaction_audit_log.metadata, transaction_audit_log."timestamp", transaction_audit_log.fiscal_record_id, transaction_audit_log.trace_id, transaction_audit_log.created_at
+FROM transaction_audit_log
+WHERE transaction_audit_log.transaction_id = :transactionId;
+
+byQuery:
+SELECT transaction_audit_log.id, transaction_audit_log.transaction_id, transaction_audit_log.employee_id, transaction_audit_log.employee_number, transaction_audit_log.authorization_type, transaction_audit_log.authorizing_manager_id, transaction_audit_log.authorizing_manager_name, transaction_audit_log.operation, transaction_audit_log.entity_type, transaction_audit_log.entity_id, transaction_audit_log.entity_name, transaction_audit_log.before_state, transaction_audit_log.after_state, transaction_audit_log.changes_summary, transaction_audit_log.device_id, transaction_audit_log.ip_address, transaction_audit_log.reason, transaction_audit_log.amount_impact, transaction_audit_log.currency_code, transaction_audit_log.metadata, transaction_audit_log."timestamp", transaction_audit_log.fiscal_record_id, transaction_audit_log.trace_id, transaction_audit_log.created_at
+FROM transaction_audit_log
+WHERE (CAST(:employeeId AS TEXT) IS NULL OR transaction_audit_log.employee_id = CAST(:employeeId AS TEXT))
+  AND (CAST(:authorizingManagerId AS TEXT) IS NULL OR transaction_audit_log.authorizing_manager_id = CAST(:authorizingManagerId AS TEXT))
+  AND (CAST(:operation AS TEXT) IS NULL OR transaction_audit_log.operation = CAST(:operation AS TEXT))
+  AND (CAST(:entityType AS TEXT) IS NULL OR transaction_audit_log.entity_type = CAST(:entityType AS TEXT))
+  AND (CAST(:entityId AS TEXT) IS NULL OR transaction_audit_log.entity_id = CAST(:entityId AS TEXT))
+  AND (CAST(:fromDate AS TEXT) IS NULL OR transaction_audit_log."timestamp" >= CAST(:fromDate AS TEXT))
+  AND (CAST(:toDate AS TEXT) IS NULL OR transaction_audit_log."timestamp" <= CAST(:toDate AS TEXT))
+ORDER BY transaction_audit_log."timestamp" DESC, transaction_audit_log.id DESC
+LIMIT :limit;
+
+byEmployee:
+SELECT transaction_audit_log.id, transaction_audit_log.transaction_id, transaction_audit_log.employee_id, transaction_audit_log.employee_number, transaction_audit_log.authorization_type, transaction_audit_log.authorizing_manager_id, transaction_audit_log.authorizing_manager_name, transaction_audit_log.operation, transaction_audit_log.entity_type, transaction_audit_log.entity_id, transaction_audit_log.entity_name, transaction_audit_log.before_state, transaction_audit_log.after_state, transaction_audit_log.changes_summary, transaction_audit_log.device_id, transaction_audit_log.ip_address, transaction_audit_log.reason, transaction_audit_log.amount_impact, transaction_audit_log.currency_code, transaction_audit_log.metadata, transaction_audit_log."timestamp", transaction_audit_log.fiscal_record_id, transaction_audit_log.trace_id, transaction_audit_log.created_at
+FROM transaction_audit_log
+WHERE transaction_audit_log.employee_id = :employeeId
+ORDER BY transaction_audit_log."timestamp" DESC, transaction_audit_log.id DESC
+LIMIT :limit;
+
+byEntity:
+SELECT transaction_audit_log.id, transaction_audit_log.transaction_id, transaction_audit_log.employee_id, transaction_audit_log.employee_number, transaction_audit_log.authorization_type, transaction_audit_log.authorizing_manager_id, transaction_audit_log.authorizing_manager_name, transaction_audit_log.operation, transaction_audit_log.entity_type, transaction_audit_log.entity_id, transaction_audit_log.entity_name, transaction_audit_log.before_state, transaction_audit_log.after_state, transaction_audit_log.changes_summary, transaction_audit_log.device_id, transaction_audit_log.ip_address, transaction_audit_log.reason, transaction_audit_log.amount_impact, transaction_audit_log.currency_code, transaction_audit_log.metadata, transaction_audit_log."timestamp", transaction_audit_log.fiscal_record_id, transaction_audit_log.trace_id, transaction_audit_log.created_at
+FROM transaction_audit_log
+WHERE transaction_audit_log.entity_type = :entityType AND transaction_audit_log.entity_id = :entityId
+ORDER BY transaction_audit_log."timestamp" DESC, transaction_audit_log.id DESC;
+
+pageFiltered:
+SELECT transaction_audit_log.id, transaction_audit_log.transaction_id, transaction_audit_log.employee_id, transaction_audit_log.employee_number, transaction_audit_log.authorization_type, transaction_audit_log.authorizing_manager_id, transaction_audit_log.authorizing_manager_name, transaction_audit_log.operation, transaction_audit_log.entity_type, transaction_audit_log.entity_id, transaction_audit_log.entity_name, transaction_audit_log.before_state, transaction_audit_log.after_state, transaction_audit_log.changes_summary, transaction_audit_log.device_id, transaction_audit_log.ip_address, transaction_audit_log.reason, transaction_audit_log.amount_impact, transaction_audit_log.currency_code, transaction_audit_log.metadata, transaction_audit_log."timestamp", transaction_audit_log.fiscal_record_id, transaction_audit_log.trace_id, transaction_audit_log.created_at
+FROM transaction_audit_log
+WHERE (CAST(:employeeId AS TEXT) IS NULL OR transaction_audit_log.employee_id = CAST(:employeeId AS TEXT))
+  AND (CAST(:employeeNumber AS TEXT) IS NULL OR transaction_audit_log.employee_number = CAST(:employeeNumber AS TEXT))
+  AND (CAST(:operation AS TEXT) IS NULL OR transaction_audit_log.operation = CAST(:operation AS TEXT))
+  AND (CAST(:entityType AS TEXT) IS NULL OR transaction_audit_log.entity_type = CAST(:entityType AS TEXT))
+  AND (CAST(:entityId AS TEXT) IS NULL OR transaction_audit_log.entity_id = CAST(:entityId AS TEXT))
+  AND (CAST(:entityNamePattern AS TEXT) IS NULL OR lower(transaction_audit_log.entity_name) LIKE lower(CAST(:entityNamePattern AS TEXT)))
+  AND (CAST(:fromDate AS TEXT) IS NULL OR transaction_audit_log."timestamp" >= CAST(:fromDate AS TEXT))
+  AND (CAST(:toDate AS TEXT) IS NULL OR transaction_audit_log."timestamp" <= CAST(:toDate AS TEXT))
+  AND (CAST(:searchPattern AS TEXT) IS NULL
+       OR lower(transaction_audit_log.entity_name) LIKE :searchPattern
+       OR lower(transaction_audit_log.entity_id) LIKE :searchPattern
+       OR lower(transaction_audit_log.transaction_id) LIKE :searchPattern
+       OR lower(transaction_audit_log.reason) LIKE :searchPattern
+       OR lower(transaction_audit_log.changes_summary) LIKE :searchPattern
+       OR lower(transaction_audit_log.employee_number) LIKE :searchPattern)
+  AND (CAST(:amountMin AS TEXT) IS NULL OR (transaction_audit_log.amount_impact + 0.0) >= (:amountMin + 0.0))
+  AND (CAST(:amountMax AS TEXT) IS NULL OR (transaction_audit_log.amount_impact + 0.0) <= (:amountMax + 0.0))
+  AND (CAST(:authorizationType AS TEXT) IS NULL OR transaction_audit_log.authorization_type = CAST(:authorizationType AS TEXT))
+ORDER BY transaction_audit_log."timestamp" DESC, transaction_audit_log.id DESC
+LIMIT :limit OFFSET :offset;
+
+countFiltered:
+SELECT COUNT(*)
+FROM transaction_audit_log
+WHERE (CAST(:employeeId AS TEXT) IS NULL OR transaction_audit_log.employee_id = CAST(:employeeId AS TEXT))
+  AND (CAST(:employeeNumber AS TEXT) IS NULL OR transaction_audit_log.employee_number = CAST(:employeeNumber AS TEXT))
+  AND (CAST(:operation AS TEXT) IS NULL OR transaction_audit_log.operation = CAST(:operation AS TEXT))
+  AND (CAST(:entityType AS TEXT) IS NULL OR transaction_audit_log.entity_type = CAST(:entityType AS TEXT))
+  AND (CAST(:entityId AS TEXT) IS NULL OR transaction_audit_log.entity_id = CAST(:entityId AS TEXT))
+  AND (CAST(:entityNamePattern AS TEXT) IS NULL OR lower(transaction_audit_log.entity_name) LIKE lower(CAST(:entityNamePattern AS TEXT)))
+  AND (CAST(:fromDate AS TEXT) IS NULL OR transaction_audit_log."timestamp" >= CAST(:fromDate AS TEXT))
+  AND (CAST(:toDate AS TEXT) IS NULL OR transaction_audit_log."timestamp" <= CAST(:toDate AS TEXT))
+  AND (CAST(:searchPattern AS TEXT) IS NULL
+       OR lower(transaction_audit_log.entity_name) LIKE :searchPattern
+       OR lower(transaction_audit_log.entity_id) LIKE :searchPattern
+       OR lower(transaction_audit_log.transaction_id) LIKE :searchPattern
+       OR lower(transaction_audit_log.reason) LIKE :searchPattern
+       OR lower(transaction_audit_log.changes_summary) LIKE :searchPattern
+       OR lower(transaction_audit_log.employee_number) LIKE :searchPattern)
+  AND (CAST(:amountMin AS TEXT) IS NULL OR (transaction_audit_log.amount_impact + 0.0) >= (:amountMin + 0.0))
+  AND (CAST(:amountMax AS TEXT) IS NULL OR (transaction_audit_log.amount_impact + 0.0) <= (:amountMax + 0.0))
+  AND (CAST(:authorizationType AS TEXT) IS NULL OR transaction_audit_log.authorization_type = CAST(:authorizationType AS TEXT));

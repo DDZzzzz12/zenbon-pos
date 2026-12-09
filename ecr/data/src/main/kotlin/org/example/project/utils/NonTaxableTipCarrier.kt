@@ -1,15 +1,14 @@
 package org.example.project.utils
 
 import org.example.project.core.domain.enums.bill.TipRecipient
-import org.example.project.features.bill.domain.models.Bill
 import java.math.BigDecimal
 
 /**
  * How much of a bill's tip must be carried OUTSIDE `bill.vatDetails`.
  *
- * It has THREE consumers today. **Signing**: `ProcessDataBuilder.buildForBill` and the storno call
- * site in `BillServiceImpl.deleteBill` pass this amount as `nonTaxableExtra`, which lands it in the
- * 5th ("nicht steuerbar") brutto slot. **The DSFinV-K export**:
+ * It has THREE consumers today. **Signing**: the live sale and Storno, the `TsePendingSweeper` replay
+ * and the till clearing bill (`KassenbelegInput.forSale`/`forStorno`, through the value form)
+ * pass this amount as `nonTaxableExtra`, which lands it in the 5th ("nicht steuerbar") brutto slot. **The DSFinV-K export**:
  * `DsfinvkExportServiceImpl.generateBonkopfUst` (Task P1.2) emits the matching `transactions_vat`
  * key-5 row from it. For a storno BOTH the signing site and the export negate
  * [outsideVatDetails] of the ORIGINAL — one formula, so they cannot drift. **The Z-Bon drawer
@@ -26,15 +25,27 @@ import java.math.BigDecimal
  * `TsePendingSweeper`) must not add the tip a second time. A bill closed after the change sums to
  * `paidAmount − tips`. That difference is the discriminator — it needs no schema change and cannot
  * be confused with a genuine 0 %-rated item, whose row is part of `billAmount` either way.
- *
- * Requires an ambient transaction: `bill.vatDetails` is a lazy Exposed referrer.
  */
 object NonTaxableTipCarrier {
-    fun outsideVatDetails(bill: Bill): BigDecimal {
-        if (bill.tipRecipient != TipRecipient.EMPLOYEE) return BigDecimal.ZERO
-        if (bill.tips.compareTo(BigDecimal.ZERO) == 0) return BigDecimal.ZERO
-        val vatSum = bill.vatDetails.sumOf { it.totalAmount }
-        val tipAlreadyInVatDetails = vatSum.compareTo(bill.paidAmount) == 0
-        return if (tipAlreadyInVatDetails) BigDecimal.ZERO else bill.tips
+    /**
+     * The tip of a bill with [tipRecipient], [tips] and [paidAmount] that sits outside its VAT rows, whose gross totals
+     * are [vatTotals]. Needs no transaction.
+     */
+    fun outsideVatDetails(
+        tipRecipient: TipRecipient,
+        tips: BigDecimal,
+        paidAmount: BigDecimal,
+        vatTotals: List<BigDecimal>,
+    ): BigDecimal {
+        if (!mayCarryTipOutside(tipRecipient, tips)) return BigDecimal.ZERO
+        val vatSum = vatTotals.sumOf { it }
+        val tipAlreadyInVatDetails = vatSum.compareTo(paidAmount) == 0
+        return if (tipAlreadyInVatDetails) BigDecimal.ZERO else tips
     }
+
+    /** Only a non-zero EMPLOYEE tip can sit outside the VAT rows; every other bill carries nothing there. */
+    private fun mayCarryTipOutside(
+        tipRecipient: TipRecipient,
+        tips: BigDecimal,
+    ): Boolean = tipRecipient == TipRecipient.EMPLOYEE && tips.compareTo(BigDecimal.ZERO) != 0
 }

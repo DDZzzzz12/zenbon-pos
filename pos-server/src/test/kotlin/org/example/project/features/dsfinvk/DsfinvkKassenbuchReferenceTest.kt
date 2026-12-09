@@ -7,21 +7,16 @@ import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.enums.kassenbuch.CorrectionRole
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchLineKind
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
-import org.example.project.testutils.testKassenbuchDocuments
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.adminOrNew
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShop
+import org.example.project.testutils.seed.firstShopOrNull
+import org.example.project.testutils.seed.kassenbuchEntry
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -61,25 +56,26 @@ import kotlin.test.assertTrue
  * `correctionRole` + `correctsHeader`, which is precisely what `correctEntry` stamps
  * (`KassenbuchServiceImpl:581/591`).
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K Kassenbuch correction reversals carry a Bon_Referenzen row (round-4 BKOPF-1)")
 class DsfinvkKassenbuchReferenceTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     private fun admin() =
-        transaction {
-            org.example.project.features.employee.domain.models.Employee
-                .find { org.example.project.features.employee.database.tables.EmployeeTable.username eq "admin" }
-                .firstOrNull() ?: TestData.createAdmin()
+        run {
+            db.seed.adminOrNew()
         }
 
     private fun seedZBon(
@@ -87,30 +83,30 @@ class DsfinvkKassenbuchReferenceTest {
         end: LocalDateTime,
         created: LocalDateTime,
         nummer: Long,
-    ): ZBon =
-        transaction {
+    ): Long =
+        run {
             val adminEmployee = admin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
-            ZBon.new {
-                this.shopInfo = shop
-                this.employee = adminEmployee
-                this.startTime = start
-                this.endTime = end
-                this.cancelledAmount = BigDecimal.ZERO
-                this.totalDiscounts = BigDecimal.ZERO
-                this.totalPosRevenue = BigDecimal.ZERO
-                this.adminTip = BigDecimal.ZERO
-                this.openingBalance = BigDecimal.ZERO
-                this.expenses = BigDecimal.ZERO
-                this.cashRevenue = BigDecimal.ZERO
-                this.closingBalance = BigDecimal.ZERO
-                this.createdAt = created
-                this.trainingRevenue = BigDecimal.ZERO
-                this.trainingBillCount = 0
-                this.refundAmount = BigDecimal.ZERO
-                this.stornoBillCount = 0
-                this.zbonNummer = nummer
-            }
+            val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = adminEmployee.id,
+                startTime = start,
+                endTime = end,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = created,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = nummer,
+            )
         }
 
     /**
@@ -118,7 +114,7 @@ class DsfinvkKassenbuchReferenceTest {
      * correction pair. Amounts are cash-flow signed, as the repository stores them.
      */
     private fun seedEntry(
-        closing: ZBon,
+        closing: Long,
         at: LocalDateTime,
         belegNr: String,
         entryType: KassenbuchEntryType,
@@ -126,12 +122,12 @@ class DsfinvkKassenbuchReferenceTest {
         correctsHeaderId: Long? = null,
         correctionRole: CorrectionRole? = null,
     ): Long =
-        transaction {
-            val shop = ShopInfo.all().first()
+        run {
+            val shop = db.seed.firstShop()
             val entry =
-                KassenbuchRepositoryImpl(testKassenbuchDocuments()).createEntry(
-                    shop = shop,
-                    employee = admin(),
+                db.seed.kassenbuchEntry(
+                    shopId = shop.shopId,
+                    employeeId = admin().id,
                     headerData =
                         KassenbuchDto.KassenbuchData(
                             entryType = entryType,
@@ -151,9 +147,9 @@ class DsfinvkKassenbuchReferenceTest {
                             ),
                         ),
                 )
-            entry.zBon = closing
-            entry.createdAt = at
-            entry.id.value
+            db.fiscal.update("kassenbuch_header", "id", entry, arrayOf("zbon_id" to closing))
+            db.fiscal.update("kassenbuch_header", "id", entry, arrayOf("created_at" to at))
+            entry
         }
 
     private fun export(
@@ -377,12 +373,12 @@ class DsfinvkKassenbuchReferenceTest {
         entryType: KassenbuchEntryType,
         amount: String,
     ): Long =
-        transaction {
-            val shop = ShopInfo.all().first()
+        run {
+            val shop = db.seed.firstShop()
             val entry =
-                KassenbuchRepositoryImpl(testKassenbuchDocuments()).createEntry(
-                    shop = shop,
-                    employee = admin(),
+                db.seed.kassenbuchEntry(
+                    shopId = shop.shopId,
+                    employeeId = admin().id,
                     headerData =
                         KassenbuchDto.KassenbuchData(
                             entryType = entryType,
@@ -399,8 +395,8 @@ class DsfinvkKassenbuchReferenceTest {
                         ),
                 )
             // Deliberately NO entry.zBon assignment.
-            entry.createdAt = at
-            entry.id.value
+            db.fiscal.update("kassenbuch_header", "id", entry, arrayOf("created_at" to at))
+            entry
         }
 
     @Test

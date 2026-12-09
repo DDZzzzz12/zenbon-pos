@@ -8,36 +8,30 @@ import org.example.project.core.domain.dto.setup.ShopInfoDto
 import org.example.project.core.domain.enums.setup.SetupSteps
 import org.example.project.core.domain.enums.websocket.ChangeEntityType
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.audit.database.tables.EntryLogTable
-import org.example.project.features.bill.domain.models.Bill
 import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.employee.data.repository.EmployeeInfoRepositoryImpl
-import org.example.project.features.employee.data.repository.EmployeeRepositoryImpl
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.payment.data.repository.PaymentTypeRepositoryImpl
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
+import org.example.project.features.employee.domain.repository.EmployeeRepository
+import org.example.project.features.payment.domain.repository.PaymentTypeRepository
 import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.data.repository.ShopInfoRepositoryImpl
-import org.example.project.features.setup.data.repository.VatRepositoryImpl
 import org.example.project.features.setup.data.service.InitialSetupServiceImpl
 import org.example.project.features.setup.data.service.ShopInfoServiceImpl
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.zBon.data.repository.ZBonRepositoryImpl
-import org.example.project.features.zBon.domain.FiscalShopIdentityGuard
-import org.example.project.features.zBon.domain.models.ZBon
+import org.example.project.features.setup.domain.repository.ShopInfoRepository
+import org.example.project.features.setup.domain.repository.VatRepository
+import org.example.project.features.zBon.data.service.BoundInstant
+import org.example.project.features.zBon.data.service.ZBonOpening
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.adminOrNew
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShop
+import org.example.project.testutils.seed.firstShopOrNull
+import org.example.project.testutils.seed.shopInfoService
+import org.example.project.testutils.seed.tableSession
+import org.example.project.testutils.seed.zBonOpening
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -59,24 +53,27 @@ import kotlin.test.assertNull
  * construct `ZBon.new { }` directly and bypass the repository, and NULL is also the honest
  * representation for a pre-V95 closing — backfilling unconditionally would fabricate history.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K per-closing Stammdaten snapshot (KABS-2)")
 class DsfinvkStammdatenSnapshotTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     // ---------------------------------------------------------------- producers
 
     /**
-     * Seeds a closing through the REAL producer ([ZBonRepositoryImpl.createReport]) so the
+     * Seeds a closing through the REAL producer ([ZBonOpening.open]) so the
      * snapshot, if any, is written by production code rather than by the fixture.
      */
     private fun seedClosingViaProducer(
@@ -84,62 +81,66 @@ class DsfinvkStammdatenSnapshotTest {
         strasse: String = "Hauptstr. 5",
         stnr: String = "143/815/09876",
     ): Long =
-        transaction {
+        run {
             val admin =
-                Employee.find { EmployeeTable.username eq "admin" }.firstOrNull()
-                    ?: TestData.createAdmin()
+                db.seed.adminOrNew()
             val shop =
-                TestData.createShopInfo(
+                db.seed.shop(
                     shopName = name,
                     shopAddress = strasse,
                     shopTaxNumber = stnr,
                 )
             // createReport derives its window start from the first TableSession when no prior
             // closing exists — without one it throws "No session found".
-            TestData.createTableWithSession("KABS2")
-            ZBonRepositoryImpl().createReport(employee = admin, shopInfo = shop).id.value
+            db.seed.tableSession("KABS2")
+            db.seed.write {
+                db.seed
+                    .zBonOpening()
+                    .open(
+                        admin.id,
+                        checkNotNull(db.seed.repository<ShopInfoRepository>().findById(shop.shopId)),
+                        BoundInstant.unbound(currentTimeStamp()),
+                    ).stored.id
+            }
         }
 
     /** A closing built the way 30+ existing test files build one: no snapshot columns at all. */
     private fun seedClosingWithoutSnapshot(nummer: Long = 1L): Long =
-        transaction {
+        run {
             val admin =
-                Employee.find { EmployeeTable.username eq "admin" }.firstOrNull()
-                    ?: TestData.createAdmin()
-            val shop = ShopInfo.all().firstOrNull() ?: TestData.createShopInfo()
+                db.seed.adminOrNew()
+            val shop = db.seed.firstShopOrNull() ?: db.seed.shop()
             val now = currentTimeStamp()
-            ZBon
-                .new {
-                    this.shopInfo = shop
-                    this.employee = admin
-                    this.startTime = now
-                    this.endTime = now
-                    this.cancelledAmount = BigDecimal.ZERO
-                    this.totalDiscounts = BigDecimal.ZERO
-                    this.totalPosRevenue = BigDecimal.ZERO
-                    this.adminTip = BigDecimal.ZERO
-                    this.openingBalance = BigDecimal.ZERO
-                    this.expenses = BigDecimal.ZERO
-                    this.cashRevenue = BigDecimal.ZERO
-                    this.closingBalance = BigDecimal.ZERO
-                    this.createdAt = now
-                    this.trainingRevenue = BigDecimal.ZERO
-                    this.trainingBillCount = 0
-                    this.refundAmount = BigDecimal.ZERO
-                    this.stornoBillCount = 0
-                    this.zbonNummer = nummer
-                }.id.value
+            db.fiscal.zBon(
+                shopId = shop.shopId,
+                employeeId = admin.id,
+                startTime = now,
+                endTime = now,
+                cancelledAmount = BigDecimal.ZERO,
+                totalDiscounts = BigDecimal.ZERO,
+                totalPosRevenue = BigDecimal.ZERO,
+                adminTip = BigDecimal.ZERO,
+                openingBalance = BigDecimal.ZERO,
+                expenses = BigDecimal.ZERO,
+                cashRevenue = BigDecimal.ZERO,
+                closingBalance = BigDecimal.ZERO,
+                createdAt = now,
+                trainingRevenue = BigDecimal.ZERO,
+                trainingBillCount = 0,
+                refundAmount = BigDecimal.ZERO,
+                stornoBillCount = 0,
+                zbonNummer = nummer,
+            )
         }
 
     private fun editShop(
         name: String? = null,
         strasse: String? = null,
         ustId: String? = null,
-    ) = transaction {
-        val shop = ShopInfo.all().first()
-        name?.let { shop.shopName = it }
-        strasse?.let { shop.shopAddress = it }
-        ustId?.let { shop.ustIdNr = it }
+    ) {
+        val columns =
+            listOfNotNull(name?.let { "shop_name" to it }, strasse?.let { "shop_address" to it }, ustId?.let { "ust_id_nr" to it })
+        db.fiscal.update("shop_info", "shop_id", db.seed.firstShop().shopId, columns.toTypedArray())
     }
 
     // ---------------------------------------------------------------- assertions
@@ -175,11 +176,11 @@ class DsfinvkStammdatenSnapshotTest {
     fun `a closing with no snapshot falls back to the live row`() {
         // Load-bearing for the 30+ test files that construct ZBon.new{} directly. If someone
         // later tightens the snapshot columns to NOT NULL, this is what fails first.
-        transaction { TestData.createShopInfo(shopName = "Live Shop GmbH") }
+        db.seed.shop(shopName = "Live Shop GmbH")
         seedClosingWithoutSnapshot()
 
         assertNull(
-            transaction { ZBon.all().first().stammName },
+            db.sql.string("SELECT stamm_name FROM zbon ORDER BY zbon_id LIMIT 1"),
             "fixture must genuinely have no snapshot, else this test proves nothing",
         )
         assertEquals("Live Shop GmbH", closingRow()["NAME"])
@@ -231,12 +232,7 @@ class DsfinvkStammdatenSnapshotTest {
 
         assertEquals(
             0,
-            transaction {
-                EntryLogTable
-                    .selectAll()
-                    .where { EntryLogTable.type eq ChangeEntityType.SHOP_INFO }
-                    .count()
-            },
+            db.sql.long("SELECT COUNT(*) FROM entry_log WHERE \"type\" = ?", ChangeEntityType.SHOP_INFO),
             "the wizard install path writes no SHOP_INFO audit row — V95 precondition 2 is " +
                 "unsatisfiable there, so the backfill declines for all history (verified end-to-end " +
                 "against real PostgreSQL by MigrationChainTest). This is why freeze-on-edit exists.",
@@ -252,7 +248,7 @@ class DsfinvkStammdatenSnapshotTest {
         // Tz. 3.2 (p.23) binds the Stammdaten to the Kassenabschluss. Since the backfill never ran
         // (see the test above), the edit itself is the last moment at which the OLD values are
         // still knowable — so the edit must freeze them.
-        transaction { TestData.createShopInfo(shopName = "Alt GmbH", shopAddress = "Hauptstr. 5") }
+        db.seed.shop(shopName = "Alt GmbH", shopAddress = "Hauptstr. 5")
         seedClosingWithoutSnapshot()
         val before = closingRow()
 
@@ -260,10 +256,10 @@ class DsfinvkStammdatenSnapshotTest {
 
         assertEquals(
             "Alt GmbH",
-            transaction { ZBon.all().first().stammName },
+            db.sql.string("SELECT stamm_name FROM zbon ORDER BY zbon_id LIMIT 1"),
             "the edit must freeze the PRE-edit name onto the un-snapshotted closing",
         )
-        assertEquals("Hauptstr. 5", transaction { ZBon.all().first().stammStrasse })
+        assertEquals("Hauptstr. 5", db.sql.string("SELECT stamm_strasse FROM zbon ORDER BY zbon_id LIMIT 1"))
         assertEquals(before, closingRow(), "a closing must re-export byte-identically across a shop edit")
     }
 
@@ -271,17 +267,17 @@ class DsfinvkStammdatenSnapshotTest {
     fun `the freeze NEVER overwrites a snapshot that is already present`() {
         // Overwriting an existing snapshot would rewrite fiscal data that may already have been
         // delivered to a Prüfer — strictly worse than the NULL/live-row fallback.
-        transaction { TestData.createShopInfo(shopName = "Alt GmbH", shopAddress = "Hauptstr. 5") }
+        db.seed.shop(shopName = "Alt GmbH", shopAddress = "Hauptstr. 5")
         seedClosingWithoutSnapshot()
 
         updateShop(ShopInfoDto.UpdateShopInfoRequestDto(shopName = "Neu GmbH"))
-        assertEquals("Alt GmbH", transaction { ZBon.all().first().stammName })
+        assertEquals("Alt GmbH", db.sql.string("SELECT stamm_name FROM zbon ORDER BY zbon_id LIMIT 1"))
 
         // A SECOND fiscal edit finds the snapshot already populated and must leave it alone.
         updateShop(ShopInfoDto.UpdateShopInfoRequestDto(shopName = "Neuer GmbH"))
         assertEquals(
             "Alt GmbH",
-            transaction { ZBon.all().first().stammName },
+            db.sql.string("SELECT stamm_name FROM zbon ORDER BY zbon_id LIMIT 1"),
             "a later edit must not overwrite an existing snapshot",
         )
     }
@@ -291,39 +287,39 @@ class DsfinvkStammdatenSnapshotTest {
         // Reuses FiscalShopIdentityGuard.changesFiscalIdentity — the same predicate that decides the
         // Tz. 3.2 closing duty. A logo carries no fiscal identity, so there is nothing to preserve
         // and the closing keeps its honest NULL + live-row fallback.
-        transaction { TestData.createShopInfo(shopName = "Alt GmbH") }
+        db.seed.shop(shopName = "Alt GmbH")
         seedClosingWithoutSnapshot()
 
         updateShop(ShopInfoDto.UpdateShopInfoRequestDto(logoUrl = "/logo/new.png"))
 
         assertNull(
-            transaction { ZBon.all().first().stammName },
+            db.sql.string("SELECT stamm_name FROM zbon ORDER BY zbon_id LIMIT 1"),
             "a non-fiscal edit must not stamp a snapshot",
         )
     }
 
     private fun setupWizardService() =
         InitialSetupServiceImpl(
-            EmployeeRepositoryImpl(),
-            EmployeeInfoRepositoryImpl(),
-            ShopInfoRepositoryImpl(),
-            ConfigurationRepository(),
-            PaymentTypeRepositoryImpl(),
-            VatRepositoryImpl(),
+            db.seed.repository<EmployeeRepository>(),
+            db.seed.repository<org.example.project.features.employee.domain.repository.EmployeeInfoRepository>(),
+            db.seed.repository<ShopInfoRepository>(),
+            db.seed.repository<ConfigurationRepository>(),
+            db.seed.repository<PaymentTypeRepository>(),
+            db.seed.repository<VatRepository>(),
+            db.seed.repository<org.example.project.db.Transactor>(),
             ShopConfigurationManager,
+            db.engine,
         )
 
     /** Drives the REAL update path, including its entry-log and notification side effects. */
     private fun updateShop(request: ShopInfoDto.UpdateShopInfoRequestDto) {
         val shopId =
-            transaction {
-                ShopInfo
-                    .all()
-                    .first()
-                    .id.value
+            run {
+                db.seed.firstShop().shopId
             }
         runBlocking {
-            ShopInfoServiceImpl(ShopInfoRepositoryImpl(), FiscalShopIdentityGuard())
+            db.seed
+                .shopInfoService()
                 .updateShopInfo(employeeId = adminId(), shopId = shopId, request = request)
         }
     }
@@ -345,7 +341,7 @@ class DsfinvkStammdatenSnapshotTest {
                 }
             }
         assertEquals(PosErrorCode.SHOP_INFO_CLOSING_REQUIRED, ex.code)
-        assertEquals("Alt GmbH", transaction { ShopInfo.findById(shopId)!!.shopName })
+        assertEquals("Alt GmbH", db.seed.read { db.seed.repository<ShopInfoRepository>().findById(shopId) }!!.shopName)
         Unit
     }
 
@@ -362,7 +358,7 @@ class DsfinvkStammdatenSnapshotTest {
                 request = ShopInfoDto.UpdateShopInfoRequestDto(logoUrl = "/logo/new.png"),
             )
         }
-        assertEquals("/logo/new.png", transaction { ShopInfo.findById(shopId)!!.logoUrl })
+        assertEquals("/logo/new.png", db.seed.read { db.seed.repository<ShopInfoRepository>().findById(shopId) }!!.logoUrl)
     }
 
     @Test
@@ -380,40 +376,40 @@ class DsfinvkStammdatenSnapshotTest {
                     ),
             )
         }
-        assertEquals("Alt GmbH", transaction { ShopInfo.findById(shopId)!!.shopName })
+        assertEquals("Alt GmbH", db.seed.read { db.seed.repository<ShopInfoRepository>().findById(shopId) }!!.shopName)
     }
 
     private fun adminId(): String =
-        transaction {
-            (Employee.find { EmployeeTable.username eq "admin" }.firstOrNull() ?: TestData.createAdmin())
-                .id.value
+        run {
+            db.seed
+                .adminOrNew()
+                .id
                 .toString()
         }
 
     /** A shop plus one bill that has not been assigned to any closing — i.e. open business. */
     private fun seedShopWithOpenBill(): Pair<Long, ShopInfoServiceImpl> {
         val shopId =
-            transaction {
+            run {
                 val admin =
-                    Employee.find { EmployeeTable.username eq "admin" }.firstOrNull()
-                        ?: TestData.createAdmin()
-                val shop = TestData.createShopInfo(shopName = "Alt GmbH")
-                val tws = TestData.createTableWithSession("OPEN")
-                val session = TableSession.findById(tws.session.id)!!
+                    db.seed.adminOrNew()
+                val shop = db.seed.shop(shopName = "Alt GmbH")
+                val tws = db.seed.tableSession("OPEN")
+                val session = tws.sessionId
                 val now = currentTimeStamp()
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "OPEN-1"
-                    this.billAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("10.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                }
-                shop.id.value
+                db.fiscal.bill(
+                    employeeId = admin.id,
+                    tableSessionId = session,
+                    billNumber = "OPEN-1",
+                    billAmount = BigDecimal("10.00"),
+                    paidAmount = BigDecimal("10.00"),
+                    tips = BigDecimal.ZERO,
+                    startTime = now,
+                    endTime = now,
+                )
+                shop.shopId
             }
-        return shopId to ShopInfoServiceImpl(ShopInfoRepositoryImpl(), FiscalShopIdentityGuard())
+        return shopId to db.seed.shopInfoService()
     }
 
     // ---------------------------------------------------------------- helpers

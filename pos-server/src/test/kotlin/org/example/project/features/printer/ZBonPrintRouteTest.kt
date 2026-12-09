@@ -10,15 +10,15 @@ import org.example.project.core.domain.dto.order.OrderItemDto
 import org.example.project.core.domain.dto.printer.PrinterDto
 import org.example.project.core.domain.dto.setup.ShopHeaderData
 import org.example.project.core.domain.enums.setup.Language
-import org.example.project.features.employee.domain.models.Employee
 import org.example.project.features.printer.domain.service.PrinterService
 import org.example.project.features.zBon.domain.service.ZBonService
 import org.example.project.printer.core.formatter.ZBonFormatter
 import org.example.project.testutils.SourceRoots
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.sales.zBonFullDay
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import org.koin.core.context.loadKoinModules
@@ -40,6 +40,7 @@ import kotlin.test.assertTrue
  * [Language] would print the same bytes. The second test therefore pins the language at the call
  * site in the route's source, found by file name so that it survives the route's extraction.
  */
+@Tag("testdb")
 @DisplayName("Z-Bon print route hands the printer the formatted Z-Bon")
 class ZBonPrintRouteTest {
     /** Invokes the byte producer the route hands over and records the bytes. */
@@ -57,7 +58,7 @@ class ZBonPrintRouteTest {
 
         override suspend fun printBill(
             bill: BillDto.BillResponseDto,
-            employee: Employee,
+            printedBy: String,
             printerId: Long?,
             bewirtungsbeleg: Boolean,
         ) = error("not printed in this test")
@@ -88,14 +89,14 @@ class ZBonPrintRouteTest {
     fun `the Z-Bon print route hands the printer the German ZBonFormatter output of the loaded report`() {
         val printer = RecordingPrinter()
         var zbonId = 0L
-        testApp(
-            setupData = {
-                val admin = TestData.createAdmin()
-                val shop = TestData.createShopInfo()
-                zbonId = TestData.createZBonFullDay(shop, admin).id.value
+        testDbApp(
+            setupData = { db ->
+                val admin = db.seed.admin()
+                val shop = db.seed.shop()
+                zbonId = db.seed.zBonFullDay(shop.shopId, admin.id)
                 loadKoinModules(module { single<PrinterService> { printer } })
             },
-        ) { client ->
+        ) { client, _ ->
             val admin = TestAuthHelper.loginAsAdmin(client)
 
             val response = client.post("/api/z-bon/$zbonId/print") { bearerAuth(admin) }

@@ -18,9 +18,6 @@ interface TableAssignmentService {
 
     suspend fun getAssignments(reservationId: Long): List<ReservationDto.AssignmentDto>
 
-    /** Release all assignments for a reservation (called within existing transaction) */
-    fun releaseAssignments(reservationId: Long)
-
     /** Bulk auto-assign tables to multiple reservations */
     suspend fun bulkAutoAssign(
         reservationIds: List<Long>,

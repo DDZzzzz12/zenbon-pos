@@ -8,18 +8,17 @@ import org.example.project.core.domain.enums.setup.LogOperation
 import org.example.project.core.domain.enums.websocket.ChangeEntityType
 import org.example.project.core.error.PosErrorCode
 import org.example.project.features.audit.data.repository.EntryLogRepositoryImpl
-import org.example.project.features.audit.database.tables.EntryLogTable
 import org.example.project.features.setup.data.service.EntryLogServiceImpl
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestDatabase
-import org.example.project.utils.dbQuery
-import org.jetbrains.exposed.v1.jdbc.insert
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.services.entryLogRow
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertFailsWith
 
@@ -29,39 +28,33 @@ import kotlin.test.assertFailsWith
  * Walks multiple pages via the opaque `nextCursor` returned by
  * [EntryLogServiceImpl.getPaginatedLogs] and asserts stable
  * `(created_at DESC, id DESC)` ordering with no duplicates and no gaps —
- * including across rows that share the same created_at second (id tiebreaker).
+ * including across rows that share the same created_at second (id tiebreaker). On TestDb.
  */
+@Tag("testdb")
 class EntryLogCursorPaginationTest {
-    private val repository = EntryLogRepositoryImpl()
-    private val service = EntryLogServiceImpl(repository)
+    private lateinit var db: TestDbScope
+    private val repository by lazy { EntryLogRepositoryImpl(db.engine) }
+    private val service by lazy { EntryLogServiceImpl(repository, db.engine.transactor) }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
     }
 
     @AfterEach
-    fun tearDown() = TestDatabase.teardown()
+    fun tearDown() = db.close()
 
-    private suspend fun insert(
+    private fun insert(
         entityId: String,
         createdAt: LocalDateTime,
-    ) = dbQuery {
-        EntryLogTable.insert {
-            it[type] = ChangeEntityType.PRODUCT
-            it[operation] = LogOperation.CREATE
-            it[EntryLogTable.entityId] = entityId
-            it[entityName] = "name-$entityId"
-            it[EntryLogTable.createdAt] = createdAt
-        }
-    }
+    ) = db.entryLogRow(ChangeEntityType.PRODUCT, LogOperation.CREATE, entityId, "name-$entityId", createdAt)
 
     /**
      * Seeds five rows: a/b/c share one timestamp (insertion order a, b, c — so
      * ascending ids), d and e are strictly older. Expected full order under
      * (created_at DESC, id DESC): c, b, a, d, e.
      */
-    private suspend fun seedFiveRows() {
+    private fun seedFiveRows() {
         val shared = LocalDateTime(2026, 6, 1, 12, 0, 0)
         insert("a", shared)
         insert("b", shared)
@@ -141,15 +134,7 @@ class EntryLogCursorPaginationTest {
         runBlocking {
             seedFiveRows()
             // A row of a different type must never surface in the filtered walk.
-            dbQuery {
-                EntryLogTable.insert {
-                    it[type] = ChangeEntityType.EMPLOYEE
-                    it[operation] = LogOperation.CREATE
-                    it[entityId] = "x"
-                    it[entityName] = "name-x"
-                    it[createdAt] = LocalDateTime(2026, 6, 1, 12, 0, 0)
-                }
-            }
+            db.entryLogRow(ChangeEntityType.EMPLOYEE, LogOperation.CREATE, "x", "name-x", LocalDateTime(2026, 6, 1, 12, 0, 0))
 
             val query = EntryLogDto.EntryLogQueryDto(type = "PRODUCT", pageSize = 3)
             val page1 = service.getPaginatedLogs(query)

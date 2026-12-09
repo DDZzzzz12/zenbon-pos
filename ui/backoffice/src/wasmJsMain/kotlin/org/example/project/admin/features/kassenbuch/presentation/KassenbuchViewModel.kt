@@ -522,8 +522,9 @@ internal fun germanDateOf(date: LocalDate): String {
 /**
  * The date a Kassenbuch entry is filed under, taken from its `createdAt`.
  *
- * **This must be `createdAt`, not `belegDatum`.** `KassenbuchRepositoryImpl.getEntriesByDateRange`
- * filters the period with `header.createdAt.date in start..end` — deliberately (commit `7f8bee3be`
+ * **This must be `createdAt`, not `belegDatum`.** The server selects the period by `created_at`
+ * (`KassenbuchEntryFilter` / `KassenbuchRecordRepository.entriesCreatedBetween`:
+ * `created_at >= start 00:00 AND created_at < end+1 00:00`, i.e. `createdAt.date in start..end`) — deliberately (commit `7f8bee3be`
  * with migration V94, which realigned `kassenbuch_header.created_at` to the TSE-attested signature
  * time). `belegDatum` is an operator-typed `varchar` that may name any date at all, so a backdated
  * or imported entry would send the stepper to a period the entry is not loaded in: the operator

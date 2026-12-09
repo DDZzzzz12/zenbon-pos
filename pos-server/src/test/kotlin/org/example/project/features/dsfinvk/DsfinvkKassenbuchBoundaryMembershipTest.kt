@@ -5,18 +5,15 @@ import kotlinx.serialization.json.Json
 import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchLineKind
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testKassenbuchDocuments
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.dsfinvkEntry
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.kassenbuchEntry
+import org.example.project.testutils.seed.zBonRecord
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -26,87 +23,82 @@ import kotlin.test.assertEquals
  * closings must aggregate into EXACTLY ONE closing's businesscases — the old inclusive
  * `createdAt <= endTime` predicate counted it into both.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K Kassenbuch boundary membership (round-3 INV-F8)")
 class DsfinvkKassenbuchBoundaryMembershipTest {
-    private val service =
-        DsfinvkExportServiceImpl(
-            json = Json { ignoreUnknownKeys = true },
-            configRepository = ConfigurationRepository(),
-            invoices = SalesInvoiceBillInvoiceLink(),
-        )
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService(json = Json { ignoreUnknownKeys = true }) }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
     @Test
     fun `entry on a shared closing boundary is counted once`() {
-        transaction {
-            val shop = TestData.createShopInfo()
-            val employee = TestData.createAdmin()
-            val repository = KassenbuchRepositoryImpl(testKassenbuchDocuments())
+        val shop = db.seed.shop()
+        val employee = db.seed.admin()
 
-            fun closing(
-                start: LocalDateTime,
-                end: LocalDateTime,
-                nummer: Long,
-            ) = ZBon.new {
-                this.shopInfo = shop
-                this.employee = employee
-                this.startTime = start
-                this.endTime = end
-                this.cancelledAmount = BigDecimal.ZERO
-                this.totalDiscounts = BigDecimal.ZERO
-                this.totalPosRevenue = BigDecimal.ZERO
-                this.adminTip = BigDecimal.ZERO
-                this.openingBalance = BigDecimal.ZERO
-                this.expenses = BigDecimal.ZERO
-                this.cashRevenue = BigDecimal.ZERO
-                this.closingBalance = BigDecimal.ZERO
-                this.createdAt = end
-                this.trainingRevenue = BigDecimal.ZERO
-                this.trainingBillCount = 0
-                this.refundAmount = BigDecimal.ZERO
-                this.stornoBillCount = 0
-                this.zbonNummer = nummer
-            }
+        fun closing(
+            start: LocalDateTime,
+            end: LocalDateTime,
+            nummer: Long,
+        ) = db.fiscal.zBon(
+            shopId = shop.shopId,
+            employeeId = employee.id,
+            startTime = start,
+            endTime = end,
+            cancelledAmount = BigDecimal.ZERO,
+            totalDiscounts = BigDecimal.ZERO,
+            totalPosRevenue = BigDecimal.ZERO,
+            adminTip = BigDecimal.ZERO,
+            openingBalance = BigDecimal.ZERO,
+            expenses = BigDecimal.ZERO,
+            cashRevenue = BigDecimal.ZERO,
+            closingBalance = BigDecimal.ZERO,
+            createdAt = end,
+            trainingRevenue = BigDecimal.ZERO,
+            trainingBillCount = 0,
+            refundAmount = BigDecimal.ZERO,
+            stornoBillCount = 0,
+            zbonNummer = nummer,
+        )
 
-            val boundary = LocalDateTime(2026, 7, 13, 12, 0)
-            val z1 = closing(LocalDateTime(2026, 7, 13, 8, 0), boundary, 1L)
-            val z2 = closing(boundary, LocalDateTime(2026, 7, 13, 18, 0), 2L)
+        val boundary = LocalDateTime(2026, 7, 13, 12, 0)
+        val z1 = closing(LocalDateTime(2026, 7, 13, 8, 0), boundary, 1L)
+        val z2 = closing(boundary, LocalDateTime(2026, 7, 13, 18, 0), 2L)
 
-            val header =
-                repository.createEntry(
-                    shop = shop,
-                    employee = employee,
-                    headerData =
-                        KassenbuchDto.KassenbuchData(
-                            entryType = KassenbuchEntryType.CASH_SALE,
-                            belegNr = "2026-07-0800",
-                            vorzBetrag = "2.00",
-                            belegDatum = "13.07.2026",
-                            belegtext = "Barverkauf",
-                        ),
-                    lineItemsData =
-                        listOf(
-                            KassenbuchDto.LineItemData(vorzBetrag = "2.00", ustSatz = "19", kind = KassenbuchLineKind.STANDARD),
-                        ),
-                )
-            // No own closing; stamped EXACTLY on the shared boundary.
-            header.zBon = null
-            header.createdAt = boundary
-
-            val rows = service.aggregateKassenbuchBusinessCases(listOf(header), listOf(z1, z2), "K1")
-            val closingsWithRows = rows.map { it.zNr }.toSet()
-            assertEquals(
-                1,
-                closingsWithRows.size,
-                "boundary entry must aggregate into exactly one closing; got zNrs=$closingsWithRows",
+        val header =
+            db.seed.kassenbuchEntry(
+                shopId = shop.shopId,
+                employeeId = employee.id,
+                headerData =
+                    KassenbuchDto.KassenbuchData(
+                        entryType = KassenbuchEntryType.CASH_SALE,
+                        belegNr = "2026-07-0800",
+                        vorzBetrag = "2.00",
+                        belegDatum = "13.07.2026",
+                        belegtext = "Barverkauf",
+                    ),
+                lineItemsData =
+                    listOf(
+                        KassenbuchDto.LineItemData(vorzBetrag = "2.00", ustSatz = "19", kind = KassenbuchLineKind.STANDARD),
+                    ),
             )
-        }
+        // No own closing; stamped EXACTLY on the shared boundary.
+        db.fiscal.update("kassenbuch_header", "id", header, arrayOf("zbon_id" to null))
+        db.fiscal.update("kassenbuch_header", "id", header, arrayOf("created_at" to boundary))
+
+        val rows = service.aggregateKassenbuchBusinessCases(listOf(db.seed.dsfinvkEntry(header)), listOf(db.seed.zBonRecord(z1), db.seed.zBonRecord(z2)), "K1")
+        val closingsWithRows = rows.map { it.zNr }.toSet()
+        assertEquals(
+            1,
+            closingsWithRows.size,
+            "boundary entry must aggregate into exactly one closing; got zNrs=$closingsWithRows",
+        )
     }
 }

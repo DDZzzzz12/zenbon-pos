@@ -1,38 +1,31 @@
 package org.example.project.features.allocation.domain.repository
 
+import org.example.project.features.allocation.domain.models.AllocationTargetLabels
 import org.example.project.features.allocation.domain.models.NewAllocation
-import org.example.project.features.allocation.domain.models.PaymentAllocation
+import org.example.project.features.allocation.domain.models.PaymentAllocationRecord
 import java.math.BigDecimal
 
 /**
- * Plain data access over `payment_allocation`.
+ * Plain data access over `payment_allocation`, returning records.
  *
- * **Every method requires an ambient transaction** — the repository never opens its own `dbQuery`,
- * because an allocation and the two residuals it changes have to be one atomic write. Pairing the
- * write with the residuals is `AllocationWriter`'s job, not this interface's; nothing else should
- * call [create] or [delete] directly.
+ * The repository **never opens a transaction**: an allocation and the two residuals it changes have to be
+ * one atomic write. Pairing the write with the residuals is `AllocationWriter`'s job, not this interface's;
+ * nothing else should call [create] or [delete] directly.
  *
- * The three `allocatedAmountsFor…` methods return the individual amounts rather than a SQL `SUM`, so
- * the residual is computed by the one pure formula every reading shares.
+ * The `allocatedAmountsFor…` methods return the individual amounts (in allocation id order) rather than a
+ * SQL `SUM`, so the residual is computed by the one pure formula every reading shares.
  */
 interface AllocationRepository {
-    fun create(allocation: NewAllocation): PaymentAllocation
+    /** Stamps `created_at` and returns the stored row. */
+    fun create(allocation: NewAllocation): PaymentAllocationRecord
 
-    fun findById(id: Long): PaymentAllocation?
+    fun findById(id: Long): PaymentAllocationRecord?
 
-    fun listForBankTransaction(transactionId: Long): List<PaymentAllocation>
+    /** Every allocation made from any of [transactionIds], grouped by transaction, each list in id order. */
+    fun byBankTransactions(transactionIds: Collection<Long>): Map<Long, List<PaymentAllocationRecord>>
 
-    fun listForInvoice(invoiceId: Long): List<PaymentAllocation>
-
-    /**
-     * The ids of every allocation made from any of [transactionIds], in one query.
-     *
-     * Ids rather than entities, because the one caller — the reversal sweep — hands each straight to
-     * `AllocationWriter.remove`, which re-reads the row it is about to void along with the two
-     * residuals it has to restore. Asking per transaction would be an N+1 growing with the number of
-     * returned debits in a night.
-     */
-    fun allocationIdsForBankTransactions(transactionIds: List<Long>): List<Long>
+    /** The target labels of each allocation in [allocationIds]; an unknown id has no key. */
+    fun labelsFor(allocationIds: Collection<Long>): Map<Long, AllocationTargetLabels>
 
     /**
      * How many allocations carry each `matched_by`, as one grouped query rather than a scan.
@@ -58,12 +51,21 @@ interface AllocationRepository {
     fun allocatedAmountsForInstalment(instalmentId: Long): List<BigDecimal>
 
     /**
-     * The same amounts as [allocatedAmountsForInstalment], for many instalments in one query and
-     * grouped by instalment id.
+     * How many bank transactions are allocated to each document's invoice, for many documents in a fixed number
+     * of queries (never one per document); absent from the map means 0. The document list's allocation badge.
      *
-     * An absent key means nothing has been allocated to that instalment — which reads as *no
-     * evidence of what it cost*, not as an amount of zero. Asking per instalment would be an N+1
-     * growing with the number of periods on the page.
+     * Incoming invoice: rows whose `invoice_id` is the document's **earliest invoice by id** (as
+     * `InvoiceRecordRepository.firstBySourceDocuments` resolves it); outgoing invoice: the same over
+     * `sales_invoice_id` for the document's earliest sales invoice by id. Both count **distinct**
+     * `bank_transaction_id` and only bank-transaction sources; a document carrying both gets the sum. A reversed
+     * allocation has no row left (the Stornolauf and *Rückgängig* delete it), so reversals need no filter. An
+     * empty [documentIds] touches no table.
      */
-    fun allocatedAmountsForInstalments(instalmentIds: List<Long>): Map<Long, List<BigDecimal>>
+    fun bankTransactionCountsByDocuments(documentIds: Collection<Long>): Map<Long, Int>
+
+    /** True when a `bill` row (the till receipt of a `TILL_RECEIPT` source) has that id. */
+    fun billExists(id: Long): Boolean
+
+    /** True when a `kassenbuch_header` row (a cash-book source or a Geldtransit's other half) has that id. */
+    fun kassenbuchEntryExists(id: Long): Boolean
 }

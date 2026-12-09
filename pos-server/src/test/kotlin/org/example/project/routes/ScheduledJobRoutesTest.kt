@@ -6,11 +6,12 @@ import io.ktor.http.*
 import org.example.project.core.domain.dto.scheduler.SchedulerDto
 import org.example.project.core.domain.enums.scheduler.ScheduledJobType
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.routesrest.scheduledJob
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.time.Instant
 import java.util.UUID
@@ -18,6 +19,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
+@Tag("testdb")
 @DisplayName("ScheduledJob Routes")
 class ScheduledJobRoutesTest {
     // ─────────────────────────────────────────────────────────────────
@@ -28,9 +30,9 @@ class ScheduledJobRoutesTest {
     inner class ListJobs {
         @Test
         fun `returns 200 with empty list for manager`() =
-            testApp(
-                setupData = { TestData.createManager() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.manager() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response = client.get("/api/scheduled-jobs") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -43,7 +45,7 @@ class ScheduledJobRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/scheduled-jobs")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -53,9 +55,9 @@ class ScheduledJobRoutesTest {
         // ─────────────────────────────────────────────────────────────
         @Test
         fun `returns 403 for cashier role`() =
-            testApp(
-                setupData = { TestData.createCashier() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.cashier() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response = client.get("/api/scheduled-jobs") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.Forbidden, response.status)
@@ -88,17 +90,17 @@ class ScheduledJobRoutesTest {
         fun `manager enables retention job and next run is re-anchored to the future`() {
             lateinit var jobId: String
             val staleNextRun = Instant.now().minusSeconds(30L * 24 * 3600)
-            testApp(setupData = {
-                TestData.createManager()
+            testDbApp(setupData = { db ->
+                db.seed.manager()
                 jobId =
-                    TestData
-                        .createScheduledJob(
+                    db.seed
+                        .scheduledJob(
                             type = ScheduledJobType.ENTRY_LOG_RETENTION,
                             enabled = false,
                             nextRunAt = staleNextRun,
                         ).id
                         .toString()
-            }) { client ->
+            }) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response = client.putEnabled(jobId, enabled = true, token = token)
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -118,16 +120,16 @@ class ScheduledJobRoutesTest {
         @Test
         fun `manager disables an enabled retention job`() {
             lateinit var jobId: String
-            testApp(setupData = {
-                TestData.createManager()
+            testDbApp(setupData = { db ->
+                db.seed.manager()
                 jobId =
-                    TestData
-                        .createScheduledJob(
+                    db.seed
+                        .scheduledJob(
                             type = ScheduledJobType.ENTRY_LOG_RETENTION,
                             enabled = true,
                         ).id
                         .toString()
-            }) { client ->
+            }) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response = client.putEnabled(jobId, enabled = false, token = token)
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -143,16 +145,16 @@ class ScheduledJobRoutesTest {
         @Test
         fun `returns 409 for config-managed BACKUP job`() {
             lateinit var jobId: String
-            testApp(setupData = {
-                TestData.createManager()
+            testDbApp(setupData = { db ->
+                db.seed.manager()
                 jobId =
-                    TestData
-                        .createScheduledJob(
+                    db.seed
+                        .scheduledJob(
                             type = ScheduledJobType.BACKUP,
                             enabled = false,
                         ).id
                         .toString()
-            }) { client ->
+            }) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response = client.putEnabled(jobId, enabled = true, token = token)
                 assertEquals(HttpStatusCode.Conflict, response.status)
@@ -165,9 +167,9 @@ class ScheduledJobRoutesTest {
 
         @Test
         fun `returns 404 for unknown job id`() =
-            testApp(
-                setupData = { TestData.createManager() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.manager() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response = client.putEnabled(UUID.randomUUID().toString(), enabled = true, token = token)
                 assertEquals(HttpStatusCode.NotFound, response.status)
@@ -175,9 +177,9 @@ class ScheduledJobRoutesTest {
 
         @Test
         fun `returns 400 for malformed job id`() =
-            testApp(
-                setupData = { TestData.createManager() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.manager() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response = client.putEnabled("not-a-uuid", enabled = true, token = token)
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -186,10 +188,14 @@ class ScheduledJobRoutesTest {
         @Test
         fun `returns 403 for cashier role`() {
             lateinit var jobId: String
-            testApp(setupData = {
-                TestData.createCashier()
-                jobId = TestData.createScheduledJob().id.toString()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.cashier()
+                jobId =
+                    db.seed
+                        .scheduledJob()
+                        .id
+                        .toString()
+            }) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response = client.putEnabled(jobId, enabled = true, token = token)
                 assertEquals(HttpStatusCode.Forbidden, response.status)
@@ -198,7 +204,7 @@ class ScheduledJobRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.putEnabled(UUID.randomUUID().toString(), enabled = true, token = null)
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -212,9 +218,9 @@ class ScheduledJobRoutesTest {
     inner class ListTypes {
         @Test
         fun `returns 200 with types list containing BACKUP`() =
-            testApp(
-                setupData = { TestData.createManager() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.manager() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response = client.get("/api/scheduled-jobs/types") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -229,7 +235,7 @@ class ScheduledJobRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/scheduled-jobs/types")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }

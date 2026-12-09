@@ -1,0 +1,71 @@
+-- Cash books (cash_book). Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode); no RETURNING,
+-- FOR UPDATE, ON CONFLICT or SELECT *.
+--
+-- "name" is the one quoted column of the table (FiscalSchema.sq), table-qualified in expressions. close_interval is
+-- bare TEXT holding the enum name. Every IN list holds at most 500 ids: the repository chunks. A shop has at most one
+-- fiscal book (idx_cash_book_one_fiscal_per_shop on PostgreSQL and SQLite; on H2 the repository's check is what
+-- holds). The generated id of an insert is read back with EngineSql.lastInsertId(): shared SQL has no RETURNING.
+
+-- Every column, in CashBookRecord's order.
+selectById:
+SELECT cash_book.id, cash_book.shop_id, cash_book."name", cash_book.is_fiscal, cash_book.datev_account,
+       cash_book.kost1, cash_book.kost2, cash_book.close_interval, cash_book.is_active, cash_book.sort_order,
+       cash_book.signing_terminal_id, cash_book.created_at
+FROM cash_book
+WHERE cash_book.id = :id;
+
+selectByIds:
+SELECT cash_book.id, cash_book.shop_id, cash_book."name", cash_book.is_fiscal, cash_book.datev_account,
+       cash_book.kost1, cash_book.kost2, cash_book.close_interval, cash_book.is_active, cash_book.sort_order,
+       cash_book.signing_terminal_id, cash_book.created_at
+FROM cash_book
+WHERE cash_book.id IN :ids
+ORDER BY cash_book.id;
+
+-- :includeInactive = TRUE keeps the deactivated books too.
+selectByShop:
+SELECT cash_book.id, cash_book.shop_id, cash_book."name", cash_book.is_fiscal, cash_book.datev_account,
+       cash_book.kost1, cash_book.kost2, cash_book.close_interval, cash_book.is_active, cash_book.sort_order,
+       cash_book.signing_terminal_id, cash_book.created_at
+FROM cash_book
+WHERE cash_book.shop_id = :shopId
+  AND (:includeInactive OR cash_book.is_active = TRUE)
+ORDER BY cash_book.sort_order, cash_book.id;
+
+-- The shop's fiscal book. idx_cash_book_one_fiscal_per_shop holds it to one on PostgreSQL (fresh and upgraded installs
+-- since V82) and SQLite; only H2, and fresh installs from before the index, can hold two, and then the lowest id wins.
+selectFiscalOfShop:
+SELECT cash_book.id, cash_book.shop_id, cash_book."name", cash_book.is_fiscal, cash_book.datev_account,
+       cash_book.kost1, cash_book.kost2, cash_book.close_interval, cash_book.is_active, cash_book.sort_order,
+       cash_book.signing_terminal_id, cash_book.created_at
+FROM cash_book
+WHERE cash_book.shop_id = :shopId
+  AND cash_book.is_fiscal = TRUE
+ORDER BY cash_book.id
+LIMIT 1;
+
+-- The ids of every fiscal book (the Ladenkasse), any shop, ascending: the books a Z-Bon closing owns.
+selectFiscalIds:
+SELECT cash_book.id
+FROM cash_book
+WHERE cash_book.is_fiscal = TRUE
+ORDER BY cash_book.id;
+
+-- A new book: active, sort order 0, no signing terminal.
+insert:
+INSERT INTO cash_book (shop_id, "name", is_fiscal, datev_account, kost1, kost2, close_interval, is_active, sort_order,
+                       signing_terminal_id, created_at)
+VALUES (:shopId, :name, :isFiscal, :datevAccount, :kost1, :kost2, :closeInterval, TRUE, 0, NULL, :createdAt);
+
+-- Every configurable column; is_fiscal, shop_id, signing_terminal_id and created_at stay.
+update:
+UPDATE cash_book
+SET "name" = :name, datev_account = :datevAccount, close_interval = :closeInterval, kost1 = :kost1,
+    kost2 = :kost2, is_active = :isActive, sort_order = :sortOrder
+WHERE cash_book.id = :id;
+
+-- NULL clears the signer: the calling till signs.
+setSigningTerminal:
+UPDATE cash_book
+SET signing_terminal_id = :terminalId
+WHERE cash_book.id = :id;

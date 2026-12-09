@@ -1,0 +1,68 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- "name" is quoted (Exposed quotes it on H2; EcrQuotedIdentifiersTest) and qualified in expressions. card_terminal has
+-- no unique key, so an insert reads its id back with lastInsertId. Every setter stamps updated_at except
+-- resetRuntimeState (parity: the startup reset never did). Lists are ordered by id.
+
+selectAll:
+SELECT id, card_terminal."name", host, port, password, terminal_id, software_version, is_active, is_connected, is_busy,
+       shop_info_id, created_at, updated_at
+FROM card_terminal
+ORDER BY id;
+
+selectActive:
+SELECT id, card_terminal."name", host, port, password, terminal_id, software_version, is_active, is_connected, is_busy,
+       shop_info_id, created_at, updated_at
+FROM card_terminal
+WHERE is_active = TRUE
+ORDER BY id;
+
+selectById:
+SELECT id, card_terminal."name", host, port, password, terminal_id, software_version, is_active, is_connected, is_busy,
+       shop_info_id, created_at, updated_at
+FROM card_terminal
+WHERE id = ?;
+
+countById:
+SELECT COUNT(*) FROM card_terminal WHERE id = ?;
+
+insert:
+INSERT INTO card_terminal("name", host, port, password, terminal_id, software_version, is_active, is_connected, is_busy,
+                          shop_info_id, created_at, updated_at)
+VALUES (?, ?, ?, ?, NULL, NULL, TRUE, FALSE, FALSE, ?, ?, ?);
+
+-- A null argument keeps the column.
+update:
+UPDATE card_terminal
+SET "name" = COALESCE(:name, card_terminal."name"),
+    host = COALESCE(:host, host),
+    port = COALESCE(:port, port),
+    password = COALESCE(:password, password),
+    updated_at = :updatedAt
+WHERE id = :id;
+
+deactivate:
+UPDATE card_terminal SET is_active = FALSE, updated_at = :updatedAt WHERE id = :id;
+
+updateConnectionState:
+UPDATE card_terminal SET is_connected = :isConnected, updated_at = :updatedAt WHERE id = :id;
+
+-- The atomic busy claim: one row only while the terminal is idle, so two concurrent claims cannot both win.
+claimBusy:
+UPDATE card_terminal SET is_busy = TRUE, updated_at = :updatedAt WHERE id = :id AND is_busy = FALSE;
+
+releaseBusy:
+UPDATE card_terminal SET is_busy = FALSE, updated_at = :updatedAt WHERE id = :id;
+
+-- A null argument keeps the column.
+updateTerminalInfo:
+UPDATE card_terminal
+SET terminal_id = COALESCE(:terminalId, terminal_id),
+    software_version = COALESCE(:softwareVersion, software_version),
+    updated_at = :updatedAt
+WHERE id = :id;
+
+-- Startup reset; updated_at deliberately untouched (parity).
+resetRuntimeState:
+UPDATE card_terminal SET is_connected = FALSE, is_busy = FALSE;

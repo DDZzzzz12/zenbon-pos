@@ -6,8 +6,6 @@ import org.example.project.features.customexport.domain.catalogue.ExportField
 import org.example.project.features.customexport.domain.catalogue.ExportFieldResolver
 import org.example.project.features.customexport.domain.catalogue.ExportFieldType
 import org.example.project.features.customexport.domain.catalogue.ExportTableRegistry
-import org.example.project.features.partner.database.tables.BusinessPartnerTable
-import org.jetbrains.exposed.v1.core.Column
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
@@ -29,12 +27,13 @@ class LegacyFieldKeyTest {
     private fun field(
         key: String,
         legacyKey: String? = null,
-        column: Column<*> = BusinessPartnerTable.name,
+        column: String = "name",
     ) = ExportField(
         key = key,
         label = key,
         type = ExportFieldType.TEXT,
         capability = Capability.CREDITOR_READ,
+        table = "business_partner",
         column = column,
         legacyKey = legacyKey,
     )

@@ -1,0 +1,60 @@
+-- scheduled_jobs (ScheduledJobs). Exposed quotes "name" and "type": the INSERT column list and SET targets
+-- take the bare quoted form, everywhere else (select list, WHERE) they are table-qualified, which the
+-- postgresql dialect requires. Explicit column lists in schema order.
+
+selectAll:
+SELECT id, scheduled_jobs."name", scheduled_jobs."type", enabled, frequency, time_of_day, day_of_week,
+       day_of_month, parameters_json, timezone, next_run_at, last_run_at, last_status, created_at, updated_at
+FROM scheduled_jobs
+ORDER BY created_at ASC;
+
+selectById:
+SELECT id, scheduled_jobs."name", scheduled_jobs."type", enabled, frequency, time_of_day, day_of_week,
+       day_of_month, parameters_json, timezone, next_run_at, last_run_at, last_status, created_at, updated_at
+FROM scheduled_jobs
+WHERE id = :id;
+
+selectByType:
+SELECT id, scheduled_jobs."name", scheduled_jobs."type", enabled, frequency, time_of_day, day_of_week,
+       day_of_month, parameters_json, timezone, next_run_at, last_run_at, last_status, created_at, updated_at
+FROM scheduled_jobs
+WHERE scheduled_jobs."type" = :type
+LIMIT 1;
+
+-- next_run_at == now is due.
+selectDue:
+SELECT id, scheduled_jobs."name", scheduled_jobs."type", enabled, frequency, time_of_day, day_of_week,
+       day_of_month, parameters_json, timezone, next_run_at, last_run_at, last_status, created_at, updated_at
+FROM scheduled_jobs
+WHERE enabled = TRUE AND next_run_at <= :now
+ORDER BY next_run_at ASC;
+
+insert:
+INSERT INTO scheduled_jobs (id, "name", "type", enabled, frequency, time_of_day, day_of_week, day_of_month,
+                            parameters_json, timezone, next_run_at, last_run_at, last_status, created_at,
+                            updated_at)
+VALUES (:id, :name, :type, :enabled, :frequency, :timeOfDay, :dayOfWeek, :dayOfMonth, :parametersJson,
+        :timezone, :nextRunAt, :lastRunAt, :lastStatus, :createdAt, :updatedAt);
+
+update:
+UPDATE scheduled_jobs
+SET "name" = :name, "type" = :type, enabled = :enabled, frequency = :frequency, time_of_day = :timeOfDay,
+    day_of_week = :dayOfWeek, day_of_month = :dayOfMonth, parameters_json = :parametersJson,
+    timezone = :timezone, next_run_at = :nextRunAt, last_run_at = :lastRunAt, last_status = :lastStatus,
+    created_at = :createdAt, updated_at = :updatedAt
+WHERE id = :id;
+
+deleteById:
+DELETE FROM scheduled_jobs WHERE id = :id;
+
+-- A null lastRunAt / lastStatus leaves the stored value.
+updateScheduleState:
+UPDATE scheduled_jobs
+SET next_run_at = :nextRunAt, last_run_at = COALESCE(:lastRunAt, last_run_at),
+    last_status = COALESCE(:lastStatus, last_status), updated_at = :updatedAt
+WHERE id = :id;
+
+recordLastRun:
+UPDATE scheduled_jobs
+SET last_run_at = :lastRunAt, last_status = :lastStatus, updated_at = :updatedAt
+WHERE id = :id;

@@ -4,20 +4,15 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.order.OrderStatus
 import org.example.project.core.domain.enums.tse.TseSigningStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.order.domain.models.Orders
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.startSession
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -33,18 +28,21 @@ import kotlin.test.assertTrue
  * right Rechnung — the precondition for the Tz.-2.7 relief this system relies on. Adding the
  * session id ("Tisch-5/S-<sessionId>") disambiguates while keeping the table number readable.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K allocation_groups — ABRECHNUNGSKREIS carries the session key (BKOPF-2)")
 class DsfinvkAllocationGroupsTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     @Test
@@ -55,63 +53,61 @@ class DsfinvkAllocationGroupsTest {
         var orderId1 = 0L
         var billId2 = 0L
 
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            val zBon = TestData.createZBonFullDay(shop, admin, nummer = 1L)
-            val now = currentTimeStamp()
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val zBon = db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
+        val now = currentTimeStamp()
 
-            // --- Visit 1: table "5", one bill AND one order in the SAME session. ---
-            val tws1 = TestData.createTableWithSession("5")
-            val session1 = TableSession.findById(tws1.session.id)!!
-            sessionId1 = session1.id.value
+        // --- Visit 1: table "5", one bill AND one order in the SAME session. ---
+        val tws1 = db.seed.tableSession("5")
+        val session1 = tws1.sessionId
+        sessionId1 = session1
 
-            val bill1 =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session1
-                    this.billNumber = "5100"
-                    this.billAmount = BigDecimal("12.00")
-                    this.paidAmount = BigDecimal("12.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
-            billId1 = bill1.id.value
+        val bill1 =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session1,
+                billNumber = "5100",
+                billAmount = BigDecimal("12.00"),
+                paidAmount = BigDecimal("12.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
+        billId1 = bill1
 
-            val order1 =
-                Orders.new {
-                    this.orderNumber = "5-ORD-1"
-                    this.employee = admin
-                    this.tableSession = session1
-                    this.orderStatus = OrderStatus.CONFIRMED
-                    this.orderTime = now
-                    this.orderTotal = BigDecimal("5.00")
-                    this.tseSigningStatus = TseSigningStatus.PENDING
-                    this.isTraining = false
-                }
-            orderId1 = order1.id.value
+        val order1 =
+            db.fiscal.order(
+                orderNumber = "5-ORD-1",
+                employeeId = admin.id,
+                tableSessionId = session1,
+                orderStatus = OrderStatus.CONFIRMED,
+                orderTime = now,
+                orderTotal = BigDecimal("5.00"),
+                tseSigningStatus = TseSigningStatus.PENDING,
+                isTraining = false,
+            )
+        orderId1 = order1
 
-            // --- Visit 2: the SAME physical table "5", a DIFFERENT session (later party same day). ---
-            val cashier2 = TestData.createCashier(employeeNumber = "CSH-5B", username = "cashier_5b")
-            val session2 = tws1.table.startSession(cashier2)
-            sessionId2 = session2.id.value
+        // --- Visit 2: the SAME physical table "5", a DIFFERENT session (later party same day). ---
+        val cashier2 = db.seed.cashier(employeeNumber = "CSH-5B", username = "cashier_5b")
+        val session2 = db.seed.startSession(tws1.tableId, cashier2)
+        sessionId2 = session2
 
-            val bill2 =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session2
-                    this.billNumber = "5200"
-                    this.billAmount = BigDecimal("30.00")
-                    this.paidAmount = BigDecimal("30.00")
-                    this.tips = BigDecimal.ZERO
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
-            billId2 = bill2.id.value
-        }
+        val bill2 =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session2,
+                billNumber = "5200",
+                billAmount = BigDecimal("30.00"),
+                paidAmount = BigDecimal("30.00"),
+                tips = BigDecimal.ZERO,
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
+        billId2 = bill2
 
         val zip =
             runBlocking {

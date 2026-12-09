@@ -17,10 +17,11 @@ import io.ktor.http.setCookie
 import org.example.project.auth.data.LoginRequest
 import org.example.project.auth.data.LoginResponse
 import org.example.project.core.utils.AuthTransport
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
@@ -28,13 +29,14 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
+@Tag("testdb")
 @DisplayName("Auth cookie transport")
 class AuthCookieTransportTest {
     private suspend fun HttpClient.login(cookieTransport: Boolean): HttpResponse =
         post("/api/auth/login") {
             if (cookieTransport) header(AuthTransport.HEADER, AuthTransport.COOKIE)
             contentType(ContentType.Application.Json)
-            setBody(LoginRequest(identifier = "admin", secret = TestData.DEFAULT_PASSWORD))
+            setBody(LoginRequest(identifier = "admin", secret = TestSeed.DEFAULT_PASSWORD))
         }
 
     private fun HttpResponse.refreshCookie(): Cookie? = setCookie().singleOrNull { it.name == "__Host-pos_refresh" }
@@ -43,7 +45,7 @@ class AuthCookieTransportTest {
 
     @Test
     fun `login with cookie transport sets a hardened cookie and keeps the token out of the body`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             val response = client.login(cookieTransport = true)
 
             assertEquals(HttpStatusCode.OK, response.status)
@@ -60,7 +62,7 @@ class AuthCookieTransportTest {
 
     @Test
     fun `login without the header is unchanged for native clients`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             val response = client.login(cookieTransport = false)
 
             assertNull(response.refreshCookie())
@@ -69,7 +71,7 @@ class AuthCookieTransportTest {
 
     @Test
     fun `refresh reads the cookie and rotates it`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             val first = assertNotNull(client.login(cookieTransport = true).refreshCookie()).value
 
             val response =
@@ -95,7 +97,7 @@ class AuthCookieTransportTest {
 
     @Test
     fun `refresh with the header but no cookie is 401`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             // A valid BODY refresh token must not rescue a cookie-transport request that has no
             // cookie — cookie transport reads only the cookie and never falls back to the body.
             val bodyToken =
@@ -117,7 +119,7 @@ class AuthCookieTransportTest {
 
     @Test
     fun `a cookie without the header is ignored`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             // What a cross-site form post would look like: the browser attaches the cookie, but it
             // cannot add the header, so the server must not read the cookie at all.
             val first = assertNotNull(client.login(cookieTransport = true).refreshCookie()).value
@@ -134,7 +136,7 @@ class AuthCookieTransportTest {
 
     @Test
     fun `a rejected body-transport refresh sets no cookie`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             val response =
                 client.post("/api/auth/refresh") {
                     setBody(TextContent("""{"refreshToken":"not-a-jwt"}""", ContentType.Application.Json))
@@ -146,7 +148,7 @@ class AuthCookieTransportTest {
 
     @Test
     fun `two tabs refreshing with the same cookie both succeed and the session survives`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             val shared = assertNotNull(client.login(cookieTransport = true).refreshCookie()).value
 
             val firstTab =
@@ -173,7 +175,7 @@ class AuthCookieTransportTest {
 
     @Test
     fun `a valid body token with a cookie but no header uses only the body`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             val cookieToken = assertNotNull(client.login(cookieTransport = true).refreshCookie()).value
             val bodyToken =
                 assertNotNull(
@@ -205,7 +207,7 @@ class AuthCookieTransportTest {
 
     @Test
     fun `logout expires the cookie`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             val access =
                 client
                     .login(cookieTransport = true)
@@ -227,7 +229,7 @@ class AuthCookieTransportTest {
 
     @Test
     fun `a rejected refresh cookie is expired`() =
-        testApp(setupData = { TestData.createAdmin() }) { client ->
+        testDbApp(setupData = { db -> db.seed.admin() }) { client, db ->
             val loginResponse = client.login(cookieTransport = true)
             val oldCookie = assertNotNull(loginResponse.refreshCookie()).value
             val access = loginResponse.loginBody().token.accessToken

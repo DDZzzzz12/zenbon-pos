@@ -8,22 +8,17 @@ import org.example.project.core.domain.dto.order.OrderItemDto
 import org.example.project.core.domain.dto.payment.PaymentDto
 import org.example.project.core.domain.dto.table.RTableDto
 import org.example.project.core.domain.dto.websocket.NotificationDto
-import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.rTable.TableStatus
 import org.example.project.features.bill.domain.service.BillService
-import org.example.project.features.order.domain.models.OrderItem
 import org.example.project.features.order.domain.service.OrderItemService
 import org.example.project.features.order.domain.service.OrderService
-import org.example.project.features.payment.domain.models.Vat
-import org.example.project.features.product.domain.models.Product
-import org.example.project.features.table.domain.models.TableSession
 import org.example.project.features.table.domain.service.RTableService
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.invoicing.deviceTerminal
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.Tag
 import org.koin.core.context.GlobalContext
 import java.math.BigDecimal
 import kotlin.test.Test
@@ -38,7 +33,7 @@ import kotlin.test.assertNull
  *
  *  1. Order creation — [OrderService.createOrder] (emits after Phase-1 commit).
  *  2. Partial item cancel — [OrderItemService.cancelOrderItems] (open items remain).
- *  3. Partial payment — [BillService.createBill] → createBillInternal (open items remain).
+ *  3. Partial payment — [BillService.createBill] → writeSale (open items remain).
  *  4. Item transfer — [OrderItemService.transferOrderItems] (both tables change, E2E-2026-09-15 N6).
  *     Covered on BOTH of that function's exits: the source session surviving with fewer items, and
  *     the source emptying out (session completed) into an already-occupied target (E2E-2026-09-16 F14).
@@ -50,10 +45,10 @@ import kotlin.test.assertNull
  * frames (mirroring [NotificationServiceTest]). The emit is enqueued synchronously (trySend),
  * so by the time the suspend service call returns the frame is already on the channel.
  *
- * All fixture creation, the service call, and the assertions run inside `setupData` (the
- * Koin/DB-bound application thread), exactly as `RTableServiceOpenAmountTest` does — the
- * Exposed default database is only reliably bound there.
+ * All fixture creation, the service call, and the assertions run inside `setupData`, as they did on H2; on TestDb
+ * (step 5 S4j) the fixtures go through the production repositories of the test's own database.
  */
+@Tag("testdb")
 class OpenAmountBroadcastTest {
     private val deviceId = "open-amount-test-device"
 
@@ -72,40 +67,15 @@ class OpenAmountBroadcastTest {
     }
 
     /** Terminal lookup (findByDeviceId) backs the clientId the write paths require. */
-    private fun createTerminal() =
-        transaction {
-            Terminal.new {
-                this.deviceId = this@OpenAmountBroadcastTest.deviceId
-                this.clientId = "OA-CLIENT"
-                this.isActive = true
-                this.registeredAt = currentTimeStamp()
-                this.lastSeenAt = currentTimeStamp()
-            }
-        }
+    private fun TestSeed.createTerminal() = deviceTerminal(this@OpenAmountBroadcastTest.deviceId, "OA-CLIENT")
 
     /** Adds an OPEN item with the given finalPrice to a session; returns its id. */
-    private fun addOpenItem(
+    private fun TestSeed.addOpenItem(
         sessionId: Long,
         productId: Long,
         vatId: String,
         price: String,
-    ): Long =
-        transaction {
-            OrderItem
-                .new {
-                    this.session = TableSession.findById(sessionId)!!
-                    this.product = Product.findById(productId)!!
-                    this.unitPrice = BigDecimal(price)
-                    this.finalPrice = BigDecimal(price)
-                    this.itemStatus = ItemStatus.OPEN
-                    this.vat = Vat.findById(vatId)!!
-                    this.discount = BigDecimal.ONE
-                    this.customPrice = false
-                    this.takeAway = false
-                    this.transferred = false
-                    this.sideNotes = null
-                }.id.value
-        }
+    ): Long = orderItem(sessionId, productId, price, vatId)
 
     /** Registers an observer connection that all broadcasts reach. */
     private suspend fun observe(): Channel<OutgoingFrame> {
@@ -116,20 +86,21 @@ class OpenAmountBroadcastTest {
 
     @Test
     fun `createOrder broadcasts open amount of the new order`() =
-        testApp(
-            setupData = {
-                val manager = TestData.createManager(employeeNumber = "OA_MGR", username = "oa_mgr")
-                val category = TestData.createCategory(name = "OA_Cat")
+        testDbApp(
+            setupData = { db ->
+                val seed = db.seed
+                val manager = seed.manager(employeeNumber = "OA_MGR", username = "oa_mgr")
+                val category = seed.category(name = "OA_Cat")
                 val product =
-                    TestData.createProduct(
-                        categoryId = category.id.value,
+                    seed.createProduct(
+                        categoryId = category.id,
                         productName = "OA_Prod",
                         productNumber = "OA_P",
                         price = BigDecimal("12.5000"),
                     )
-                TestData.createDefaultVatRates()
-                val tws = TestData.createTableWithSession(tableNumber = "OA_CREATE")
-                createTerminal()
+                seed.defaultVatRates()
+                val tws = seed.tableWithSession(tableNumber = "OA_CREATE")
+                seed.createTerminal()
 
                 val service = GlobalContext.get().get<OrderService>()
                 val updates =
@@ -139,17 +110,17 @@ class OpenAmountBroadcastTest {
                         service.createOrder(
                             request =
                                 OrderDto.CreateOrderRequestDto(
-                                    tableInfoId = tws.session.id.value,
+                                    tableInfoId = tws.sessionId,
                                     orderItems =
                                         listOf(
                                             OrderItemDto.CreateOrderItemRequestDto(
-                                                productId = product.id.value,
+                                                productId = product.id,
                                                 unitPrice = "12.50",
                                                 quantity = 2,
                                             ),
                                         ),
                                 ),
-                            employeeId = manager.id.value.toString(),
+                            employeeId = manager.id.toString(),
                             deviceId = deviceId,
                             actorCapabilities = emptySet(),
                         )
@@ -157,26 +128,27 @@ class OpenAmountBroadcastTest {
                     }
 
                 val update = updates.single()
-                assertEquals(tws.table.id.value, update.tableId)
+                assertEquals(tws.tableId, update.tableId)
                 assertEquals("25.00", update.openAmount)
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     @Test
     fun `partial cancel broadcasts open amount of the remaining items`() =
-        testApp(
-            setupData = {
-                val manager = TestData.createManager(employeeNumber = "OA_MGR", username = "oa_mgr")
-                val category = TestData.createCategory(name = "OA_Cat")
-                val product = TestData.createProduct(categoryId = category.id.value, productName = "OA_Prod", productNumber = "OA_P")
-                val vat = TestData.createDefaultVatRates().first()
-                val tws = TestData.createTableWithSession(tableNumber = "OA_CANCEL")
-                createTerminal()
+        testDbApp(
+            setupData = { db ->
+                val seed = db.seed
+                val manager = seed.manager(employeeNumber = "OA_MGR", username = "oa_mgr")
+                val category = seed.category(name = "OA_Cat")
+                val product = seed.createProduct(categoryId = category.id, productName = "OA_Prod", productNumber = "OA_P")
+                val vat = seed.defaultVatRates().first()
+                val tws = seed.tableWithSession(tableNumber = "OA_CANCEL")
+                seed.createTerminal()
 
                 // Seed three OPEN items: 10.00, 5.50, 4.00.
-                addOpenItem(tws.session.id.value, product.id.value, vat.id.value, "10.00")
-                addOpenItem(tws.session.id.value, product.id.value, vat.id.value, "5.50")
-                val toCancel = addOpenItem(tws.session.id.value, product.id.value, vat.id.value, "4.00")
+                seed.addOpenItem(tws.sessionId, product.id, vat, "10.00")
+                seed.addOpenItem(tws.sessionId, product.id, vat, "5.50")
+                val toCancel = seed.addOpenItem(tws.sessionId, product.id, vat, "4.00")
 
                 val service = GlobalContext.get().get<OrderItemService>()
                 val updates =
@@ -185,36 +157,37 @@ class OpenAmountBroadcastTest {
                         // Cancel only the 4.00 item → 10.00 + 5.50 = 15.50 remain OPEN.
                         service.cancelOrderItems(
                             item = listOf(toCancel),
-                            employeeId = manager.id.value.toString(),
+                            employeeId = manager.id.toString(),
                             deviceId = deviceId,
                             reason = "test partial cancel",
-                            sourceTableId = tws.table.id.value,
+                            sourceTableId = tws.tableId,
                         )
                         out.drainTableStatusUpdates()
                     }
 
                 val update = updates.single()
-                assertEquals(tws.table.id.value, update.tableId)
+                assertEquals(tws.tableId, update.tableId)
                 assertEquals("15.50", update.openAmount)
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     @Test
     fun `partial payment broadcasts open amount of the unbilled items`() =
-        testApp(
-            setupData = {
-                val manager = TestData.createManager(employeeNumber = "OA_MGR", username = "oa_mgr")
-                val category = TestData.createCategory(name = "OA_Cat")
-                val product = TestData.createProduct(categoryId = category.id.value, productName = "OA_Prod", productNumber = "OA_P")
-                val vat = TestData.createDefaultVatRates().first()
-                val cash = TestData.createPaymentType(name = "OA_Cash")
-                val tws = TestData.createTableWithSession(tableNumber = "OA_BILL")
-                createTerminal()
+        testDbApp(
+            setupData = { db ->
+                val seed = db.seed
+                val manager = seed.manager(employeeNumber = "OA_MGR", username = "oa_mgr")
+                val category = seed.category(name = "OA_Cat")
+                val product = seed.createProduct(categoryId = category.id, productName = "OA_Prod", productNumber = "OA_P")
+                val vat = seed.defaultVatRates().first()
+                val cash = seed.paymentType(name = "OA_Cash")
+                val tws = seed.tableWithSession(tableNumber = "OA_BILL")
+                seed.createTerminal()
 
                 // Seed three OPEN items: 10.00, 5.50, 4.00.
-                val toBill = addOpenItem(tws.session.id.value, product.id.value, vat.id.value, "10.00")
-                addOpenItem(tws.session.id.value, product.id.value, vat.id.value, "5.50")
-                addOpenItem(tws.session.id.value, product.id.value, vat.id.value, "4.00")
+                val toBill = seed.addOpenItem(tws.sessionId, product.id, vat, "10.00")
+                seed.addOpenItem(tws.sessionId, product.id, vat, "5.50")
+                seed.addOpenItem(tws.sessionId, product.id, vat, "4.00")
 
                 val service = GlobalContext.get().get<BillService>()
                 val updates =
@@ -222,40 +195,41 @@ class OpenAmountBroadcastTest {
                         val out = observe()
                         // Pay only the 10.00 item → 5.50 + 4.00 = 9.50 remain OPEN.
                         service.createBill(
-                            employeeId = manager.id.value.toString(),
+                            employeeId = manager.id.toString(),
                             deviceId = deviceId,
                             request =
                                 BillDto.CreateBillRequestDto(
-                                    tableSessionId = tws.session.id.value,
+                                    tableSessionId = tws.sessionId,
                                     orderItems = listOf(toBill),
                                     billAmount = "10.00",
-                                    payments = listOf(PaymentDto.PaymentRequest(amount = "10.00", paymentTypeId = cash.id.value)),
+                                    payments = listOf(PaymentDto.PaymentRequest(amount = "10.00", paymentTypeId = cash.id)),
                                 ),
                         )
                         out.drainTableStatusUpdates()
                     }
 
                 val update = updates.single()
-                assertEquals(tws.table.id.value, update.tableId)
+                assertEquals(tws.tableId, update.tableId)
                 assertEquals("9.50", update.openAmount)
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     @Test
     fun `partial transfer broadcasts the source table with its reduced open amount`() =
-        testApp(
-            setupData = {
-                val manager = TestData.createManager(employeeNumber = "OA_MGR", username = "oa_mgr")
-                val category = TestData.createCategory(name = "OA_Cat")
-                val product = TestData.createProduct(categoryId = category.id.value, productName = "OA_Prod", productNumber = "OA_P")
-                val vat = TestData.createDefaultVatRates().first()
-                val source = TestData.createTableWithSession(tableNumber = "OA_TR_SRC")
-                val target = TestData.createTable(tableNumber = "OA_TR_FRE")
+        testDbApp(
+            setupData = { db ->
+                val seed = db.seed
+                val manager = seed.manager(employeeNumber = "OA_MGR", username = "oa_mgr")
+                val category = seed.category(name = "OA_Cat")
+                val product = seed.createProduct(categoryId = category.id, productName = "OA_Prod", productNumber = "OA_P")
+                val vat = seed.defaultVatRates().first()
+                val source = seed.tableWithSession(tableNumber = "OA_TR_SRC")
+                val target = seed.table(tableNumber = "OA_TR_FRE")
 
                 // Seed three OPEN items on the source: 10.00, 5.50, 4.00.
-                addOpenItem(source.session.id.value, product.id.value, vat.id.value, "10.00")
-                addOpenItem(source.session.id.value, product.id.value, vat.id.value, "5.50")
-                val toMove = addOpenItem(source.session.id.value, product.id.value, vat.id.value, "4.00")
+                seed.addOpenItem(source.sessionId, product.id, vat, "10.00")
+                seed.addOpenItem(source.sessionId, product.id, vat, "5.50")
+                val toMove = seed.addOpenItem(source.sessionId, product.id, vat, "4.00")
 
                 val service = GlobalContext.get().get<OrderItemService>()
                 val updates =
@@ -264,17 +238,17 @@ class OpenAmountBroadcastTest {
                         // Move only the 4.00 item → the source session survives with 10.00 + 5.50.
                         service.transferOrderItems(
                             item = listOf(toMove),
-                            employeeId = manager.id.value.toString(),
+                            employeeId = manager.id.toString(),
                             deviceId = deviceId,
-                            targetTableId = target.id.value,
-                            currentTableId = source.table.id.value,
+                            targetTableId = target.id,
+                            currentTableId = source.tableId,
                         )
                         out.drainTableStatusUpdates()
                     }
 
                 val sourceCard =
                     assertNotNull(
-                        updates.singleOrNull { it.tableId == source.table.id.value },
+                        updates.singleOrNull { it.tableId == source.tableId },
                         "the source keeps open items and its openAmount changed — it must be re-broadcast; " +
                             "got cards for ${updates.map { it.tableId }}",
                     )
@@ -282,29 +256,30 @@ class OpenAmountBroadcastTest {
 
                 val targetCard =
                     assertNotNull(
-                        updates.singleOrNull { it.tableId == target.id.value },
+                        updates.singleOrNull { it.tableId == target.id },
                         "the target card is missing; got cards for ${updates.map { it.tableId }}",
                     )
                 assertEquals("4.00", targetCard.openAmount)
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     @Test
     fun `transfer into an already-occupied table broadcasts both tables`() =
-        testApp(
-            setupData = {
-                val manager = TestData.createManager(employeeNumber = "OA_MGR", username = "oa_mgr")
-                val category = TestData.createCategory(name = "OA_Cat")
-                val product = TestData.createProduct(categoryId = category.id.value, productName = "OA_Prod", productNumber = "OA_P")
-                val vat = TestData.createDefaultVatRates().first()
-                val source = TestData.createTableWithSession(tableNumber = "OA_TR_SR2")
-                val target = TestData.createTableWithSession(tableNumber = "OA_TR_OCC")
+        testDbApp(
+            setupData = { db ->
+                val seed = db.seed
+                val manager = seed.manager(employeeNumber = "OA_MGR", username = "oa_mgr")
+                val category = seed.category(name = "OA_Cat")
+                val product = seed.createProduct(categoryId = category.id, productName = "OA_Prod", productNumber = "OA_P")
+                val vat = seed.defaultVatRates().first()
+                val source = seed.tableWithSession(tableNumber = "OA_TR_SR2")
+                val target = seed.tableWithSession(tableNumber = "OA_TR_OCC")
 
                 // Source: 10.00 + 5.50 + 4.00. Target already occupied with 7.00.
-                addOpenItem(source.session.id.value, product.id.value, vat.id.value, "10.00")
-                addOpenItem(source.session.id.value, product.id.value, vat.id.value, "5.50")
-                val toMove = addOpenItem(source.session.id.value, product.id.value, vat.id.value, "4.00")
-                addOpenItem(target.session.id.value, product.id.value, vat.id.value, "7.00")
+                seed.addOpenItem(source.sessionId, product.id, vat, "10.00")
+                seed.addOpenItem(source.sessionId, product.id, vat, "5.50")
+                val toMove = seed.addOpenItem(source.sessionId, product.id, vat, "4.00")
+                seed.addOpenItem(target.sessionId, product.id, vat, "7.00")
 
                 val service = GlobalContext.get().get<OrderItemService>()
                 val updates =
@@ -312,30 +287,30 @@ class OpenAmountBroadcastTest {
                         val out = observe()
                         service.transferOrderItems(
                             item = listOf(toMove),
-                            employeeId = manager.id.value.toString(),
+                            employeeId = manager.id.toString(),
                             deviceId = deviceId,
-                            targetTableId = target.table.id.value,
-                            currentTableId = source.table.id.value,
+                            targetTableId = target.tableId,
+                            currentTableId = source.tableId,
                         )
                         out.drainTableStatusUpdates()
                     }
 
                 val sourceCard =
                     assertNotNull(
-                        updates.singleOrNull { it.tableId == source.table.id.value },
+                        updates.singleOrNull { it.tableId == source.tableId },
                         "source card missing; got cards for ${updates.map { it.tableId }}",
                     )
                 assertEquals("15.50", sourceCard.openAmount)
 
                 val targetCard =
                     assertNotNull(
-                        updates.singleOrNull { it.tableId == target.table.id.value },
+                        updates.singleOrNull { it.tableId == target.tableId },
                         "an occupied target also changes its openAmount and must be broadcast; " +
                             "got cards for ${updates.map { it.tableId }}",
                     )
                 assertEquals("11.00", targetCard.openAmount, "7.00 already there + the moved 4.00")
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     /**
      * The second exit of `transferInTransaction`: EVERY open item leaves, so the source session is
@@ -349,20 +324,21 @@ class OpenAmountBroadcastTest {
      */
     @Test
     fun `transfer of every open item into an occupied table broadcasts both tables`() =
-        testApp(
-            setupData = {
-                val manager = TestData.createManager(employeeNumber = "OA_MGR", username = "oa_mgr")
-                val category = TestData.createCategory(name = "OA_Cat")
-                val product = TestData.createProduct(categoryId = category.id.value, productName = "OA_Prod", productNumber = "OA_P")
-                val vat = TestData.createDefaultVatRates().first()
-                val source = TestData.createTableWithSession(tableNumber = "OA_AT_SRC")
-                val target = TestData.createTableWithSession(tableNumber = "OA_AT_OCC")
+        testDbApp(
+            setupData = { db ->
+                val seed = db.seed
+                val manager = seed.manager(employeeNumber = "OA_MGR", username = "oa_mgr")
+                val category = seed.category(name = "OA_Cat")
+                val product = seed.createProduct(categoryId = category.id, productName = "OA_Prod", productNumber = "OA_P")
+                val vat = seed.defaultVatRates().first()
+                val source = seed.tableWithSession(tableNumber = "OA_AT_SRC")
+                val target = seed.tableWithSession(tableNumber = "OA_AT_OCC")
 
                 // Source: 10.00 + 5.50 + 4.00 — all three move, emptying the source. Target holds 7.00.
-                val first = addOpenItem(source.session.id.value, product.id.value, vat.id.value, "10.00")
-                val second = addOpenItem(source.session.id.value, product.id.value, vat.id.value, "5.50")
-                val third = addOpenItem(source.session.id.value, product.id.value, vat.id.value, "4.00")
-                addOpenItem(target.session.id.value, product.id.value, vat.id.value, "7.00")
+                val first = seed.addOpenItem(source.sessionId, product.id, vat, "10.00")
+                val second = seed.addOpenItem(source.sessionId, product.id, vat, "5.50")
+                val third = seed.addOpenItem(source.sessionId, product.id, vat, "4.00")
+                seed.addOpenItem(target.sessionId, product.id, vat, "7.00")
 
                 val service = GlobalContext.get().get<OrderItemService>()
                 val updates =
@@ -370,17 +346,17 @@ class OpenAmountBroadcastTest {
                         val out = observe()
                         service.transferOrderItems(
                             item = listOf(first, second, third),
-                            employeeId = manager.id.value.toString(),
+                            employeeId = manager.id.toString(),
                             deviceId = deviceId,
-                            targetTableId = target.table.id.value,
-                            currentTableId = source.table.id.value,
+                            targetTableId = target.tableId,
+                            currentTableId = source.tableId,
                         )
                         out.drainTableStatusUpdates()
                     }
 
                 val sourceCard =
                     assertNotNull(
-                        updates.singleOrNull { it.tableId == source.table.id.value },
+                        updates.singleOrNull { it.tableId == source.tableId },
                         "source card missing; got cards for ${updates.map { it.tableId }}",
                     )
                 assertEquals(TableStatus.FREE.toString(), sourceCard.status, "every open item left, so the source is freed")
@@ -388,13 +364,13 @@ class OpenAmountBroadcastTest {
 
                 val targetCard =
                     assertNotNull(
-                        updates.singleOrNull { it.tableId == target.table.id.value },
+                        updates.singleOrNull { it.tableId == target.tableId },
                         "an occupied target absorbed every moved item and must be broadcast even though " +
                             "no new session was created for it; got cards for ${updates.map { it.tableId }}",
                     )
                 assertEquals("26.50", targetCard.openAmount, "7.00 already there + the moved 19.50")
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     /**
      * The manager's "transfer table" action (`POST /api/tables/{id}/transfer`) — the whole-table
@@ -407,42 +383,43 @@ class OpenAmountBroadcastTest {
      */
     @Test
     fun `manager transfer of a whole table into an occupied table broadcasts both tables`() =
-        testApp(
-            setupData = {
+        testDbApp(
+            setupData = { db ->
+                val seed = db.seed
                 val managerNumber = "OA_MGR"
-                val manager = TestData.createManager(employeeNumber = managerNumber, username = "oa_mgr")
-                val category = TestData.createCategory(name = "OA_Cat")
-                val product = TestData.createProduct(categoryId = category.id.value, productName = "OA_Prod", productNumber = "OA_P")
-                val vat = TestData.createDefaultVatRates().first()
-                val source = TestData.createTableWithSession(tableNumber = "OA_MT_SRC")
-                val target = TestData.createTableWithSession(tableNumber = "OA_MT_OCC")
+                val manager = seed.manager(employeeNumber = managerNumber, username = "oa_mgr")
+                val category = seed.category(name = "OA_Cat")
+                val product = seed.createProduct(categoryId = category.id, productName = "OA_Prod", productNumber = "OA_P")
+                val vat = seed.defaultVatRates().first()
+                val source = seed.tableWithSession(tableNumber = "OA_MT_SRC")
+                val target = seed.tableWithSession(tableNumber = "OA_MT_OCC")
 
                 // Source: 10.00 + 5.50 + 4.00 — all of it moves. Target already occupied with 7.00.
-                addOpenItem(source.session.id.value, product.id.value, vat.id.value, "10.00")
-                addOpenItem(source.session.id.value, product.id.value, vat.id.value, "5.50")
-                addOpenItem(source.session.id.value, product.id.value, vat.id.value, "4.00")
-                addOpenItem(target.session.id.value, product.id.value, vat.id.value, "7.00")
+                seed.addOpenItem(source.sessionId, product.id, vat, "10.00")
+                seed.addOpenItem(source.sessionId, product.id, vat, "5.50")
+                seed.addOpenItem(source.sessionId, product.id, vat, "4.00")
+                seed.addOpenItem(target.sessionId, product.id, vat, "7.00")
 
                 val service = GlobalContext.get().get<RTableService>()
                 val updates =
                     runBlocking {
                         val out = observe()
                         service.transferTable(
-                            sourceTableId = source.table.id.value,
+                            sourceTableId = source.tableId,
                             request =
                                 RTableDto.TransferTableRequestDto(
-                                    targetTableId = target.table.id.value,
+                                    targetTableId = target.tableId,
                                     targetEmployeeNumber = managerNumber,
                                     reason = "guests moved to a bigger table",
                                 ),
-                            managerId = manager.id.value.toString(),
+                            managerId = manager.id.toString(),
                         )
                         out.drainTableStatusUpdates()
                     }
 
                 val sourceCard =
                     assertNotNull(
-                        updates.singleOrNull { it.tableId == source.table.id.value },
+                        updates.singleOrNull { it.tableId == source.tableId },
                         "source card missing; got cards for ${updates.map { it.tableId }}",
                     )
                 assertEquals(TableStatus.FREE.toString(), sourceCard.status, "every open item left, so the source is freed")
@@ -450,11 +427,11 @@ class OpenAmountBroadcastTest {
 
                 val targetCard =
                     assertNotNull(
-                        updates.singleOrNull { it.tableId == target.table.id.value },
+                        updates.singleOrNull { it.tableId == target.tableId },
                         "the target absorbed every moved item, so its card must be broadcast too; " +
                             "got cards for ${updates.map { it.tableId }}",
                     )
                 assertEquals("26.50", targetCard.openAmount, "7.00 already there + the moved 19.50")
             },
-        ) { _ -> }
+        ) { _, _ -> }
 }

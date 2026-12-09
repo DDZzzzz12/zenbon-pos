@@ -1,0 +1,1 @@
+-- SQLite step for Flyway V143: no schema change. The widened columns are TEXT on SQLite, which has no length limit.

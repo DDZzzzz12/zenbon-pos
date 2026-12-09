@@ -27,7 +27,6 @@ ktor = "3.5.1"
 logback = "1.5.37"
 logstash-logback-encoder = "8.1"
 # Database and ORM
-exposed = "1.3.1"
 hikaricp = "7.1.0"
 materialIconsExtended = "1.7.3"
 openpdf = "3.0.5"
@@ -35,7 +34,6 @@ pdfbox = "3.0.7"
 javaKeyring = "1.0.4"
 postgresql = "42.7.12"
 flyway = "10.20.1"
-h2 = "2.4.240"
 # Serialization and JSON
 kotlinx-serialization = "1.11.0"
 kotlinx-datetime = "0.8.0"
@@ -155,11 +153,6 @@ ktor-clientJs = { module = "io.ktor:ktor-client-js", version.ref = "ktor" }
 ktor-clientMock = { module = "io.ktor:ktor-client-mock", version.ref = "ktor" }
 
 # Database and ORM
-exposed-core = { module = "org.jetbrains.exposed:exposed-core", version.ref = "exposed" }
-exposed-dao = { module = "org.jetbrains.exposed:exposed-dao", version.ref = "exposed" }
-exposed-jdbc = { module = "org.jetbrains.exposed:exposed-jdbc", version.ref = "exposed" }
-exposed-kotlinDatetime = { module = "org.jetbrains.exposed:exposed-kotlin-datetime", version.ref = "exposed" }
-exposed-json = { module = "org.jetbrains.exposed:exposed-json", version.ref = "exposed" }
 hikaricp = { module = "com.zaxxer:HikariCP", version.ref = "hikaricp" }
 material-icons-extended = { module = "org.jetbrains.compose.material:material-icons-extended", version.ref = "materialIconsExtended" }
 openpdf = { module = "com.github.librepdf:openpdf", version.ref = "openpdf" }
@@ -168,7 +161,6 @@ javakeyring = { module = "com.github.javakeyring:java-keyring", version.ref = "j
 postgresql = { module = "org.postgresql:postgresql", version.ref = "postgresql" }
 flyway-core = { module = "org.flywaydb:flyway-core", version.ref = "flyway" }
 flyway-database-postgresql = { module = "org.flywaydb:flyway-database-postgresql", version.ref = "flyway" }
-h2 = { module = "com.h2database:h2", version.ref = "h2" }
 
 # Dependency Injection (Koin)
 koin-core = { module = "io.insert-koin:koin-core", version.ref = "koin" }
@@ -218,6 +210,8 @@ embedded-postgres-binaries-darwin-amd64 = { module = "io.zonky.test.postgres:emb
 
 sqldelightDriverSqlite = { module = "app.cash.sqldelight:sqlite-driver", version.ref = "sqldelight" }
 sqldelightDriverAndroid = { module = "app.cash.sqldelight:android-driver", version.ref = "sqldelight" }
+sqldelightRuntime = { module = "app.cash.sqldelight:runtime", version.ref = "sqldelight" }
+sqldelightDriverJdbc = { module = "app.cash.sqldelight:jdbc-driver", version.ref = "sqldelight" }
 
 [plugins]
 androidApplication = { id = "com.android.application", version.ref = "agp" }

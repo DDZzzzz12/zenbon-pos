@@ -7,56 +7,49 @@
 package org.example.project.features.reservation.data.service
 
 import io.ktor.http.HttpStatusCode
-import kotlinx.datetime.LocalDate
 import kotlinx.datetime.LocalTime
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import org.example.project.core.domain.dto.reservation.ReservationDto
 import org.example.project.core.domain.enums.reservation.ReservationStatus
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
 import org.example.project.features.openinghours.domain.service.OpeningHoursService
 import org.example.project.features.reservation.domain.repository.ReservationRepository
 import org.example.project.features.reservation.domain.repository.ReservationRuleRepository
 import org.example.project.features.reservation.domain.repository.ReservationTableAssignmentRepository
 import org.example.project.features.reservation.domain.service.TableAssignmentService
 import org.example.project.features.reservation.mapper.toAssignmentDto
-import org.example.project.features.table.database.tables.LocationTypeTable
-import org.example.project.features.table.database.tables.RTableTable
-import org.example.project.features.table.domain.models.LocationType
-import org.example.project.features.table.domain.models.RTable
+import org.example.project.features.table.domain.models.ReservableTableRecord
 import org.example.project.features.table.domain.repository.CombinableTablesRepository
+import org.example.project.features.table.domain.repository.LocationTypeRepository
+import org.example.project.features.table.domain.repository.RTableRepository
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
-import org.jetbrains.exposed.v1.core.*
-import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.core.isNotNull
-import org.jetbrains.exposed.v1.core.or
 import org.slf4j.LoggerFactory
 import java.util.UUID
 import kotlin.time.Clock
 import kotlin.time.ExperimentalTime
 
+/**
+ * Assigns tables to reservations. Every database step is one [Transactor.run]: [autoAssign] reads the
+ * reservation, then plans (opening hours, occupancy and candidate tables in one transaction), then writes;
+ * [manualAssign] reads the reservation, the occupancy, validates every requested table in one transaction,
+ * then writes. Candidate tables come from [RTableRepository] in `table_id` order, so equal candidates are
+ * decided by the lower id.
+ */
 class TableAssignmentServiceImpl(
     private val reservationRepository: ReservationRepository,
     private val assignmentRepository: ReservationTableAssignmentRepository,
     private val ruleRepository: ReservationRuleRepository,
     private val combinableTablesRepository: CombinableTablesRepository,
     private val openingHoursService: OpeningHoursService,
+    private val tables: RTableRepository,
+    private val locationTypes: LocationTypeRepository,
+    private val tx: Transactor,
 ) : TableAssignmentService {
     private val logger = LoggerFactory.getLogger(TableAssignmentServiceImpl::class.java)
     private val systemDefaultDuration = 120
     private val systemDefaultMaxTablesPerGroup = 3
-
-    private data class ReservationSnapshot(
-        val status: ReservationStatus,
-        val reservationDate: LocalDate,
-        val reservationTime: LocalTime,
-        val durationMinutes: Int?,
-        val partySize: Int,
-        val tableGroups: Int,
-        val maxTablesPerGroup: Int?,
-        val locationPreference: String?,
-    )
 
     @OptIn(ExperimentalTime::class)
     override suspend fun autoAssign(
@@ -71,36 +64,16 @@ class TableAssignmentServiceImpl(
                 throw validationFailed("Invalid employeeId")
             }
 
-        // Step 1: Load and snapshot reservation fields
+        // Step 1: Load the reservation
         val snapshot =
-            dbQuery {
-                val r = reservationRepository.getById(reservationId) ?: return@dbQuery null
-                ReservationSnapshot(
-                    status = r.status,
-                    reservationDate = r.reservationDate,
-                    reservationTime = r.reservationTime,
-                    durationMinutes = r.durationMinutes,
-                    partySize = r.partySize,
-                    tableGroups = r.tableGroups,
-                    maxTablesPerGroup = r.maxTablesPerGroup,
-                    locationPreference = r.locationPreference,
-                )
-            } ?: throw reservationNotFound(reservationId)
+            tx.run { reservationRepository.findById(reservationId) } ?: throw reservationNotFound(reservationId)
 
         val validStatuses = listOf(ReservationStatus.CONFIRMED, ReservationStatus.SEATED)
         if (snapshot.status !in validStatuses) {
             throw reservationConflict("Cannot auto-assign for reservation in status ${snapshot.status}")
         }
 
-        // Validate opening hours
-        val hours = dbQuery { openingHoursService.resolveForDate(snapshot.reservationDate) }
-        if (hours != null && !hours.isOpen) {
-            throw reservationConflict(
-                "Restaurant is closed on ${snapshot.reservationDate}${hours.reason?.let { ": $it" } ?: ""}",
-            )
-        }
-
-        // Step 2: Compute assignment plan (read-only transaction)
+        // Step 2: Validate opening hours and compute the assignment plan (one read-only transaction)
         data class AssignmentPlan(
             val newTableIds: List<Pair<Long, Int>>,
             val existingAssignmentDtos: List<ReservationDto.AssignmentDto>,
@@ -109,17 +82,25 @@ class TableAssignmentServiceImpl(
         )
 
         val plan =
-            dbQuery {
-                val existingAssignments = assignmentRepository.getByReservationId(reservationId)
+            tx.run {
+                val hours = openingHoursService.resolveForDate(snapshot.reservationDate)
+                if (hours != null && !hours.isOpen) {
+                    throw reservationConflict(
+                        "Restaurant is closed on ${snapshot.reservationDate}${hours.reason?.let { ": $it" } ?: ""}",
+                    )
+                }
+
+                val existingAssignments = assignmentRepository.listByReservation(reservationId)
+                val existingTables = tables.reservableTablesByIds(existingAssignments.map { it.tableId })
                 val existingByGroup = existingAssignments.groupBy { it.groupNumber }
                 val existingSeatsPerGroup =
                     existingByGroup.mapValues { (_, assignments) ->
-                        assignments.sumOf { it.table.seats ?: 0 }
+                        assignments.sumOf { existingTables[it.tableId]?.seats ?: 0 }
                     }
 
                 val date = snapshot.reservationDate
                 val time = snapshot.reservationTime
-                val rule = ruleRepository.getByDate(date)
+                val rule = ruleRepository.findByDate(date)
                 val durationMinutes = snapshot.durationMinutes ?: rule?.durationMinutes ?: systemDefaultDuration
                 val endTime = addMinutes(time, durationMinutes)
 
@@ -139,41 +120,24 @@ class TableAssignmentServiceImpl(
                         .toLocalDateTime(TimeZone.currentSystemDefault())
                         .date
                 if (date == today) {
-                    val activeSessions =
-                        RTable
-                            .find {
-                                RTableTable.currentSessionId.isNotNull()
-                            }.map { it.id.value }
-                    occupiedTableIds.addAll(activeSessions)
+                    occupiedTableIds.addAll(tables.tableIdsWithCurrentSession())
                 }
 
-                val excludedTypeIds =
-                    LocationType
-                        .find { (LocationTypeTable.isVirtual eq true) or (LocationTypeTable.isTakeaway eq true) }
-                        .map { it.id.value }
-
-                var availableTables =
-                    RTable
-                        .find {
-                            (RTableTable.isActive eq true) and
-                                (RTableTable.seats.isNotNull()) and
-                                (RTableTable.locationTypeId notInList excludedTypeIds)
-                        }.filter { it.id.value !in occupiedTableIds }
-                        .filter { it.seats != null }
+                var availableTables = tables.reservableTables().filter { it.id !in occupiedTableIds }
 
                 snapshot.locationPreference?.let { pref ->
                     val prefId = pref.toLongOrNull()
                     val locType =
                         when {
-                            prefId != null -> LocationType.findById(prefId)
-                            else -> LocationType.find { LocationTypeTable.name eq pref }.firstOrNull()
+                            prefId != null -> locationTypes.getById(prefId)
+                            else -> locationTypes.getAll().firstOrNull { it.name == pref }
                         }
                     if (locType != null) {
-                        availableTables = availableTables.filter { it.locationTypeRef.id.value == locType.id.value }
+                        availableTables = availableTables.filter { it.locationTypeId == locType.id }
                     }
                 }
 
-                val availableTableMap = availableTables.associateBy { it.id.value }
+                val availableTableMap = availableTables.associateBy { it.id }
                 val availableIds = availableTableMap.keys.toMutableSet()
 
                 val existingTableIds = existingAssignments.map { it.tableId }.toSet()
@@ -198,14 +162,14 @@ class TableAssignmentServiceImpl(
                             .mapNotNull { availableTableMap[it] }
                             .filter { (it.seats ?: 0) >= neededSeats }
                             .sortedWith(
-                                compareBy<RTable> {
+                                compareBy<ReservableTableRecord> {
                                     if (it.assignmentPriority == 0) Int.MAX_VALUE else it.assignmentPriority
                                 }.thenBy { it.seats ?: Int.MAX_VALUE },
                             ).firstOrNull()
 
                     if (singleFit != null) {
-                        plannedAssignments.add(singleFit.id.value to group)
-                        availableIds.remove(singleFit.id.value)
+                        plannedAssignments.add(singleFit.id to group)
+                        availableIds.remove(singleFit.id)
                         continue
                     }
 
@@ -236,7 +200,7 @@ class TableAssignmentServiceImpl(
 
                 AssignmentPlan(
                     newTableIds = plannedAssignments,
-                    existingAssignmentDtos = existingAssignments.map { it.toAssignmentDto() },
+                    existingAssignmentDtos = existingAssignments.map { it.toAssignmentDto(existingTables.getValue(it.tableId)) },
                     partySize = snapshot.partySize,
                     failureMessage = failureMessage,
                 )
@@ -247,7 +211,7 @@ class TableAssignmentServiceImpl(
         }
 
         // Step 3: Execute the mutation in a clean transaction
-        return dbQuery {
+        return tx.run(write = true) {
             val newAssignments =
                 plan.newTableIds.map { (tableId, group) ->
                     assignmentRepository.create(
@@ -257,9 +221,10 @@ class TableAssignmentServiceImpl(
                         assignedBy = empId,
                     )
                 }
-            val allAssignments = assignmentRepository.getByReservationId(reservationId)
-            val newDtos = newAssignments.map { it.toAssignmentDto() }
-            val totalSeats = allAssignments.sumOf { it.table.seats ?: 0 }
+            val allAssignments = assignmentRepository.listByReservation(reservationId)
+            val tablesById = tables.reservableTablesByIds(allAssignments.map { it.tableId })
+            val newDtos = newAssignments.map { it.toAssignmentDto(tablesById.getValue(it.tableId)) }
+            val totalSeats = allAssignments.sumOf { tablesById[it.tableId]?.seats ?: 0 }
             ReservationDto.AutoAssignResponseDto(
                 kept = plan.existingAssignmentDtos,
                 new = newDtos,
@@ -289,19 +254,7 @@ class TableAssignmentServiceImpl(
 
         // Load and validate reservation snapshot
         val snapshot =
-            dbQuery {
-                val r = reservationRepository.getById(reservationId) ?: return@dbQuery null
-                ReservationSnapshot(
-                    status = r.status,
-                    reservationDate = r.reservationDate,
-                    reservationTime = r.reservationTime,
-                    durationMinutes = r.durationMinutes,
-                    partySize = r.partySize,
-                    tableGroups = r.tableGroups,
-                    maxTablesPerGroup = r.maxTablesPerGroup,
-                    locationPreference = r.locationPreference,
-                )
-            } ?: throw reservationNotFound(reservationId)
+            tx.run { reservationRepository.findById(reservationId) } ?: throw reservationNotFound(reservationId)
 
         val validStatuses = listOf(ReservationStatus.CONFIRMED, ReservationStatus.SEATED)
         if (snapshot.status !in validStatuses) {
@@ -315,8 +268,8 @@ class TableAssignmentServiceImpl(
         )
 
         val occupiedTableIds =
-            dbQuery {
-                val rule = ruleRepository.getByDate(snapshot.reservationDate)
+            tx.run {
+                val rule = ruleRepository.findByDate(snapshot.reservationDate)
                 val durationMinutes = snapshot.durationMinutes ?: rule?.durationMinutes ?: systemDefaultDuration
                 val endTime = addMinutes(snapshot.reservationTime, durationMinutes)
                 assignmentRepository.getOccupiedTableIds(
@@ -328,45 +281,16 @@ class TableAssignmentServiceImpl(
                 )
             }
 
+        val requestedIds = request.assignments.map { it.tableId.toLong() }
         val validations =
-            request.assignments.map { assignment ->
-                val tableId = assignment.tableId.toLong()
-                dbQuery {
-                    val table = RTable.findById(tableId)
-                    if (table == null) {
-                        TableValidationResult(
-                            tableId,
-                            assignment.groupNumber,
-                            PosException(
-                                PosErrorCode.TABLE_NOT_FOUND,
-                                HttpStatusCode.NotFound,
-                                "Table ${assignment.tableId} not found",
-                            ),
-                        )
-                    } else {
-                        val isVirtualOrTakeaway = table.locationTypeRef.isVirtual || table.locationTypeRef.isTakeaway
-                        when {
-                            !table.isActive ->
-                                TableValidationResult(
-                                    tableId,
-                                    assignment.groupNumber,
-                                    validationFailed("Table ${table.tableNumber} is not active"),
-                                )
-                            isVirtualOrTakeaway ->
-                                TableValidationResult(
-                                    tableId,
-                                    assignment.groupNumber,
-                                    validationFailed("Table ${table.tableNumber} is virtual"),
-                                )
-                            tableId in occupiedTableIds ->
-                                TableValidationResult(
-                                    tableId,
-                                    assignment.groupNumber,
-                                    reservationConflict("Table ${table.tableNumber} is occupied in this time window"),
-                                )
-                            else -> TableValidationResult(tableId, assignment.groupNumber, null)
-                        }
-                    }
+            tx.run {
+                val tablesById = tables.reservableTablesByIds(requestedIds)
+                request.assignments.zip(requestedIds) { assignment, tableId ->
+                    TableValidationResult(
+                        tableId,
+                        assignment.groupNumber,
+                        tableError(assignment.tableId, tablesById[tableId], tableId in occupiedTableIds),
+                    )
                 }
             }
 
@@ -376,38 +300,56 @@ class TableAssignmentServiceImpl(
         }
 
         // All validation passed — execute the mutation
-        return dbQuery {
-            validations.map { v ->
-                assignmentRepository
-                    .create(
+        return tx.run(write = true) {
+            val created =
+                validations.map { v ->
+                    assignmentRepository.create(
                         reservationId = reservationId,
                         tableId = v.tableId,
                         groupNumber = v.groupNumber,
                         assignedBy = empId,
-                    ).toAssignmentDto()
-            }
+                    )
+                }
+            val tablesById = tables.reservableTablesByIds(created.map { it.tableId })
+            created.map { it.toAssignmentDto(tablesById.getValue(it.tableId)) }
         }
     }
 
+    /** Why [table] (requested as [requestedId]; null when unknown) cannot be assigned, or null when it can. */
+    private fun tableError(
+        requestedId: String,
+        table: ReservableTableRecord?,
+        occupied: Boolean,
+    ): PosException? =
+        when {
+            table == null ->
+                PosException(
+                    PosErrorCode.TABLE_NOT_FOUND,
+                    HttpStatusCode.NotFound,
+                    "Table $requestedId not found",
+                )
+            !table.isActive -> validationFailed("Table ${table.tableNumber} is not active")
+            table.virtualOrTakeaway -> validationFailed("Table ${table.tableNumber} is virtual")
+            occupied -> reservationConflict("Table ${table.tableNumber} is occupied in this time window")
+            else -> null
+        }
+
     override suspend fun unassignAll(reservationId: Long) {
         logger.info("unassignAll: reservationId=$reservationId")
-        val exists = dbQuery { reservationRepository.getById(reservationId) != null }
+        val exists = tx.run { reservationRepository.findById(reservationId) != null }
         if (!exists) throw reservationNotFound(reservationId)
-        dbQuery { assignmentRepository.deleteByReservationId(reservationId) }
+        tx.run(write = true) { assignmentRepository.deleteByReservation(reservationId) }
     }
 
     override suspend fun getAssignments(reservationId: Long): List<ReservationDto.AssignmentDto> {
         logger.info("getAssignments: reservationId=$reservationId")
-        val exists = dbQuery { reservationRepository.getById(reservationId) != null }
+        val exists = tx.run { reservationRepository.findById(reservationId) != null }
         if (!exists) throw reservationNotFound(reservationId)
-        return dbQuery {
-            assignmentRepository.getByReservationId(reservationId).map { it.toAssignmentDto() }
+        return tx.run {
+            val assignments = assignmentRepository.listByReservation(reservationId)
+            val tablesById = tables.reservableTablesByIds(assignments.map { it.tableId })
+            assignments.map { it.toAssignmentDto(tablesById.getValue(it.tableId)) }
         }
-    }
-
-    override fun releaseAssignments(reservationId: Long) {
-        logger.info("releaseAssignments: reservationId=$reservationId")
-        assignmentRepository.deleteByReservationId(reservationId)
     }
 
     override suspend fun bulkAutoAssign(
@@ -415,6 +357,10 @@ class TableAssignmentServiceImpl(
         employeeId: String,
     ): ReservationDto.BulkAutoAssignResponseDto {
         logger.info("bulkAutoAssign: count=${reservationIds.size}, employeeId=$employeeId")
+        // An id that names no reservation is a client error for the whole request (404), unlike a reservation the
+        // allocator could not seat, which is reported per item below.
+        val unknown = tx.run { reservationIds.firstOrNull { reservationRepository.findById(it) == null } }
+        if (unknown != null) throw reservationNotFound(unknown)
         val results =
             reservationIds.map { reservationId ->
                 try {
@@ -448,7 +394,7 @@ class TableAssignmentServiceImpl(
 
     private fun findCombinations(
         availableIds: Set<Long>,
-        availableTableMap: Map<Long, RTable>,
+        availableTableMap: Map<Long, ReservableTableRecord>,
         targetSeats: Int,
         maxTables: Int,
     ): List<List<Long>> {
@@ -503,7 +449,7 @@ class TableAssignmentServiceImpl(
         targetSeats: Int,
         maxTables: Int,
         adjacency: Map<Long, Set<Long>>,
-        availableTableMap: Map<Long, RTable>,
+        availableTableMap: Map<Long, ReservableTableRecord>,
         results: MutableList<List<Long>>,
     ) {
         if (currentSeats >= targetSeats) {

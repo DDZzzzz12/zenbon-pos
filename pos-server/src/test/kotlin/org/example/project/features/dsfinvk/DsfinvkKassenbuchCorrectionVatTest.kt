@@ -2,7 +2,6 @@ package org.example.project.features.dsfinvk
 
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
-import org.example.project.core.domain.dto.document.DocumentDto
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto.BusinessCaseTypes
 import org.example.project.core.domain.dto.kassenbuch.KassenbuchDto
@@ -10,36 +9,39 @@ import org.example.project.core.domain.enums.kassenbuch.CorrectionRole
 import org.example.project.core.domain.enums.kassenbuch.KassenbuchEntryType
 import org.example.project.export.dsfinvk.builder.KassenbuchDsfinvkMapping
 import org.example.project.export.dsfinvk.builder.KassenbuchTaxClassifier
-import org.example.project.features.document.domain.models.Document
+import org.example.project.features.document.domain.models.GeneratedPdfFile
+import org.example.project.features.document.domain.models.NewDocument
 import org.example.project.features.document.domain.service.DocumentManagementService
 import org.example.project.features.document.domain.service.PdfGenerationService
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.employee.data.repository.EmployeeRepositoryImpl
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.data.repository.KassenbuchRepositoryImpl
+import org.example.project.features.dsfinvk.data.service.DsfinvkKassenbuchEntry
+import org.example.project.features.employee.domain.models.EmployeeRecord
 import org.example.project.features.kassenbuch.data.service.KassenbuchServiceImpl
-import org.example.project.features.kassenbuch.domain.models.KassenbuchHeader
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.setup.data.repository.ShopInfoRepositoryImpl
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.terminal.data.repository.TerminalRepositoryImpl
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.tse.data.service.TseVorgangSigner
-import org.example.project.features.zBon.data.repository.ZBonRepositoryImpl
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testKassenbuchDocuments
+import org.example.project.features.kassenbuch.domain.repository.KassenbuchRecordRepository
+import org.example.project.features.setup.domain.models.ShopInfoRecord
+import org.example.project.features.terminal.domain.TerminalEmployee
+import org.example.project.testutils.seed.EngineEigenbelegPdf
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.dsfinvkEntries
+import org.example.project.testutils.seed.dsfinvkEntry
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.firstShop
+import org.example.project.testutils.seed.kassenbuchDocumentLinks
+import org.example.project.testutils.seed.kassenbuchDocuments
+import org.example.project.testutils.seed.kassenbuchEntry
+import org.example.project.testutils.seed.kassenbuchService
+import org.example.project.testutils.seed.kassenbuchTseSigner
+import org.example.project.testutils.seed.tseVorgangSigner
+import org.example.project.testutils.seed.zBonRecord
 import org.example.project.utils.formatter.currentTimeStamp
 import org.example.project.utils.formatter.toDecimalString
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.lang.reflect.Proxy
 import java.math.BigDecimal
+import java.util.UUID
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -65,79 +67,70 @@ import kotlin.test.assertTrue
  * server entry point the client's "correct entry" action calls — so the corrected/reversal pair
  * is provably reachable rather than a hand-assembled state.
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K Kassenbuch correction VAT (round-5 C6)")
 class DsfinvkKassenbuchCorrectionVatTest {
+    private lateinit var db: FiscalTestDb
+
     private val dev = "test-device"
 
     private lateinit var service: KassenbuchServiceImpl
-    private lateinit var repository: KassenbuchRepositoryImpl
-    private lateinit var shop: ShopInfo
-    private lateinit var employee: Employee
+    private lateinit var shop: ShopInfoRecord
+    private lateinit var employee: EmployeeRecord
     private lateinit var emp: String
-    private lateinit var zBon: ZBon
+    private var zBon = 0L
 
-    private val exportService =
-        DsfinvkExportServiceImpl(
-            json = Json { ignoreUnknownKeys = true },
-            configRepository = ConfigurationRepository(),
-            invoices = SalesInvoiceBillInvoiceLink(),
-        )
+    private val exportService by lazy { db.seed.dsfinvkExportService(json = Json { ignoreUnknownKeys = true }) }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
-        repository = KassenbuchRepositoryImpl(testKassenbuchDocuments())
+        db = FiscalTestDb.open()
 
         // Real TseServiceFactory: with no global TSE config it falls back to DISABLED mode, whose
         // signTransaction returns null. The repo/client collaborators are never touched there.
         val tseFactory =
             org.example.project.features.tse.domain.factory.TseServiceFactory(
-                tseTransactionRepository = noopProxy(),
                 tseSignClient = noopProxy(),
-                signer = TseVorgangSigner(noopProxy(), noopProxy(), noopProxy()),
+                signer = db.seed.tseVorgangSigner(noopProxy(), noopProxy(), noopProxy()),
             )
 
         service =
-            KassenbuchServiceImpl(
-                kassenbuchRepository = repository,
-                zBonRepository = ZBonRepositoryImpl(),
-                employeeRepository = EmployeeRepositoryImpl(),
-                shopInfoRepository = ShopInfoRepositoryImpl(),
-                tseServiceFactory = tseFactory,
-                tseSigningQueueService = noopProxy(),
-                terminalRepository = TerminalRepositoryImpl(),
-                documents = testKassenbuchDocuments(pdfGenerationService = fakePdfGenerationService, documentManagementService = fakeDocumentManagementService),
+            db.seed.kassenbuchService(
+                documents =
+                    db.seed.kassenbuchDocuments(
+                        pdfGenerationService = fakePdfGenerationService,
+                        documentManagementService = fakeDocumentManagementService,
+                    ),
                 configManager = disabledTseConfigManager,
+                signer = db.seed.kassenbuchTseSigner(disabledTseConfigManager, tseFactory, noopProxy()),
             )
 
-        shop = TestData.createShopInfo()
-        employee = TestData.createAdmin()
-        emp = employee.id.value.toString()
-        zBon = TestData.createZBonFullDay(shop, employee)
+        shop = db.seed.shop()
+        employee = db.seed.admin()
+        emp = employee.id.toString()
+        zBon = db.fiscal.zBonFullDay(shop.shopId, employee.id)
         // F59: a correction's re-entry is guarded by the Kassenminus rule. The seeded originals are
         // written straight to the book, so a re-booked expense needs cash there; the producers below
         // read only the original/reversal/re-entry ids, never this deposit.
-        TestData.fundCashBook("1000.00")
+        db.seed.fundCashBook(db.seed.firstShop().shopId, db.seed.employeeByUsername(TerminalEmployee.USERNAME).id, "1000.00")
 
-        transaction {
-            Terminal.new {
-                this.deviceId = dev
-                this.clientId = "client-1"
-                this.terminalBrand = "TestBrand"
-                this.terminalModel = "TestModel"
-                this.terminalSerialNr = "SN-1"
-                this.terminalSwBrand = "SwBrand"
-                this.terminalSwVersion = "1.0"
-                this.isActive = true
-                this.tseClientRegistered = true
-                this.registeredAt = currentTimeStamp()
-                this.lastSeenAt = currentTimeStamp()
-            }
-        }
+        db.fiscal.terminal(
+            deviceId = dev,
+            clientId = "client-1",
+            terminalBrand = "TestBrand",
+            terminalModel = "TestModel",
+            terminalSerialNr = "SN-1",
+            terminalSwBrand = "SwBrand",
+            terminalSwVersion = "1.0",
+            isActive = true,
+            tseClientRegistered = true,
+            registeredAt = currentTimeStamp(),
+            lastSeenAt = currentTimeStamp(),
+        )
     }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
     // -------------------------------------------------------------------------
     // Fakes (same shape as KassenbuchCorrectionServiceTest)
@@ -177,19 +170,19 @@ class DsfinvkKassenbuchCorrectionVatTest {
     private var docCounter = 0
 
     private fun newDocumentId(filename: String): Long =
-        transaction {
-            Document
-                .new {
-                    this.filename = filename
-                    this.fileType = "INVOICE"
-                    this.filePath = "/tmp/test/${++docCounter}-$filename"
-                    this.fileSize = 1024L
-                    this.uploadedAt = currentTimeStamp()
-                    this.uploadedBy = employee
-                    this.isActive = true
-                    this.contentHash = "hash-$docCounter-$filename"
-                    this.mediaType = "application/pdf"
-                }.id.value
+        run {
+            db.seed.document(
+                NewDocument(
+                    filename = filename,
+                    fileType = "INVOICE",
+                    filePath = "/tmp/test/${++docCounter}-$filename",
+                    fileSize = 1024L,
+                    uploadedAt = currentTimeStamp(),
+                    uploadedBy = employee.id,
+                    contentHash = "hash-$docCounter-$filename",
+                    mediaType = "application/pdf",
+                ),
+            )
         }
 
     private val fakePdfGenerationService: PdfGenerationService by lazy {
@@ -197,25 +190,12 @@ class DsfinvkKassenbuchCorrectionVatTest {
         Proxy.newProxyInstance(
             PdfGenerationService::class.java.classLoader,
             arrayOf(PdfGenerationService::class.java),
-        ) { _, method, _ ->
-            if (method.name == "generateEigenbelegPdf") {
-                org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
-                    .currentOrNull()
-                    ?: error("generateEigenbelegPdf must be called within a transaction")
-                val id = newDocumentId("storno-eigenbeleg.pdf")
-                DocumentDto.DocumentResponseDto(
-                    id = id,
-                    filename = "storno-eigenbeleg.pdf",
-                    fileType = "INVOICE",
-                    fileSize = 1024L,
-                    uploadedAt = "2026-07-18T00:00:00",
-                    uploadedBy = emp,
-                    downloadUrl = "/download/$id",
-                    formattedFileSize = "1.0 KB",
-                    monthFolder = "2026-07",
-                )
-            } else {
-                throw NotImplementedError("PdfGenerationService.${method.name} must not be called")
+        ) { _, method, args ->
+            when (method.name) {
+                // The correction renders its Storno-Eigenbeleg outside any transaction, then records its row in one.
+                "renderEigenbelegPdf" -> EngineEigenbelegPdf(db.engine).render("storno-eigenbeleg.pdf")
+                "recordGeneratedPdf" -> EngineEigenbelegPdf(db.engine).record(args!![0] as GeneratedPdfFile, args[2] as UUID, ::newDocumentId)
+                else -> throw NotImplementedError("PdfGenerationService.${method.name} must not be called")
             }
         } as PdfGenerationService
     }
@@ -254,11 +234,11 @@ class DsfinvkKassenbuchCorrectionVatTest {
     ): Long {
         val docId = newDocumentId("original.pdf")
         val belegNr = "2026-07-${String.format("%04d", ++belegCounter)}"
-        return transaction {
+        return run {
             val header =
-                repository.createEntry(
-                    shop = shop,
-                    employee = employee,
+                db.seed.kassenbuchEntry(
+                    shopId = shop.shopId,
+                    employeeId = employee.id,
                     headerData =
                         KassenbuchDto.KassenbuchData(
                             entryType = entryType,
@@ -269,8 +249,8 @@ class DsfinvkKassenbuchCorrectionVatTest {
                         ),
                     lineItemsData = listOf(KassenbuchDto.LineItemData(vorzBetrag = gross, ustSatz = vatRate)),
                 )
-            repository.linkDocument(header.id.value, docId)
-            header.id.value
+            db.seed.write { db.seed.kassenbuchDocumentLinks().link(header, docId) }
+            header
         }
     }
 
@@ -282,12 +262,12 @@ class DsfinvkKassenbuchCorrectionVatTest {
     )
 
     private fun loadTriple(originalId: Long): Triple3 =
-        transaction {
-            val corrections = repository.findCorrectionsFor(originalId)
+        run {
+            val corrections = db.seed.repository<KassenbuchRecordRepository>().correctionsOf(originalId)
             Triple3(
                 original = originalId,
-                reversal = corrections.single { it.correctionRole == CorrectionRole.REVERSAL }.id.value,
-                reEntry = corrections.single { it.correctionRole == CorrectionRole.RE_ENTRY }.id.value,
+                reversal = corrections.single { it.correctionRole == CorrectionRole.REVERSAL }.id,
+                reEntry = corrections.single { it.correctionRole == CorrectionRole.RE_ENTRY }.id,
             )
         }
 
@@ -301,27 +281,27 @@ class DsfinvkKassenbuchCorrectionVatTest {
      */
     private fun <T> withHeaders(
         ids: LongArray,
-        block: (List<KassenbuchHeader>) -> T,
+        block: (List<DsfinvkKassenbuchEntry>) -> T,
     ): T =
-        transaction {
-            block(ids.map { repository.getEntryById(it)!! })
+        run {
+            block(db.seed.dsfinvkEntries(ids.toList()))
         }
 
     private fun linesVat(vararg ids: Long) =
         withHeaders(ids) {
-            exportService.generateAvLineVats(emptyList(), emptyList(), it, listOf(zBon), "K1")
+            exportService.generateAvLineVats(emptyList(), emptyList(), it, listOf(db.seed.zBonRecord(zBon)), "K1")
         }
 
     private fun transactionsVat(vararg ids: Long): List<DsfinvkExportDto.BonkopfUstRowDto> =
         withHeaders(ids) {
             val sink = mutableListOf<DsfinvkExportDto.BonkopfUstRowDto>()
-            exportService.appendKassenbuchBonkopfUst(it, listOf(zBon), "K1", sink)
+            exportService.appendKassenbuchBonkopfUst(it, listOf(db.seed.zBonRecord(zBon)), "K1", sink)
             sink
         }
 
     private fun businessCases(vararg ids: Long) =
         withHeaders(ids) {
-            exportService.aggregateKassenbuchBusinessCases(it, listOf(zBon), "K1")
+            exportService.aggregateKassenbuchBusinessCases(it, listOf(db.seed.zBonRecord(zBon)), "K1")
         }
 
     private fun sumOf(values: List<String>): BigDecimal = values.fold(BigDecimal.ZERO) { acc, s -> acc + BigDecimal(s) }
@@ -360,17 +340,15 @@ class DsfinvkKassenbuchCorrectionVatTest {
 
             // Reachability sanity: the reversal really is a CORRECTION_IN carrying the corrected
             // entry's 19 % rate and the inverted cash flow, produced by the real service.
-            transaction {
-                val reversal = repository.getEntryById(ids.reversal)!!
-                assertEquals(KassenbuchEntryType.CORRECTION_IN, reversal.entryType)
-                assertEquals(
-                    KassenbuchEntryType.CASH_EXPENSE,
-                    reversal.correctsHeader?.entryType,
-                    "reversal must carry the corrects-link the export resolves GV_TYP through",
-                )
-                assertEquals("19", reversal.lineItems.single().ustSatz)
-                assertEquals(0, BigDecimal("119.00").compareTo(reversal.lineItems.single().vorzBetrag))
-            }
+            val reversal = db.seed.dsfinvkEntry(ids.reversal)
+            assertEquals(KassenbuchEntryType.CORRECTION_IN, reversal.header.entryType)
+            assertEquals(
+                KassenbuchEntryType.CASH_EXPENSE,
+                reversal.corrected?.entryType,
+                "reversal must carry the corrects-link the export resolves GV_TYP through",
+            )
+            assertEquals("19", reversal.lines.single().ustSatz)
+            assertEquals(0, BigDecimal("119.00").compareTo(reversal.lines.single().vorzBetrag))
 
             val pairLineVat = linesVat(ids.original, ids.reversal)
             val pairBonUst = transactionsVat(ids.original, ids.reversal)
@@ -469,11 +447,9 @@ class DsfinvkKassenbuchCorrectionVatTest {
 
             val ids = loadTriple(originalId)
 
-            transaction {
-                val reversal = repository.getEntryById(ids.reversal)!!
-                assertEquals(KassenbuchEntryType.CORRECTION_OUT, reversal.entryType)
-                assertEquals(KassenbuchEntryType.CASH_SALE, reversal.correctsHeader?.entryType)
-            }
+            val reversal = db.seed.dsfinvkEntry(ids.reversal)
+            assertEquals(KassenbuchEntryType.CORRECTION_OUT, reversal.header.entryType)
+            assertEquals(KassenbuchEntryType.CASH_SALE, reversal.corrected?.entryType)
 
             val reversalLineVat = linesVat(ids.reversal).single()
             assertEquals(1, reversalLineVat.ustSchluessel)

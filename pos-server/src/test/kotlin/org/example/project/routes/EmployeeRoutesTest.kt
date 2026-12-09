@@ -4,31 +4,31 @@ import io.ktor.client.request.*
 import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.http.content.*
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
+import org.example.project.features.employee.domain.models.EmployeeRecord
 import org.example.project.features.terminal.domain.TerminalEmployee
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
 import org.example.project.testutils.assertStatus
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.employeeById
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 
 @DisplayName("Employee Routes")
+@Tag("testdb")
 class EmployeeRoutesTest {
     @Nested
     @DisplayName("GET /api/employees/me")
     inner class GetMe {
         @Test
         fun `returns 200 with authenticated employee`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/employees/me") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -36,7 +36,7 @@ class EmployeeRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/employees/me")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -47,9 +47,9 @@ class EmployeeRoutesTest {
     inner class GetActiveEmployees {
         @Test
         fun `returns 200 with active employees`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/employees/info/active") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -57,7 +57,7 @@ class EmployeeRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/employees/info/active")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -68,9 +68,9 @@ class EmployeeRoutesTest {
     inner class GetSummary {
         @Test
         fun `returns 200 for admin`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/employees/summary") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -78,9 +78,9 @@ class EmployeeRoutesTest {
 
         @Test
         fun `supports pagination params`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.get("/api/employees/summary?limit=10&offset=0&active=true") {
@@ -91,7 +91,7 @@ class EmployeeRoutesTest {
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/employees/summary")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
@@ -102,7 +102,7 @@ class EmployeeRoutesTest {
          * It is a device principal — empty password hash, one row however many order stations run —
          * that exists only so an unattended station has a real employee id to attribute orders to.
          * Bootstrap provisions it on every install (`V79` on an upgrade,
-         * `SchemaManager.seedTerminalDeviceEmployee` on a fresh one), so this list would otherwise
+         * `BootSeeds.seedTerminalDeviceEmployee` on a fresh one), so this list would otherwise
          * offer it to a manager as a colleague and add one to any headcount taken from it.
          *
          * The row's presence is asserted first, so this cannot pass by the account simply not having
@@ -110,13 +110,10 @@ class EmployeeRoutesTest {
          */
         @Test
         fun `omits the shared terminal-device account`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
-                val seeded =
-                    transaction {
-                        Employee.find { EmployeeTable.username eq TerminalEmployee.USERNAME }.count()
-                    }
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
+                val seeded = db.sql.long("SELECT count(*) FROM employees WHERE username = ?", TerminalEmployee.USERNAME)
                 assertEquals(1, seeded, "the device account must exist for this test to mean anything")
 
                 val token = TestAuthHelper.loginAsAdmin(client)
@@ -134,7 +131,7 @@ class EmployeeRoutesTest {
     inner class CreateEmployee {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response =
                     client.post("/api/employees") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -144,9 +141,9 @@ class EmployeeRoutesTest {
 
         @Test
         fun `returns 400 for invalid request body`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.post("/api/employees") {
@@ -158,9 +155,9 @@ class EmployeeRoutesTest {
 
         @Test
         fun `returns 201 for valid creation by admin`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val body =
                     """
@@ -181,9 +178,9 @@ class EmployeeRoutesTest {
         /** admin19 FAIL-A: the personnel number entered at create used to be dropped. */
         @Test
         fun `stores the personnel number given at creation`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val body = """{"username":"withpno","password":"password123","role":"CASHIER","personnelNumber":"K905"}"""
                 val response =
@@ -192,18 +189,15 @@ class EmployeeRoutesTest {
                         setBody(TextContent(body, ContentType.Application.Json))
                     }
                 assertEquals(HttpStatusCode.Created, response.status, response.bodyAsText())
-                val stored =
-                    transaction {
-                        Employee.find { EmployeeTable.username eq "withpno" }.single().personnelNumber
-                    }
+                val stored = db.seed.employeeByUsername("withpno").personnelNumber
                 assertEquals("K905", stored)
             }
 
         @Test
         fun `rejects a personnel number longer than the column`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val tooLong = "P".repeat(21)
                 val body = """{"username":"longpno","password":"password123","role":"CASHIER","personnelNumber":"$tooLong"}"""
@@ -221,16 +215,16 @@ class EmployeeRoutesTest {
     inner class GetById {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.get("/api/employees/00000000-0000-0000-0000-000000000001")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 for invalid UUID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.get("/api/employees/invalid-uuid") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -238,9 +232,9 @@ class EmployeeRoutesTest {
 
         @Test
         fun `returns 404 for non-existent employee`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 assertStatus(HttpStatusCode.NotFound) {
                     client.get("/api/employees/00000000-0000-0000-0000-000000000099") {
@@ -255,7 +249,7 @@ class EmployeeRoutesTest {
     inner class UpdateEmployee {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response =
                     client.put("/api/employees/00000000-0000-0000-0000-000000000001") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -265,9 +259,9 @@ class EmployeeRoutesTest {
 
         @Test
         fun `returns 400 for invalid UUID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response =
                     client.put("/api/employees/invalid-uuid") {
@@ -277,7 +271,10 @@ class EmployeeRoutesTest {
                 assertEquals(HttpStatusCode.BadRequest, response.status)
             }
 
-        private fun trainingOf(id: String): Boolean = transaction { Employee.findById(java.util.UUID.fromString(id))!!.trainingMode }
+        private fun trainingOf(
+            db: TestDbScope,
+            id: String,
+        ): Boolean = employee(db, id).trainingMode
 
         private fun json(body: String) = TextContent(body, ContentType.Application.Json)
 
@@ -289,13 +286,13 @@ class EmployeeRoutesTest {
         @Test
         fun `a cashier cannot switch their own training mode`() {
             lateinit var cashierId: String
-            testApp(setupData = {
+            testDbApp(setupData = { db ->
                 cashierId =
-                    TestData
-                        .createCashier()
-                        .id.value
+                    db.seed
+                        .cashier()
+                        .id
                         .toString()
-            }) { client ->
+            }) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response =
                     client.put("/api/employees/$cashierId") {
@@ -303,7 +300,7 @@ class EmployeeRoutesTest {
                         setBody(json("""{"trainingMode":true}"""))
                     }
                 assertEquals(HttpStatusCode.Forbidden, response.status, response.bodyAsText())
-                assertFalse(trainingOf(cashierId), "the refused change must not be stored")
+                assertFalse(trainingOf(db, cashierId), "the refused change must not be stored")
             }
         }
 
@@ -311,13 +308,13 @@ class EmployeeRoutesTest {
         @Test
         fun `a cashier's own edit that leaves training mode unchanged still saves`() {
             lateinit var cashierId: String
-            testApp(setupData = {
+            testDbApp(setupData = { db ->
                 cashierId =
-                    TestData
-                        .createCashier()
-                        .id.value
+                    db.seed
+                        .cashier()
+                        .id
                         .toString()
-            }) { client ->
+            }) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response =
                     client.put("/api/employees/$cashierId") {
@@ -332,20 +329,20 @@ class EmployeeRoutesTest {
         fun `a manager may switch a cashier and themselves into training mode`() {
             lateinit var cashierId: String
             lateinit var managerId: String
-            testApp(
-                setupData = {
+            testDbApp(
+                setupData = { db ->
                     cashierId =
-                        TestData
-                            .createCashier()
-                            .id.value
+                        db.seed
+                            .cashier()
+                            .id
                             .toString()
                     managerId =
-                        TestData
-                            .createManager()
-                            .id.value
+                        db.seed
+                            .manager()
+                            .id
                             .toString()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val other =
                     client.put("/api/employees/$cashierId") {
@@ -359,24 +356,24 @@ class EmployeeRoutesTest {
                     }
                 assertEquals(HttpStatusCode.OK, other.status, other.bodyAsText())
                 assertEquals(HttpStatusCode.OK, own.status, own.bodyAsText())
-                assertEquals(true, trainingOf(cashierId))
-                assertEquals(true, trainingOf(managerId))
+                assertEquals(true, trainingOf(db, cashierId))
+                assertEquals(true, trainingOf(db, managerId))
             }
         }
 
         @Test
         fun `a cashier cannot switch another employee's training mode`() {
             lateinit var otherId: String
-            testApp(
-                setupData = {
-                    TestData.createCashier()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.cashier()
                     otherId =
-                        TestData
-                            .createCashier(employeeNumber = "CSH002", username = "cashier2")
-                            .id.value
+                        db.seed
+                            .cashier(employeeNumber = "CSH002", username = "cashier2")
+                            .id
                             .toString()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
                 val response =
                     client.put("/api/employees/$otherId") {
@@ -384,11 +381,14 @@ class EmployeeRoutesTest {
                         setBody(json("""{"trainingMode":true}"""))
                     }
                 assertEquals(HttpStatusCode.Forbidden, response.status)
-                assertFalse(trainingOf(otherId))
+                assertFalse(trainingOf(db, otherId))
             }
         }
 
-        private fun employee(id: String): Employee = transaction { Employee.findById(java.util.UUID.fromString(id))!! }
+        private fun employee(
+            db: TestDbScope,
+            id: String,
+        ): EmployeeRecord = db.seed.employeeById(java.util.UUID.fromString(id))
 
         /**
          * SET-01 follow-up: every administrative field of the self-edit DTO needs EMPLOYEE_WRITE, also
@@ -397,15 +397,15 @@ class EmployeeRoutesTest {
         @Test
         fun `a cashier cannot change any administrative field of their own record`() {
             lateinit var cashierId: String
-            testApp(setupData = {
+            testDbApp(setupData = { db ->
                 cashierId =
-                    TestData
-                        .createCashier()
-                        .id.value
+                    db.seed
+                        .cashier()
+                        .id
                         .toString()
-            }) { client ->
+            }) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
-                val before = transaction { employee(cashierId).let { listOf(it.employmentStatus, it.notes, it.personnelNumber) } }
+                val before = employee(db, cashierId).let { listOf(it.employmentStatus, it.notes, it.personnelNumber) }
                 val bodies =
                     listOf(
                         """{"employmentStatus":"ON_LEAVE"}""",
@@ -421,9 +421,9 @@ class EmployeeRoutesTest {
                         }
                     assertEquals(HttpStatusCode.Forbidden, response.status, "$body -> ${response.bodyAsText()}")
                 }
-                val after = transaction { employee(cashierId).let { listOf(it.employmentStatus, it.notes, it.personnelNumber) } }
+                val after = employee(db, cashierId).let { listOf(it.employmentStatus, it.notes, it.personnelNumber) }
                 assertEquals(before, after, "no refused change may be stored")
-                assertEquals(null, transaction { employee(cashierId).defaultCostCenterId })
+                assertEquals(null, employee(db, cashierId).defaultCostCenterId)
             }
         }
 
@@ -431,38 +431,38 @@ class EmployeeRoutesTest {
         @Test
         fun `a cashier may change their own PIN and language and echo the rest unchanged`() {
             lateinit var cashierId: String
-            testApp(setupData = {
+            testDbApp(setupData = { db ->
                 cashierId =
-                    TestData
-                        .createCashier()
-                        .id.value
+                    db.seed
+                        .cashier()
+                        .id
                         .toString()
-            }) { client ->
+            }) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
-                val status = transaction { employee(cashierId).employmentStatus.name }
+                val status = employee(db, cashierId).employmentStatus.name
                 val response =
                     client.put("/api/employees/$cashierId") {
                         bearerAuth(token)
                         setBody(json("""{"pin":"4711","languagePreference":"en","employmentStatus":"$status","trainingMode":false}"""))
                     }
                 assertEquals(HttpStatusCode.OK, response.status, response.bodyAsText())
-                assertEquals("en", transaction { employee(cashierId).languagePreference })
+                assertEquals("en", employee(db, cashierId).languagePreference)
             }
         }
 
         @Test
         fun `a manager may change a cashier's administrative fields`() {
             lateinit var cashierId: String
-            testApp(
-                setupData = {
+            testDbApp(
+                setupData = { db ->
                     cashierId =
-                        TestData
-                            .createCashier()
-                            .id.value
+                        db.seed
+                            .cashier()
+                            .id
                             .toString()
-                    TestData.createManager()
+                    db.seed.manager()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
                 val response =
                     client.put("/api/employees/$cashierId") {
@@ -470,7 +470,7 @@ class EmployeeRoutesTest {
                         setBody(json("""{"notes":"Einarbeitung bis Freitag","personnelNumber":"P-123"}"""))
                     }
                 assertEquals(HttpStatusCode.OK, response.status, response.bodyAsText())
-                assertEquals("P-123", transaction { employee(cashierId).personnelNumber })
+                assertEquals("P-123", employee(db, cashierId).personnelNumber)
             }
         }
     }
@@ -480,16 +480,16 @@ class EmployeeRoutesTest {
     inner class DeleteEmployee {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.delete("/api/employees/00000000-0000-0000-0000-000000000001")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 for invalid UUID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.delete("/api/employees/invalid-uuid") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -501,16 +501,16 @@ class EmployeeRoutesTest {
     inner class DeactivateEmployee {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.patch("/api/employees/00000000-0000-0000-0000-000000000001/deactivate")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 for invalid UUID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.patch("/api/employees/invalid-uuid/deactivate") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -522,7 +522,7 @@ class EmployeeRoutesTest {
     inner class ChangePassword {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response =
                     client.patch("/api/employees/00000000-0000-0000-0000-000000000001/password") {
                         setBody(TextContent("{}", ContentType.Application.Json))
@@ -532,9 +532,9 @@ class EmployeeRoutesTest {
 
         @Test
         fun `returns 400 for invalid UUID`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val body = """{"currentPassword":"test1234","newPassword":"newpass123"}"""
                 val response =
@@ -551,16 +551,16 @@ class EmployeeRoutesTest {
     inner class UpdateLanguage {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.patch("/api/employees/language?languageCode=EN")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 when language code missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.patch("/api/employees/language") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -568,9 +568,9 @@ class EmployeeRoutesTest {
 
         @Test
         fun `returns 200 with valid language code`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.patch("/api/employees/language?languageCode=EN") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -582,16 +582,16 @@ class EmployeeRoutesTest {
     inner class ChangePin {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response = client.patch("/api/employees/me/pin?pin=1234")
                 assertEquals(HttpStatusCode.Unauthorized, response.status)
             }
 
         @Test
         fun `returns 400 when pin missing`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.patch("/api/employees/me/pin") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -599,9 +599,9 @@ class EmployeeRoutesTest {
 
         @Test
         fun `returns 400 for invalid pin format`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.patch("/api/employees/me/pin?pin=ab") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.BadRequest, response.status)
@@ -609,9 +609,9 @@ class EmployeeRoutesTest {
 
         @Test
         fun `returns 200 for valid pin`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val response = client.patch("/api/employees/me/pin?pin=1234") { bearerAuth(token) }
                 assertEquals(HttpStatusCode.OK, response.status)
@@ -623,7 +623,7 @@ class EmployeeRoutesTest {
     inner class AuthenticateEmployee {
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val body = """{"username":"admin","password":"test1234"}"""
                 val response =
                     client.post("/api/employees/authenticate") {
@@ -634,9 +634,9 @@ class EmployeeRoutesTest {
 
         @Test
         fun `returns 200 with valid credentials`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val body = """{"username":"admin","password":"test1234"}"""
                 val response =
@@ -649,9 +649,9 @@ class EmployeeRoutesTest {
 
         @Test
         fun `returns 401 with invalid credentials`() =
-            testApp(
-                setupData = { TestData.createAdmin() },
-            ) { client ->
+            testDbApp(
+                setupData = { db -> db.seed.admin() },
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsAdmin(client)
                 val body = """{"username":"admin","password":"wrongpassword"}"""
                 val response =
@@ -666,17 +666,14 @@ class EmployeeRoutesTest {
     @Nested
     @DisplayName("POST /api/employees/{id}/reset-password")
     inner class ResetPassword {
-        private fun idOf(username: String) =
-            transaction {
-                Employee
-                    .find { EmployeeTable.username eq username }
-                    .first()
-                    .id.value
-            }
+        private fun idOf(
+            db: TestDbScope,
+            username: String,
+        ) = db.seed.employeeByUsername(username).id
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response =
                     client.post("/api/employees/00000000-0000-0000-0000-000000000001/reset-password") {
                         setBody(TextContent("""{"newPassword":"newpass123"}""", ContentType.Application.Json))
@@ -686,14 +683,14 @@ class EmployeeRoutesTest {
 
         @Test
         fun `returns 200 when a manager resets a cashier's password`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    TestData.createCashier()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    db.seed.cashier()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
-                val cashierId = idOf("cashier")
+                val cashierId = idOf(db, "cashier")
                 val response =
                     client.post("/api/employees/$cashierId/reset-password") {
                         bearerAuth(token)
@@ -704,14 +701,14 @@ class EmployeeRoutesTest {
 
         @Test
         fun `returns 403 for a non-manager actor`() =
-            testApp(
-                setupData = {
-                    TestData.createCashier()
-                    TestData.createCashier(employeeNumber = "CSH002", username = "cashier2")
+            testDbApp(
+                setupData = { db ->
+                    db.seed.cashier()
+                    db.seed.cashier(employeeNumber = "CSH002", username = "cashier2")
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
-                val targetId = idOf("cashier2")
+                val targetId = idOf(db, "cashier2")
                 assertStatus(HttpStatusCode.Forbidden) {
                     client.post("/api/employees/$targetId/reset-password") {
                         bearerAuth(token)
@@ -722,14 +719,14 @@ class EmployeeRoutesTest {
 
         @Test
         fun `returns 400 for a password shorter than 6 characters`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    TestData.createCashier()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    db.seed.cashier()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
-                val cashierId = idOf("cashier")
+                val cashierId = idOf(db, "cashier")
                 val response =
                     client.post("/api/employees/$cashierId/reset-password") {
                         bearerAuth(token)
@@ -740,14 +737,14 @@ class EmployeeRoutesTest {
 
         @Test
         fun `returns 403 when a manager resets an admin's password`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
-                val adminId = idOf("admin")
+                val adminId = idOf(db, "admin")
                 assertStatus(HttpStatusCode.Forbidden) {
                     client.post("/api/employees/$adminId/reset-password") {
                         bearerAuth(token)
@@ -760,17 +757,14 @@ class EmployeeRoutesTest {
     @Nested
     @DisplayName("POST /api/employees/{id}/reset-pin")
     inner class ResetPin {
-        private fun idOf(username: String) =
-            transaction {
-                Employee
-                    .find { EmployeeTable.username eq username }
-                    .first()
-                    .id.value
-            }
+        private fun idOf(
+            db: TestDbScope,
+            username: String,
+        ) = db.seed.employeeByUsername(username).id
 
         @Test
         fun `returns 401 without auth`() =
-            testApp { client ->
+            testDbApp { client, _ ->
                 val response =
                     client.post("/api/employees/00000000-0000-0000-0000-000000000001/reset-pin") {
                         setBody(TextContent("""{"pin":"1234"}""", ContentType.Application.Json))
@@ -780,14 +774,14 @@ class EmployeeRoutesTest {
 
         @Test
         fun `returns 200 for a valid pin reset`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    TestData.createCashier()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    db.seed.cashier()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
-                val cashierId = idOf("cashier")
+                val cashierId = idOf(db, "cashier")
                 val response =
                     client.post("/api/employees/$cashierId/reset-pin") {
                         bearerAuth(token)
@@ -798,14 +792,14 @@ class EmployeeRoutesTest {
 
         @Test
         fun `returns 400 for an invalid pin format`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    TestData.createCashier()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    db.seed.cashier()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
-                val cashierId = idOf("cashier")
+                val cashierId = idOf(db, "cashier")
                 val response =
                     client.post("/api/employees/$cashierId/reset-pin") {
                         bearerAuth(token)
@@ -816,14 +810,14 @@ class EmployeeRoutesTest {
 
         @Test
         fun `returns 403 for a non-manager actor`() =
-            testApp(
-                setupData = {
-                    TestData.createCashier()
-                    TestData.createCashier(employeeNumber = "CSH002", username = "cashier2")
+            testDbApp(
+                setupData = { db ->
+                    db.seed.cashier()
+                    db.seed.cashier(employeeNumber = "CSH002", username = "cashier2")
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsCashier(client)
-                val targetId = idOf("cashier2")
+                val targetId = idOf(db, "cashier2")
                 assertStatus(HttpStatusCode.Forbidden) {
                     client.post("/api/employees/$targetId/reset-pin") {
                         bearerAuth(token)
@@ -834,14 +828,14 @@ class EmployeeRoutesTest {
 
         @Test
         fun `returns 403 when a manager resets an admin's pin`() =
-            testApp(
-                setupData = {
-                    TestData.createManager()
-                    TestData.createAdmin()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.manager()
+                    db.seed.admin()
                 },
-            ) { client ->
+            ) { client, db ->
                 val token = TestAuthHelper.loginAsManager(client)
-                val adminId = idOf("admin")
+                val adminId = idOf(db, "admin")
                 assertStatus(HttpStatusCode.Forbidden) {
                     client.post("/api/employees/$adminId/reset-pin") {
                         bearerAuth(token)

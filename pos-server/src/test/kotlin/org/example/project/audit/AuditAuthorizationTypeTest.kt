@@ -3,20 +3,16 @@ package org.example.project.audit
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.enums.auth.Capability
 import org.example.project.core.domain.enums.employee.EmployeeRole
-import org.example.project.features.audit.database.tables.TransactionAuditLogTable
 import org.example.project.features.auth.data.TemporarySessionStore
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.utils.dbQuery
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.services.closeAudited
+import org.example.project.testutils.seed.services.openAuditedScope
 import org.example.project.utils.errorHandling.ExceptionConverter
 import org.example.project.utils.formatter.currentInstant
-import org.jetbrains.exposed.v1.core.ResultRow
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInfo
 import kotlin.test.assertEquals
@@ -39,8 +35,9 @@ import kotlin.time.Duration.Companion.minutes
  *
  * The false-positive legs matter as much as the positive one: a `TEMPORARY_SESSION` stamped on an
  * action nobody authorised is exactly as wrong as a missing one, so no-elevation, wrong-employee and
- * expired-session all have to keep saying `DIRECT`.
+ * expired-session all have to keep saying `DIRECT`. On TestDb.
  */
+@Tag("testdb")
 @DisplayName("Audit rows name the manager behind a step-up")
 class AuditAuthorizationTypeTest {
     /**
@@ -55,18 +52,20 @@ class AuditAuthorizationTypeTest {
 
     private val seededSessionIds = mutableListOf<String>()
 
+    private lateinit var db: TestDbScope
+
     @BeforeEach
     fun setup(info: TestInfo) {
         device = "AUDIT-AUTH-${info.displayName.hashCode()}"
         TemporarySessionStore.getSessionByDevice(device)?.let { TemporarySessionStore.removeSession(it.sessionId) }
-        TestDatabase.setup()
+        db = openAuditedScope()
     }
 
     @AfterEach
     fun removeSeededSessions() {
         seededSessionIds.forEach { TemporarySessionStore.removeSession(it) }
         seededSessionIds.clear()
-        TestDatabase.teardown()
+        db.closeAudited()
     }
 
     /** Seeds a step-up on [device] lending `BILL_VOID` to [requestingEmployeeId]. */
@@ -96,25 +95,19 @@ class AuditAuthorizationTypeTest {
 
     /** Creates a cashier and returns the UUID string the token would carry for them. */
     private fun cashierUuid(username: String) =
-        transaction {
-            val cashier = TestData.createCashier(username = username, employeeNumber = username)
-            cashier.id.value.toString()
-        }
+        db.seed
+            .cashier(username = username, employeeNumber = username)
+            .id
+            .toString()
 
     /** Creates a manager and returns the UUID string a step-up would store as `managerId`. */
     private fun managerUuid() =
-        transaction {
-            val manager = TestData.createManager()
-            manager.id.value.toString()
-        }
+        db.seed
+            .manager()
+            .id
+            .toString()
 
-    private suspend fun auditRow(operation: String): ResultRow =
-        dbQuery {
-            TransactionAuditLogTable
-                .selectAll()
-                .where { TransactionAuditLogTable.operation eq operation }
-                .single()
-        }
+    private fun auditRow(operation: String): Map<String, Any?> = db.sql.rows("SELECT * FROM transaction_audit_log WHERE operation = ?", operation).single()
 
     /** Runs one audited critical operation as [employeeId] on [device]. */
     private suspend fun performAudited(
@@ -140,14 +133,14 @@ class AuditAuthorizationTypeTest {
             val row = auditRow("CREATE_BILL")
             assertEquals(
                 "TEMPORARY_SESSION",
-                row[TransactionAuditLogTable.authorizationType],
+                row["authorization_type"],
                 "a step-up was in force, so the row must not claim the cashier held the authority alone",
             )
-            assertEquals(manager, row[TransactionAuditLogTable.authorizingManagerId])
-            assertEquals("Erika Musterfrau", row[TransactionAuditLogTable.authorizingManagerName])
+            assertEquals(manager, row["authorizing_manager_id"])
+            assertEquals("Erika Musterfrau", row["authorizing_manager_name"])
             assertEquals(
                 cashier,
-                row[TransactionAuditLogTable.employeeId],
+                row["employee_id"],
                 "the actor stays the cashier — the manager is the SECOND name, not a replacement",
             )
         }
@@ -160,9 +153,9 @@ class AuditAuthorizationTypeTest {
             performAudited(cashier)
 
             val row = auditRow("CREATE_BILL")
-            assertEquals("DIRECT", row[TransactionAuditLogTable.authorizationType])
-            assertNull(row[TransactionAuditLogTable.authorizingManagerId], "no manager was involved")
-            assertNull(row[TransactionAuditLogTable.authorizingManagerName], "no manager was involved")
+            assertEquals("DIRECT", row["authorization_type"])
+            assertNull(row["authorizing_manager_id"], "no manager was involved")
+            assertNull(row["authorizing_manager_name"], "no manager was involved")
         }
 
     @Test
@@ -177,9 +170,9 @@ class AuditAuthorizationTypeTest {
             performAudited(second)
 
             val row = auditRow("CREATE_BILL")
-            assertEquals("DIRECT", row[TransactionAuditLogTable.authorizationType])
-            assertNull(row[TransactionAuditLogTable.authorizingManagerId])
-            assertNull(row[TransactionAuditLogTable.authorizingManagerName])
+            assertEquals("DIRECT", row["authorization_type"])
+            assertNull(row["authorizing_manager_id"])
+            assertNull(row["authorizing_manager_name"])
         }
 
     @Test
@@ -197,11 +190,11 @@ class AuditAuthorizationTypeTest {
             val row = auditRow("CREATE_BILL")
             assertEquals(
                 "DIRECT",
-                row[TransactionAuditLogTable.authorizationType],
+                row["authorization_type"],
                 "an expired session lends nothing, so it must not be recorded as authorisation",
             )
-            assertNull(row[TransactionAuditLogTable.authorizingManagerId])
-            assertNull(row[TransactionAuditLogTable.authorizingManagerName])
+            assertNull(row["authorizing_manager_id"])
+            assertNull(row["authorizing_manager_name"])
         }
 
     @Test
@@ -226,9 +219,9 @@ class AuditAuthorizationTypeTest {
             // An auditor asking "what did this manager authorise" must see the attempts, not only
             // the successes.
             val row = auditRow("DELETE_BILL")
-            assertEquals("TEMPORARY_SESSION", row[TransactionAuditLogTable.authorizationType])
-            assertEquals(manager, row[TransactionAuditLogTable.authorizingManagerId])
-            assertEquals("Erika Musterfrau", row[TransactionAuditLogTable.authorizingManagerName])
-            assertEquals("FAILED", row[TransactionAuditLogTable.entityId])
+            assertEquals("TEMPORARY_SESSION", row["authorization_type"])
+            assertEquals(manager, row["authorizing_manager_id"])
+            assertEquals("Erika Musterfrau", row["authorizing_manager_name"])
+            assertEquals("FAILED", row["entity_id"])
         }
 }

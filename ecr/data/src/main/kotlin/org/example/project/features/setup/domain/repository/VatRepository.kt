@@ -1,145 +1,58 @@
 package org.example.project.features.setup.domain.repository
 
-import org.example.project.features.payment.domain.models.Vat
-import java.math.BigDecimal
+import org.example.project.features.payment.domain.models.VatRecord
+import org.example.project.money.Decimal
 
 /**
- * Repository interface for VAT data access operations.
+ * Data access for the `vat` table.
  *
- * Defines the contract for VAT database operations including CRUD operations,
- * VAT search, and classification management. Returns plain entities or nullable
- * types; exceptions propagate naturally to the service layer.
+ * Never opens a transaction: every method runs inside the calling service's `Transactor.run` (writes
+ * with `write = true`). Database errors propagate unchanged; a duplicate id or class surfaces as the
+ * engine's unique violation.
  */
 interface VatRepository {
-    /**
-     * Retrieves all VAT rates from the database.
-     *
-     * @return List of all Vat entities, ordered by VAT class
-     */
-    fun findAll(): List<Vat>
+    /** Every VAT rate, ordered by class. */
+    fun findAll(): List<VatRecord>
+
+    fun findById(vatId: String): VatRecord?
+
+    fun findByVatClass(vatClass: String): VatRecord?
+
+    fun exists(vatId: String): Boolean
+
+    fun vatClassExists(vatClass: String): Boolean
 
     /**
-     * Finds a VAT rate by its unique ID.
-     *
-     * @param vatId Unique identifier of the VAT rate
-     * @return Vat entity or null if not found
+     * True when nothing references [vatId]: no order line (`t_order_item`), no bill VAT row (`bill_vat_detail`) and no
+     * closing's VAT total (`tax_group`). The predicate both of a delete and of a rate change.
      */
-    fun findById(vatId: String): Vat?
+    fun canDelete(vatId: String): Boolean
 
-    /**
-     * Finds a VAT rate by its classification.
-     *
-     * @param vatClass VAT classification identifier
-     * @return Vat entity or null if not found
-     */
-    fun findByVatClass(vatClass: String): Vat?
+    fun count(): Long
 
-    /**
-     * Finds VAT rates within a specific rate range.
-     *
-     * @param minRate Minimum VAT rate (inclusive)
-     * @param maxRate Maximum VAT rate (inclusive)
-     * @return List of Vat entities within the range
-     */
-    fun findByRateRange(
-        minRate: BigDecimal,
-        maxRate: BigDecimal,
-    ): List<Vat>
-
-    /**
-     * Creates or retrieves standard German VAT rates.
-     *
-     * Returns common German tax rates (0%, 7%, 19%).
-     *
-     * @return List of standard German Vat entities
-     */
-    fun setStandardGermanRates(): List<Vat>
-
-    /**
-     * Creates a new VAT rate record.
-     *
-     * @param vatId VAT identifier
-     * @param vatClass VAT classification identifier
-     * @param vatRate VAT rate as decimal
-     * @return Created Vat entity
-     */
+    /** Inserts a VAT rate with the explicit [vatId]; [vatRate] is stored at scale 4 (HALF_UP). */
     fun create(
         vatId: String,
         vatClass: String,
-        vatRate: BigDecimal,
-    ): Vat
+        vatRate: Decimal,
+    ): VatRecord
 
-    /**
-     * Updates an existing VAT rate record.
-     *
-     * @param vatId ID of the VAT rate to update
-     * @param vatClass Updated VAT classification (nullable for partial updates)
-     * @param vatRate Updated VAT rate (nullable for partial updates)
-     * @return Updated Vat entity or null if not found
-     */
+    /** Writes the non-null fields; null keeps the stored value. Returns null for an unknown [vatId]. */
     fun update(
         vatId: String,
         vatClass: String? = null,
-        vatRate: BigDecimal? = null,
-    ): Vat?
+        vatRate: Decimal? = null,
+    ): VatRecord?
+
+    /** Deletes [vatId]; false when no such row exists. */
+    fun delete(vatId: String): Boolean
 
     /**
-     * Deletes a VAT rate by ID.
-     *
-     * @param vatId ID of the VAT rate to delete
-     * @return The vatClass name of the deleted VAT rate
-     * @throws IllegalArgumentException if VAT rate not found or referenced by other entities
+     * Inserts whichever of the standard German rates is missing by id — `A`/`STANDARD_19`/0.19,
+     * `B`/`REDUCED_7`/0.07, `C`/`ZERO`/0 — and returns the three rows in that order. A row that exists
+     * under one of these ids is kept as it is.
      */
-    fun delete(vatId: String): String
+    fun setStandardGermanRates(): List<VatRecord>
 
-    /**
-     * Checks if a VAT rate exists for the given ID.
-     *
-     * @param vatId ID of the VAT rate to check
-     * @return true if the VAT rate exists, false otherwise
-     */
-    suspend fun exists(vatId: String): Boolean
-
-    /**
-     * Checks if a VAT class is already in use.
-     *
-     * @param vatClass VAT classification to check
-     * @return true if the VAT class exists, false otherwise
-     */
-    suspend fun vatClassExists(vatClass: String): Boolean
-
-    /**
-     * Checks if a VAT rate can be safely deleted.
-     *
-     * @param vatId ID of the VAT rate to check
-     * @return true if the VAT rate can be deleted, false if referenced
-     */
-    suspend fun canDelete(vatId: String): Boolean
-
-    /**
-     * Counts the total number of VAT rates.
-     *
-     * @return Total count of VAT rates in the database
-     */
-    suspend fun count(): Long
-
-    /**
-     * Counts VAT rates within a specific rate range.
-     *
-     * @param minRate Minimum VAT rate (inclusive)
-     * @param maxRate Maximum VAT rate (inclusive)
-     * @return Count of VAT rates within the range
-     */
-    suspend fun countByRateRange(
-        minRate: BigDecimal,
-        maxRate: BigDecimal,
-    ): Long
-
-    /**
-     * Creates multiple VAT rates in a single transaction.
-     *
-     * @param vatRates List of (vatClass, vatRate) pairs to create
-     * @return List of created Vat entities
-     */
-    fun createBatch(vatRates: List<Pair<String, BigDecimal>>): List<Vat>
+    fun deleteAll()
 }

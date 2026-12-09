@@ -19,45 +19,32 @@ import org.example.project.core.domain.enums.tse.TseLateSigningReason
 import org.example.project.core.domain.enums.tse.TseSigningStatus
 import org.example.project.core.error.PosErrorCode
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.database.tables.BillTable
-import org.example.project.features.bill.domain.models.Bill
 import org.example.project.features.bill.domain.service.BillService
-import org.example.project.features.order.database.tables.CancellationTable
-import org.example.project.features.order.database.tables.OrdersTable
-import org.example.project.features.order.domain.models.Cancellation
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.order.domain.models.Orders
 import org.example.project.features.order.domain.service.OrderItemService
 import org.example.project.features.order.domain.service.OrderService
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.tse.data.service.TseSigningQueueServiceImpl
 import org.example.project.features.tse.data.service.TseVorgangSigner
-import org.example.project.features.tse.database.tables.TseLateSigningTable
-import org.example.project.features.tse.database.tables.TseSigningQueueTable
 import org.example.project.features.tse.domain.factory.TseServiceFactory
 import org.example.project.features.tse.domain.provider.TseSignProvider
 import org.example.project.features.tse.domain.service.TseSigningQueueService
 import org.example.project.infrastructure.di.httpClientModule
-import org.example.project.infrastructure.di.reposModule
+import org.example.project.infrastructure.di.reposModuleOn
 import org.example.project.infrastructure.di.serializationModule
 import org.example.project.infrastructure.di.servicesModule
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.TestSql
+import org.example.project.testutils.seed.fiscal.fiscal
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.Koin
 import org.koin.dsl.koinApplication
 import org.koin.dsl.module
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Proxy
-import java.math.BigDecimal
 import java.util.Collections
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -80,9 +67,16 @@ import kotlin.test.assertTrue
  *
  * The device always reports the SIMULATION path to the signer, so NORMAL mode signs through
  * quick-sign too; the status still follows the configured mode, which is what the services decide.
+ *
+ * On TestDb (step 5 S4d): the isolated application is built on the test database's engine (`reposModuleOn`), the
+ * fixture rows (a terminal with a chosen client id, the two OPEN lines) come from the row builder, and every
+ * observation is a plain SQL read of the columns the entity reads looked at.
  */
+@Tag("testdb")
 @DisplayName("Sale signing at the order, cancellation and bill call sites (characterisation)")
 class SaleSigningCharacterisationTest {
+    private lateinit var db: TestDbScope
+
     private enum class Site { CREATE_ORDER, CANCEL_ITEMS, CREATE_BILL, STORNO_BILL }
 
     /** One recorded `enqueue`, with the entity's signing status as the caller left it at that moment. */
@@ -108,6 +102,9 @@ class SaleSigningCharacterisationTest {
 
         /** Thrown by the device's quick-sign: a signing error that is not a [PosException]. */
         @Volatile var signFailure: Throwable? = null
+
+        /** The test database's reads, for the status the caller left at an enqueue. */
+        lateinit var sql: TestSql
     }
 
     private class RecordingQueue(
@@ -134,7 +131,7 @@ class SaleSigningCharacterisationTest {
                     clientId,
                     reason,
                     reasonText,
-                    statusesOf(entityType, referenceId),
+                    statusesOf(rig.sql, entityType, referenceId),
                 )
             rig.enqueueFailure?.let { throw it }
             return real.enqueue(referenceId, entityType, processType, processData, clientId, reason, reasonText, openTseTransactionNumber)
@@ -216,9 +213,9 @@ class SaleSigningCharacterisationTest {
 
     @Test fun `storno bill enqueue PosException leaves PENDING`() = enqueuePosExceptionLeavesPending(Site.STORNO_BILL)
 
-    // ── failed + QUEUE, enqueue throws something else: the call sites differ ─────────────────────
+    // ── failed + QUEUE, enqueue throws something else: the order and cancel sites swallow it, the bill sites do not ──
 
-    @Test fun `createOrder enqueue RuntimeException propagates`() = enqueueRuntimeExceptionPropagates(Site.CREATE_ORDER)
+    @Test fun `createOrder enqueue RuntimeException is swallowed and leaves PENDING`() = enqueueRuntimeExceptionSwallowed(Site.CREATE_ORDER)
 
     @Test fun `cancelOrderItems enqueue RuntimeException is swallowed and leaves PENDING`() = enqueueRuntimeExceptionSwallowed(Site.CANCEL_ITEMS)
 
@@ -386,7 +383,7 @@ class SaleSigningCharacterisationTest {
 
     private fun enqueueRuntimeExceptionSwallowed(site: Site) =
         scenario(site, TseMode.NORMAL, deviceUp = false, enqueueFailure = IllegalStateException("queue down (test)")) { run ->
-            assertNull(run.error, "the cancellation catches every exception from enqueue: ${run.error}")
+            assertNull(run.error, "the order and the cancellation catch every exception from enqueue: ${run.error}")
             run.enqueuedOnce()
             assertStatuses(TseSigningStatus.PENDING, site, run.fixture)
             assertTrue(queueRows().isEmpty())
@@ -404,13 +401,13 @@ class SaleSigningCharacterisationTest {
             when (site) {
                 Site.CREATE_ORDER -> {
                     assertStatuses(TseSigningStatus.FAILED, site, run.fixture)
-                    assertEquals(OrderStatus.CANCELLED, transaction { orderOf(run.fixture).orderStatus })
+                    assertEquals(OrderStatus.CANCELLED.name, orderOf(run.fixture)["order_status"])
                 }
-                Site.CANCEL_ITEMS ->
-                    transaction {
-                        assertTrue(run.fixture.itemIds.all { OrderItem.findById(it)!!.itemStatus == ItemStatus.OPEN }, "items reverted to OPEN")
-                        assertTrue(Cancellation.all().empty(), "cancellation rows deleted")
-                    }
+                Site.CANCEL_ITEMS -> {
+                    val statuses = run.fixture.itemIds.map { db.sql.string("SELECT item_status FROM t_order_item WHERE id = ?", it) }
+                    assertTrue(statuses.all { it == ItemStatus.OPEN.name }, "items reverted to OPEN")
+                    assertTrue(db.sql.long("SELECT count(*) FROM cancellation") == 0L, "cancellation rows deleted")
+                }
                 Site.CREATE_BILL, Site.STORNO_BILL -> assertStatuses(TseSigningStatus.FAILED, site, run.fixture)
             }
         }
@@ -468,8 +465,10 @@ class SaleSigningCharacterisationTest {
         enqueueFailure: Throwable? = null,
         signFailure: Throwable? = null,
         check: suspend (RunWithRig) -> Unit,
-    ) = testApp(setupData = { TestData.createShopInfo() }) { _ ->
+    ) = testDbApp(setupData = { it.seed.shop() }) { _, scope ->
+        db = scope
         val rig = Rig()
+        rig.sql = scope.sql
         val koin = isolatedKoin(rig)
         try {
             val fixture = seed(site)
@@ -596,128 +595,126 @@ class SaleSigningCharacterisationTest {
     }
 
     private fun seed(site: Site): Fixture {
-        val admin = TestData.createAdmin(employeeNumber = "SSC_A", username = "ssc_a")
-        val cash = TestData.createPaymentType("Bar_SSC", isCash = true)
-        val vat19 = TestData.createDefaultVatRates().first()
-        val tws = TestData.createTableWithSession("SSC_1")
-        val category = TestData.createCategory("SSC Cat")
-        val product =
-            TestData.createProduct(
-                categoryId = category.id.value,
-                productName = "SSC Product",
-                productNumber = "SSC_1",
-                price = BigDecimal("6.0000"),
-            )
+        val admin = db.seed.admin(employeeNumber = "SSC_A", username = "ssc_a")
+        val cash = db.seed.paymentType("Bar_SSC", isCash = true)
+        val vat19 = db.seed.defaultVatRates().first()
+        val tws = db.seed.tableWithSession("SSC_1")
+        val category = db.seed.category("SSC Cat")
+        val product = db.seed.product(category.id, name = "SSC Product", productNumber = "SSC_1", price = "6.0000")
+        val now = currentTimeStamp()
+        db.seed.rows.insert(
+            "terminals",
+            "device_id" to DEVICE_ID,
+            "terminal_id" to CLIENT_ID,
+            "registered_at" to now,
+            "last_seen_at" to now,
+            "fiscal" to true,
+            "tse_client_registered" to true,
+            "is_active" to true,
+        )
+        // The session is the admin's (the H2 fixture re-owned the cashier's session).
+        db.seed.rows.update("table_session", set = mapOf("employee_id" to admin.id), where = mapOf("table_session_id" to tws.sessionId))
         val itemIds =
-            transaction {
-                val now = currentTimeStamp()
-                Terminal.new {
-                    this.deviceId = DEVICE_ID
-                    this.clientId = CLIENT_ID
-                    this.registeredAt = now
-                    this.lastSeenAt = now
-                    this.fiscal = true
-                    this.tseClientRegistered = true
-                    this.isActive = true
-                }
-                val session = TableSession.findById(tws.session.id)!!
-                session.employeeId = admin
-                if (site == Site.CREATE_ORDER) {
-                    emptyList()
-                } else {
-                    (1..2).map { n ->
-                        OrderItem
-                            .new {
-                                this.session = session
-                                this.product = product
-                                this.unitPrice = BigDecimal("6.00")
-                                this.finalPrice = BigDecimal("6.00")
-                                this.itemStatus = ItemStatus.OPEN
-                                this.vat = vat19
-                                this.discount = BigDecimal.ONE
-                                this.customPrice = false
-                                this.takeAway = false
-                                this.transferred = false
-                                this.sideNotes = "line $n"
-                            }.id.value
-                    }
+            if (site == Site.CREATE_ORDER) {
+                emptyList()
+            } else {
+                (1..2).map { n ->
+                    db.seed.rows.insert(
+                        "t_order_item",
+                        "table_session_id" to tws.sessionId,
+                        "product_id" to product.id,
+                        "unit_price" to "6.00",
+                        "final_price" to "6.00",
+                        "item_status" to ItemStatus.OPEN,
+                        "vat_id" to vat19,
+                        "discount" to "1",
+                        "custom_price" to false,
+                        "take_away" to false,
+                        "transferred" to false,
+                        "side_notes" to "line $n",
+                    )
                 }
             }
         return Fixture(
-            employeeId = admin.id.value.toString(),
-            sessionId = tws.session.id.value,
-            tableId = tws.table.id.value,
-            productId = product.id.value,
+            employeeId = admin.id.toString(),
+            sessionId = tws.sessionId,
+            tableId = tws.tableId,
+            productId = product.id,
             itemIds = itemIds,
-            paymentTypeId = cash.id.value,
+            paymentTypeId = cash.id,
         )
     }
 
     // ── observations ─────────────────────────────────────────────────────────────────────────────
 
-    private fun orderOf(fixture: Fixture): Orders = Orders.find { OrdersTable.tableSessionId eq fixture.sessionId }.single()
+    private fun orderOf(fixture: Fixture): Map<String, Any?> =
+        db.sql
+            .rows(
+                "SELECT id, order_number, order_status, tse_signing_status, tse_transaction_id FROM t_order WHERE table_session_id = ?",
+                fixture.sessionId,
+            ).single()
 
-    private fun cancellationsOf(fixture: Fixture): List<Cancellation> =
-        fixture.itemIds.map { id -> Cancellation.find { CancellationTable.orderItemId eq id }.single() }
-
-    private fun billOf(fixture: Fixture): Bill = Bill.find { BillTable.tableSession eq fixture.sessionId }.single { it.deletedBill == null }
-
-    private fun reversalOf(fixture: Fixture): Long =
-        transaction {
-            Bill
-                .find { BillTable.deletedBillId eq fixture.originalBillId!! }
-                .single()
-                .id.value
+    private fun cancellationsOf(fixture: Fixture): List<Map<String, Any?>> =
+        fixture.itemIds.map { id ->
+            db.sql.rows("SELECT id, batch_id, tse_signing_status, tse_transaction_id FROM cancellation WHERE order_item_id = ?", id).single()
         }
+
+    private fun billRow(id: Long): Map<String, Any?> =
+        db.sql.rows("SELECT id, bill_number, tse_signing_status, tse_transaction_id FROM bill WHERE id = ?", id).single()
+
+    private fun billOf(fixture: Fixture): Map<String, Any?> =
+        db.sql
+            .rows(
+                "SELECT id, bill_number, tse_signing_status, tse_transaction_id FROM bill WHERE table_session = ? AND deleted_bill_id IS NULL",
+                fixture.sessionId,
+            ).single()
+
+    private fun reversalOf(fixture: Fixture): Long = db.sql.long("SELECT id FROM bill WHERE deleted_bill_id = ?", fixture.originalBillId!!)
+
+    private fun Map<String, Any?>.status(): TseSigningStatus? = (this["tse_signing_status"] as String?)?.let(TseSigningStatus::valueOf)
+
+    private fun Map<String, Any?>.linked(): Boolean = this["tse_transaction_id"] != null
 
     private fun statusesOf(
         site: Site,
         fixture: Fixture,
     ): List<TseSigningStatus?> =
-        transaction {
-            when (site) {
-                Site.CREATE_ORDER -> listOf(orderOf(fixture).tseSigningStatus)
-                Site.CANCEL_ITEMS -> cancellationsOf(fixture).map { it.tseSigningStatus }
-                Site.CREATE_BILL -> listOf(billOf(fixture).tseSigningStatus)
-                Site.STORNO_BILL -> listOf(Bill.findById(reversalOf(fixture))!!.tseSigningStatus)
-            }
+        when (site) {
+            Site.CREATE_ORDER -> listOf(orderOf(fixture).status())
+            Site.CANCEL_ITEMS -> cancellationsOf(fixture).map { it.status() }
+            Site.CREATE_BILL -> listOf(billOf(fixture).status())
+            Site.STORNO_BILL -> listOf(billRow(reversalOf(fixture)).status())
         }
 
     private fun linkedOf(
         site: Site,
         fixture: Fixture,
     ): List<Boolean> =
-        transaction {
-            when (site) {
-                Site.CREATE_ORDER -> listOf(orderOf(fixture).tseTransaction != null)
-                Site.CANCEL_ITEMS -> cancellationsOf(fixture).map { it.tseTransaction != null }
-                Site.CREATE_BILL -> listOf(billOf(fixture).tseTransaction != null)
-                Site.STORNO_BILL -> listOf(Bill.findById(reversalOf(fixture))!!.tseTransaction != null)
-            }
+        when (site) {
+            Site.CREATE_ORDER -> listOf(orderOf(fixture).linked())
+            Site.CANCEL_ITEMS -> cancellationsOf(fixture).map { it.linked() }
+            Site.CREATE_BILL -> listOf(billOf(fixture).linked())
+            Site.STORNO_BILL -> listOf(billRow(reversalOf(fixture)).linked())
         }
 
     private fun transactionIdOf(
         site: Site,
         fixture: Fixture,
     ): Long? =
-        transaction {
-            when (site) {
-                Site.CREATE_BILL -> billOf(fixture).tseTransaction?.id?.value
-                else -> error("only bills are asked")
-            }
+        when (site) {
+            Site.CREATE_BILL -> billOf(fixture)["tse_transaction_id"] as Long?
+            else -> error("only bills are asked")
         }
 
     private fun queueReferenceOf(
         site: Site,
         fixture: Fixture,
     ): String =
-        transaction {
-            when (site) {
-                Site.CREATE_ORDER -> orderOf(fixture).id.value.toString()
-                Site.CANCEL_ITEMS -> cancellationsOf(fixture).map { it.batchId }.toSet().single()!!
-                Site.CREATE_BILL -> billOf(fixture).id.value.toString()
-                Site.STORNO_BILL -> reversalOf(fixture).toString()
-            }
+        when (site) {
+            Site.CREATE_ORDER -> orderOf(fixture)["id"].toString()
+            Site.CANCEL_ITEMS -> cancellationsOf(fixture).map { it["batch_id"] as String? }.toSet().single()!!
+            Site.CREATE_BILL -> billOf(fixture)["id"].toString()
+            Site.STORNO_BILL -> reversalOf(fixture).toString()
         }
 
     private fun entityTypeOf(site: Site): TseEntityType =
@@ -737,13 +734,11 @@ class SaleSigningCharacterisationTest {
         site: Site,
         fixture: Fixture,
     ): String =
-        transaction {
-            when (site) {
-                Site.CREATE_ORDER -> "TSE signing failed for order ${orderOf(fixture).orderNumber}"
-                Site.CANCEL_ITEMS -> "TSE signing failed for cancellation of items ${fixture.itemIds}"
-                Site.CREATE_BILL -> "TSE signing failed for bill ${billOf(fixture).billNumber}"
-                Site.STORNO_BILL -> "TSE signing failed for reversal bill ${Bill.findById(reversalOf(fixture))!!.billNumber}"
-            }
+        when (site) {
+            Site.CREATE_ORDER -> "TSE signing failed for order ${orderOf(fixture)["order_number"]}"
+            Site.CANCEL_ITEMS -> "TSE signing failed for cancellation of items ${fixture.itemIds}"
+            Site.CREATE_BILL -> "TSE signing failed for bill ${billOf(fixture)["bill_number"]}"
+            Site.STORNO_BILL -> "TSE signing failed for reversal bill ${billRow(reversalOf(fixture))["bill_number"]}"
         }
 
     private fun assertStatuses(
@@ -777,28 +772,24 @@ class SaleSigningCharacterisationTest {
     )
 
     private fun queueRows(): List<QueueRow> =
-        transaction {
-            TseSigningQueueTable.selectAll().map {
-                QueueRow(
-                    it[TseSigningQueueTable.referenceId],
-                    it[TseSigningQueueTable.entityType],
-                    it[TseSigningQueueTable.processType],
-                    it[TseSigningQueueTable.processData],
-                    it[TseSigningQueueTable.clientId],
-                )
-            }
+        db.sql.rows("SELECT reference_id, entity_type, process_type, process_data, client_id FROM tse_signing_queue ORDER BY id").map {
+            QueueRow(
+                it["reference_id"] as String,
+                TseEntityType.valueOf(it["entity_type"] as String),
+                it["process_type"] as String,
+                it["process_data"] as String,
+                it["client_id"] as String,
+            )
         }
 
     private fun lateRows(): List<LateRow> =
-        transaction {
-            TseLateSigningTable.selectAll().map {
-                LateRow(
-                    it[TseLateSigningTable.referenceId],
-                    it[TseLateSigningTable.entityType],
-                    it[TseLateSigningTable.reasonCode],
-                    it[TseLateSigningTable.reasonText],
-                )
-            }
+        db.sql.rows("SELECT reference_id, entity_type, reason_code, reason_text FROM tse_late_signing ORDER BY id").map {
+            LateRow(
+                it["reference_id"] as String,
+                TseEntityType.valueOf(it["entity_type"] as String),
+                it["reason_code"] as String,
+                it["reason_text"] as String,
+            )
         }
 
     // ── replaced bindings ────────────────────────────────────────────────────────────────────────
@@ -809,24 +800,25 @@ class SaleSigningCharacterisationTest {
             modules(
                 serializationModule,
                 httpClientModule,
-                reposModule,
+                reposModuleOn { db.engine },
                 servicesModule,
                 module {
                     // A Koin module holds its singletons in the module object, so this application
                     // shares every instance the global test application already built (the eager TSE
                     // workers build the signer and the factory). Redeclaring them gives fresh ones.
                     single<TseSignProvider> { device(rig) }
-                    single { TseVorgangSigner(get(), get(), get()) }
-                    single<TseServiceFactory> { TseServiceFactory(get(), get(), get()) }
+                    single { TseVorgangSigner(get(), get(), get(), get(), get()) }
+                    single<TseServiceFactory> { TseServiceFactory(get(), get()) }
                     single<IShopConfigurationManager> { recordingConfig(rig) }
                     single<TseSigningQueueService> {
                         RecordingQueue(
-                            TseSigningQueueServiceImpl(
-                                queueRepository = get(),
-                                tseTransactionRepository = get(),
-                                tseSignClient = get(),
-                                transactionAuditService = get(),
+                            db.fiscal.queueService(
+                                provider = get(),
+                                audit = get(),
                                 signer = get(),
+                                statusWriter = get(),
+                                transactions = get(),
+                                queueRepository = get(),
                             ),
                             rig,
                         )
@@ -892,18 +884,23 @@ class SaleSigningCharacterisationTest {
         const val CLIENT_ID = "SSC-CLIENT"
         const val UNREACHABLE_TEXT = "TSE_UNREACHABLE: TSE Server is unavailable"
 
-        /** The entity's signing status as stored right now, read in its own transaction. */
+        /** The entity's signing status as stored right now, read on its own connection. */
         fun statusesOf(
+            sql: TestSql,
             type: TseEntityType,
             referenceId: String,
-        ): List<TseSigningStatus?> =
-            transaction {
+        ): List<TseSigningStatus?> {
+            val query =
                 when (type) {
-                    TseEntityType.ORDER -> listOf(Orders.findById(referenceId.toLong())?.tseSigningStatus)
-                    TseEntityType.BILL -> listOf(Bill.findById(referenceId.toLong())?.tseSigningStatus)
-                    TseEntityType.CANCELLATION -> Cancellation.find { CancellationTable.batchId eq referenceId }.map { it.tseSigningStatus }
-                    else -> emptyList()
+                    TseEntityType.ORDER -> "SELECT tse_signing_status FROM t_order WHERE id = ?"
+                    TseEntityType.BILL -> "SELECT tse_signing_status FROM bill WHERE id = ?"
+                    TseEntityType.CANCELLATION -> "SELECT tse_signing_status FROM cancellation WHERE batch_id = ? ORDER BY id"
+                    else -> return emptyList()
                 }
-            }
+            val key: Any = if (type == TseEntityType.CANCELLATION) referenceId else referenceId.toLong()
+            val found = sql.strings(query, key).map { it?.let(TseSigningStatus::valueOf) }
+            // An entity read by id answers null when the row is gone, as `findById` did.
+            return if (type != TseEntityType.CANCELLATION && found.isEmpty()) listOf(null) else found
+        }
     }
 }

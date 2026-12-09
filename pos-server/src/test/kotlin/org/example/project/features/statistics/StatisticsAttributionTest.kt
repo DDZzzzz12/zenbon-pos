@@ -2,14 +2,14 @@ package org.example.project.features.statistics
 
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.atTime
-import org.example.project.features.bill.data.service.MapperBillSummaries
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.statistics.data.repository.StatisticsRepositoryImpl
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.billRow
+import org.example.project.testutils.seed.platform.statisticsRepository
+import org.example.project.testutils.seed.platform.tableWithSessionRef
+import org.example.project.testutils.seed.platform.zBonRef
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -25,9 +25,12 @@ import kotlin.test.assertEquals
  * falls back to its own `BillTable.endTime` — never to the wall clock of "now" — so unassigned
  * bills land in whatever window contains their endTime and vanish from every other window.
  */
+@Tag("testdb")
 @DisplayName("Statistics Z-Bon attribution")
 class StatisticsAttributionTest {
-    private val repo = StatisticsRepositoryImpl(MapperBillSummaries(SalesInvoiceBillInvoiceLink()))
+    private lateinit var db: TestDbScope
+
+    private val repo by lazy { db.statisticsRepository() }
 
     // A Z-Bon whose window straddles midnight: opened 2026-05-31 23:00, closed 2026-06-01 22:00.
     // Its close is on June 1, so every bill it booked is June 1's business — the 23:30 bill included.
@@ -41,51 +44,53 @@ class StatisticsAttributionTest {
 
     @Test
     fun `a bill rung before midnight is booked to its Z-Bon's day, not its own`() =
-        testApp(
-            setupData = {
-                val admin = TestData.createAdmin()
-                val shop = TestData.createShopInfo()
-                val tws = TestData.createTableWithSession("ATTR1")
+        testDbApp(
+            setupData = { scope ->
+                db = scope
+
+                val admin = db.seed.admin()
+                val shop = db.seed.shop()
+                val tws = db.seed.tableWithSessionRef("ATTR1")
                 val zbon =
-                    TestData.createZBon(
+                    db.seed.zBonRef(
                         shop = shop,
                         employee = admin,
                         start = zbonStart,
                         end = zbonEnd,
                         nummer = 1L,
                     )
-                transaction {
+                run {
                     val session = tws.session
 
                     // Rung 2026-05-31 23:30 — its OWN timestamp is May, but its Z-Bon closes June 1.
-                    Bill.new {
-                        this.employeeId = session.employeeId
-                        this.tableSession = session
-                        this.billNumber = "ATTR-LATE"
-                        this.billAmount = BigDecimal("10.0000")
-                        this.paidAmount = BigDecimal("10.0000")
-                        this.startTime = LocalDate(2026, 5, 31).atTime(23, 30, 0)
-                        this.endTime = LocalDate(2026, 5, 31).atTime(23, 30, 0)
-                        this.isTraining = false
-                        this.zBon = zbon
-                    }
+                    db.seed.billRow(
+                        "employee_id" to session.employeeId,
+                        "table_session" to session.id,
+                        "bill_number" to "ATTR-LATE",
+                        "bill_amount" to BigDecimal("10.0000"),
+                        "paid_amount" to BigDecimal("10.0000"),
+                        "start_time" to LocalDate(2026, 5, 31).atTime(23, 30, 0),
+                        "end_time" to LocalDate(2026, 5, 31).atTime(23, 30, 0),
+                        "is_training" to false,
+                        "zbon_id" to zbon.id,
+                    )
 
                     // Rung 2026-06-01 12:00 — squarely inside the same Z-Bon.
-                    Bill.new {
-                        this.employeeId = session.employeeId
-                        this.tableSession = session
-                        this.billNumber = "ATTR-NOON"
-                        this.billAmount = BigDecimal("10.0000")
-                        this.paidAmount = BigDecimal("10.0000")
-                        this.startTime = LocalDate(2026, 6, 1).atTime(12, 0, 0)
-                        this.endTime = LocalDate(2026, 6, 1).atTime(12, 0, 0)
-                        this.isTraining = false
-                        this.zBon = zbon
-                    }
+                    db.seed.billRow(
+                        "employee_id" to session.employeeId,
+                        "table_session" to session.id,
+                        "bill_number" to "ATTR-NOON",
+                        "bill_amount" to BigDecimal("10.0000"),
+                        "paid_amount" to BigDecimal("10.0000"),
+                        "start_time" to LocalDate(2026, 6, 1).atTime(12, 0, 0),
+                        "end_time" to LocalDate(2026, 6, 1).atTime(12, 0, 0),
+                        "is_training" to false,
+                        "zbon_id" to zbon.id,
+                    )
                 }
             },
-        ) { _ ->
-            transaction {
+        ) { _, _ ->
+            db.seed.read {
                 // May must NOT claim the 23:30 bill: its Z-Bon closed in June.
                 val may = repo.getSalesOverviewSummary(mayStart, mayEnd, "EUR", null, false)
                 assertEquals(
@@ -109,40 +114,42 @@ class StatisticsAttributionTest {
     // (63 bills instead of 15). The start is exclusive, as the Z-Bon defines its own period.
     @Test
     fun `a window starting exactly at the previous closing's end does not count that closing`() =
-        testApp(
-            setupData = {
-                val admin = TestData.createAdmin()
-                val shop = TestData.createShopInfo()
-                val tws = TestData.createTableWithSession("ATTR-EXCL")
-                val zbon = TestData.createZBon(shop = shop, employee = admin, start = zbonStart, end = zbonEnd, nummer = 1L)
-                transaction {
+        testDbApp(
+            setupData = { scope ->
+                db = scope
+
+                val admin = db.seed.admin()
+                val shop = db.seed.shop()
+                val tws = db.seed.tableWithSessionRef("ATTR-EXCL")
+                val zbon = db.seed.zBonRef(shop = shop, employee = admin, start = zbonStart, end = zbonEnd, nummer = 1L)
+                run {
                     val session = tws.session
-                    Bill.new {
-                        this.employeeId = session.employeeId
-                        this.tableSession = session
-                        this.billNumber = "ATTR-CLOSED"
-                        this.billAmount = BigDecimal("40.0000")
-                        this.paidAmount = BigDecimal("40.0000")
-                        this.startTime = LocalDate(2026, 6, 1).atTime(12, 0, 0)
-                        this.endTime = LocalDate(2026, 6, 1).atTime(12, 0, 0)
-                        this.isTraining = false
-                        this.zBon = zbon
-                    }
+                    db.seed.billRow(
+                        "employee_id" to session.employeeId,
+                        "table_session" to session.id,
+                        "bill_number" to "ATTR-CLOSED",
+                        "bill_amount" to BigDecimal("40.0000"),
+                        "paid_amount" to BigDecimal("40.0000"),
+                        "start_time" to LocalDate(2026, 6, 1).atTime(12, 0, 0),
+                        "end_time" to LocalDate(2026, 6, 1).atTime(12, 0, 0),
+                        "is_training" to false,
+                        "zbon_id" to zbon.id,
+                    )
                     // After the closing, not yet in a Z-Bon: the open period's only sale.
-                    Bill.new {
-                        this.employeeId = session.employeeId
-                        this.tableSession = session
-                        this.billNumber = "ATTR-AFTER"
-                        this.billAmount = BigDecimal("7.5000")
-                        this.paidAmount = BigDecimal("7.5000")
-                        this.startTime = LocalDate(2026, 6, 1).atTime(22, 30, 0)
-                        this.endTime = LocalDate(2026, 6, 1).atTime(22, 30, 0)
-                        this.isTraining = false
-                    }
+                    db.seed.billRow(
+                        "employee_id" to session.employeeId,
+                        "table_session" to session.id,
+                        "bill_number" to "ATTR-AFTER",
+                        "bill_amount" to BigDecimal("7.5000"),
+                        "paid_amount" to BigDecimal("7.5000"),
+                        "start_time" to LocalDate(2026, 6, 1).atTime(22, 30, 0),
+                        "end_time" to LocalDate(2026, 6, 1).atTime(22, 30, 0),
+                        "is_training" to false,
+                    )
                 }
             },
-        ) { _ ->
-            transaction {
+        ) { _, _ ->
+            db.seed.read {
                 val sinceClosing = repo.getSalesOverviewSummary(zbonEnd, juneEnd, "EUR", null, false)
                 assertEquals("7.50", sinceClosing.totalRevenue, "only the sale after the closing")
                 assertEquals(1, sinceClosing.totalBillCount, "the closing's bill is not counted again")
@@ -155,41 +162,43 @@ class StatisticsAttributionTest {
 
     @Test
     fun `a bill with no Z-Bon is booked to its own endTime, not to now`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                val tws = TestData.createTableWithSession("ATTR-OPEN")
-                transaction {
+        testDbApp(
+            setupData = { scope ->
+                db = scope
+
+                db.seed.admin()
+                val tws = db.seed.tableWithSessionRef("ATTR-OPEN")
+                run {
                     val session = tws.session
                     // No `this.zBon`: the bill stays open (zBonId == null), the live current session.
                     // Without a Z-Bon the attribution falls back to the bill's OWN endTime
                     // (COALESCE(ZBon.endTime, Bill.endTime)), so a June bill is June's business...
-                    Bill.new {
-                        this.employeeId = session.employeeId
-                        this.tableSession = session
-                        this.billNumber = "ATTR-OPEN-1"
-                        this.billAmount = BigDecimal("15.0000")
-                        this.paidAmount = BigDecimal("15.0000")
-                        this.startTime = LocalDate(2026, 6, 1).atTime(12, 0, 0)
-                        this.endTime = LocalDate(2026, 6, 1).atTime(12, 0, 0)
-                        this.isTraining = false
-                    }
+                    db.seed.billRow(
+                        "employee_id" to session.employeeId,
+                        "table_session" to session.id,
+                        "bill_number" to "ATTR-OPEN-1",
+                        "bill_amount" to BigDecimal("15.0000"),
+                        "paid_amount" to BigDecimal("15.0000"),
+                        "start_time" to LocalDate(2026, 6, 1).atTime(12, 0, 0),
+                        "end_time" to LocalDate(2026, 6, 1).atTime(12, 0, 0),
+                        "is_training" to false,
+                    )
 
                     // ...and a bill closed years ago is old business, not "today".
-                    Bill.new {
-                        this.employeeId = session.employeeId
-                        this.tableSession = session
-                        this.billNumber = "ATTR-OLD-1"
-                        this.billAmount = BigDecimal("8.0000")
-                        this.paidAmount = BigDecimal("8.0000")
-                        this.startTime = LocalDate(2020, 1, 15).atTime(12, 0, 0)
-                        this.endTime = LocalDate(2020, 1, 15).atTime(12, 0, 0)
-                        this.isTraining = false
-                    }
+                    db.seed.billRow(
+                        "employee_id" to session.employeeId,
+                        "table_session" to session.id,
+                        "bill_number" to "ATTR-OLD-1",
+                        "bill_amount" to BigDecimal("8.0000"),
+                        "paid_amount" to BigDecimal("8.0000"),
+                        "start_time" to LocalDate(2020, 1, 15).atTime(12, 0, 0),
+                        "end_time" to LocalDate(2020, 1, 15).atTime(12, 0, 0),
+                        "is_training" to false,
+                    )
                 }
             },
-        ) { _ ->
-            transaction {
+        ) { _, _ ->
+            db.seed.read {
                 // June claims the unassigned June bill: its own endTime falls inside the window.
                 val june = repo.getSalesOverviewSummary(juneStart, juneEnd, "EUR", null, false)
                 assertEquals(

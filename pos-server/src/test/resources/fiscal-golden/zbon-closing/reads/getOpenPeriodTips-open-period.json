@@ -1,0 +1,18 @@
+[
+    {
+        "employeeId": "<uuid#2>",
+        "employeeNumber": "ZCG_W0",
+        "employeeName": "zcg_anna",
+        "tipTotal": "5.00",
+        "cashTip": "0.00",
+        "cardTip": "5.00"
+    },
+    {
+        "employeeId": "<uuid#3>",
+        "employeeNumber": "ZCG_W1",
+        "employeeName": "zcg_ben",
+        "tipTotal": "2.00",
+        "cashTip": "2.00",
+        "cardTip": "0.00"
+    }
+]

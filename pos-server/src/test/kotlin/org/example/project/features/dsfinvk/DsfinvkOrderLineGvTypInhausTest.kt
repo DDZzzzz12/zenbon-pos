@@ -5,21 +5,15 @@ import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.order.OrderStatus
 import org.example.project.core.domain.enums.tse.TseSigningStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.order.domain.models.Orders
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.testutils.testJson
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.tableSession
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.ByteArrayInputStream
 import java.math.BigDecimal
@@ -33,18 +27,21 @@ import kotlin.test.assertEquals
  *    (STK_BR keeps the positive Grundpreis) — Tz. 4.2.5.
  *  - tender/promo/tip/kassenbuch lines carry an EMPTY INHAUS (Anhang G allows '').
  */
+@Tag("testdb")
 @DisplayName("DSFinV-K order-line GV_TYP + INHAUS (round-3 BPOS-2/3/4)")
 class DsfinvkOrderLineGvTypInhausTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
+        db = FiscalTestDb.open()
     }
 
     @AfterEach
     fun teardown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
     private fun export(): ByteArray =
@@ -55,38 +52,36 @@ class DsfinvkOrderLineGvTypInhausTest {
     @Test
     fun `Pfand-return order line exports PfandRueckzahlung with sign in MENGE`() {
         var orderBonId = ""
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            val zBon = TestData.createZBonFullDay(shop, admin, nummer = 1L)
-            val tws = TestData.createTableWithSession("OLP1")
-            val session = TableSession.findById(tws.session.id)!!
-            val now = currentTimeStamp()
-            val product = TestData.createProduct(TestData.createCategory("Pfand Cat").id.value, "Leergut", "LEER")
-            product.isDepositReturn = true
-            val order =
-                Orders.new {
-                    this.orderNumber = "ORD-PFAND"
-                    this.employee = admin
-                    this.tableSession = session
-                    this.orderStatus = OrderStatus.CONFIRMED
-                    this.orderTime = now
-                    this.orderTotal = BigDecimal("-0.25")
-                    this.tseSigningStatus = TseSigningStatus.PENDING
-                    this.isTraining = false
-                }
-            OrderItem.new {
-                this.session = session
-                this.order = order
-                this.product = product
-                this.unitPrice = BigDecimal("-0.25")
-                this.finalPrice = BigDecimal("-0.25")
-                this.vat = TestData.createDefaultVatRates()[0]
-                this.itemStatus = ItemStatus.OPEN
-                this.takeAway = false
-            }
-            orderBonId = "O-${order.id.value}"
-        }
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val zBon = db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
+        val tws = db.seed.tableSession("OLP1")
+        val session = tws.sessionId
+        val now = currentTimeStamp()
+        val product = db.seed.createProduct(db.seed.category("Pfand Cat").id, "Leergut", "LEER")
+        db.seed.rows.update("product", mapOf("is_deposit_return" to true), mapOf("id" to product.id))
+        val order =
+            db.fiscal.order(
+                orderNumber = "ORD-PFAND",
+                employeeId = admin.id,
+                tableSessionId = session,
+                orderStatus = OrderStatus.CONFIRMED,
+                orderTime = now,
+                orderTotal = BigDecimal("-0.25"),
+                tseSigningStatus = TseSigningStatus.PENDING,
+                isTraining = false,
+            )
+        db.fiscal.orderItem(
+            sessionId = session,
+            orderId = order,
+            productId = product.id,
+            unitPrice = BigDecimal("-0.25"),
+            finalPrice = BigDecimal("-0.25"),
+            vatId = db.seed.defaultVatRates()[0],
+            itemStatus = ItemStatus.OPEN,
+            takeAway = false,
+        )
+        orderBonId = "O-$order"
 
         val line = readRows(export(), "lines.csv").single { it["BON_ID"] == orderBonId }
         assertEquals(DsfinvkExportDto.BusinessCaseTypes.PFAND_RUECKZAHLUNG, line["GV_TYP"])
@@ -97,37 +92,35 @@ class DsfinvkOrderLineGvTypInhausTest {
     @Test
     fun `tip line carries empty INHAUS`() {
         var billBonId = ""
-        transaction {
-            val admin = TestData.createAdmin()
-            val shop = TestData.createShopInfo()
-            val zBon = TestData.createZBonFullDay(shop, admin, nummer = 1L)
-            val tws = TestData.createTableWithSession("OLT1")
-            val session = TableSession.findById(tws.session.id)!!
-            val now = currentTimeStamp()
-            val bill =
-                Bill.new {
-                    this.employeeId = admin
-                    this.tableSession = session
-                    this.billNumber = "TIP-1"
-                    this.billAmount = BigDecimal("10.00")
-                    this.paidAmount = BigDecimal("11.00")
-                    this.tips = BigDecimal("1.00")
-                    this.startTime = now
-                    this.endTime = now
-                    this.zBon = zBon
-                }
-            OrderItem.new {
-                this.session = session
-                this.product = TestData.createProduct(TestData.createCategory("Tip Cat").id.value, "Kaffee", "KAF")
-                this.unitPrice = BigDecimal("10.00")
-                this.finalPrice = BigDecimal("10.00")
-                this.vat = TestData.createDefaultVatRates()[0]
-                this.itemStatus = ItemStatus.PAID
-                this.takeAway = false
-                this.bill = bill
-            }
-            billBonId = "B-${bill.id.value}"
-        }
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val zBon = db.fiscal.zBonFullDay(shop.shopId, admin.id, nummer = 1L)
+        val tws = db.seed.tableSession("OLT1")
+        val session = tws.sessionId
+        val now = currentTimeStamp()
+        val bill =
+            db.fiscal.bill(
+                employeeId = admin.id,
+                tableSessionId = session,
+                billNumber = "TIP-1",
+                billAmount = BigDecimal("10.00"),
+                paidAmount = BigDecimal("11.00"),
+                tips = BigDecimal("1.00"),
+                startTime = now,
+                endTime = now,
+                zBonId = zBon,
+            )
+        db.fiscal.orderItem(
+            sessionId = session,
+            productId = db.seed.createProduct(db.seed.category("Tip Cat").id, "Kaffee", "KAF").id,
+            unitPrice = BigDecimal("10.00"),
+            finalPrice = BigDecimal("10.00"),
+            vatId = db.seed.defaultVatRates()[0],
+            itemStatus = ItemStatus.PAID,
+            takeAway = false,
+            billId = bill,
+        )
+        billBonId = "B-$bill"
 
         val tipRow =
             readRows(export(), "lines.csv")

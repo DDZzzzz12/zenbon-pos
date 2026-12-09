@@ -240,6 +240,8 @@ class UiErrorMappingTest {
                 PosErrorCode.LAST_ADMIN to (BackOfficeErrorKeys.lastAdminTitle to BackOfficeErrorKeys.lastAdmin),
                 PosErrorCode.SYSTEM_RECORD_PROTECTED to
                     (BackOfficeErrorKeys.systemRecordTitle to BackOfficeErrorKeys.systemRecordProtected),
+                PosErrorCode.TABLE_HAS_ACTIVE_SESSION to
+                    (BackOfficeErrorKeys.tableActiveSessionTitle to BackOfficeErrorKeys.tableActiveSession),
                 PosErrorCode.SELF_MODIFICATION_FORBIDDEN to (CommonKeys.accessDeniedTitle to BackOfficeErrorKeys.selfModification),
                 PosErrorCode.EMPLOYEE_NOT_FOUND to (BackOfficeErrorKeys.notFoundTitle to BackOfficeErrorKeys.employeeNotFound),
                 PosErrorCode.TERMINAL_NOT_FOUND to (BackOfficeErrorKeys.notFoundTitle to BackOfficeErrorKeys.terminalNotFound),
@@ -260,6 +262,8 @@ class UiErrorMappingTest {
                     (BackOfficeErrorKeys.pdfPasswordRequiredTitle to BackOfficeErrorKeys.pdfPasswordRequired),
                 PosErrorCode.PDF_PASSWORD_INCORRECT to
                     (BackOfficeErrorKeys.pdfPasswordIncorrectTitle to BackOfficeErrorKeys.pdfPasswordIncorrect),
+                PosErrorCode.DOCUMENT_DUPLICATE_CONTENT to
+                    (BackOfficeErrorKeys.documentDuplicateTitle to BackOfficeErrorKeys.documentDuplicate),
             )
         expected.forEach { (code, keys) ->
             val detail = "raw English detail for $code"

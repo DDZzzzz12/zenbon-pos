@@ -2,14 +2,16 @@ package org.example.project.features.tse
 
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.terminal.data.repository.TerminalRepositoryImpl
 import org.example.project.features.terminal.data.service.TerminalCapabilityResolver
 import org.example.project.features.tse.data.provider.local.LocalTseAdminProvider
 import org.example.project.features.tse.data.provider.local.LocalTseLifecycleManager
 import org.example.project.features.tse.domain.session.TseAdminSession
 import org.example.project.infrastructure.errors.PosException
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscal.fiscal
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertFalse
 
@@ -18,24 +20,34 @@ import kotlin.test.assertFalse
  * `tse_factoryReset()`, which the SDK accepts without a PIN. The provider used to demand an unlocked
  * administration session anyway, so a development TSE whose PIN was lost could not be reset.
  */
+@Tag("testdb")
 class TseFactoryResetPinTest {
-    private val repository = TerminalRepositoryImpl()
-    private val provider =
-        LocalTseAdminProvider(
-            lifecycleManager =
-                LocalTseLifecycleManager(
-                    configSource = { error("not used") },
-                    locate = { null },
-                ),
-            terminalRepository = repository,
-            capabilityResolver = TerminalCapabilityResolver(repository),
-        )
+    private lateinit var scope: TestDbScope
+    private lateinit var provider: LocalTseAdminProvider
 
     @BeforeEach
-    fun lock() = TseAdminSession.clear()
+    fun lock() {
+        TseAdminSession.clear()
+        scope = TestDbScope.open()
+        val repository = scope.fiscal.terminalRepository()
+        provider =
+            LocalTseAdminProvider(
+                lifecycleManager =
+                    LocalTseLifecycleManager(
+                        configSource = { error("not used") },
+                        locate = { null },
+                    ),
+                terminalRepository = repository,
+                capabilityResolver = TerminalCapabilityResolver(repository, scope.engine.transactor),
+                tx = scope.engine.transactor,
+            )
+    }
 
     @AfterEach
-    fun cleanUp() = TseAdminSession.clear()
+    fun cleanUp() {
+        TseAdminSession.clear()
+        scope.close()
+    }
 
     @Test
     fun `a locked administration session does not stop the factory reset`() {

@@ -260,12 +260,12 @@ fun Routing.backupRestoreRoutes() {
             /**
              * List backups on the server.
              *
-             * Description: Requires ADMIN role. The archives found in `directory`, or in the configured default directory when it is omitted, with their size and timestamp.
+             * Description: Requires ADMIN role. The archives found in `directory`, or in the configured default directory when it is omitted, with their size and timestamp. A directory that does not exist yet (a fresh install before its first backup) is answered with an empty list, not an error, so the screen shows "no backups yet".
              *
              * Tag: backup
              * Response: 401 Missing or invalid bearer token.
              * Response: 403 Caller is not an ADMIN.
-             * Response: 404 No such directory on the server.
+             * Response: 500 The directory exists but could not be read.
              */
             get("/list") {
                 val directory = call.request.queryParameters["directory"]?.takeIf { it != "null" }

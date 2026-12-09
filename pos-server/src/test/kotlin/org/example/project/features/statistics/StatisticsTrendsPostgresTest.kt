@@ -1,17 +1,12 @@
 package org.example.project.features.statistics
 
-import com.zaxxer.hikari.HikariConfig
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.atTime
-import org.example.project.database.DatabaseFactory
-import org.example.project.features.bill.data.service.MapperBillSummaries
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.statistics.data.repository.StatisticsRepositoryImpl
-import org.example.project.infrastructure.plugins.initDB
-import org.example.project.testutils.PostgresTestDatabase
-import org.example.project.testutils.TestData
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.billRow
+import org.example.project.testutils.seed.platform.statisticsRepository
+import org.example.project.testutils.seed.platform.tableWithSessionRef
+import org.example.project.testutils.seed.platform.zBonRef
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.DisplayName
@@ -23,7 +18,7 @@ import java.math.BigDecimal
 import kotlin.test.assertEquals
 
 /**
- * Runs `getSalesTrends` against a real PostgreSQL (zonky embedded PG), not H2.
+ * Runs `getSalesTrends` against a real PostgreSQL (zonky embedded PG).
  *
  * The Z-Bon attribution groups by `COALESCE(zbon.end_time, bill.end_time).date()`. Both branches
  * are plain table columns, so the SELECT and GROUP BY render identically by construction — the
@@ -31,12 +26,12 @@ import kotlin.test.assertEquals
  * clause" (while H2 stayed green) is structurally gone. This test keeps exercising the real dialect
  * so a regression there still fails loudly. Run with `-PincludePostgres` / the `postgres` tag.
  */
-@Tag("postgres")
+@Tag("testdb")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @DisplayName("StatisticsRepositoryImpl.getSalesTrends runs on real PostgreSQL")
 class StatisticsTrendsPostgresTest {
-    private lateinit var pg: PostgresTestDatabase
-    private val repo = StatisticsRepositoryImpl(MapperBillSummaries(SalesInvoiceBillInvoiceLink()))
+    private lateinit var db: TestDbScope
+    private val repo by lazy { db.statisticsRepository() }
 
     private val day = LocalDate(2026, 6, 10)
     private val windowStart = LocalDate(2026, 6, 1).atTime(0, 0, 0)
@@ -44,52 +39,39 @@ class StatisticsTrendsPostgresTest {
 
     @BeforeAll
     fun startDatabase() {
-        pg = PostgresTestDatabase.start()
         stopKoin()
-        if (DatabaseFactory.isInitialized()) DatabaseFactory.close()
-        initDB(
-            HikariConfig().apply {
-                jdbcUrl = pg.jdbcUrl
-                driverClassName = "org.postgresql.Driver"
-                username = "postgres"
-                password = "postgres"
-                maximumPoolSize = 4
-                isAutoCommit = false
-            },
-            runMigrations = false,
-        )
+        db = TestDbScope.open()
 
-        val admin = TestData.createAdmin()
-        val shop = TestData.createShopInfo()
-        val tws = TestData.createTableWithSession("PGTRND")
+        val admin = db.seed.admin()
+        val shop = db.seed.shop()
+        val tws = db.seed.tableWithSessionRef("PGTRND")
         // A Z-Bon closing on 10 June, over one bill rung that day.
         val zbon =
-            TestData.createZBon(
+            db.seed.zBonRef(
                 shop = shop,
                 employee = admin,
                 start = day.atTime(0, 0, 0),
                 end = day.atTime(23, 59, 59),
                 nummer = 1L,
             )
-        transaction {
-            Bill.new {
-                this.employeeId = tws.session.employeeId
-                this.tableSession = tws.session
-                this.billNumber = "PGTRND-1"
-                this.billAmount = BigDecimal("42.0000")
-                this.paidAmount = BigDecimal("42.0000")
-                this.startTime = day.atTime(12, 0, 0)
-                this.endTime = day.atTime(12, 0, 0)
-                this.isTraining = false
-                this.zBon = zbon
-            }
+        run {
+            db.seed.billRow(
+                "employee_id" to tws.session.employeeId,
+                "table_session" to tws.session.id,
+                "bill_number" to "PGTRND-1",
+                "bill_amount" to BigDecimal("42.0000"),
+                "paid_amount" to BigDecimal("42.0000"),
+                "start_time" to day.atTime(12, 0, 0),
+                "end_time" to day.atTime(12, 0, 0),
+                "is_training" to false,
+                "zbon_id" to zbon.id,
+            )
         }
     }
 
     @AfterAll
     fun stopDatabase() {
-        DatabaseFactory.close()
-        pg.close()
+        db.close()
     }
 
     @Test
@@ -97,7 +79,7 @@ class StatisticsTrendsPostgresTest {
         // The bug was a Postgres GROUP BY rejection, so the load-bearing assertion is simply that
         // this does not throw. The value assertions confirm attribution still works on Postgres.
         val trends =
-            transaction {
+            db.seed.read {
                 repo.getSalesTrends(windowStart, windowEnd, "EUR", null, false)
             }
         assertEquals("42.00", trends.dailyRevenue["2026-06-10"], "the bill's day carries its revenue")

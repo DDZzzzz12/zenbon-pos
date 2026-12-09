@@ -3,14 +3,11 @@ package org.example.project.infrastructure.security
 import org.example.project.core.auth.CapabilityBundles
 import org.example.project.core.domain.enums.auth.Capability
 import org.example.project.core.domain.enums.employee.EmployeeRole
-import org.example.project.features.employee.database.tables.PermissionGroupCapabilityTable
-import org.example.project.features.employee.database.tables.PermissionGroupTable
-import org.example.project.testutils.TestDatabase
-import org.jetbrains.exposed.v1.jdbc.selectAll
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInstance
 import kotlin.test.assertEquals
@@ -20,44 +17,40 @@ import kotlin.test.assertTrue
  * The seeded groups must reproduce [CapabilityBundles] exactly.
  *
  * Both seed paths are generated from the same source but neither is checked by the compiler: the
- * Flyway V110 rows were produced by a script and pasted in as static SQL, and `SchemaManager`'s H2
+ * Flyway V110 rows were produced by a script and pasted in as static SQL, and `BootSeeds`'s H2
  * seeding is ordinary Kotlin that could drift from it. This is the standing guard for both — add a
  * capability to a bundle without regenerating the migration and this fails, rather than the
  * difference surfacing as a mysterious 403 in production.
  *
- * Runs against H2, so it is the `SchemaManager` path under test here; `SchemaFlywayParityTest`
- * covers the DDL half against real PostgreSQL.
+ * Runs on TestDb (step 5): the fresh-install baseline carries no rows, and [TestDbScope.open] seeds the boot
+ * defaults through `BootSeeds.reconcileSystemGroups` itself, so it is the `BootSeeds` path under test here
+ * (as it was on H2); `FreshVsUpgradedSchemaParityTest` covers the DDL half.
  */
+@Tag("testdb")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 @DisplayName("Seeded permission groups reproduce CapabilityBundles")
 class SeededGroupsMatchBundlesTest {
+    private lateinit var db: TestDbScope
+
     @BeforeAll
     fun setUp() {
-        TestDatabase.setup()
+        db = TestDbScope.open()
     }
 
     @AfterAll
     fun tearDown() {
-        TestDatabase.teardown()
+        db.close()
     }
 
-    private fun seeded(code: String): Set<Capability> =
-        transaction {
-            val groupId =
-                PermissionGroupTable
-                    .selectAll()
-                    .firstOrNull { it[PermissionGroupTable.code] == code }
-                    ?.get(PermissionGroupTable.id)
-                    ?: error("no permission_group row with code '$code' — seeding did not run")
-
-            PermissionGroupCapabilityTable
-                .selectAll()
-                .filter { it[PermissionGroupCapabilityTable.group] == groupId }
-                .mapNotNull { row ->
-                    val name = row[PermissionGroupCapabilityTable.capability]
-                    Capability.entries.firstOrNull { it.name == name }
-                }.toSet()
-        }
+    private fun seeded(code: String): Set<Capability> {
+        val groupId =
+            db.sql.longs("SELECT id FROM permission_group WHERE code = ?", code).firstOrNull()
+                ?: error("no permission_group row with code '$code' — seeding did not run")
+        return db.sql
+            .strings("SELECT capability FROM permission_group_capability WHERE group_id = ?", groupId)
+            .mapNotNull { name -> Capability.entries.firstOrNull { it.name == name } }
+            .toSet()
+    }
 
     @Test
     fun `each seeded group matches its bundle exactly`() {
@@ -69,7 +62,7 @@ class SeededGroupsMatchBundlesTest {
                 definition.capabilities,
                 seeded(definition.code),
                 "seeded group ${definition.code} diverged from CapabilityBundles — regenerate the " +
-                    "migration seed and re-check SchemaManager.initializeDefaults",
+                    "migration seed and re-check BootSeeds.initializeDefaults",
             )
         }
     }
@@ -80,12 +73,11 @@ class SeededGroupsMatchBundlesTest {
         // without a migration would otherwise show the old name forever on an upgraded database.
         for (definition in CapabilityBundles.definitions()) {
             val row =
-                transaction {
-                    PermissionGroupTable
-                        .selectAll()
-                        .firstOrNull { it[PermissionGroupTable.code] == definition.code }
-                        ?.let { it[PermissionGroupTable.name] to it[PermissionGroupTable.description] }
-                } ?: error("no permission_group row with code '${definition.code}'")
+                db.sql
+                    .rows("SELECT name, description FROM permission_group WHERE code = ?", definition.code)
+                    .firstOrNull()
+                    ?.let { it["name"] as String to it["description"] as String? }
+                    ?: error("no permission_group row with code '${definition.code}'")
 
             assertEquals(definition.name to definition.description, row, definition.code)
         }
@@ -123,13 +115,10 @@ class SeededGroupsMatchBundlesTest {
         // generated SQL from becoming a silently-ignored row.
         val known = Capability.entries.map { it.name }.toSet()
         val unknown =
-            transaction {
-                PermissionGroupCapabilityTable
-                    .selectAll()
-                    .map { it[PermissionGroupCapabilityTable.capability] }
-                    .filterNot { it in known }
-                    .toSet()
-            }
+            db.sql
+                .strings("SELECT capability FROM permission_group_capability")
+                .filterNot { it in known }
+                .toSet()
         assertEquals(emptySet(), unknown, "seeded capability strings matching no enum value")
     }
 }

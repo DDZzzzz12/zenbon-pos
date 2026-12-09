@@ -5,13 +5,16 @@ import org.example.project.core.domain.dto.tse.TseExplanationDto
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.domain.enums.tse.TseExplanationCategory
 import org.example.project.core.domain.enums.tse.TseExplanationSource
-import org.example.project.features.tse.domain.models.TseTransaction
+import org.example.project.features.tse.domain.repository.TseExplanationRepository
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscal.inactiveEmployee
+import org.example.project.testutils.seed.fiscal.tseTransactionRow
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
+import org.junit.jupiter.api.Tag
+import java.util.UUID
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -19,7 +22,10 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
+@Tag("testdb")
 class TseFindingServiceTest {
+    private lateinit var db: TestDbScope
+
     private val serial = "2D2F88FBC30BBC9ACEB75C28E212105996786C7A0A08B2C6CF74306EDC75EC48"
     private val otherSerial = "AB".repeat(32)
     private lateinit var service: TseFindingService
@@ -39,23 +45,24 @@ class TseFindingServiceTest {
 
     @BeforeEach
     fun setup() {
-        TestDatabase.setup()
-        service = TseFindingService(TseTanrRepository(), TseExplanationRepository())
-        transaction {
+        db = TestDbScope.open()
+        val engine = db.engine
+        service =
+            TseFindingService(
+                TseTanrRepository(engine),
+                TseExplanationRepositoryImpl(engine, ::currentTimeStamp),
+                db.seed.repository<org.example.project.features.employee.domain.repository.EmployeeRepository>(),
+                db.engine.transactor,
+            )
+        db.seed.write {
             for (n in listOf(1L, 2L, 6L)) {
-                TseTransaction.new {
-                    tseSerialNumber = serial
-                    tseSerialHex = serial
-                    transactionNumber = n
-                    tseMode = TseMode.NORMAL
-                    startTime = currentTimeStamp()
-                }
+                db.seed.tseTransactionRow(serial = serial, serialHex = serial, transactionNumber = n, tseMode = TseMode.NORMAL, startTime = currentTimeStamp())
             }
         }
     }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
     @Test
     fun `an unexplained gap is reported without an explanation`() {
@@ -194,21 +201,21 @@ class TseFindingServiceTest {
     fun `an explanation covers only the device it names`() {
         // Same TANR range, different TSE: the serial is part of the identity of a finding, so a
         // second device's identical gap stays unexplained.
-        transaction {
-            TseTransaction.new {
-                tseSerialNumber = otherSerial
-                tseSerialHex = otherSerial
-                transactionNumber = 1L
-                tseMode = TseMode.NORMAL
-                startTime = currentTimeStamp()
-            }
-            TseTransaction.new {
-                tseSerialNumber = otherSerial
-                tseSerialHex = otherSerial
-                transactionNumber = 6L
-                tseMode = TseMode.NORMAL
-                startTime = currentTimeStamp()
-            }
+        db.seed.write {
+            db.seed.tseTransactionRow(
+                serial = otherSerial,
+                serialHex = otherSerial,
+                transactionNumber = 1L,
+                tseMode = TseMode.NORMAL,
+                startTime = currentTimeStamp(),
+            )
+            db.seed.tseTransactionRow(
+                serial = otherSerial,
+                serialHex = otherSerial,
+                transactionNumber = 6L,
+                tseMode = TseMode.NORMAL,
+                startTime = currentTimeStamp(),
+            )
         }
         val mine = explain(2, 5, "nur dieses Gerät")
 
@@ -227,6 +234,48 @@ class TseFindingServiceTest {
     }
 
     /**
+     * Review Focus 5: an author is resolved only when the stored id is a canonical (lower-case) UUID
+     * string; the same UUID upper-cased, or a non-UUID id, gets no employee number. An inactive
+     * employee still resolves.
+     */
+    @Test
+    fun `an explanation author resolves to the employee number only for the canonical id`() {
+        val manager = db.seed.manager(employeeNumber = "MGR042", username = "author-mgr")
+        val inactive = db.seed.inactiveEmployee(employeeNumber = "INA042", username = "author-ina")
+        val canonical = manager.id.toString()
+        runBlocking {
+            service.explain(TseExplanationDto.CreateRequestDto(serial, 3, 3, TseExplanationCategory.OTHER, "kanonisch"), canonical)
+            service.explain(TseExplanationDto.CreateRequestDto(serial, 4, 4, TseExplanationCategory.OTHER, "gross"), canonical.uppercase())
+            service.explain(TseExplanationDto.CreateRequestDto(serial, 5, 5, TseExplanationCategory.OTHER, "zahl"), "7")
+            service.explain(
+                TseExplanationDto.CreateRequestDto(serial, 7, 7, TseExplanationCategory.OTHER, "inaktiv"),
+                inactive.id.toString(),
+            )
+        }
+
+        val response = runBlocking { service.findings(null, null) }
+
+        val expected = listOf("MGR042", null, null, "INA042")
+        assertEquals(expected, response.history.map { it.createdByEmployeeNumber })
+        assertEquals(expected, response.explanations.map { it.createdByEmployeeNumber })
+        assertEquals(listOf(canonical, canonical.uppercase(), "7"), response.history.take(3).map { it.createdByEmployeeId })
+    }
+
+    @Test
+    fun `an explanation author without an employee row resolves to no employee number`() {
+        val deleted = UUID.randomUUID().toString()
+        runBlocking {
+            service.explain(TseExplanationDto.CreateRequestDto(serial, 3, 3, TseExplanationCategory.OTHER, "geloescht"), deleted)
+        }
+
+        val response = runBlocking { service.findings(null, null) }
+
+        assertEquals(listOf(deleted), response.history.map { it.createdByEmployeeId })
+        assertEquals(listOf(null), response.history.map { it.createdByEmployeeNumber })
+        assertEquals(listOf(null), response.explanations.map { it.createdByEmployeeNumber })
+    }
+
+    /**
      * The register is evidence only while it cannot be rewritten (design 2026-09-22 D7): a
      * correction is a new row naming the old one. Pinned by reflection so an added `update`/
      * `delete` fails the build, not only by the behavioural test above.
@@ -234,8 +283,8 @@ class TseFindingServiceTest {
     @Test
     fun `the explanation repository exposes no update and no delete`() {
         val forbidden =
-            TseExplanationRepository::class
-                .members
+            listOf(TseExplanationRepository::class, TseExplanationRepositoryImpl::class)
+                .flatMap { it.members }
                 .map { it.name }
                 .filter { name -> listOf("update", "delete", "remove", "edit").any { name.startsWith(it, ignoreCase = true) } }
         assertEquals(emptyList(), forbidden, "tse_explanation is append-only")

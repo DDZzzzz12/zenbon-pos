@@ -1,15 +1,15 @@
 package org.example.project.features.audit.mapper
 
 import org.example.project.core.domain.dto.audit.TransactionAuditDto
-import org.example.project.features.audit.domain.models.TransactionAuditLog
-import org.example.project.utils.formatter.toDecimalString
+import org.example.project.features.audit.domain.models.TransactionAuditRecord
 
 /**
- * Map TransactionAuditLog entity to DTO.
+ * Map a stored transaction audit row to its DTO. The amount goes out as the plain decimal string (DTO
+ * money is a string, never a number).
  */
-fun TransactionAuditLog.toDto(): TransactionAuditDto.TransactionAuditLogDto =
+fun TransactionAuditRecord.toDto(): TransactionAuditDto.TransactionAuditLogDto =
     TransactionAuditDto.TransactionAuditLogDto(
-        id = this.id.value,
+        id = this.id,
         transactionId = this.transactionId,
         employeeId = this.employeeId,
         employeeNumber = this.employeeNumber,
@@ -26,7 +26,7 @@ fun TransactionAuditLog.toDto(): TransactionAuditDto.TransactionAuditLogDto =
         deviceId = this.deviceId,
         ipAddress = this.ipAddress,
         reason = this.reason,
-        amountImpact = this.amountImpact?.toDecimalString(),
+        amountImpact = this.amountImpact?.toPlainString(),
         currencyCode = this.currencyCode,
         metadata = this.metadata,
         timestamp = this.timestamp,

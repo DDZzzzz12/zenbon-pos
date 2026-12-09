@@ -2,6 +2,7 @@ package org.example.project.infrastructure.security
 
 import org.example.project.testutils.SourceRoots
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.File
 import kotlin.test.assertEquals
@@ -26,6 +27,7 @@ import kotlin.test.assertEquals
  * Source-level because the property is "no call site does X". A behavioural test would have to
  * enumerate the creators, which is exactly the enumeration that keeps going stale.
  */
+@Tag("testdb")
 @DisplayName("Employees are never created without a permission group")
 class NoDirectEmployeeCreationTest {
     private companion object {
@@ -64,30 +66,16 @@ class NoDirectEmployeeCreationTest {
     }
 
     @Test
-    fun `every test fixture that builds one assigns its group`() {
-        // TestData may construct entities directly — it seeds fixtures, not production rows — but
-        // each creator must call `assignRoleGroup`. Counting rather than matching per-creator: the
-        // point is that no `Employee.new` goes ungrouped, and the counts moving apart is the signal.
-        val testData = SourceRoots.fileUnder(SourceRoots.serverTestRoots(), "org/example/project/testutils/TestData.kt").readText()
-        val built = Regex("Employee\\s*\\n?\\s*\\.?new \\{").findAll(testData).count()
-        val assigned = Regex("assignRoleGroup\\(").findAll(testData).count() - 1 // minus the declaration
-
-        assertEquals(
-            built,
-            assigned,
-            "TestData builds $built employees but assigns $assigned groups — an ungrouped fixture " +
-                "makes every capability-gated test fail for a reason that looks nothing like its cause",
-        )
-    }
-
-    @Test
-    fun `no other test fixture builds one behind the repository's back`() {
+    fun `no test fixture builds one behind the repository's back`() {
+        // The Exposed `TestData` fixture that once built entities directly (and had to pair each with
+        // `assignRoleGroup`) was deleted in step 5 S6 T9; every test now seeds employees through
+        // `TestSeed`, which goes through the repository. No exemption is left.
         val offenders =
             kotlinFilesUnder("NoDirectEmployeeCreationTest (test)", SourceRoots.serverTestRoots(), MINIMUM_TEST_FILES)
-                .filter { it.name != "TestData.kt" && it.name != "NoDirectEmployeeCreationTest.kt" }
+                .filter { it.name != "NoDirectEmployeeCreationTest.kt" }
                 .filter { it.readText().contains("Employee.new") }
                 .map { it.name }
 
-        assertEquals(emptyList(), offenders, "use TestData, which assigns the permission group")
+        assertEquals(emptyList(), offenders, "seed employees through TestSeed, which assigns the permission group")
     }
 }

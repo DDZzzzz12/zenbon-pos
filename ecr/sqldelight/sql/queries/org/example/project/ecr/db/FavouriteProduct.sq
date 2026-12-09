@@ -1,0 +1,27 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *.
+--
+-- Slots are written with explicit ids 1..limit: replaced by delete-then-insert, never an upsert. The only
+-- caller runs under the Z-Bon lock, which serialises it. total_revenue/last_period_revenue are numeric(19,4)
+-- and nothing here sums or compares them: the ranking is a COUNT of order lines.
+
+-- Most ordered products first; ties by product id so the ranking is deterministic.
+topOrderedProductIds:
+SELECT product_id
+FROM t_order_item
+WHERE item_status <> 'CANCELLED'
+GROUP BY product_id
+ORDER BY COUNT(*) DESC, product_id
+LIMIT :limit;
+
+deleteSlotsUpTo:
+DELETE FROM favourite_product WHERE id <= :limit;
+
+insertSlot:
+INSERT INTO favourite_product(id, product_id, sorting_position) VALUES (:id, :productId, :sortingPosition);
+
+selectAll:
+SELECT id, product_id, sorting_position, order_count, total_revenue, last_period_count, last_period_revenue,
+       calculated_at, period_days
+FROM favourite_product
+ORDER BY sorting_position, id;

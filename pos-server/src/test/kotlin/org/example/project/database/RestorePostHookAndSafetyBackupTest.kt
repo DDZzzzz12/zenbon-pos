@@ -6,9 +6,10 @@ import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.enums.setting.RestoredPathSetting
 import org.example.project.features.backup.data.service.BackupRestoreServiceImpl
 import org.example.project.features.backup.domain.service.PostRestoreHook
-import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.infrastructure.plugins.initDB
 import org.example.project.testutils.PostgresTestDatabase
+import org.example.project.testutils.testConfigurationRepository
+import org.example.project.testutils.testTransactor
 import org.junit.jupiter.api.AfterAll
 import org.junit.jupiter.api.BeforeAll
 import org.junit.jupiter.api.DisplayName
@@ -24,8 +25,8 @@ import kotlin.test.assertTrue
 
 /**
  * Real restore on PostgreSQL: the post-restore hooks run after the commit with failures logged and
- * not thrown, and the pre-restore safety backup is taken exactly when an order row exists (probed by
- * table name, without the order feature's Exposed table).
+ * not thrown, and the pre-restore safety backup is taken when business data exists (orders, Kassenbuch, ... probed by
+ * table name, without the order feature's table).
  */
 @Tag("postgres")
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
@@ -54,7 +55,8 @@ class RestorePostHookAndSafetyBackupTest {
         safetyDir: File,
         hooks: List<PostRestoreHook>,
     ) = BackupRestoreServiceImpl(
-        ConfigurationRepository(),
+        testConfigurationRepository(),
+        testTransactor(),
         PathsConfigManager(
             Files
                 .createTempDirectory("posrestore-docs")
@@ -63,7 +65,8 @@ class RestorePostHookAndSafetyBackupTest {
                 .absolutePath,
             safetyDir.absolutePath,
         ),
-        LiveDataSourceProvider { DatabaseFactory.getDataSource() },
+        org.example.project.features.backup.data.service
+            .PostgresBackupEngine(LiveDataSourceProvider { DatabaseFactory.getDataSource() }),
         postRestoreHooks = hooks,
     ) { error("BuiltInJobsSeeder is never used by the restore path") }
 
@@ -109,7 +112,7 @@ class RestorePostHookAndSafetyBackupTest {
         val archive = runBlocking { withOrders.createBackup(null) }
         pg.dataSource.connection.use {
             it.autoCommit = true
-            insertOrderRow(it)
+            insertPlaceholderRow(it)
         }
         try {
             runBlocking { withOrders.restoreBackup(archive) }
@@ -119,16 +122,37 @@ class RestorePostHookAndSafetyBackupTest {
         assertEquals(1, safetyBackups(withOrdersDir).size, "an order exists: the pre-restore safety backup is taken")
     }
 
+    @Test
+    fun `test_safety_backup_taken_when_only_a_kassenbuch_row_exists`() {
+        exec("DELETE FROM t_order")
+        val dir = Files.createTempDirectory("posrestore-safety-kb").toFile().apply { deleteOnExit() }
+        val svc = service(dir, emptyList())
+        val archive = runBlocking { svc.createBackup(null) }
+        pg.dataSource.connection.use {
+            it.autoCommit = true
+            insertPlaceholderRow(it, "kassenbuch_header")
+        }
+        try {
+            runBlocking { svc.restoreBackup(archive) }
+        } finally {
+            exec("DELETE FROM kassenbuch_header")
+        }
+        assertEquals(1, safetyBackups(dir).size, "a Kassenbuch row without any order: the pre-restore safety backup is taken")
+    }
+
     /** Foreign keys of the placeholder row are not satisfiable; the archive probe only needs the row. */
-    private fun insertOrderRow(conn: Connection) {
+    private fun insertPlaceholderRow(
+        conn: Connection,
+        table: String = "t_order",
+    ) {
         conn.createStatement().use { st ->
-            st.execute("ALTER TABLE t_order DISABLE TRIGGER ALL")
+            st.execute("ALTER TABLE $table DISABLE TRIGGER ALL")
             val cols = mutableListOf<String>()
             val vals = mutableListOf<String>()
             conn
                 .prepareStatement(
                     "SELECT column_name, data_type FROM information_schema.columns WHERE table_schema='public' " +
-                        "AND table_name='t_order' AND is_nullable='NO' AND column_default IS NULL AND is_identity='NO'",
+                        "AND table_name='$table' AND is_nullable='NO' AND column_default IS NULL AND is_identity='NO'",
                 ).use { ps ->
                     ps.executeQuery().use { rs ->
                         while (rs.next()) {
@@ -145,8 +169,8 @@ class RestorePostHookAndSafetyBackupTest {
                         }
                     }
                 }
-            st.execute("INSERT INTO t_order (${cols.joinToString()}) VALUES (${vals.joinToString()})")
-            st.execute("ALTER TABLE t_order ENABLE TRIGGER ALL")
+            st.execute("INSERT INTO $table (${cols.joinToString()}) VALUES (${vals.joinToString()})")
+            st.execute("ALTER TABLE $table ENABLE TRIGGER ALL")
         }
     }
 

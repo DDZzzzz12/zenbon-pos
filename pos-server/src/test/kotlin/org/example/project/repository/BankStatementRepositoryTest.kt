@@ -1,48 +1,52 @@
 package org.example.project.repository
 
 import kotlinx.datetime.LocalDateTime
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
-import org.example.project.features.document.domain.repository.DocumentRepository
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.features.document.domain.repository.BankTransactionRow
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.documents.bankStatement
+import org.example.project.testutils.seed.documents.replaceTransactions
+import org.example.project.testutils.seed.documents.transactionsOf
+import org.example.project.testutils.seed.testDbApp
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 /**
- * Repository test for the bank statement side of [DocumentRepositoryImpl].
+ * Repository test for the bank statement side of `BankStatementRecordRepository` (on TestDb since step 5 S4j; the H2
+ * version went through `LegacyDocumentFixtures`, whose statement calls are the same repository).
  *
  * The old model kept transactions in a JSON blob whose DTO carried only four fields, so the
  * counterparty data present in the source statement was silently discarded at the DTO boundary.
  * These tests pin that nothing is dropped any more.
  *
- * Both round trips deliberately span two transactions: within one transaction Exposed's identity
- * map can serve the entity straight back from memory, asserting what we wrote rather than what the
- * database actually stored.
+ * Both round trips deliberately span two transactions, so the read sees what the database stored rather than what
+ * was written.
  */
+@Tag("testdb")
 class BankStatementRepositoryTest {
-    private val repo = DocumentRepositoryImpl()
+    private fun scenario(block: TestDbScope.() -> Unit) =
+        testDbApp(setupData = {
+            it.seed.shop()
+            it.seed.admin()
+        }) { _, db -> db.block() }
 
     @Test
     fun `counterparty and direction survive a round trip`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { _ ->
+        scenario {
             val statementId =
-                transaction {
+                run {
                     val stmt =
-                        repo.createBankStatement(
+                        seed.bankStatement(
                             sourceDocumentId = null,
                             format = "camt053",
                             accountIban = "DE02120300000000202051",
                         )
-                    repo.replaceTransactions(
-                        stmt.id.value,
+                    seed.replaceTransactions(
+                        stmt.id,
                         listOf(
-                            DocumentRepository.BankTransactionRow(
+                            BankTransactionRow(
                                 bookingDate = LocalDateTime(2026, 3, 12, 0, 0),
                                 valueDate = LocalDateTime(2026, 3, 13, 0, 0),
                                 amount = BigDecimal("12.5000"),
@@ -54,11 +58,11 @@ class BankStatementRepositoryTest {
                             ),
                         ),
                     )
-                    stmt.id.value
+                    stmt.id
                 }
 
-            transaction {
-                val rows = repo.getBankStatement(statementId)!!.transactions.toList()
+            run {
+                val rows = transactionsOf(statementId)
                 assertEquals(1, rows.size)
                 assertEquals("Deutsche Post AG", rows[0].counterpartyName)
                 assertEquals("DEBIT", rows[0].creditDebit)
@@ -73,17 +77,14 @@ class BankStatementRepositoryTest {
      */
     @Test
     fun `every transaction field survives a round trip`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { _ ->
+        scenario {
             val statementId =
-                transaction {
-                    val stmt = repo.createBankStatement(sourceDocumentId = null, format = "camt053")
-                    repo.replaceTransactions(
-                        stmt.id.value,
+                run {
+                    val stmt = seed.bankStatement(sourceDocumentId = null, format = "camt053")
+                    seed.replaceTransactions(
+                        stmt.id,
                         listOf(
-                            DocumentRepository.BankTransactionRow(
+                            BankTransactionRow(
                                 bookingDate = LocalDateTime(2026, 3, 12, 8, 30),
                                 valueDate = LocalDateTime(2026, 3, 13, 9, 45),
                                 amount = BigDecimal("1234.5678"),
@@ -107,11 +108,11 @@ class BankStatementRepositoryTest {
                             ),
                         ),
                     )
-                    stmt.id.value
+                    stmt.id
                 }
 
-            transaction {
-                val rows = repo.getBankStatement(statementId)!!.transactions.toList()
+            run {
+                val rows = transactionsOf(statementId)
                 val row = rows.single()
                 assertEquals(LocalDateTime(2026, 3, 12, 8, 30), row.bookingDate)
                 assertEquals(LocalDateTime(2026, 3, 13, 9, 45), row.valueDate)
@@ -140,33 +141,30 @@ class BankStatementRepositoryTest {
     /**
      * Entries are owned by the statement, so a second write replaces the whole set. A mapper that
      * appended instead would still satisfy the two round-trip tests above, which each call
-     * [DocumentRepository.replaceTransactions] only once.
+     * `replaceTransactions` only once.
      */
     @Test
     fun `replaceTransactions replaces rather than appends`() {
-        testApp(setupData = {
-            TestData.createShopInfo()
-            TestData.createAdmin()
-        }) { _ ->
+        scenario {
             val statementId =
-                transaction {
-                    val stmt = repo.createBankStatement(sourceDocumentId = null, format = "camt053")
-                    repo.replaceTransactions(
-                        stmt.id.value,
+                run {
+                    val stmt = seed.bankStatement(sourceDocumentId = null, format = "camt053")
+                    seed.replaceTransactions(
+                        stmt.id,
                         listOf(
                             transactionRow(endToEndId = "E2E-OLD-1", counterpartyName = "Alte Post AG"),
                             transactionRow(endToEndId = "E2E-OLD-2", counterpartyName = "Alte Bahn AG"),
                         ),
                     )
-                    repo.replaceTransactions(
-                        stmt.id.value,
+                    seed.replaceTransactions(
+                        stmt.id,
                         listOf(transactionRow(endToEndId = "E2E-NEW", counterpartyName = "Neue Post AG")),
                     )
-                    stmt.id.value
+                    stmt.id
                 }
 
-            transaction {
-                val rows = repo.getBankStatement(statementId)!!.transactions.toList()
+            run {
+                val rows = transactionsOf(statementId)
                 assertEquals(1, rows.size)
                 assertEquals("E2E-NEW", rows[0].endToEndId)
                 assertEquals("Neue Post AG", rows[0].counterpartyName)
@@ -177,7 +175,7 @@ class BankStatementRepositoryTest {
     private fun transactionRow(
         endToEndId: String,
         counterpartyName: String,
-    ) = DocumentRepository.BankTransactionRow(
+    ) = BankTransactionRow(
         bookingDate = LocalDateTime(2026, 3, 12, 0, 0),
         valueDate = LocalDateTime(2026, 3, 13, 0, 0),
         amount = BigDecimal("12.5000"),

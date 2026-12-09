@@ -7,7 +7,7 @@ import java.math.BigDecimal
  * One bank statement entry, reduced to the plain values matching needs — the row's own fields plus
  * the one thing that lives on its statement ([hasBankAccount]).
  *
- * A value type on purpose: nothing here is an Exposed entity, so every rule that reads it is a pure
+ * A value type on purpose: nothing here is a database entity, so every rule that reads it is a pure
  * function and can be tested without a database. The caller does the loading; this slice does the
  * deciding.
  *

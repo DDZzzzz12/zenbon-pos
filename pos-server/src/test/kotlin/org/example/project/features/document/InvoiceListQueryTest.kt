@@ -1,21 +1,28 @@
 package org.example.project.features.document
 
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.features.document.domain.repository.InvoiceRecordRepository
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.documents.createDocument
+import org.example.project.testutils.seed.documents.invoice
+import org.example.project.testutils.seed.documents.softDelete
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.util.UUID
 import kotlin.test.assertEquals
 
+@Tag("testdb")
 class InvoiceListQueryTest {
-    private val repo = DocumentRepositoryImpl()
+    private lateinit var repo: TestSeed
+
+    /** Reads through the production repository, in one read transaction. */
+    private fun <T> invoices(block: InvoiceRecordRepository.() -> T): T = repo.read { repo.repository<InvoiceRecordRepository>().block() }
 
     private fun document(
         uploadedBy: UUID,
         type: String = "INVOICE",
-    ) = repo.create(
+    ) = repo.createDocument(
         filename = "beleg-${System.nanoTime()}.pdf",
         fileType = type,
         filePath = "/tmp/${System.nanoTime()}.pdf",
@@ -28,98 +35,82 @@ class InvoiceListQueryTest {
     @Test
     fun `an invoice document with no invoice row is uncaptured`() {
         var admin: UUID? = null
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                admin = TestData.createAdmin().id.value
-            },
-        ) {
-            transaction {
-                document(admin!!)
+        TestDbScope.open().use { db ->
+            repo = db.seed
+            db.seed.shop()
+            admin = db.seed.admin().id
+            document(admin!!)
 
-                assertEquals(1, repo.countUncapturedInvoiceDocuments())
-                assertEquals(1, repo.findUncapturedInvoiceDocuments(50, 0).size)
-            }
+            assertEquals(1, invoices { countUncapturedDocuments() })
+            assertEquals(1, invoices { uncapturedDocuments(50, 0) }.size)
         }
     }
 
     @Test
     fun `capturing an invoice removes the document from the uncaptured list`() {
         var admin: UUID? = null
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                admin = TestData.createAdmin().id.value
-            },
-        ) {
-            transaction {
-                val doc = document(admin!!)
-                repo.createInvoice(sourceDocumentId = doc.id.value, sellerName = "Metro AG")
+        TestDbScope.open().use { db ->
+            repo = db.seed
+            db.seed.shop()
+            admin = db.seed.admin().id
+            val doc = document(admin!!)
+            repo.invoice(sourceDocumentId = doc.id, sellerName = "Metro AG")
 
-                assertEquals(0, repo.countUncapturedInvoiceDocuments())
-            }
+            assertEquals(0, invoices { countUncapturedDocuments() })
         }
     }
 
     @Test
     fun `a non-invoice document is never uncaptured work`() {
         var admin: UUID? = null
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                admin = TestData.createAdmin().id.value
-            },
-        ) {
-            transaction {
-                document(admin!!, type = "ZBON_REPORT")
-                document(admin!!, type = "EIGENBELEG")
+        TestDbScope.open().use { db ->
+            repo = db.seed
+            db.seed.shop()
+            admin = db.seed.admin().id
+            document(admin!!, type = "ZBON_REPORT")
+            document(admin!!, type = "EIGENBELEG")
 
-                assertEquals(0, repo.countUncapturedInvoiceDocuments())
-            }
+            assertEquals(0, invoices { countUncapturedDocuments() })
         }
     }
 
     @Test
     fun `review state partitions the invoices`() {
-        testApp {
-            transaction {
-                repo.createInvoice(sellerName = "Unreviewed GmbH")
-                repo.createInvoice(sellerName = "Reviewed GmbH").reviewedAt = currentTimeStamp()
-
-                assertEquals(1, repo.countInvoicesByReviewState(reviewed = false))
-                assertEquals(1, repo.countInvoicesByReviewState(reviewed = true))
-                assertEquals(2, repo.countInvoicesByReviewState(reviewed = null))
+        TestDbScope.open().use { db ->
+            repo = db.seed
+            repo.invoice(sellerName = "Unreviewed GmbH")
+            repo.invoice(sellerName = "Reviewed GmbH").id.let { id ->
+                repo.write { repo.repository<InvoiceRecordRepository>().markReviewed(id, currentTimeStamp()) }
             }
+
+            assertEquals(1, invoices { countByReviewState(reviewed = false) })
+            assertEquals(1, invoices { countByReviewState(reviewed = true) })
+            assertEquals(2, invoices { countByReviewState(reviewed = null) })
         }
     }
 
     @Test
     fun `a bare XRechnung with no document still appears`() {
-        testApp {
-            transaction {
-                repo.createInvoice(sellerName = "XRechnung GmbH")
+        TestDbScope.open().use { db ->
+            repo = db.seed
+            repo.invoice(sellerName = "XRechnung GmbH")
 
-                // The whole point: no source document, so a document-keyed list would miss it.
-                assertEquals(1, repo.findInvoicesByReviewState(reviewed = false, 50, 0).size)
-            }
+            // The whole point: no source document, so a document-keyed list would miss it.
+            assertEquals(1, invoices { byReviewState(reviewed = false, 50, 0) }.size)
         }
     }
 
     @Test
     fun `a soft-deleted document is not uncaptured work`() {
         var admin: UUID? = null
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                admin = TestData.createAdmin().id.value
-            },
-        ) {
-            transaction {
-                val doc = document(admin!!)
-                repo.softDelete(doc.id.value)
+        TestDbScope.open().use { db ->
+            repo = db.seed
+            db.seed.shop()
+            admin = db.seed.admin().id
+            val doc = document(admin!!)
+            repo.softDelete(doc.id)
 
-                assertEquals(0, repo.countUncapturedInvoiceDocuments())
-            }
+            assertEquals(0, invoices { countUncapturedDocuments() })
         }
     }
 
@@ -132,22 +123,18 @@ class InvoiceListQueryTest {
     @Test
     fun `a document holding two invoices is captured, not counted twice`() {
         var admin: UUID? = null
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                admin = TestData.createAdmin().id.value
-            },
-        ) {
-            transaction {
-                val doc = document(admin!!)
-                repo.createInvoice(sourceDocumentId = doc.id.value, sellerName = "Metro AG")
-                repo.createInvoice(sourceDocumentId = doc.id.value, sellerName = "Metro AG")
+        TestDbScope.open().use { db ->
+            repo = db.seed
+            db.seed.shop()
+            admin = db.seed.admin().id
+            val doc = document(admin!!)
+            repo.invoice(sourceDocumentId = doc.id, sellerName = "Metro AG")
+            repo.invoice(sourceDocumentId = doc.id, sellerName = "Metro AG")
 
-                assertEquals(0, repo.countUncapturedInvoiceDocuments())
-                assertEquals(0, repo.findUncapturedInvoiceDocuments(50, 0).size)
-                // Both invoices are real and both must be listable.
-                assertEquals(2, repo.countInvoicesByReviewState(reviewed = false))
-            }
+            assertEquals(0, invoices { countUncapturedDocuments() })
+            assertEquals(0, invoices { uncapturedDocuments(50, 0) }.size)
+            // Both invoices are real and both must be listable.
+            assertEquals(2, invoices { countByReviewState(reviewed = false) })
         }
     }
 }

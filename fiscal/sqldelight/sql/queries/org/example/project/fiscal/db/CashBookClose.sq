@@ -1,0 +1,39 @@
+-- Kassenstürze of non-fiscal cash books (cash_book_close). Shared queries: valid on SQLite, PostgreSQL and H2
+-- (PostgreSQL mode); no RETURNING, FOR UPDATE, ON CONFLICT or SELECT *.
+--
+-- period_start/period_end are yyyy-MM-dd TEXT on SQLite (fixed width, so text order is date order); closed_by is the
+-- lower-case canonical uuid text (a UUID on PostgreSQL). idx_cash_book_close_book (cash_book_id, period_end DESC)
+-- serves both reads. The id tie-break keeps two closes sharing a period_end in a fixed order.
+
+-- Every column, in CashBookCloseRecord's order; latest period_end first.
+selectHistoryOfBook:
+SELECT cash_book_close.id, cash_book_close.cash_book_id, cash_book_close.period_start, cash_book_close.period_end,
+       cash_book_close.book_balance, cash_book_close.counted_balance, cash_book_close.difference,
+       cash_book_close.difference_header_id, cash_book_close.closed_by, cash_book_close.closed_at, cash_book_close.notes
+FROM cash_book_close
+WHERE cash_book_close.cash_book_id = :cashBookId
+ORDER BY cash_book_close.period_end DESC, cash_book_close.id DESC;
+
+selectLatestOfBook:
+SELECT cash_book_close.id, cash_book_close.cash_book_id, cash_book_close.period_start, cash_book_close.period_end,
+       cash_book_close.book_balance, cash_book_close.counted_balance, cash_book_close.difference,
+       cash_book_close.difference_header_id, cash_book_close.closed_by, cash_book_close.closed_at, cash_book_close.notes
+FROM cash_book_close
+WHERE cash_book_close.cash_book_id = :cashBookId
+ORDER BY cash_book_close.period_end DESC, cash_book_close.id DESC
+LIMIT 1;
+
+selectById:
+SELECT cash_book_close.id, cash_book_close.cash_book_id, cash_book_close.period_start, cash_book_close.period_end,
+       cash_book_close.book_balance, cash_book_close.counted_balance, cash_book_close.difference,
+       cash_book_close.difference_header_id, cash_book_close.closed_by, cash_book_close.closed_at, cash_book_close.notes
+FROM cash_book_close
+WHERE cash_book_close.id = :id;
+
+-- A Kassensturz; closed_at is the caller's clock (the entity stamped it with currentTimeStamp()). The id is read back
+-- with lastInsertId().
+insert:
+INSERT INTO cash_book_close (cash_book_id, period_start, period_end, book_balance, counted_balance, difference,
+                             difference_header_id, closed_by, closed_at, notes)
+VALUES (:cashBookId, :periodStart, :periodEnd, :bookBalance, :countedBalance, :difference, :differenceHeaderId,
+        :closedBy, :closedAt, :notes);

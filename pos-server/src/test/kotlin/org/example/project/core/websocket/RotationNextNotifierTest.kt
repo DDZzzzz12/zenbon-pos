@@ -7,41 +7,42 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.dto.websocket.NotificationDto
-import org.example.project.features.employee.data.repository.EmployeeInfoRepositoryImpl
-import org.example.project.features.employee.data.repository.EmployeeRepositoryImpl
-import org.example.project.features.employee.data.repository.PermissionGroupRepositoryImpl
-import org.example.project.features.employee.domain.models.Employee
 import org.example.project.features.order.data.service.RotationAssignmentServiceImpl
 import org.example.project.features.order.data.service.RotationNextNotifier
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.joinRotationPool
+import org.example.project.testutils.seed.setRoundRobinAssignment
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.Assertions.assertFalse
 import org.junit.jupiter.api.Assertions.assertNotNull
 import org.junit.jupiter.api.Assertions.assertNull
 import org.junit.jupiter.api.Assertions.assertTrue
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 
 /** The notifier is a process-wide object, so every assertion is relative to a baseline snapshot. */
+@Tag("testdb")
 class RotationNextNotifierTest {
     @AfterEach
     fun tearDown() = NotificationHub.resetForTest()
 
-    private fun install() =
+    private fun TestDbScope.install() =
         RotationNextNotifier.install(
             RotationAssignmentServiceImpl(
-                employeeRepository = EmployeeRepositoryImpl(),
+                employeeRepository = seed.repository(),
                 configManager = ShopConfigurationManager,
-                permissionGroups = PermissionGroupRepositoryImpl(),
-                employeeInfoRepository = EmployeeInfoRepositoryImpl(),
+                permissionGroups = seed.repository(),
+                employeeInfoRepository = seed.repository(),
+                cursor = seed.repository(),
+                tx = engine.transactor,
             ),
         )
 
-    private fun seedPoolEmployee(number: String) {
-        val emp = TestData.createCashier(employeeNumber = number, username = "u_$number")
-        transaction { Employee.findById(emp.id)!!.inRotationPool = true }
+    private fun TestDbScope.seedPoolEmployee(number: String) {
+        val emp = seed.cashier(employeeNumber = number, username = "u_$number")
+        seed.joinRotationPool(emp.id)
     }
 
     private suspend fun observe(): Channel<OutgoingFrame> {
@@ -62,12 +63,12 @@ class RotationNextNotifierTest {
 
     @Test
     fun publishBroadcastsCurrentNextWithIncreasingVersion() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                seedPoolEmployee("001")
-                runBlocking { TestData.setRoundRobinAssignment(true) }
-                install()
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                db.seedPoolEmployee("001")
+                db.seed.setRoundRobinAssignment(true)
+                db.install()
                 runBlocking {
                     val out = observe()
                     val base = RotationNextNotifier.snapshot().version
@@ -80,16 +81,16 @@ class RotationNextNotifierTest {
                     assertEquals("001", got[0].next?.employeeNumber)
                 }
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     @Test
     fun publishWithToggleOffBroadcastsNullNext() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                seedPoolEmployee("001")
-                runBlocking { TestData.setRoundRobinAssignment(false) }
-                install()
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                db.seedPoolEmployee("001")
+                db.seed.setRoundRobinAssignment(false)
+                db.install()
                 runBlocking {
                     val out = observe()
                     RotationNextNotifier.publishCurrent()
@@ -98,16 +99,16 @@ class RotationNextNotifierTest {
                     assertNull(got[0].next)
                 }
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     @Test
     fun concurrentPublishesBroadcastInVersionOrder() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                seedPoolEmployee("001")
-                runBlocking { TestData.setRoundRobinAssignment(true) }
-                install()
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                db.seedPoolEmployee("001")
+                db.seed.setRoundRobinAssignment(true)
+                db.install()
                 runBlocking {
                     val out = observe()
                     coroutineScope {
@@ -119,14 +120,14 @@ class RotationNextNotifierTest {
                     assertEquals(20, versions.toSet().size)
                 }
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     @Test
     fun versionIsSeededFromTheClockSoItSurvivesARestart() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                install()
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                db.install()
                 runBlocking {
                     // A counter starting at 0 would make every post-restart event look older than what a
                     // client already holds. Seeded from boot time, it is past any 2020 epoch millisecond.
@@ -134,16 +135,16 @@ class RotationNextNotifierTest {
                     assertTrue(version > EPOCH_2020_MILLIS, "version $version was not seeded from the clock")
                 }
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     @Test
     fun snapshotDoesNotBumpVersion() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                seedPoolEmployee("001")
-                runBlocking { TestData.setRoundRobinAssignment(true) }
-                install()
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                db.seedPoolEmployee("001")
+                db.seed.setRoundRobinAssignment(true)
+                db.install()
                 runBlocking {
                     val a = RotationNextNotifier.snapshot()
                     val b = RotationNextNotifier.snapshot()
@@ -151,17 +152,17 @@ class RotationNextNotifierTest {
                     assertNotNull(a.next)
                 }
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     @Test
     fun snapshotAndPublishAgree() =
-        testApp(
-            setupData = {
-                TestData.createShopInfo()
-                seedPoolEmployee("001")
-                seedPoolEmployee("002")
-                runBlocking { TestData.setRoundRobinAssignment(true) }
-                install()
+        testDbApp(
+            setupData = { db ->
+                db.seed.shop()
+                db.seedPoolEmployee("001")
+                db.seedPoolEmployee("002")
+                db.seed.setRoundRobinAssignment(true)
+                db.install()
                 runBlocking {
                     val out = observe()
                     RotationNextNotifier.publishCurrent()
@@ -172,7 +173,7 @@ class RotationNextNotifierTest {
                     assertFalse(last.isSnapshot)
                 }
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     private companion object {
         const val EPOCH_2020_MILLIS = 1_577_836_800_000L

@@ -1,19 +1,17 @@
 package org.example.project.features.kassenbuch.data.service
 
 import io.ktor.http.HttpStatusCode
+import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.enums.zBon.TipPayoutMethod
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.employee.domain.models.Employee
-import org.example.project.features.kassenbuch.domain.repository.KassenbuchRepository
-import org.example.project.features.kassenbuch.domain.service.KassenbuchDocuments
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.zBon.database.tables.EmployeeTipPayoutTable
-import org.example.project.features.zBon.domain.models.ZBon
+import org.example.project.features.employee.domain.models.EmployeeRecord
+import org.example.project.features.employee.domain.repository.EmployeeRepository
+import org.example.project.features.kassenbuch.domain.repository.CashBookRecordRepository
+import org.example.project.features.zBon.domain.models.NewEmployeeTipPayout
+import org.example.project.features.zBon.domain.repository.EmployeeTipPayoutRepository
 import org.example.project.features.zBon.mapper.zBonDisplayName
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.insertAndGetId
 import java.math.BigDecimal
 import java.util.UUID
 
@@ -21,7 +19,7 @@ import java.util.UUID
  * Books the employee-tip payouts of a [ClosingTipPayoutPlan] INSIDE the Z-Bon's own transaction (F58).
  *
  * **Atomicity.** `ZBonServiceImpl.createReport` calls [book] inside its phase-1 transaction, which
- * holds `pg_advisory_xact_lock(1)` — the lock every Kassenbuch write and every closing takes first.
+ * holds `FiscalLocks.CASH_LEDGER` — the lock every Kassenbuch write and every closing takes first.
  * The withdrawal entries, their Eigenbelege' document rows, the `employee_tip_payout` link rows and
  * the closing itself therefore commit together or not at all: a closing refused or failing after the
  * payouts were booked rolls them back with it, and a payout can never sit in the book without the
@@ -37,10 +35,21 @@ import java.util.UUID
  * payout pays, exactly as for a payout after the closing. Which closing BOOKED the entry is the
  * header's own `zbon_id`, set by the closing's sweep: equal for an in-closing payout, the following
  * closing for one after it. So the model needs no new column.
+ *
+ * **Records inside the closing's transaction.** The entries (through [InClosingEntryWriter]), their links and the
+ * `employee_tip_payout` rows are written on records inside the closing's write transaction; the recipient and the
+ * Beleg-Nr are read on records too. Every row written is new (the closing's sweep loads the entries afterwards).
+ *
+ * **Eigenbelege.** Rendered before the closing's transaction, from the closing's forecast (lead ruling 6, (A″)); a
+ * payout only takes its document from the [InClosingEigenbelege] port, which records the row at this point. So [book]
+ * is non-suspend and writes no file.
  */
 internal class ClosingTipPayoutBooker(
-    private val kassenbuchRepository: KassenbuchRepository,
-    private val documents: KassenbuchDocuments,
+    private val writer: KassenbuchEntryWriter,
+    private val links: KassenbuchDocumentLinks,
+    private val books: CashBookRecordRepository,
+    private val payouts: EmployeeTipPayoutRepository,
+    private val employees: EmployeeRepository,
 ) {
     /** One payout booked in the closing, PENDING until phase 2 signs it. */
     data class Booked(
@@ -63,11 +72,14 @@ internal class ClosingTipPayoutBooker(
 
     /** What [book] needs from the closing — all of it resolved inside the closing's transaction. */
     data class Closing(
-        val report: ZBon,
-        val shop: ShopInfo,
-        val operator: Employee,
+        val zBonId: Long,
+        val zbonNummer: Long,
+        val shopId: Long,
+        val operatorId: UUID,
         val fiscalBookId: Long,
         val belegDatum: String,
+        /** The closing's one booking instant: every number it issues is of this instant's month. */
+        val at: LocalDateTime,
     )
 
     /**
@@ -76,10 +88,11 @@ internal class ClosingTipPayoutBooker(
      * already checked against the closing's own bills, and the drawer already checked to cover
      * [ClosingTipPayoutPlan.cashTotal] (the Kassenminus guard).
      */
-    suspend fun book(
+    fun book(
         plan: ClosingTipPayoutPlan,
         closing: Closing,
-    ): List<Booked> = plan.cashPayouts.map { bookOne(it, closing) }
+        eigenbelege: InClosingEigenbelege,
+    ): List<Booked> = plan.cashPayouts.map { bookOne(it, closing, eigenbelege) }
 
     /**
      * Records every BANK_PAYROLL payout of [plan] (F59, option C): one `employee_tip_payout` row each,
@@ -91,42 +104,40 @@ internal class ClosingTipPayoutBooker(
         closing: Closing,
     ): List<Settled> =
         plan.bankPayrollSettlements.map { payout ->
-            val recipient =
-                Employee.findById(payout.employeeId)
-                    ?: throw PosException(PosErrorCode.EMPLOYEE_NOT_FOUND, HttpStatusCode.NotFound, "Employee not found: ${payout.employeeId}")
+            val recipient = recipientOf(payout)
             val id =
-                EmployeeTipPayoutTable.insertAndGetId {
-                    it[EmployeeTipPayoutTable.zBonId] = closing.report.id.value
-                    it[EmployeeTipPayoutTable.employeeId] = payout.employeeId
-                    it[EmployeeTipPayoutTable.kassenbuchHeaderId] = null
-                    it[EmployeeTipPayoutTable.method] = TipPayoutMethod.BANK_PAYROLL
-                    it[EmployeeTipPayoutTable.amount] = payout.amount
-                    it[EmployeeTipPayoutTable.createdByEmployeeId] = closing.operator.id.value
-                    it[EmployeeTipPayoutTable.createdAt] = currentTimeStamp()
-                }
-            Settled(payout.employeeId, recipient.zBonDisplayName(), payout.amount, id.value)
+                payouts.insert(
+                    NewEmployeeTipPayout(
+                        zBonId = closing.zBonId,
+                        employeeId = payout.employeeId,
+                        kassenbuchHeaderId = null,
+                        method = TipPayoutMethod.BANK_PAYROLL,
+                        amount = payout.amount,
+                        createdBy = closing.operatorId,
+                        createdAt = currentTimeStamp(),
+                        reversesPayoutId = null,
+                    ),
+                )
+            Settled(payout.employeeId, recipient.zBonDisplayName(), payout.amount, id)
         }
 
-    private suspend fun bookOne(
+    private fun bookOne(
         payout: ClosingTipPayoutPlan.Payout,
         closing: Closing,
+        eigenbelege: InClosingEigenbelege,
     ): Booked {
-        val recipient =
-            Employee.findById(payout.employeeId)
-                ?: throw PosException(PosErrorCode.EMPLOYEE_NOT_FOUND, HttpStatusCode.NotFound, "Employee not found: ${payout.employeeId}")
-        val recipientName = recipient.zBonDisplayName()
-        val belegNr = kassenbuchRepository.getNextBelegNr(closing.shop, closing.fiscalBookId)
-        val description =
-            "Auszahlung Trinkgeld (Arbeitnehmer) an $recipientName im Kassenabschluss Z-Bon Nr. ${closing.report.zbonNummer}"
+        val recipientName = recipientOf(payout).zBonDisplayName()
+        val belegNr = writer.nextBelegNr(closing.fiscalBookId, closing.at)
+        val description = descriptionOf(recipientName, closing.zbonNummer)
         val eigenbeleg =
-            EmployeeTipPayoutEntry.eigenbeleg(
-                documents = documents,
-                belegNr = belegNr,
-                belegDatum = closing.belegDatum,
-                amount = payout.amount,
-                description = description,
-                operatorId = closing.operator.id.value,
-            )
+            EmployeeTipPayoutEntry
+                .eigenbeleg(
+                    belegNr = belegNr,
+                    belegDatum = closing.belegDatum,
+                    amount = payout.amount,
+                    description = description,
+                    operatorId = closing.operatorId,
+                ).let(eigenbelege::documentFor)
         val request =
             EmployeeTipPayoutEntry
                 .request(
@@ -138,34 +149,57 @@ internal class ClosingTipPayoutBooker(
                 ).copy(cashBookId = closing.fiscalBookId)
         val written =
             InClosingEntryWriter.write(
-                kassenbuchRepository = kassenbuchRepository,
-                shop = closing.shop,
-                operator = closing.operator,
+                writer = writer,
+                links = links,
+                books = books,
+                shopId = closing.shopId,
+                operatorId = closing.operatorId,
                 request = request,
                 belegNr = belegNr,
                 systemLineKinds = EmployeeTipPayoutEntry.systemLineKinds,
             )
         val header = written.header
 
-        EmployeeTipPayoutTable.insert {
-            it[EmployeeTipPayoutTable.zBonId] = closing.report.id.value
-            it[EmployeeTipPayoutTable.employeeId] = payout.employeeId
-            it[EmployeeTipPayoutTable.kassenbuchHeaderId] = header.id.value
-            it[EmployeeTipPayoutTable.method] = TipPayoutMethod.CASH
-            it[EmployeeTipPayoutTable.amount] = payout.amount
-            it[EmployeeTipPayoutTable.createdByEmployeeId] = closing.operator.id.value
-            it[EmployeeTipPayoutTable.createdAt] = currentTimeStamp()
-        }
+        payouts.insert(
+            NewEmployeeTipPayout(
+                zBonId = closing.zBonId,
+                employeeId = payout.employeeId,
+                kassenbuchHeaderId = header.id,
+                method = TipPayoutMethod.CASH,
+                amount = payout.amount,
+                createdBy = closing.operatorId,
+                createdAt = currentTimeStamp(),
+                reversesPayoutId = null,
+            ),
+        )
 
         val payload = written.payload
         return Booked(
             employeeId = payout.employeeId,
             recipientName = recipientName,
             amount = payout.amount,
-            headerId = header.id.value,
+            headerId = header.id,
             belegNr = belegNr,
             processType = payload.processType,
             processData = payload.processData,
         )
+    }
+
+    private fun recipientOf(payout: ClosingTipPayoutPlan.Payout): EmployeeRecord = recipientOf(employees, payout)
+
+    companion object {
+        /** The payout's Eigenbeleg description (and, cut at a word boundary to 120 characters, its `nachricht`): one spelling for the booker and the forecast. */
+        fun descriptionOf(
+            recipientName: String,
+            zbonNummer: Long,
+        ): String = "Auszahlung Trinkgeld (Arbeitnehmer) an $recipientName im Kassenabschluss Z-Bon Nr. $zbonNummer"
+
+        /** The recipient of [payout]; 404 `EMPLOYEE_NOT_FOUND` when there is none. The booker's and the forecast's one lookup. */
+        fun recipientOf(
+            employees: EmployeeRepository,
+            payout: ClosingTipPayoutPlan.Payout,
+        ): EmployeeRecord =
+            employees.getEmployeeById(payout.employeeId)
+                ?: throw PosException(PosErrorCode.EMPLOYEE_NOT_FOUND, HttpStatusCode.NotFound, "Employee not found: ${payout.employeeId}")
     }
 }

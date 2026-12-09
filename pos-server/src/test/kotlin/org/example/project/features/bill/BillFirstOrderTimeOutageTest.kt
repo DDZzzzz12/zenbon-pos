@@ -2,19 +2,21 @@ package org.example.project.features.bill
 
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.toInstant
-import org.example.project.core.domain.enums.order.OrderStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.bill.mapper.getFirstOrderTseStartTime
-import org.example.project.features.order.domain.models.Orders
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.tse.domain.models.TseTransaction
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.core.domain.enums.setup.TseMode
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.sales.BillRow
+import org.example.project.testutils.seed.sales.TseTransactionRow
+import org.example.project.testutils.seed.sales.firstOrderTseStartTime
+import org.example.project.testutils.seed.sales.historicBill
+import org.example.project.testutils.seed.sales.historicOrder
+import org.example.project.testutils.seed.sales.sessionOwner
+import org.example.project.testutils.seed.sales.tseTransactionRow
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.getTimeZone
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import java.math.BigDecimal
+import java.util.UUID
 import kotlin.test.assertEquals
 
 /**
@@ -41,137 +43,109 @@ import kotlin.test.assertEquals
  * Resolve it from ALL orders, then prefer that order's TSE start time and fall back to the till's
  * own capture time. A slightly-off timestamp on the Beleg is a far smaller problem than a
  * confidently wrong one or a missing one.
+ *
+ * On TestDb (step 5 S4e): the orders, their TSE rows and the bill are rows of the row builder (chosen times); the
+ * first-order pick is the record twin of the H2 entity helper (`firstOrderTseStartTime`, over
+ * `BillTseParts.firstOrderStart`).
  */
+@Tag("testdb")
 @DisplayName("First-order disclosure survives a TSE outage (M9 / Tz. 2.7.2)")
 class BillFirstOrderTimeOutageTest {
     private val firstOrderAt = LocalDateTime(2026, 7, 15, 18, 20, 0)
     private val secondOrderAt = LocalDateTime(2026, 7, 15, 19, 5, 0)
     private val secondOrderSignedAt = 1_784_000_000L
 
+    /** A Bestellung-V1 TSE row as the H2 entity left it: number [number], start timestamp only, mode SIMULATION. */
+    private fun TestSeed.orderSignature(number: Long): Long =
+        tseTransactionRow(
+            TseTransactionRow(
+                serial = null,
+                number = number,
+                processType = "Bestellung-V1",
+                mode = TseMode.SIMULATION,
+                tseStartTimestamp = secondOrderSignedAt,
+            ),
+        )
+
     @Test
     fun `an unsigned first order is still the first order`() =
-        testApp(
-            setupData = {
-                val tws = TestData.createTableWithSession("M9A")
+        testDbApp(
+            setupData = { db ->
+                val seed = db.seed
+                val tws = seed.tableWithSession("M9A")
+                val employee = seed.sessionOwner(tws.sessionId)
 
-                val billId =
-                    transaction {
-                        val session = TableSession.findById(tws.session.id)!!
-                        val employee = session.employeeId
+                // TSE was down: entered, never signed.
+                seed.order(tws.sessionId, employee, firstOrderAt, "M9A-1", null)
 
-                        // TSE was down: entered, never signed.
-                        order(session, employee, firstOrderAt, "M9A-1", null)
+                // TSE recovered before the second round.
+                val signed = seed.orderSignature(7L)
+                seed.order(tws.sessionId, employee, secondOrderAt, "M9A-2", signed)
 
-                        // TSE recovered before the second round.
-                        val signed =
-                            TseTransaction.new {
-                                this.transactionNumber = 7L
-                                this.processType = "Bestellung-V1"
-                                this.tseStartTimestamp = secondOrderSignedAt
-                            }
-                        order(session, employee, secondOrderAt, "M9A-2", signed)
+                val billId = seed.bill(tws.sessionId, employee, "M9A-BILL")
 
-                        bill(session, employee, "M9A-BILL")
-                    }
-
-                transaction {
-                    assertEquals(
-                        firstOrderAt.toInstant(getTimeZone()).epochSeconds,
-                        Bill.findById(billId)!!.getFirstOrderTseStartTime(),
-                        "the 18:20 order started this Vorgang. Skipping it because the TSE happened to " +
-                            "be down and printing the 19:05 signature instead tells the auditor " +
-                            "ordering began 45 minutes later than it did.",
-                    )
-                }
+                assertEquals(
+                    firstOrderAt.toInstant(getTimeZone()).epochSeconds,
+                    seed.firstOrderTseStartTime(billId),
+                    "the 18:20 order started this Vorgang. Skipping it because the TSE happened to " +
+                        "be down and printing the 19:05 signature instead tells the auditor " +
+                        "ordering began 45 minutes later than it did.",
+                )
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     @Test
     fun `no order signed at all still discloses when ordering began`() =
-        testApp(
-            setupData = {
-                val tws = TestData.createTableWithSession("M9B")
+        testDbApp(
+            setupData = { db ->
+                val seed = db.seed
+                val tws = seed.tableWithSession("M9B")
+                val employee = seed.sessionOwner(tws.sessionId)
+                seed.order(tws.sessionId, employee, firstOrderAt, "M9B-1", null)
+                seed.order(tws.sessionId, employee, secondOrderAt, "M9B-2", null)
+                val billId = seed.bill(tws.sessionId, employee, "M9B-BILL")
 
-                val billId =
-                    transaction {
-                        val session = TableSession.findById(tws.session.id)!!
-                        val employee = session.employeeId
-                        order(session, employee, firstOrderAt, "M9B-1", null)
-                        order(session, employee, secondOrderAt, "M9B-2", null)
-                        bill(session, employee, "M9B-BILL")
-                    }
-
-                transaction {
-                    assertEquals(
-                        firstOrderAt.toInstant(getTimeZone()).epochSeconds,
-                        Bill.findById(billId)!!.getFirstOrderTseStartTime(),
-                        "returning null drops the line from the Beleg entirely, so the Tz. 2.7.2 " +
-                            "precondition goes unmet while the relief is still relied on. The capture " +
-                            "time is known — it must be disclosed.",
-                    )
-                }
+                assertEquals(
+                    firstOrderAt.toInstant(getTimeZone()).epochSeconds,
+                    seed.firstOrderTseStartTime(billId),
+                    "returning null drops the line from the Beleg entirely, so the Tz. 2.7.2 " +
+                        "precondition goes unmet while the relief is still relied on. The capture " +
+                        "time is known — it must be disclosed.",
+                )
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
     /** A signed first order must still win: the TSE time stays authoritative when it exists. */
     @Test
     fun `a signed first order still reports its TSE start time`() =
-        testApp(
-            setupData = {
-                val tws = TestData.createTableWithSession("M9C")
+        testDbApp(
+            setupData = { db ->
+                val seed = db.seed
+                val tws = seed.tableWithSession("M9C")
+                val employee = seed.sessionOwner(tws.sessionId)
+                val signed = seed.orderSignature(9L)
+                seed.order(tws.sessionId, employee, firstOrderAt, "M9C-1", signed)
+                val billId = seed.bill(tws.sessionId, employee, "M9C-BILL")
 
-                val billId =
-                    transaction {
-                        val session = TableSession.findById(tws.session.id)!!
-                        val employee = session.employeeId
-                        val signed =
-                            TseTransaction.new {
-                                this.transactionNumber = 9L
-                                this.processType = "Bestellung-V1"
-                                this.tseStartTimestamp = secondOrderSignedAt
-                            }
-                        order(session, employee, firstOrderAt, "M9C-1", signed)
-                        bill(session, employee, "M9C-BILL")
-                    }
-
-                transaction {
-                    assertEquals(
-                        secondOrderSignedAt,
-                        Bill.findById(billId)!!.getFirstOrderTseStartTime(),
-                        "the fallback must not displace a real TSE timestamp",
-                    )
-                }
+                assertEquals(
+                    secondOrderSignedAt,
+                    seed.firstOrderTseStartTime(billId),
+                    "the fallback must not displace a real TSE timestamp",
+                )
             },
-        ) { _ -> }
+        ) { _, _ -> }
 
-    private fun order(
-        session: TableSession,
-        employee: org.example.project.features.employee.domain.models.Employee,
+    private fun TestSeed.order(
+        sessionId: Long,
+        employee: UUID,
         at: LocalDateTime,
         number: String,
-        tse: TseTransaction?,
-    ) = Orders.new {
-        this.orderNumber = number
-        this.employee = employee
-        this.tableSession = session
-        this.orderTime = at
-        this.orderTotal = BigDecimal("10.0000")
-        this.orderStatus = OrderStatus.CONFIRMED
-        this.tseTransaction = tse
-    }
+        tse: Long?,
+    ) = historicOrder(sessionId, employee, number, at, "10.0000", tseTransactionId = tse)
 
-    private fun bill(
-        session: TableSession,
-        employee: org.example.project.features.employee.domain.models.Employee,
+    private fun TestSeed.bill(
+        sessionId: Long,
+        employee: UUID,
         number: String,
-    ) = Bill
-        .new {
-            this.employeeId = employee
-            this.tableSession = session
-            this.billNumber = number
-            this.billAmount = BigDecimal("20.0000")
-            this.paidAmount = BigDecimal("20.0000")
-            this.startTime = firstOrderAt
-            this.endTime = secondOrderAt
-        }.id.value
+    ) = historicBill(BillRow(employee, sessionId, number, "20.0000", "20.0000", firstOrderAt, secondOrderAt))
 }

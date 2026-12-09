@@ -1,26 +1,21 @@
 package org.example.project.features.zBon.domain
 
+import kotlinx.datetime.LocalDateTime
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.contentOrNull
 import org.example.project.BuildConfig
 import org.example.project.core.domain.dto.setup.ShopConfigurationDto
+import org.example.project.features.setup.data.repository.ConfigurationRepository
 import org.example.project.features.setup.database.tables.ConfigKey
-import org.example.project.features.setup.database.tables.ShopConfigurationTable
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.zBon.database.tables.ZBonStammTerminalTable
-import org.example.project.features.zBon.database.tables.ZBonTable
-import org.example.project.features.zBon.domain.models.ZBon
-import org.example.project.features.zBon.domain.models.ZBonStammTerminal
+import org.example.project.features.setup.domain.repository.ShopInfoRepository
+import org.example.project.features.terminal.domain.models.TerminalRecord
+import org.example.project.features.terminal.domain.repository.TerminalRepository
+import org.example.project.features.zBon.domain.models.NewZBonStammTerminal
+import org.example.project.features.zBon.domain.models.ZBonKassenStammdaten
+import org.example.project.features.zBon.domain.models.ZBonRecord
+import org.example.project.features.zBon.domain.models.ZBonStammTerminalRecord
+import org.example.project.features.zBon.domain.repository.ZBonRecordRepository
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.core.and
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.core.isNull
-import org.jetbrains.exposed.v1.jdbc.deleteWhere
-import org.jetbrains.exposed.v1.jdbc.selectAll
 import org.slf4j.LoggerFactory
 
 /**
@@ -84,6 +79,14 @@ object KassenStammdatenSnapshot {
         val swVersion: String?,
     )
 
+    /** The record sources of the freeze paths and the record [terminalsFor]; each runs in the caller's transaction. */
+    data class Sources(
+        val config: ConfigurationRepository,
+        val shops: ShopInfoRepository,
+        val zBons: ZBonRecordRepository,
+        val terminals: TerminalRepository,
+    )
+
     /**
      * The live resolution: the configured Kassenmeldung values, with the historical `ifBlank`
      * fallbacks. **One definition** — used both when writing a snapshot and when a pre-snapshot
@@ -106,7 +109,7 @@ object KassenStammdatenSnapshot {
      * renders exactly the bytes that closing already exported.
      */
     fun resolveFor(
-        zBon: ZBon,
+        zBon: ZBonRecord,
         config: ShopConfigurationDto.KassenMeldungConfigDto,
     ): ResolvedKasse {
         if (zBon.stammKasseSnapshotAt == null) return resolveLive(config)
@@ -121,69 +124,45 @@ object KassenStammdatenSnapshot {
 
     /**
      * Resolves the Stamm_Terminals rows for [zBon]: the terminals captured at closing time when a
-     * snapshot exists — **including the empty set** — else the live `terminals` table.
-     *
-     * Requires an ambient Exposed transaction.
+     * snapshot exists — **including the empty set** — else the live `terminals` table, read through [sources].
      */
-    fun terminalsFor(zBon: ZBon): List<ResolvedTerminal> {
-        if (zBon.stammKasseSnapshotAt == null) return liveTerminals()
-        return zBon.stammTerminals
-            .sortedBy { it.id.value }
-            .map {
-                ResolvedTerminal(
-                    terminalId = it.terminalId,
-                    brand = it.terminalBrand,
-                    modell = it.terminalModell,
-                    seriennr = it.terminalSeriennr,
-                    swBrand = it.terminalSwBrand,
-                    swVersion = it.terminalSwVersion,
-                )
-            }
+    fun terminalsFor(
+        zBon: ZBonRecord,
+        sources: Sources,
+    ): List<ResolvedTerminal> {
+        if (zBon.stammKasseSnapshotAt == null) return liveTerminals(sources.terminals)
+        return sources.zBons.stammTerminalsOf(zBon.id).map { it.resolved() }
     }
 
     /**
-     * Copies the CURRENT cash-register Stammdaten onto [zBon] — the Kassenmeldung config plus the
-     * terminals that exist right now.
-     *
-     * Requires an ambient Exposed transaction. Callers are responsible for having established that
-     * [zBon] carries no snapshot yet; existing child rows are cleared so a re-application cannot
-     * duplicate them.
+     * The closing's cash-register snapshot values for shop [shopId]: the live Kassenmeldung resolution, stamped
+     * [snapshotAt].
      */
-    fun applyTo(
-        zBon: ZBon,
+    fun kassenFor(
         shopId: Long,
-    ) {
-        val resolved = resolveLive(loadKassenConfig(shopId))
-        zBon.stammKasseBrand = resolved.brand
-        zBon.stammKasseModell = resolved.modell
-        zBon.stammKasseSwBrand = resolved.swBrand
-        zBon.stammKasseSwVersion = resolved.swVersion
+        config: ConfigurationRepository,
+        snapshotAt: LocalDateTime,
+    ): ZBonKassenStammdaten = resolveLive(loadKassenConfig(config, shopId)).toSnapshot(snapshotAt)
 
-        ZBonStammTerminalTable.deleteWhere { ZBonStammTerminalTable.zBonId eq zBon.id }
-        liveTerminals().forEach { t ->
-            ZBonStammTerminal.new {
-                this.zBon = zBon
-                this.terminalId = t.terminalId
-                this.terminalBrand = t.brand
-                this.terminalModell = t.modell
-                this.terminalSeriennr = t.seriennr
-                this.terminalSwBrand = t.swBrand
-                this.terminalSwVersion = t.swVersion
-            }
+    /** The closing's snapshot terminal rows: every live terminal, in id order, in export form. */
+    fun terminalRows(terminals: TerminalRepository): List<NewZBonStammTerminal> =
+        liveTerminals(terminals).map {
+            NewZBonStammTerminal(
+                terminalId = it.terminalId,
+                terminalBrand = it.brand,
+                terminalModell = it.modell,
+                terminalSeriennr = it.seriennr,
+                terminalSwBrand = it.swBrand,
+                terminalSwVersion = it.swVersion,
+            )
         }
-
-        // Set LAST: it is the all-or-nothing discriminator for the whole group, so it must not be
-        // observable before the values it vouches for exist (finding D3 — no "partially
-        // snapshotted" state). Written per row, never as a column default (KABS-1).
-        zBon.stammKasseSnapshotAt = currentTimeStamp()
-    }
 
     /**
      * Freeze-on-rewrite. Stamps the CURRENT — i.e. **pre-rewrite** — cash-register Stammdaten onto
      * every closing that still carries no snapshot, and returns how many were frozen.
      *
-     * Requires an ambient Exposed transaction, and **must be called BEFORE
-     * [KassenSwVersionSync] writes [newSwVersion]**.
+     * Runs in the caller's transaction, and **must be called BEFORE [KassenSwVersionSync] writes
+     * [newSwVersion]**.
      *
      * Why this exists: closings taken before round-7 C3 have no snapshot and render through the
      * live-row fallback — which is exactly the bytes they have been exporting all along. The
@@ -205,26 +184,24 @@ object KassenStammdatenSnapshot {
      *
      * A shop with no `KASSEN_MELDUNG_CONFIG` row at all is skipped, and that is equivalent to
      * running: with no config the resolution falls through to `BuildConfig.APP_VERSION`, i.e. to
-     * [newSwVersion] itself, so there is no old value to preserve.
+     * [newSwVersion] itself, so there is no old value to preserve. The shops are visited in id order.
      */
-    fun freezeUnsnapshottedClosings(newSwVersion: String): Int {
+    fun freezeUnsnapshottedClosings(
+        newSwVersion: String,
+        sources: Sources,
+    ): Int {
         var frozen = 0
-        ShopConfigurationTable
-            .selectAll()
-            .where {
-                (ShopConfigurationTable.key eq ConfigKey.KASSEN_MELDUNG_CONFIG.key)
-            }.map { it[ShopConfigurationTable.shopId].value }
-            .distinct()
+        sources.shops
+            .findAll()
+            .map { it.shopId }
+            .sorted()
+            .filter { shopId -> sources.config.getSettingAsString(shopId, ConfigKey.KASSEN_MELDUNG_CONFIG.key) != null }
             .forEach { shopId ->
-                val current = loadKassenConfig(shopId)
-                if (resolveLive(current).swVersion == newSwVersion) return@forEach
+                val current = resolveLive(loadKassenConfig(sources.config, shopId))
+                if (current.swVersion == newSwVersion) return@forEach
 
-                val pending =
-                    ZBon
-                        .find {
-                            (ZBonTable.shopInfoId eq shopId) and ZBonTable.stammKasseSnapshotAt.isNull()
-                        }.toList()
-                pending.forEach { applyTo(it, shopId) }
+                val pending = sources.zBons.withoutKassenStammdatenOfShop(shopId)
+                pending.forEach { freeze(it, current, sources) }
                 frozen += pending.size
             }
         if (frozen > 0) {
@@ -243,8 +220,8 @@ object KassenStammdatenSnapshot {
      * cash-register Stammdaten onto every closing that still carries no snapshot, and returns how
      * many were frozen.
      *
-     * Requires an ambient Exposed transaction, and **must be called BEFORE a terminal's master data
-     * is written** (`TerminalServiceImpl.recordReportedSwVersion`).
+     * Runs in the caller's transaction, and **must be called BEFORE a terminal's master data is
+     * written** (`TerminalServiceImpl.recordReportedSwVersion`).
      *
      * The sibling of [freezeUnsnapshottedClosings] for the other live source: a closing without a
      * snapshot renders `slaves.csv` from the live `terminals` table ([terminalsFor]), so moving a
@@ -256,9 +233,13 @@ object KassenStammdatenSnapshot {
      * The caller invokes it only when a value is actually about to change — the same "no change, no
      * freeze" rule. **A non-null snapshot is never touched.**
      */
-    fun freezeUnsnapshottedClosingsBeforeTerminalRewrite(): Int {
-        val pending = ZBon.find { ZBonTable.stammKasseSnapshotAt.isNull() }.toList()
-        pending.forEach { applyTo(it, it.shopInfo.id.value) }
+    fun freezeUnsnapshottedClosingsBeforeTerminalRewrite(sources: Sources): Int {
+        val pending = sources.zBons.withoutKassenStammdaten()
+        val kasseOfShop = mutableMapOf<Long, ResolvedKasse>()
+        pending.forEach { zBon ->
+            val kasse = kasseOfShop.getOrPut(zBon.shopInfoId) { resolveLive(loadKassenConfig(sources.config, zBon.shopInfoId)) }
+            freeze(zBon.id, kasse, sources)
+        }
         if (pending.isNotEmpty()) {
             logger.info(
                 "KassenStammdatenSnapshot: froze the pre-rewrite Stamm_Kassen/Stamm_Terminals onto " +
@@ -270,31 +251,38 @@ object KassenStammdatenSnapshot {
     }
 
     /**
-     * Reads `KASSEN_MELDUNG_CONFIG` in the ambient transaction.
-     *
-     * Mirrors `ConfigurationRepository.getSettingAsString` (JSONB → string) without needing its
-     * suspend surface, so the non-suspend `ZBonRepositoryImpl.createReport` can snapshot inline.
-     * An absent or undecodable row yields the defaults — the same register-sanctioned fallback the
-     * export applies (round-3 STAM-5); this path only decides which values get FROZEN, and the
-     * export's own hard failure on an undecodable config still stands.
+     * Freezes [kasse] and the live terminals onto closing [zBonId], as a closing's opening snapshots them: the
+     * terminal rows first, then the columns with the discriminator, read from the clock once for this closing.
      */
-    private fun loadKassenConfig(shopId: Long): ShopConfigurationDto.KassenMeldungConfigDto {
-        val raw =
-            ShopConfigurationTable
-                .selectAll()
-                .where {
-                    (ShopConfigurationTable.shopId eq shopId) and
-                        (ShopConfigurationTable.key eq ConfigKey.KASSEN_MELDUNG_CONFIG.key)
-                }.singleOrNull()
-                ?.get(ShopConfigurationTable.value)
-                ?.let { element ->
-                    when (element) {
-                        is JsonPrimitive -> element.contentOrNull ?: element.toString()
-                        is JsonObject, is JsonArray -> element.toString()
-                    }
-                }
-                ?: return ShopConfigurationDto.KassenMeldungConfigDto()
+    private fun freeze(
+        zBonId: Long,
+        kasse: ResolvedKasse,
+        sources: Sources,
+    ) {
+        sources.zBons.deleteStammTerminals(zBonId)
+        sources.zBons.insertStammTerminals(zBonId, terminalRows(sources.terminals))
+        sources.zBons.fillKassenStammdaten(listOf(zBonId), kasse.toSnapshot(currentTimeStamp()))
+    }
 
+    private fun ResolvedKasse.toSnapshot(snapshotAt: LocalDateTime) =
+        ZBonKassenStammdaten(snapshotAt = snapshotAt, brand = brand, modell = modell, swBrand = swBrand, swVersion = swVersion)
+
+    /**
+     * Shop [shopId]'s Kassenmeldung config through [config] (`getSettingAsString` unwraps the JSONB value to a string).
+     * An absent or undecodable row yields the defaults — the same register-sanctioned fallback the export applies
+     * (round-3 STAM-5); this path only decides which values get FROZEN, and the export's own hard failure on an
+     * undecodable config still stands.
+     */
+    private fun loadKassenConfig(
+        config: ConfigurationRepository,
+        shopId: Long,
+    ): ShopConfigurationDto.KassenMeldungConfigDto = decodeKassenConfig(config.getSettingAsString(shopId, ConfigKey.KASSEN_MELDUNG_CONFIG.key), shopId)
+
+    private fun decodeKassenConfig(
+        raw: String?,
+        shopId: Long,
+    ): ShopConfigurationDto.KassenMeldungConfigDto {
+        if (raw == null) return ShopConfigurationDto.KassenMeldungConfigDto()
         return try {
             json.decodeFromString<ShopConfigurationDto.KassenMeldungConfigDto>(raw)
         } catch (e: SerializationException) {
@@ -304,20 +292,30 @@ object KassenStammdatenSnapshot {
     }
 
     /**
-     * The live terminal set, read exactly as the export used to read it (`Terminal.all()` —
-     * unfiltered by `isActive` and by shop, see the note in `DsfinvkExportServiceImpl`). Kept
+     * The live terminal set, read exactly as the export used to read it (every terminal of every
+     * shop, unfiltered by `isActive`, in id order — see the note in `DsfinvkExportServiceImpl`). Kept
      * identical on purpose: the snapshot must capture what the fallback would have emitted, or
      * introducing it would itself change the bytes.
      */
-    private fun liveTerminals(): List<ResolvedTerminal> =
-        Terminal.all().sortedBy { it.id.value }.map {
-            ResolvedTerminal(
-                terminalId = it.clientId,
-                brand = it.terminalBrand,
-                modell = it.terminalModel,
-                seriennr = it.terminalSerialNr,
-                swBrand = it.terminalSwBrand,
-                swVersion = it.terminalSwVersion,
-            )
-        }
+    private fun liveTerminals(terminals: TerminalRepository): List<ResolvedTerminal> = terminals.getAll().map { it.resolvedLive() }
+
+    private fun TerminalRecord.resolvedLive() =
+        ResolvedTerminal(
+            terminalId = clientId,
+            brand = terminalBrand,
+            modell = terminalModel,
+            seriennr = terminalSerialNr,
+            swBrand = terminalSwBrand,
+            swVersion = terminalSwVersion,
+        )
+
+    private fun ZBonStammTerminalRecord.resolved() =
+        ResolvedTerminal(
+            terminalId = terminalId,
+            brand = terminalBrand,
+            modell = terminalModell,
+            seriennr = terminalSeriennr,
+            swBrand = terminalSwBrand,
+            swVersion = terminalSwVersion,
+        )
 }

@@ -7,22 +7,19 @@ import kotlinx.datetime.minus
 import kotlinx.datetime.plus
 import org.example.project.core.domain.dto.bill.BillDto
 import org.example.project.core.domain.dto.payment.PaymentDto
-import org.example.project.core.domain.enums.bill.TipRecipient
 import org.example.project.core.domain.enums.setup.TseMode
 import org.example.project.core.websocket.NotificationHub
-import org.example.project.features.bill.RebookFixture
-import org.example.project.features.bill.RebookFixture.SaleSpec
-import org.example.project.features.bill.RebookFixture.Tender
 import org.example.project.features.bill.data.service.BillNumberTracker
-import org.example.project.features.bill.data.service.MapperBillSummaries
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.statistics.data.repository.StatisticsRepositoryImpl
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.SeededRebookSales
+import org.example.project.testutils.seed.SeededRebookSales.Tender
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.statisticsRepository
+import org.example.project.testutils.seed.setTseMode
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.math.BigDecimal
 import kotlin.test.assertEquals
@@ -32,10 +29,13 @@ import kotlin.test.assertEquals
  * the statistics leave its Storno out of the refund figures. An ordinary Storno stays a refund.
  * Counts already exclude the stornoed original and its Storno; the Neubuchung counts once.
  */
+@Tag("testdb")
 @DisplayName("Statistics — a Zahlartwechsel Storno is not a refund")
 class StatisticsRebookRefundTest {
-    private val repo = StatisticsRepositoryImpl(MapperBillSummaries(SalesInvoiceBillInvoiceLink()))
-    private val fixture = RebookFixture("stats-rebook-device")
+    private lateinit var db: TestDbScope
+
+    private val repo by lazy { db.statisticsRepository() }
+    private val fixture by lazy { SeededRebookSales(db.seed, "stats-rebook-device") }
 
     @AfterEach
     fun tearDown() {
@@ -54,26 +54,33 @@ class StatisticsRebookRefundTest {
         what: String,
     ) = assertEquals(0, BigDecimal(expected).compareTo(BigDecimal(actual)), "$what: expected $expected, was $actual")
 
-    /** A 23.00 card sale rebooked to card 25.00 with a 2.00 tip, and an ordinary Storno of a 10.00 cash sale. */
+    /**
+     * A 23.00 card sale (closed by a manager: EMPLOYEE tip recipient) rebooked to card 25.00 with a 2.00 tip, and an
+     * ordinary Storno of a 10.00 cash sale.
+     */
     private fun rebookOneStornoAnother() {
-        val sale = fixture.closeSale(TipRecipient.EMPLOYEE)
+        val sale = fixture.closeSale(Tender.CARD, listOf("23.00" to 0))
+        val cardTypeId = db.seed.paymentTypeByName("EC${sale.n}").id
         fixture.rebook(
             sale,
             BillDto.RebookRequestDto(
-                payments = listOf(PaymentDto.PaymentRequest(amount = "25.00", paymentTypeId = sale.cardTypeId)),
+                payments = listOf(PaymentDto.PaymentRequest(amount = "25.00", paymentTypeId = cardTypeId)),
                 tips = "2.00",
             ),
         )
-        fixture.storno(fixture.closeSale(SaleSpec(tender = Tender.CASH, items = listOf("10.00" to 0))))
+        fixture.storno(fixture.closeSale(Tender.CASH, listOf("10.00" to 0)))
     }
 
     @Test
     fun `sales overview counts the Neubuchung once and reports only the ordinary Storno as a refund`() =
-        testApp(setupData = { TestData.setTseMode(TseMode.DISABLED) }) { _ ->
+        testDbApp(setupData = { scope ->
+            db = scope
+            db.seed.setTseMode(TseMode.DISABLED)
+        }) { _, _ ->
             rebookOneStornoAnother()
             val (start, end) = window()
 
-            val overview = transaction { repo.getSalesOverviewSummary(start, end, "EUR", null, false) }
+            val overview = db.seed.read { repo.getSalesOverviewSummary(start, end, "EUR", null, false) }
 
             assertEquals(1, overview.totalBillCount, "only the Neubuchung is a sale")
             assertMoney("23.00", overview.totalRevenue, "revenue excluding the employee tip")
@@ -83,11 +90,14 @@ class StatisticsRebookRefundTest {
 
     @Test
     fun `financial overview reports only the ordinary Storno as a refund`() =
-        testApp(setupData = { TestData.setTseMode(TseMode.DISABLED) }) { _ ->
+        testDbApp(setupData = { scope ->
+            db = scope
+            db.seed.setTseMode(TseMode.DISABLED)
+        }) { _, _ ->
             rebookOneStornoAnother()
             val (start, end) = window()
 
-            val overview = transaction { repo.getFinancialOverview(start, end, "EUR", null, false) }
+            val overview = db.seed.read { repo.getFinancialOverview(start, end, "EUR", null, false) }
 
             assertMoney("10.00", overview.totalRefunds, "the Zahlartwechsel Storno is not a refund")
             val day = overview.dailyFinancialSummary.values.single()

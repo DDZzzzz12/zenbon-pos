@@ -5,17 +5,18 @@ import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.datevexportlog.DatevExportLogDto
 import org.example.project.core.domain.enums.setting.DatevExportSource
 import org.example.project.core.error.PosErrorCode
+import org.example.project.db.Transactor
 import org.example.project.features.datevexportlog.domain.models.DatevExportLog
 import org.example.project.features.datevexportlog.domain.models.DatevExportType
 import org.example.project.features.datevexportlog.domain.repository.DatevExportLogRepository
 import org.example.project.features.datevexportlog.domain.service.DatevExportLogService
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
 import java.security.MessageDigest
 import java.util.UUID
 
 class DatevExportLogServiceImpl(
     private val repository: DatevExportLogRepository,
+    private val tx: Transactor,
 ) : DatevExportLogService {
     override suspend fun record(
         exportType: DatevExportType,
@@ -30,9 +31,9 @@ class DatevExportLogServiceImpl(
         periodFolder: String,
     ): DatevExportLogDto {
         val fileHash = sha256Hex(fileBytes)
-        return dbQuery {
-            repository
-                .insert(
+        return tx
+            .run(write = true) {
+                repository.insert(
                     exportType = exportType,
                     periodStart = periodStart,
                     periodEnd = periodEnd,
@@ -43,15 +44,11 @@ class DatevExportLogServiceImpl(
                     rowCount = rowCount,
                     entryCount = entryCount,
                     periodFolder = periodFolder,
-                ).toDto()
-        }
+                )
+            }.toDto()
     }
 
-    override suspend fun findById(id: Long): DatevExportLogDto =
-        dbQuery {
-            val entity = repository.findById(id) ?: throw logEntryNotFound(id)
-            entity.toDto()
-        }
+    override suspend fun findById(id: Long): DatevExportLogDto = (tx.run { repository.findById(id) } ?: throw logEntryNotFound(id)).toDto()
 
     override suspend fun findOverlapping(
         periodStart: LocalDateTime,
@@ -59,15 +56,15 @@ class DatevExportLogServiceImpl(
         exportType: DatevExportType?,
         sourceFilter: DatevExportSource?,
     ): List<DatevExportLogDto> =
-        dbQuery {
-            repository
-                .findOverlapping(
+        tx
+            .run {
+                repository.findOverlapping(
                     periodStart = periodStart,
                     periodEnd = periodEnd,
                     exportType = exportType,
                     sourceFilter = sourceFilter,
-                ).map { it.toDto() }
-        }
+                )
+            }.map { it.toDto() }
 
     private fun sha256Hex(bytes: ByteArray): String {
         val digest = MessageDigest.getInstance("SHA-256")

@@ -5,16 +5,11 @@ import io.ktor.server.application.plugin
 import io.ktor.server.routing.HttpMethodRouteSelector
 import io.ktor.server.routing.RoutingNode
 import io.ktor.server.routing.RoutingRoot
-import io.ktor.server.testing.testApplication
-import org.example.project.infrastructure.di.httpClientModule
-import org.example.project.infrastructure.di.reposModule
-import org.example.project.infrastructure.di.serializationModule
-import org.example.project.infrastructure.di.servicesModule
-import org.example.project.infrastructure.server.module
+import io.ktor.server.routing.application
 import org.example.project.testutils.Snapshots
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.testDbApp
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import org.koin.core.context.startKoin
 
 /**
  * Pins every endpoint the server registers as sorted `METHOD path` lines, independent of which route
@@ -23,22 +18,15 @@ import org.koin.core.context.startKoin
  * this list unchanged. The snapshot is `routes.snapshot.txt`; see [Snapshots] for re-recording,
  * which the platform extraction never does.
  */
+@Tag("testdb")
 class AllRoutesRegistrationSnapshotTest {
     @Test
     fun `every registered route is unchanged`() {
         var actual: List<String> = emptyList()
         var app: Application? = null
-        testApplication {
-            application {
-                TestDatabase.setup()
-                startKoin { modules(serializationModule, httpClientModule, reposModule, servicesModule) }
-                module(enabled = false)
-                app = this
-            }
-            startApplication()
+        testDbApp(extraRoutes = { app = application }) { _, _ ->
             val root = app!!.plugin(RoutingRoot) as RoutingNode
             actual = endpoints(root)
-            TestDatabase.teardown()
         }
         Snapshots.assertMatches("routes.snapshot.txt", actual)
     }

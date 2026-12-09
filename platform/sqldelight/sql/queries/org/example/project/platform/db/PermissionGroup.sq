@@ -1,0 +1,108 @@
+-- permission_group, permission_group_capability, employee_permission_group (PermissionGroupTable,
+-- PermissionGroupCapabilityTable, EmployeePermissionGroupTable). Shared SQL: valid on SQLite, PostgreSQL and
+-- H2 (PostgreSQL mode). Every column is named and table-qualified. Exposed quotes "name", so it is always
+-- written quoted (H2 would otherwise look for NAME).
+-- capability is unconstrained text by design: the repository maps it to the Capability enum and drops (and
+-- logs) a value this build does not know.
+
+selectAllGroups:
+SELECT permission_group.id, permission_group.code, permission_group."name", permission_group.description,
+       permission_group.is_system, permission_group.is_deletable,
+       (SELECT COUNT(*) FROM employee_permission_group WHERE employee_permission_group.group_id = permission_group.id) AS member_count
+FROM permission_group
+ORDER BY permission_group.id ASC;
+
+selectGroupByCode:
+SELECT permission_group.id, permission_group.code, permission_group."name", permission_group.description,
+       permission_group.is_system, permission_group.is_deletable,
+       (SELECT COUNT(*) FROM employee_permission_group WHERE employee_permission_group.group_id = permission_group.id) AS member_count
+FROM permission_group
+WHERE permission_group.code = :code;
+
+selectGroupIdByCode:
+SELECT permission_group.id
+FROM permission_group
+WHERE permission_group.code = :code;
+
+-- Every capability row, for listGroups to attach without a query per group.
+selectAllCapabilities:
+SELECT permission_group_capability.group_id, permission_group_capability.capability
+FROM permission_group_capability
+ORDER BY permission_group_capability.group_id ASC, permission_group_capability.capability ASC;
+
+selectCapabilitiesOfGroup:
+SELECT permission_group_capability.capability
+FROM permission_group_capability
+WHERE permission_group_capability.group_id = :groupId
+ORDER BY permission_group_capability.capability ASC;
+
+insertGroup:
+INSERT INTO permission_group (code, "name", description, is_system, is_deletable, created_at, updated_at)
+VALUES (:code, :name, :description, :isSystem, :isDeletable, :createdAt, :updatedAt);
+
+insertCapability:
+INSERT INTO permission_group_capability (group_id, capability)
+VALUES (:groupId, :capability);
+
+-- Partial: a NULL parameter keeps the stored value. updated_at is always written.
+updateMetadata:
+UPDATE permission_group
+SET "name" = COALESCE(CAST(:name AS TEXT), permission_group."name"),
+    description = COALESCE(CAST(:description AS TEXT), permission_group.description),
+    updated_at = :updatedAt
+WHERE permission_group.id = :id;
+
+-- The boot reconcile: name and description follow the definition exactly (a NULL description clears it).
+setNameAndDescription:
+UPDATE permission_group
+SET "name" = :name,
+    description = :description,
+    updated_at = :updatedAt
+WHERE permission_group.id = :id;
+
+touchUpdatedAt:
+UPDATE permission_group
+SET updated_at = :updatedAt
+WHERE permission_group.id = :id;
+
+deleteCapabilitiesOfGroup:
+DELETE FROM permission_group_capability
+WHERE permission_group_capability.group_id = :groupId;
+
+deleteCapability:
+DELETE FROM permission_group_capability
+WHERE permission_group_capability.group_id = :groupId AND permission_group_capability.capability = :capability;
+
+deleteGroup:
+DELETE FROM permission_group
+WHERE permission_group.id = :id;
+
+countMembers:
+SELECT COUNT(*)
+FROM employee_permission_group
+WHERE employee_permission_group.group_id = :groupId;
+
+selectGroupCodesOfEmployees:
+SELECT employee_permission_group.employee_id, permission_group.code
+FROM employee_permission_group
+JOIN permission_group ON permission_group.id = employee_permission_group.group_id
+WHERE employee_permission_group.employee_id IN :employeeIds;
+
+selectAssignmentOf:
+SELECT permission_group.id, permission_group.code
+FROM employee_permission_group
+JOIN permission_group ON permission_group.id = employee_permission_group.group_id
+WHERE employee_permission_group.employee_id = :employeeId;
+
+-- Employees with the given employment status whose group confers the capability. The primary key of
+-- employee_permission_group is employee_id, so nobody is counted twice.
+countHoldersWithStatus:
+SELECT COUNT(*)
+FROM employee_permission_group
+JOIN employees ON employees.employee_id = employee_permission_group.employee_id
+WHERE employees.employment_status = :employmentStatus
+  AND employee_permission_group.group_id IN (
+      SELECT permission_group_capability.group_id
+      FROM permission_group_capability
+      WHERE permission_group_capability.capability = :capability
+  );

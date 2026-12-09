@@ -324,8 +324,19 @@
                 <td>Eindeutigkeitseinschränkung verletzt (409)</td>
                 <td>Der Datensatz existiert bereits. Verwenden Sie einen anderen eindeutigen Wert.</td>
             </tr>
+            <tr>
+                <td>Der Server startet nicht; im Protokoll steht „Der Server wurde nicht gestartet. Die Datenbank enthält Tabellen, aber keinen Flyway-Versionsverlauf (flyway_schema_history) &hellip;“</td>
+                <td>Die Datenbank enthält Tabellen, aber keinen Flyway-Versionsverlauf, und ihr Aufbau weicht vom erwarteten Stand ab. Der Server verändert eine solche Datenbank nicht und schreibt nichts.</td>
+                <td>Die Datenbank aus einer Sicherung wiederherstellen (oder eine leere Datenbank verwenden) und den Server neu starten. Keine Tabellen von Hand löschen oder ändern. Die gemeldeten Abweichungen stehen im Protokoll. Siehe <a href="#kap-16-datenbankstart">Datenbankstart und Schemaabweichungen</a>.</td>
+            </tr>
         </tbody>
     </table>
+
+    <!-- ──────────────────────────────────── -->
+    <h3 id="kap-16-datenbankstart">Datenbankstart und Schemaabweichungen</h3>
+
+    <p>Beim Start prüft der Server die Datenbank. Eine leere Datenbank wird neu angelegt. Eine vorhandene Datenbank mit Versionsverlauf wird auf den aktuellen Stand migriert. Eine Datenbank mit Tabellen, aber ohne Versionsverlauf, wird nur übernommen, wenn ihr Aufbau genau dem erwarteten Stand entspricht; andernfalls startet der Server nicht (siehe oben).</p>
+    <p>Nach jedem Start vergleicht der Server den Aufbau der Datenbank mit dem erwarteten Stand und <em>meldet</em> Abweichungen nur: im Protokoll und als Zeile <code>Schema drift: N</code> in der Zustandsabfrage <code>/health</code>. Der Server ändert den Aufbau einer abweichenden Datenbank nicht selbst. Steht dort eine Zahl größer als 0, bitte das Protokoll sichern und den Support kontaktieren.</p>
 
     <!-- ──────────────────────────────────── -->
     <h3 id="kap-16-tse">TSE-Fehlerbehebung</h3>
@@ -672,6 +683,10 @@
                     <a href="#kap-16-update">Nach dem Update auf v1.1.0</a> &ndash; einige Migrationen brechen bewusst ab, statt Daten zu verfälschen.</td>
             </tr>
             <tr>
+                <td>Server startet nach dem Update nicht, das Log meldet &bdquo;V139 kassenbuch_header: &hellip; Belegnummer(n) kommen in derselben Kasse mehrfach vor&ldquo;</td>
+                <td>Die Datenbank enth&auml;lt aus einer fr&uuml;heren Version doppelte Kassenbuch-Belegnummern. Das Update hat nichts ge&auml;ndert. Den Support kontaktieren und die genannten Kassen und Nummern mitteilen; Belegnummern nicht von Hand &auml;ndern. Nach der Kl&auml;rung den Server neu starten, die Migration l&auml;uft dann erneut. Siehe <a href="tse-dokumentation.html#aenderungen-v1-3-0">TSE-Dokumentation, &Auml;nderungen in v1.3.0, Punkt 17</a>.</td>
+            </tr>
+            <tr>
                 <td>Verbindungspool erschöpft</td>
                 <td>Server neu starten. Bei häufigem Auftreten: Maximale Verbindungsanzahl in der Konfiguration erhöhen.</td>
             </tr>
@@ -686,11 +701,41 @@
         <li>Das Backup erscheint unter <em>Verfügbare Backups</em>; dort kann es auch wiederhergestellt werden</li>
     </ol>
     <p>Regelmäßige Backups übernimmt die geplante Aufgabe <em>Auto Backup</em> (siehe <a href="scheduled-tasks.html" target="_blank">Geplante Aufgaben</a>).</p>
+    <p>
+        Jedes Backup enth&auml;lt neben den Tabellen und dem Dokumentenordner eine <strong>Pr&uuml;fliste</strong>
+        (in <code>metadata.json</code>): die Datenbankversion sowie f&uuml;r jede Tabelle die Anzahl der Zeilen und
+        die Summe jeder Betragsspalte. Die Wiederherstellung pr&uuml;ft das Backup gegen diese Liste. Das Format ist
+        f&uuml;r PostgreSQL und SQLite dasselbe; &auml;ltere Programmversionen k&ouml;nnen ein solches Backup weiterhin
+        einspielen.
+    </p>
 
     <p>Über die Kommandozeile (eingebettete Datenbank, Standardwerte):</p>
     <pre><code>pg_dump -h localhost -p 5436 -U pos -d pos_db -F c -f backup_$(date +%Y%m%d).dump</code></pre>
 
     <h4>Backup wiederherstellen</h4>
+    <p>&Uuml;ber die Benutzeroberfl&auml;che (<em>Verf&uuml;gbare Backups</em> &rarr; <strong>Wiederherstellen</strong>) gilt:</p>
+    <ul>
+        <li>Passt der Inhalt eines Backups nicht zu seiner Pr&uuml;fliste, wird es als besch&auml;digt abgelehnt
+            (&bdquo;Backup validation failed: the backup is damaged: table &hellip;&ldquo;). An der Datenbank &auml;ndert sich nichts.</li>
+        <li>Weichen Zeilenzahl oder Summen <em>nach</em> dem Laden von der Pr&uuml;fliste ab, wird die gesamte
+            Wiederherstellung zur&uuml;ckgenommen (&bdquo;Restore failed: table &hellip; holds &hellip; rows after loading&ldquo;);
+            die Datenbank enth&auml;lt danach unver&auml;ndert ihre bisherigen Daten.</li>
+        <li>Ein Backup aus einer <strong>neueren</strong> Programmversion wird abgelehnt (&bdquo;&hellip; from a newer program
+            version: update the program first&ldquo;). Zuerst das Programm aktualisieren, dann erneut einspielen.</li>
+        <li>Backups ohne Pr&uuml;fliste (geschrieben vor dieser Version) und Backups aus &auml;lteren Versionen lassen sich
+            auf PostgreSQL wie bisher einspielen (siehe <a href="#kap-16-alte-sicherung">Sicherung aus einer fr&uuml;heren Version einspielen</a>).</li>
+        <li>Enth&auml;lt die Datenbank Gesch&auml;ftsdaten, legt der Server vor dem Einspielen im Sicherungsordner eine
+            <strong>Sicherheitskopie</strong> des bisherigen Stands an (<code>pre-restore_&lt;Zeitstempel&gt;.zip</code>).
+            Ein Backup, das abgelehnt wird (keine Pr&uuml;fliste, andere oder neuere Datenbankversion), erzeugt keine
+            Sicherheitskopie. Zwei Wiederherstellungen in derselben Sekunde erhalten verschiedene Namen
+            (<code>&hellip;_2.zip</code>); eine vorhandene Sicherheitskopie wird nie &uuml;berschrieben.</li>
+        <li>Nennt das Backup keinen Sicherungsordner (etwa weil es angelegt wurde, bevor einer eingestellt war), beh&auml;lt
+            die Installation ihren bisherigen Sicherungsordner, ohne einen eingestellten den Standardordner
+            <code>&lt;Programmdatenordner&gt;/backups</code>. Die n&auml;chste Wiederherstellung und die automatische Sicherung
+            haben so weiterhin einen Ordner. Ein im Backup eingestellter Ordner wird &uuml;bernommen und, wenn er fremd ist,
+            zur Pr&uuml;fung angehalten (siehe <a href="#kap-16-speicherpfade">Speicherpfade pr&uuml;fen</a>).</li>
+    </ul>
+    <p>&Uuml;ber die Kommandozeile (nur PostgreSQL):</p>
     <pre><code>pg_restore -h localhost -p 5436 -U pos -d pos_db -c backup_20260309.dump</code></pre>
 
     <h4 id="kap-16-alte-sicherung">Sicherung aus einer fr&uuml;heren Version einspielen</h4>
@@ -723,6 +768,28 @@
         <code>post-restore hook org.example.project.features.zBon.domain.KassenSwVersionPostRestoreHook failed</code>
         im Server-Log; die Meldung nennt die Klasse des fehlgeschlagenen Schritts), den Server vor dem n&auml;chsten Z-Bon neu
         starten.
+    </p>
+
+    <p>
+        <strong>Sicherungen ab Version 1.1.0</strong> werden direkt in die aktuelle Datenbank geladen. Was die seither
+        hinzugekommenen Programmversionen an bestehenden Daten ge&auml;ndert haben, holt die Wiederherstellung nach,
+        ohne dass ein Neustart n&ouml;tig ist: Produkte verlieren Verkn&uuml;pfungen zu gel&ouml;schten Auswahlgruppen,
+        die Originale stornierter Eingangsrechnungen gelten als gepr&uuml;ft, die Systemgruppen erhalten die Rechte dieser
+        Version (die Kasse etwa kein Lesen von Belegen und Gutschein-Auswertungen mehr) und die Versionshinweise
+        (&bdquo;Was ist neu&ldquo;) sind vollst&auml;ndig.
+    </p>
+
+    <h4 id="kap-16-sqlite-sicherung">Sicherungen und SQLite</h4>
+    <p>
+        Auf einer Installation mit SQLite-Datenbank lassen sich nur Backups <strong>derselben Programmversion mit
+        Pr&uuml;fliste</strong> einspielen; alles andere wird abgelehnt (&bdquo;&hellip; on SQLite only backups of the same version
+        can be restored&ldquo;). Ein &auml;lteres Backup zuerst auf einer PostgreSQL-Installation dieser Version einspielen
+        und dort neu sichern.
+    </p>
+    <p>
+        Eine Kasse wechselt zwischen PostgreSQL und SQLite nur auf diesem Weg: Backup erstellen, die andere Datenbank
+        einrichten, das Backup dort einspielen. Das geschieht nur auf Entscheidung des Betreibers und nie w&auml;hrend
+        eines Updates; die bisherige Datenbank bleibt unber&uuml;hrt und dient als R&uuml;ckfallebene.
     </p>
 
     <h4 id="kap-16-speicherpfade">Nach der Wiederherstellung: Speicherpfade pr&uuml;fen</h4>
@@ -795,6 +862,110 @@
         (Datenbank enth&auml;lt Bestellungen) &ndash; diese Kopie w&uuml;rde sonst in den fremden Ordner
         geschrieben. Pr&uuml;fen Sie die Pfade zuerst.
     </div>
+
+    <!-- ──────────────────────────────────── -->
+    <h3 id="kap-16-sqlite">Datenbank-Engine SQLite (nur Test und Demo)</h3>
+
+    <div class="alert alert-warning">
+        <strong>Nicht f&uuml;r den Echtbetrieb:</strong> Ein Kassensystem im Echtbetrieb l&auml;uft immer auf PostgreSQL
+        (Standard). SQLite ist nur f&uuml;r Test und Demo gedacht. Eine SQLite-Datei wird beim Start nach einem
+        Programm-Update automatisch auf die neue Datenbankversion gebracht; das gilt aber nur f&uuml;r Dateien ab
+        Datenbankversion 142, und SQLite bleibt auf diesem Server eine Test- und Demo-Engine.
+    </div>
+
+    <p>Der Server nutzt PostgreSQL, solange nichts anderes eingestellt ist. F&uuml;r Test und Demo l&auml;sst sich in der
+        Server-Umgebung (<code>pos-server.env</code> bzw. <code>.env</code>) die Einstellung
+        <code>DATABASE_ENGINE=sqlite</code> setzen; der Server arbeitet dann mit einer einzelnen Datei, die unter
+        <code>.data/sqlite/zenbon.db</code> im Datenverzeichnis liegt. Mit <code>SQLITE_PATH</code> l&auml;sst sich ein
+        anderer Pfad w&auml;hlen. Eine eingebettete oder externe PostgreSQL-Datenbank wird dabei nicht gestartet;
+        <code>DATABASE_MODE=external</code> ist mit SQLite nicht erlaubt.</p>
+
+    <h4>Was funktioniert, was nicht</h4>
+    <table>
+        <thead>
+            <tr><th>Funktioniert</th><th>Funktioniert nicht</th></tr>
+        </thead>
+        <tbody>
+            <tr>
+                <td>Einrichtung, Verkauf, TSE-Signatur, Tagesabschluss, Exporte (DSFinV-K, DATEV), Backup und Wiederherstellung
+                    <strong>derselben Programmversion</strong>, Neustart mit derselben Datei, Aktualisierung auf eine neuere Programmversion (die Datei wird beim Start
+                    automatisch aktualisiert, siehe unten; das Update im Programm ist m&ouml;glich).</td>
+                <td>Echtbetrieb: Daf&uuml;r ist SQLite nicht vorgesehen, benutzen Sie PostgreSQL. Eine Sicherung l&auml;sst sich nur in
+                    dieselbe Datenbankversion zur&uuml;ckspielen. Auf der Health-Seite steht
+                    &bdquo;Database engine: SQLite (test/demo only)&ldquo;.</td>
+            </tr>
+        </tbody>
+    </table>
+
+    <h4>Startmeldungen</h4>
+    <p>Wird der Server nicht gestartet, steht eine dieser Meldungen im Protokoll; die SQLite-Datei bleibt dabei unver&auml;ndert.</p>
+    <table>
+        <thead>
+            <tr><th>Meldung</th><th>Ursache</th><th>Was tun</th></tr>
+        </thead>
+        <tbody>
+            <tr>
+                <td>Der Server wurde nicht gestartet. Die Einstellung DATABASE_ENGINE hat den Wert &bdquo;&hellip;&ldquo;.</td>
+                <td>Erlaubt sind nur &bdquo;postgres&ldquo; und &bdquo;sqlite&ldquo;.</td>
+                <td>Wert korrigieren oder die Einstellung entfernen und den Server neu starten.</td>
+            </tr>
+            <tr>
+                <td>DATABASE_ENGINE=sqlite und DATABASE_MODE=external passen nicht zusammen.</td>
+                <td>SQLite ist eine Datei auf diesem Rechner und braucht keinen Datenbankserver.</td>
+                <td>DATABASE_MODE entfernen oder DATABASE_ENGINE=postgres setzen.</td>
+            </tr>
+            <tr>
+                <td>Die SQLite-Datei &bdquo;&hellip;&ldquo; kann nicht angelegt oder geöffnet werden.</td>
+                <td>Pfad oder Schreibrechte stimmen nicht (z.&nbsp;B. ein Ordner statt einer Datei).</td>
+                <td>SQLITE_PATH und Schreibrechte pr&uuml;fen, Server neu starten.</td>
+            </tr>
+            <tr>
+                <td>Die SQLite-Datei &bdquo;&hellip;&ldquo; hat die Datenbankversion &hellip;; die &auml;lteste Version, die dieser Server aktualisieren kann, ist &hellip;. Die Datei bleibt unver&auml;ndert.</td>
+                <td>Die Datei ist zu alt: Sie stammt aus einer Programmversion vor 142 und kann nicht mehr aktualisiert werden.</td>
+                <td>Mit einer neuen, leeren Datei starten und eine Sicherung wiederherstellen, oder PostgreSQL verwenden.</td>
+            </tr>
+            <tr>
+                <td>Die SQLite-Datei &bdquo;&hellip;&ldquo; hat die Datenbankversion &hellip;, dieser Server kennt nur bis &hellip;. Die Datei stammt aus einer neueren Programmversion und bleibt unver&auml;ndert.</td>
+                <td>Das Programm wurde auf eine &auml;ltere Version zur&uuml;ckgesetzt, die Datei wurde aber schon von einer neueren Version aktualisiert.</td>
+                <td>Die passende, neuere Programmversion verwenden. Soll stattdessen die &auml;ltere Programmversion weiterlaufen: Server beenden, die vor der Aktualisierung angelegte Kopie <code>&lt;Dateiname&gt;.pre-v&lt;Version&gt;</code> (neben der Datenbankdatei) an die Stelle der Datei legen und dann die &auml;ltere Programmversion starten.</td>
+            </tr>
+            <tr>
+                <td>Die Aktualisierung der SQLite-Datei &bdquo;&hellip;&ldquo; von Version &hellip; auf &hellip; ist fehlgeschlagen (&hellip;). Die Datei wurde nicht ver&auml;ndert; eine Kopie des Zustands vor der Aktualisierung liegt unter &bdquo;&hellip;&ldquo;.</td>
+                <td>Ein Aktualisierungsschritt ist fehlgeschlagen; alles wurde zur&uuml;ckgenommen, die Datei steht wieder auf der alten Version.</td>
+                <td>Den Support kontaktieren und die genannte Kopie aufbewahren.</td>
+            </tr>
+            <tr>
+                <td>Die Kopie vor der Aktualisierung der SQLite-Datei &bdquo;&hellip;&ldquo; konnte nicht angelegt werden (&hellip;). Die Datei wurde nicht ver&auml;ndert.</td>
+                <td>Die Sicherheitskopie vor der Aktualisierung (<code>&lt;Dateiname&gt;.pre-v&lt;Version&gt;</code>) konnte nicht geschrieben oder nicht &uuml;berpr&uuml;ft werden, meist weil der Datentr&auml;ger voll ist oder der Ordner nicht beschreibbar ist. Ohne Kopie wird nicht aktualisiert.</td>
+                <td>Speicherplatz freigeben oder die Schreibrechte des Ordners pr&uuml;fen und den Server neu starten.</td>
+            </tr>
+            <tr>
+                <td>Die Datei &bdquo;&hellip;&ldquo; enth&auml;lt Tabellen, ist aber keine ZenBon-Datenbank.</td>
+                <td>Der Dateiname geh&ouml;rt zu einer fremden Datei.</td>
+                <td>Einen anderen Dateinamen (SQLITE_PATH) w&auml;hlen.</td>
+            </tr>
+            <tr>
+                <td>Als Datenbank ist SQLite eingestellt (DATABASE_ENGINE=sqlite), aber die SQLite-Datei &bdquo;&hellip;&ldquo; ist leer oder fehlt, w&auml;hrend im PostgreSQL-Datenverzeichnis &bdquo;&hellip;&ldquo; bereits Daten liegen.</td>
+                <td>Die Einstellung wurde auf SQLite umgestellt, die Kasse hat ihre Daten aber noch in PostgreSQL. Der Server h&auml;tte mit einer leeren Datenbank gestartet. Es wurde nichts ver&auml;ndert.</td>
+                <td>DATABASE_ENGINE wieder auf postgres stellen (oder die Einstellung entfernen). Soll wirklich auf SQLite gewechselt werden, das PostgreSQL-Datenverzeichnis zuvor bewusst sichern und verschieben oder entfernen.</td>
+            </tr>
+            <tr>
+                <td>Als Datenbank ist PostgreSQL eingestellt (DATABASE_ENGINE=postgres), aber das PostgreSQL-Datenverzeichnis &bdquo;&hellip;&ldquo; ist leer oder fehlt, w&auml;hrend die SQLite-Datei &bdquo;&hellip;&ldquo; bereits Daten enth&auml;lt.</td>
+                <td>Die Einstellung wurde auf PostgreSQL zur&uuml;ckgestellt (oder entfernt), die Daten liegen aber noch in der SQLite-Datei. Nur bei der eingebetteten PostgreSQL-Datenbank; eine externe wird nicht gepr&uuml;ft. Es wurde nichts ver&auml;ndert.</td>
+                <td>DATABASE_ENGINE wieder auf sqlite stellen. Soll wirklich auf PostgreSQL gewechselt werden, die SQLite-Datei zuvor bewusst sichern und verschieben oder entfernen.</td>
+            </tr>
+        </tbody>
+    </table>
+
+    <h4>Aktualisierung und Kopie vor der Aktualisierung</h4>
+    <p>Startet ein neueres Programm mit einer SQLite-Datei, die noch eine &auml;ltere Datenbankversion hat, aktualisiert
+        der Server die Datei beim Start Schritt f&uuml;r Schritt und in einem Zug: gelingt ein Schritt nicht, bleibt die
+        Datei unver&auml;ndert. Vorher legt er neben der Datei eine Kopie des bisherigen Zustands an, benannt
+        <code>&lt;Dateiname&gt;.pre-v&lt;alte Version&gt;</code> (z.&nbsp;B. <code>zenbon.db.pre-v142</code>). Der Server
+        l&ouml;scht diese Kopie nie. Um wieder auf den alten Stand zur&uuml;ckzugehen (etwa nach dem Wechsel auf eine
+        &auml;ltere Programmversion): Server beenden und die Kopie an die Stelle der Datei von
+        <code>SQLITE_PATH</code> legen (Datei umbenennen bzw. &uuml;berschreiben); danach das passende, &auml;ltere
+        Programm starten.</p>
 
     <!-- ──────────────────────────────────── -->
     <h3 id="kap-16-fehleranzeige">Fehleranzeige im Client</h3>

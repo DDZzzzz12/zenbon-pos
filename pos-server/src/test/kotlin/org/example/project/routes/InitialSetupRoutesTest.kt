@@ -5,15 +5,16 @@ import io.ktor.client.statement.*
 import io.ktor.http.*
 import io.ktor.http.content.*
 import kotlinx.serialization.json.*
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Nested
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
+@Tag("testdb")
 @DisplayName("Initial Setup Routes")
 class InitialSetupRoutesTest {
     @Nested
@@ -21,7 +22,7 @@ class InitialSetupRoutesTest {
     inner class GetSetupStatus {
         @Test
         fun `returns 200 with requiresSetup true when not initialized`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/setup/status")
                 assertEquals(HttpStatusCode.OK, response.status)
                 val body = testJson.parseToJsonElement(response.bodyAsText()).jsonObject
@@ -30,12 +31,12 @@ class InitialSetupRoutesTest {
 
         @Test
         fun `returns 200 with isInitialized true when already set up`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val response = client.get("/api/setup/status")
                 assertEquals(HttpStatusCode.OK, response.status)
             }
@@ -46,7 +47,7 @@ class InitialSetupRoutesTest {
     inner class GetReadiness {
         @Test
         fun `rejects an unauthenticated caller`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 // The whole reason this is a second endpoint: it reports fiscal terminal + TSE
                 // commissioning state, which must not be readable without a MANAGER session.
                 val response = client.get("/api/setup/readiness")
@@ -68,7 +69,7 @@ class InitialSetupRoutesTest {
          */
         @Test
         fun `is reachable without auth and exposes no fiscal fields`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.get("/api/setup/status")
                 assertEquals(HttpStatusCode.OK, response.status)
 
@@ -88,7 +89,7 @@ class InitialSetupRoutesTest {
     inner class Initialize {
         @Test
         fun `returns 400 for invalid request body`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response =
                     client.post("/api/setup/initialize") {
                         setBody(TextContent("not json", ContentType.Application.Json))
@@ -98,12 +99,12 @@ class InitialSetupRoutesTest {
 
         @Test
         fun `rejects setup when already initialized`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val body =
                     """
                     {
@@ -138,7 +139,7 @@ class InitialSetupRoutesTest {
     inner class RestoreBackup {
         @Test
         fun `returns error when no file provided`() =
-            testApp { client ->
+            testDbApp { client, db ->
                 val response = client.post("/api/setup/restore-backup")
                 // Route handler catches all exceptions — may return 400 or 500
                 assertTrue(
@@ -149,12 +150,12 @@ class InitialSetupRoutesTest {
 
         @Test
         fun `returns error when system already initialized`() =
-            testApp(
-                setupData = {
-                    TestData.createAdmin()
-                    TestData.createShopInfo()
+            testDbApp(
+                setupData = { db ->
+                    db.seed.admin()
+                    db.seed.shop()
                 },
-            ) { client ->
+            ) { client, db ->
                 val response = client.post("/api/setup/restore-backup")
                 // Route checks initialization first — returns 409 or 500 depending on where exception occurs
                 assertTrue(

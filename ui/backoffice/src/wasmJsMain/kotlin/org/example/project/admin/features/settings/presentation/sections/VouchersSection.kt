@@ -16,6 +16,7 @@ import org.example.project.core.domain.models.setup.VoucherSourceType
 import org.example.project.core.presentation.strings.LocalAppLanguage
 import org.example.project.core.presentation.strings.keys.SettingsKeys
 import org.example.project.core.presentation.strings.str
+import org.example.project.features.settings.presentation.components.voucher.displayName
 import org.example.project.ui.components.PosErrorWatcher
 import org.example.project.ui.screens.settings.components.VoucherConfigManagementContent
 import org.example.project.ui.screens.settings.components.VoucherSourceDialog
@@ -88,7 +89,7 @@ fun VouchersSection(viewModel: VoucherConfigViewModel = koinViewModel()) {
             viewModel.state.voucherConfig
                 ?.sources
                 ?.firstOrNull { it.type == type }
-                ?.name
+                ?.displayName(language)
                 ?.takeIf { it.isNotBlank() } ?: str(voucherSourceTypeKey(type))
         DeleteConfirmDialog(
             entityType = str(AdminStringKeys.VoucherSourceEntity),

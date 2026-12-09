@@ -4,22 +4,18 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.employee.EmployeeDto
 import org.example.project.core.domain.dto.employee.EmployeeInfoDto
 import org.example.project.core.domain.enums.auth.Capability
-import org.example.project.features.auth.data.repository.RefreshTokenRepositoryImpl
-import org.example.project.features.auth.data.service.RefreshTokenServiceImpl
-import org.example.project.features.employee.data.repository.EmployeeInfoRepositoryImpl
-import org.example.project.features.employee.data.repository.EmployeeRepositoryImpl
-import org.example.project.features.employee.data.repository.PermissionGroupRepositoryImpl
 import org.example.project.features.employee.data.service.EmployeeInfoServiceImpl
 import org.example.project.features.employee.data.service.EmployeeServiceImpl
-import org.example.project.features.employee.data.service.GroupCapabilityResolver
+import org.example.project.features.employee.domain.repository.PermissionGroupRepository
 import org.example.project.features.order.data.service.RotationStaffRosterListener
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
-import org.example.project.utils.dbQuery
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.employeeInfoService
+import org.example.project.testutils.seed.platform.employeeService
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.util.UUID
 import kotlin.test.assertEquals
@@ -31,19 +27,14 @@ import kotlin.test.assertTrue
  * FO-52 + FO-31: who the staff directory lists, and the HR name it carries.
  *
  * The directory is READ-ONLY with respect to hierarchy: letting an ADMIN list other admins must not
- * hand anyone a way to act on one, so the write guards on an admin target are pinned here too.
+ * hand anyone a way to act on one, so the write guards on an admin target are pinned here too. On TestDb.
  */
+@Tag("testdb")
 @DisplayName("Staff directory: admin rows, display name, unchanged write guards")
 class EmployeeDirectoryVisibilityTest {
-    private val employees =
-        EmployeeServiceImpl(
-            EmployeeRepositoryImpl(),
-            RefreshTokenServiceImpl(RefreshTokenRepositoryImpl()) { 0L },
-            GroupCapabilityResolver(),
-            PermissionGroupRepositoryImpl(),
-            listOf(RotationStaffRosterListener()),
-        )
-    private val info = EmployeeInfoServiceImpl(EmployeeInfoRepositoryImpl(), EmployeeRepositoryImpl())
+    private lateinit var db: TestDbScope
+    private lateinit var employees: EmployeeServiceImpl
+    private lateinit var info: EmployeeInfoServiceImpl
 
     private lateinit var admin: UUID
     private lateinit var otherAdmin: UUID
@@ -52,15 +43,17 @@ class EmployeeDirectoryVisibilityTest {
 
     @BeforeEach
     fun setUp() {
-        TestDatabase.setup()
-        admin = TestData.createAdmin().id.value
-        otherAdmin = TestData.createAdmin(employeeNumber = "ADM002", username = "owner").id.value
-        manager = TestData.createManager().id.value
-        cashier = TestData.createCashier().id.value
+        db = TestDbScope.open()
+        employees = db.employeeService(listOf(RotationStaffRosterListener()))
+        info = db.employeeInfoService()
+        admin = db.seed.admin().id
+        otherAdmin = db.seed.admin(employeeNumber = "ADM002", username = "owner").id
+        manager = db.seed.manager().id
+        cashier = db.seed.cashier().id
     }
 
     @AfterEach
-    fun tearDown() = TestDatabase.teardown()
+    fun tearDown() = db.close()
 
     private val readEmployees = setOf(Capability.EMPLOYEE_READ)
 
@@ -73,10 +66,11 @@ class EmployeeDirectoryVisibilityTest {
         }
 
     private fun capabilitiesOf(groupCode: String): Set<Capability> =
-        runBlocking {
-            dbQuery {
-                PermissionGroupRepositoryImpl().findGroup(groupCode)!!.capabilities
-            }
+        db.seed.read {
+            db.seed
+                .repository<PermissionGroupRepository>()
+                .findGroup(groupCode)!!
+                .capabilities
         }
 
     @Test

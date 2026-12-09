@@ -7,22 +7,19 @@ import kotlinx.datetime.minus
 import org.example.project.core.domain.dto.dsfinvk.DsfinvkExportDto
 import org.example.project.core.domain.enums.order.ItemStatus
 import org.example.project.core.domain.enums.order.OrderStatus
-import org.example.project.features.bill.domain.models.Bill
-import org.example.project.features.dsfinvk.data.service.DsfinvkExportServiceImpl
-import org.example.project.features.order.domain.models.OrderItem
-import org.example.project.features.order.domain.models.Orders
-import org.example.project.features.salesinvoice.data.service.SalesInvoiceBillInvoiceLink
-import org.example.project.features.setup.data.repository.ConfigurationRepository
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.terminal.domain.models.Terminal
-import org.example.project.features.zBon.domain.models.ZBon
 import org.example.project.features.zBon.domain.service.ZBonService
-import org.example.project.testutils.TestData
+import org.example.project.testutils.seed.FiscalTestDb
+import org.example.project.testutils.seed.createProduct
+import org.example.project.testutils.seed.dsfinvkExportService
+import org.example.project.testutils.seed.endSession
+import org.example.project.testutils.seed.setSessionOwner
+import org.example.project.testutils.seed.tableSession
 import org.example.project.testutils.testApp
-import org.example.project.testutils.testJson
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.junit.jupiter.api.AfterEach
+import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import java.io.ByteArrayInputStream
@@ -55,22 +52,34 @@ import kotlin.test.assertTrue
  * theirs, removes the guesswork: membership becomes a recorded fact instead of a derived one, and
  * it also stops a re-export re-attributing an order to a different Z_NR if closing windows change.
  */
+@Tag("testdb")
 @DisplayName("Orders record the closing they belong to (order/Z-Bon membership)")
 class DsfinvkOrderClosingMembershipTest {
-    private val service = DsfinvkExportServiceImpl(testJson, ConfigurationRepository(), SalesInvoiceBillInvoiceLink())
+    private lateinit var db: FiscalTestDb
+
+    @BeforeEach
+    fun openDb() {
+        db = FiscalTestDb.open()
+    }
+
+    @AfterEach
+    fun closeDb() = db.close()
+
+    private val service by lazy { db.seed.dsfinvkExportService() }
 
     @Test
     fun `an order in a gap between two closings is not dropped from the export`() =
         testApp(
+            engine = { db.engine },
             setupData = {
-                val manager = TestData.createManager(employeeNumber = "OCM_MGR", username = "ocm_mgr")
-                val shop = TestData.createShopInfo()
-                val vats = TestData.createDefaultVatRates()
-                val tws = TestData.createTableWithSession("OCM")
-                val category = TestData.createCategory("OCM Cat")
+                val manager = db.seed.manager(employeeNumber = "OCM_MGR", username = "ocm_mgr")
+                val shop = db.seed.shop()
+                val vats = db.seed.defaultVatRates()
+                val tws = db.seed.tableSession("OCM")
+                val category = db.seed.category("OCM Cat")
                 val product =
-                    TestData.createProduct(
-                        categoryId = category.id.value,
+                    db.seed.createProduct(
+                        categoryId = category.id,
                         productName = "OCM Product",
                         productNumber = "OCM",
                         price = BigDecimal("6.0000"),
@@ -85,64 +94,62 @@ class DsfinvkOrderClosingMembershipTest {
                 // The order sits on day 2 — inside min(day1)..max(day3End), covered by neither.
                 val orphanTime = LocalDateTime(now.year, now.month, 2, 12, 0, 0)
 
-                transaction {
-                    fun closing(
-                        nummer: Long,
-                        from: LocalDateTime,
-                        to: LocalDateTime,
-                    ) = ZBon.new {
-                        this.shopInfo = shop
-                        this.employee = manager
-                        this.startTime = from
-                        this.endTime = to
-                        this.cancelledAmount = BigDecimal.ZERO
-                        this.totalDiscounts = BigDecimal.ZERO
-                        this.totalPosRevenue = BigDecimal.ZERO
-                        this.adminTip = BigDecimal.ZERO
-                        this.openingBalance = BigDecimal.ZERO
-                        this.expenses = BigDecimal.ZERO
-                        this.cashRevenue = BigDecimal.ZERO
-                        this.closingBalance = BigDecimal.ZERO
-                        this.createdAt = to
-                        this.trainingRevenue = BigDecimal.ZERO
-                        this.trainingBillCount = 0
-                        this.refundAmount = BigDecimal.ZERO
-                        this.stornoBillCount = 0
-                        this.zbonNummer = nummer
-                    }
-                    closing(1L, day1, day1End)
-                    val secondClosing = closing(2L, day3, day3End)
+                fun closing(
+                    nummer: Long,
+                    from: LocalDateTime,
+                    to: LocalDateTime,
+                ) = db.fiscal.zBon(
+                    shopId = shop.shopId,
+                    employeeId = manager.id,
+                    startTime = from,
+                    endTime = to,
+                    cancelledAmount = BigDecimal.ZERO,
+                    totalDiscounts = BigDecimal.ZERO,
+                    totalPosRevenue = BigDecimal.ZERO,
+                    adminTip = BigDecimal.ZERO,
+                    openingBalance = BigDecimal.ZERO,
+                    expenses = BigDecimal.ZERO,
+                    cashRevenue = BigDecimal.ZERO,
+                    closingBalance = BigDecimal.ZERO,
+                    createdAt = to,
+                    trainingRevenue = BigDecimal.ZERO,
+                    trainingBillCount = 0,
+                    refundAmount = BigDecimal.ZERO,
+                    stornoBillCount = 0,
+                    zbonNummer = nummer,
+                )
+                closing(1L, day1, day1End)
+                val secondClosing = closing(2L, day3, day3End)
 
-                    val session = TableSession.findById(tws.session.id)!!
-                    session.employeeId = manager
-                    val order =
-                        Orders.new {
-                            this.tableSession = session
-                            this.employee = manager
-                            this.orderNumber = "OCM-ORPHAN-1"
-                            this.orderTime = orphanTime
-                            this.orderStatus = OrderStatus.CONFIRMED
-                            this.orderTotal = BigDecimal("6.00")
-                            // What ZBonServiceImpl.createReport now does: the next closing that runs claims
-                            // every still-unlinked order up to its window end, including ones older than its
-                            // start. Without this the order is covered by no window and vanishes.
-                            this.zBon = secondClosing
-                        }
-                    OrderItem.new {
-                        this.order = order
-                        this.session = session
-                        this.product = product
-                        this.unitPrice = BigDecimal("6.00")
-                        this.finalPrice = BigDecimal("6.00")
-                        this.itemStatus = ItemStatus.OPEN
-                        this.vat = vats.first()
-                        this.discount = BigDecimal.ONE
-                        this.customPrice = false
-                        this.takeAway = false
-                        this.transferred = false
-                        this.sideNotes = null
-                    }
-                }
+                val session = tws.sessionId
+                db.seed.setSessionOwner(session, manager.id)
+                val order =
+                    db.fiscal.order(
+                        tableSessionId = session,
+                        employeeId = manager.id,
+                        orderNumber = "OCM-ORPHAN-1",
+                        orderTime = orphanTime,
+                        orderStatus = OrderStatus.CONFIRMED,
+                        orderTotal = BigDecimal("6.00"),
+                        // What ZBonServiceImpl.createReport now does: the next closing that runs claims
+                        // every still-unlinked order up to its window end, including ones older than its
+                        // start. Without this the order is covered by no window and vanishes.
+                        zBonId = secondClosing,
+                    )
+                db.fiscal.orderItem(
+                    orderId = order,
+                    sessionId = session,
+                    productId = product.id,
+                    unitPrice = BigDecimal("6.00"),
+                    finalPrice = BigDecimal("6.00"),
+                    itemStatus = ItemStatus.OPEN,
+                    vatId = vats.first(),
+                    discount = BigDecimal.ONE,
+                    customPrice = false,
+                    takeAway = false,
+                    transferred = false,
+                    sideNotes = null,
+                )
 
                 val zip =
                     runBlocking {
@@ -178,90 +185,89 @@ class DsfinvkOrderClosingMembershipTest {
     @Test
     fun `createReport claims an unlinked order older than its window start`() =
         testApp(
+            engine = { db.engine },
             setupData = {
-                val manager = TestData.createManager(employeeNumber = "OCM_MG2", username = "ocm_mg2")
-                TestData.createShopInfo()
-                val vats = TestData.createDefaultVatRates()
-                val tws = TestData.createTableWithSession("OCM2")
-                val category = TestData.createCategory("OCM Cat2")
+                val manager = db.seed.manager(employeeNumber = "OCM_MG2", username = "ocm_mg2")
+                db.seed.shop()
+                val vats = db.seed.defaultVatRates()
+                val tws = db.seed.tableSession("OCM2")
+                val category = db.seed.category("OCM Cat2")
                 val product =
-                    TestData.createProduct(
-                        categoryId = category.id.value,
+                    db.seed.createProduct(
+                        categoryId = category.id,
                         productName = "OCM Product2",
                         productNumber = "OCM2",
                         price = BigDecimal("6.0000"),
                     )
-                transaction {
-                    val now = currentTimeStamp()
-                    Terminal.new {
-                        this.deviceId = "ocm-device"
-                        this.clientId = "TERM-OCM"
-                        this.registeredAt = now
-                        this.lastSeenAt = now
-                    }
-                }
+                val now = currentTimeStamp()
+                db.fiscal.terminal(
+                    deviceId = "ocm-device",
+                    clientId = "TERM-OCM",
+                    registeredAt = now,
+                    lastSeenAt = now,
+                )
 
                 // An order from well before any closing — the stranded case.
                 val orderId =
-                    transaction {
-                        val session = TableSession.findById(tws.session.id)!!
-                        session.employeeId = manager
+                    run {
+                        val session = tws.sessionId
+                        db.seed.setSessionOwner(session, manager.id)
                         val now = currentTimeStamp()
                         val order =
-                            Orders.new {
-                                this.tableSession = session
-                                this.employee = manager
-                                this.orderNumber = "OCM-STRANDED-1"
-                                this.orderTime = staleOrderTime(now)
-                                this.orderStatus = OrderStatus.CONFIRMED
-                                this.orderTotal = BigDecimal("6.00")
-                            }
-                        OrderItem.new {
-                            this.order = order
-                            this.session = session
-                            this.product = product
-                            this.unitPrice = BigDecimal("6.00")
-                            this.finalPrice = BigDecimal("6.00")
+                            db.fiscal.order(
+                                tableSessionId = session,
+                                employeeId = manager.id,
+                                orderNumber = "OCM-STRANDED-1",
+                                orderTime = staleOrderTime(now),
+                                orderStatus = OrderStatus.CONFIRMED,
+                                orderTotal = BigDecimal("6.00"),
+                            )
+                        db.fiscal.orderItem(
+                            orderId = order,
+                            sessionId = session,
+                            productId = product.id,
+                            unitPrice = BigDecimal("6.00"),
+                            finalPrice = BigDecimal("6.00"),
                             // Settled: createReport refuses to close a table that still holds OPEN items.
-                            this.itemStatus = ItemStatus.PAID
-                            this.vat = vats.first()
-                            this.discount = BigDecimal.ONE
-                            this.customPrice = false
-                            this.takeAway = false
-                            this.transferred = false
-                            this.sideNotes = null
-                        }
+                            itemStatus = ItemStatus.PAID,
+                            vatId = vats.first(),
+                            discount = BigDecimal.ONE,
+                            customPrice = false,
+                            takeAway = false,
+                            transferred = false,
+                            sideNotes = null,
+                        )
                         // createReport also needs actual business to close, and refuses while a table
                         // holds a session — so settle a bill against this session and end it.
                         val nowTs = currentTimeStamp()
-                        Bill.new {
-                            this.employeeId = manager
-                            this.tableSession = session
-                            this.billNumber = "OCM-BILL-1"
-                            this.billAmount = BigDecimal("6.00")
-                            this.paidAmount = BigDecimal("6.00")
-                            this.tips = BigDecimal.ZERO
-                            this.startTime = nowTs
-                            this.endTime = nowTs
-                        }
-                        session.end("settled for closing")
-                        order.id.value
+                        db.fiscal.bill(
+                            employeeId = manager.id,
+                            tableSessionId = session,
+                            billNumber = "OCM-BILL-1",
+                            billAmount = BigDecimal("6.00"),
+                            paidAmount = BigDecimal("6.00"),
+                            tips = BigDecimal.ZERO,
+                            startTime = nowTs,
+                            endTime = nowTs,
+                        )
+                        db.seed.endSession(tws.tableId, session, "settled for closing")
+                        order
                     }
 
                 assertTrue(
-                    transaction { Orders.findById(orderId)!!.zBon == null },
+                    db.sql.longs("SELECT zbon_id FROM t_order WHERE id = ? AND zbon_id IS NOT NULL", orderId).isEmpty(),
                     "fixture sanity: the order starts unlinked",
                 )
 
                 runBlocking {
                     GlobalContext.get().get<ZBonService>().createReport(
-                        employeeId = manager.id.value.toString(),
+                        employeeId = manager.id.toString(),
                         deviceId = "ocm-device",
                     )
                 }
 
                 assertTrue(
-                    transaction { Orders.findById(orderId)!!.zBon != null },
+                    db.sql.longs("SELECT zbon_id FROM t_order WHERE id = ? AND zbon_id IS NOT NULL", orderId).isNotEmpty(),
                     "the closing must adopt a still-unlinked order, exactly as a late bill lands in the " +
                         "closing that finds it — otherwise a TSE-signed AVBestellung stays unattributed " +
                         "and never reaches the export",
@@ -298,7 +304,7 @@ class DsfinvkOrderClosingMembershipTest {
     /**
      * `createReport claims an unlinked order older than its window start` needs an order
      * timestamp that is BOTH older than the fixture's TableSession (the window-start fallback,
-     * see [ZBonRepositoryImpl.createReport]) AND no later than `report.endTime` — the closing's
+     * see `ZBonPeriods.startOf`) AND no later than `report.endTime` — the closing's
      * own `currentTimeStamp()`, read moments after this is computed — or the claim query
      * (`OrdersTable.orderTime lessEq report.endTime`) skips the order and the test's own
      * assertion fails.

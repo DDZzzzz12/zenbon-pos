@@ -1,23 +1,16 @@
 package org.example.project.features.customexport
 
-import kotlinx.coroutines.runBlocking
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.customexport.CustomExportDto
 import org.example.project.core.domain.enums.auth.Capability
-import org.example.project.features.customexport.data.service.CustomExportServiceImpl
-import org.example.project.features.document.database.tables.InvoiceTable
-import org.example.project.features.partner.database.tables.BusinessPartnerTable
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.supplier.database.tables.SupplierTable
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.dao.id.EntityID
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.documents.creditorRow
+import org.example.project.testutils.seed.documents.invoiceRow
+import org.example.project.testutils.seed.documents.partnerRow
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import java.math.BigDecimal
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertNotEquals
@@ -38,13 +31,12 @@ import kotlin.test.assertTrue
  * different predicates on different tables is the point: the invoices moving in and out of the range
  * must not take the partner row with them.
  *
- * `LIST` is absent for the same reason it is absent from [AggregateRunTest]: it is `string_agg`, which
- * H2 does not have.
+ * `LIST` is absent for the same reason it is absent from [AggregateRunTest]: it is proved on the
+ * Postgres leg.
  */
+@Tag("testdb")
 @DisplayName("Custom export period-scoped aggregates")
 class AggregatePeriodTest {
-    private val service = CustomExportServiceImpl()
-
     private val held = setOf(Capability.CREDITOR_READ)
 
     private val invoicePath = "supplier:by:partner_id.invoice:by:supplier_id"
@@ -73,33 +65,32 @@ class AggregatePeriodTest {
      */
     @Test
     fun `the count twins differ, the scoped one bounded to the Zeitraum`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                alphaWithFourInvoices()
+        exportTest { shop ->
+            val service = customExportService()
+            alphaWithFourInvoices(shop)
 
-                val saved = service.save(countTwinRequest(from, to), held, "admin")
-                val row =
-                    service
-                        .run(saved.id, held)
-                        .bytes
-                        .asCsvLines()
-                        .drop(1)
-                        .single()
+            val saved = service.save(countTwinRequest(from, to), held, "admin")
+            val row =
+                service
+                    .run(saved.id, held)
+                    .bytes
+                    .asCsvLines()
+                    .drop(1)
+                    .single()
 
-                assertEquals(
-                    "Alpha GmbH;2;4",
-                    row,
-                    "two invoices fall inside April — one on the 1st at 00:00 and one on the 30th at " +
-                        "23:59, both bounds inclusive — while all four count over all time",
-                )
-                val cells = row.split(";")
-                assertNotEquals(
-                    cells[1],
-                    cells[2],
-                    "and the two columns must not agree: identical cells under different labels is " +
-                        "the state where the '(Zeitraum)' heading is a claim the file does not keep",
-                )
-            }
+            assertEquals(
+                "Alpha GmbH;2;4",
+                row,
+                "two invoices fall inside April — one on the 1st at 00:00 and one on the 30th at " +
+                    "23:59, both bounds inclusive — while all four count over all time",
+            )
+            val cells = row.split(";")
+            assertNotEquals(
+                cells[1],
+                cells[2],
+                "and the two columns must not agree: identical cells under different labels is " +
+                    "the state where the '(Zeitraum)' heading is a claim the file does not keep",
+            )
         }
     }
 
@@ -112,26 +103,25 @@ class AggregatePeriodTest {
      */
     @Test
     fun `the sum twins differ, and both keep the money rendering`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                alphaWithFourInvoices()
+        exportTest { shop ->
+            val service = customExportService()
+            alphaWithFourInvoices(shop)
 
-                val saved = service.save(sumTwinRequest(from, to), held, "admin")
-                val row =
-                    service
-                        .run(saved.id, held)
-                        .bytes
-                        .asCsvLines()
-                        .drop(1)
-                        .single()
+            val saved = service.save(sumTwinRequest(from, to), held, "admin")
+            val row =
+                service
+                    .run(saved.id, held)
+                    .bytes
+                    .asCsvLines()
+                    .drop(1)
+                    .single()
 
-                assertEquals(
-                    "Alpha GmbH;30,00;137,00",
-                    row,
-                    "April's 20,50 and 9,50 against the lifetime 137,00 — each at scale 2 with a " +
-                        "decimal comma, or the column will not sum in German Excel",
-                )
-            }
+            assertEquals(
+                "Alpha GmbH;30,00;137,00",
+                row,
+                "April's 20,50 and 9,50 against the lifetime 137,00 — each at scale 2 with a " +
+                    "decimal comma, or the column will not sum in German Excel",
+            )
         }
     }
 
@@ -143,26 +133,25 @@ class AggregatePeriodTest {
      */
     @Test
     fun `the first and last twins are bounded too`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                alphaWithFourInvoices()
+        exportTest { shop ->
+            val service = customExportService()
+            alphaWithFourInvoices(shop)
 
-                val saved = service.save(edgeTwinRequest(from, to), held, "admin")
-                val row =
-                    service
-                        .run(saved.id, held)
-                        .bytes
-                        .asCsvLines()
-                        .drop(1)
-                        .single()
+            val saved = service.save(edgeTwinRequest(from, to), held, "admin")
+            val row =
+                service
+                    .run(saved.id, held)
+                    .bytes
+                    .asCsvLines()
+                    .drop(1)
+                    .single()
 
-                assertEquals(
-                    "Alpha GmbH;2026-04-01;2026-04-30;2026-03-05;2026-05-05",
-                    row,
-                    "April's first and last invoice, then the first and last of all time — and dates " +
-                        "rather than the driver's timestamp, which the bound must not have disturbed",
-                )
-            }
+            assertEquals(
+                "Alpha GmbH;2026-04-01;2026-04-30;2026-03-05;2026-05-05",
+                row,
+                "April's first and last invoice, then the first and last of all time — and dates " +
+                    "rather than the driver's timestamp, which the bound must not have disturbed",
+            )
         }
     }
 
@@ -175,26 +164,25 @@ class AggregatePeriodTest {
      */
     @Test
     fun `with no Zeitraum set the twins agree`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                alphaWithFourInvoices()
+        exportTest { shop ->
+            val service = customExportService()
+            alphaWithFourInvoices(shop)
 
-                val saved = service.save(countTwinRequest(dateFrom = null, dateTo = null), held, "admin")
-                val row =
-                    service
-                        .run(saved.id, held)
-                        .bytes
-                        .asCsvLines()
-                        .drop(1)
-                        .single()
+            val saved = service.save(countTwinRequest(dateFrom = null, dateTo = null), held, "admin")
+            val row =
+                service
+                    .run(saved.id, held)
+                    .bytes
+                    .asCsvLines()
+                    .drop(1)
+                    .single()
 
-                assertEquals(
-                    "Alpha GmbH;4;4",
-                    row,
-                    "an unbounded definition scopes nothing, so the '(Zeitraum)' column reports every " +
-                        "invoice — the same figure its twin reports",
-                )
-            }
+            assertEquals(
+                "Alpha GmbH;4;4",
+                row,
+                "an unbounded definition scopes nothing, so the '(Zeitraum)' column reports every " +
+                    "invoice — the same figure its twin reports",
+            )
         }
     }
 
@@ -207,26 +195,25 @@ class AggregatePeriodTest {
      */
     @Test
     fun `a definition past the aggregate cap is refused, naming the count`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                alphaWithFourInvoices()
+        exportTest { shop ->
+            val service = customExportService()
+            alphaWithFourInvoices(shop)
 
-                val capped = CustomExportServiceImpl(maxAggregateColumns = 1)
-                val saved = service.save(countTwinRequest(from, to), held, "admin")
+            val capped = customExportService(maxAggregateColumns = 1)
+            val saved = service.save(countTwinRequest(from, to), held, "admin")
 
-                val thrown = failureOf { capped.run(saved.id, held) }
-                assertTrue(thrown is PosException, "expected a refusal, but got: $thrown")
-                assertContains(
-                    thrown.message.orEmpty(),
-                    "2 aggregate columns",
-                    message = "the refusal names how many aggregate columns the export selected",
-                )
-                assertContains(
-                    thrown.message.orEmpty(),
-                    "limit of 1",
-                    message = "and the limit it exceeded, so the operator knows what to cut back to",
-                )
-            }
+            val thrown = failureOf { capped.run(saved.id, held) }
+            assertTrue(thrown is PosException, "expected a refusal, but got: $thrown")
+            assertContains(
+                thrown.message.orEmpty(),
+                "2 aggregate columns",
+                message = "the refusal names how many aggregate columns the export selected",
+            )
+            assertContains(
+                thrown.message.orEmpty(),
+                "limit of 1",
+                message = "and the limit it exceeded, so the operator knows what to cut back to",
+            )
         }
     }
 
@@ -240,29 +227,28 @@ class AggregatePeriodTest {
      */
     @Test
     fun `a definition past the aggregate cap is refused at save, with the run message`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                alphaWithFourInvoices()
+        exportTest { shop ->
+            val service = customExportService()
+            alphaWithFourInvoices(shop)
 
-                val capped = CustomExportServiceImpl(maxAggregateColumns = 1)
+            val capped = customExportService(maxAggregateColumns = 1)
 
-                val thrown = failureOf { capped.save(countTwinRequest(from, to), held, "admin") }
-                assertTrue(thrown is PosException, "expected a refusal, but got: $thrown")
-                assertContains(
-                    thrown.message.orEmpty(),
-                    "2 aggregate columns",
-                    message = "the save refusal names how many aggregate columns were ticked",
-                )
-                assertContains(
-                    thrown.message.orEmpty(),
-                    "limit of 1",
-                    message = "and the limit, in the same shape the run refusal uses",
-                )
-                assertTrue(
-                    capped.list().none { it.name == "Rechnungen je Partner" },
-                    "a refused save must store nothing — a half-written definition is the defect, not the fix",
-                )
-            }
+            val thrown = failureOf { capped.save(countTwinRequest(from, to), held, "admin") }
+            assertTrue(thrown is PosException, "expected a refusal, but got: $thrown")
+            assertContains(
+                thrown.message.orEmpty(),
+                "2 aggregate columns",
+                message = "the save refusal names how many aggregate columns were ticked",
+            )
+            assertContains(
+                thrown.message.orEmpty(),
+                "limit of 1",
+                message = "and the limit, in the same shape the run refusal uses",
+            )
+            assertTrue(
+                capped.list().none { it.name == "Rechnungen je Partner" },
+                "a refused save must store nothing — a half-written definition is the defect, not the fix",
+            )
         }
     }
 
@@ -275,27 +261,26 @@ class AggregatePeriodTest {
      */
     @Test
     fun `ordinary columns are not capped`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                alphaWithFourInvoices()
+        exportTest { shop ->
+            val service = customExportService()
+            alphaWithFourInvoices(shop)
 
-                val capped = CustomExportServiceImpl(maxAggregateColumns = 0)
-                val saved = service.save(sevenPlainColumnsRequest(), held, "admin")
-                val lines = capped.run(saved.id, held).bytes.asCsvLines()
+            val capped = customExportService(maxAggregateColumns = 0)
+            val saved = service.save(sevenPlainColumnsRequest(), held, "admin")
+            val lines = capped.run(saved.id, held).bytes.asCsvLines()
 
-                assertEquals(2, lines.size, "heading plus the one partner row")
-                assertEquals(
-                    7,
-                    lines.first().split(";").size,
-                    "all seven ordinary columns survive an aggregate cap of zero",
-                )
-            }
+            assertEquals(2, lines.size, "heading plus the one partner row")
+            assertEquals(
+                7,
+                lines.first().split(";").size,
+                "all seven ordinary columns survive an aggregate cap of zero",
+            )
         }
     }
 
     /** One partner, created inside April, with four invoices: two inside the range and two outside. */
-    private fun alphaWithFourInvoices() {
-        val alpha = partner(firstShop(), name = "Alpha GmbH")
+    private fun TestDbScope.alphaWithFourInvoices(shop: Long) {
+        val alpha = partner(shop, name = "Alpha GmbH")
         val supplier = supplier(alpha)
         invoice(supplier, issuedOn = "2026-03-05T09:00", gross = "100.00")
         invoice(supplier, issuedOn = "2026-04-01T00:00", gross = "20.50")
@@ -363,45 +348,22 @@ class AggregatePeriodTest {
                 ).mapIndexed { index, key -> CustomExportDto.DefinitionFieldDto(key, index, key) },
         )
 
-    private fun firstShop(): ShopInfo = transaction { ShopInfo.all().first() }
-
-    /** Created **inside** the Zeitraum: the outer date filter reads this column, not the invoice's. */
-    private fun partner(
-        shop: ShopInfo,
+    /** Inserted as a row, not through the repository, so `createdAt` is ours rather than the clock's. */
+    private fun TestDbScope.partner(
+        shop: Long,
         name: String,
-    ): EntityID<Long> =
-        transaction {
-            BusinessPartnerTable
-                .insert {
-                    it[BusinessPartnerTable.shopId] = shop.id
-                    it[BusinessPartnerTable.name] = name
-                    it[BusinessPartnerTable.isActive] = true
-                    it[BusinessPartnerTable.createdAt] = LocalDateTime.parse("2026-04-02T10:00")
-                }[BusinessPartnerTable.id]
-        }
+    ): Long = seed.partnerRow(shop, name, createdAt = LocalDateTime.parse("2026-04-02T10:00"))
 
-    private fun supplier(partner: EntityID<Long>): EntityID<Long> =
-        transaction {
-            SupplierTable
-                .insert {
-                    it[SupplierTable.partnerId] = partner
-                    it[SupplierTable.creditorNo] = "70${partner.value}"
-                }[SupplierTable.id]
-        }
+    /** The creditor role, which is the middle table every invoice aggregate correlates through. */
+    private fun TestDbScope.supplier(partner: Long): Long = seed.creditorRow(partner)
 
-    private fun invoice(
-        supplier: EntityID<Long>,
+    /** A booked incoming invoice: the far end of the to-many hop, and the rows being aggregated. */
+    private fun TestDbScope.invoice(
+        supplier: Long,
         issuedOn: String,
         gross: String,
     ) {
-        transaction {
-            InvoiceTable.insert {
-                it[InvoiceTable.supplierId] = supplier
-                it[InvoiceTable.issueDate] = LocalDateTime.parse(issuedOn)
-                it[InvoiceTable.taxInclusiveTotal] = BigDecimal(gross)
-                it[InvoiceTable.createdAt] = LocalDateTime.parse("2026-04-02T10:00")
-            }
-        }
+        seed.invoiceRow(supplier, LocalDateTime.parse(issuedOn), gross, createdAt = LocalDateTime.parse("2026-04-02T10:00"))
     }
 
     /** `assertFailsWith` takes no suspending block, and a JUnit 5 test ending in one is silently skipped. */

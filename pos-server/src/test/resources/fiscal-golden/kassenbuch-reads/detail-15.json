@@ -1,0 +1,62 @@
+{
+    "headerId": 15,
+    "belegNr": "2026-03-0014",
+    "entryType": "CASH_DEPOSIT",
+    "belegtext": "Wechselgeld Abend",
+    "belegDatum": "02.03.2026",
+    "waehrung": "EUR",
+    "totalAmount": "20.0000",
+    "currentBalance": "180.4500",
+    "employeeNumber": "GOLD_ADM",
+    "isLocked": true,
+    "createdAt": "2026-03-02T17:00",
+    "bu": null,
+    "gegenkonto": null,
+    "kost1": null,
+    "kost2": null,
+    "nachricht": null,
+    "tseTransactionId": 29,
+    "tseSignature": "U0lH",
+    "tseTransactionNumber": 1057,
+    "tseSignedAt": "2026-03-02T18:00",
+    "lineItems": [
+        {
+            "id": 17,
+            "lineNumber": 0,
+            "vorzBetrag": "20.00",
+            "ustSatz": "0",
+            "belegtext": null,
+            "kostmenge": null,
+            "skonto": null,
+            "subBalance": "180.45",
+            "kind": "STANDARD",
+            "paymentTypeName": null,
+            "datevExportLine": "EUR;+20,00;2026-03-0014;02.03.2026;Wechselgeld Abend;0;;;;;;;"
+        }
+    ],
+    "hasLinkedDocuments": true,
+    "linkedDocumentCount": 1,
+    "linkedDocument": {
+        "id": 16,
+        "filename": "beleg-11.pdf",
+        "downloadUrl": "/api/documents/16/file"
+    },
+    "correctsHeaderId": null,
+    "correctsBelegNr": null,
+    "correctionRole": null,
+    "alreadyReversed": false,
+    "isZbonAggregate": false,
+    "lateBookingReason": null,
+    "currency": "EUR",
+    "transferId": null,
+    "counterpartyHeaderId": null,
+    "tseSigningNote": {
+        "pending": false,
+        "reasonCode": "TSE_UNAVAILABLE",
+        "reasonText": "TSE_UNREACHABLE: TSE Server is unavailable",
+        "queuedAt": "2026-03-02T17:00",
+        "signedAt": "2026-03-02T18:00",
+        "abandoned": false
+    },
+    "counterpartyBookName": null
+}

@@ -1,22 +1,15 @@
 package org.example.project.features.customexport
 
-import kotlinx.coroutines.runBlocking
 import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.customexport.CustomExportDto
 import org.example.project.core.domain.enums.auth.Capability
-import org.example.project.features.customexport.data.service.CustomExportServiceImpl
-import org.example.project.features.document.database.tables.InvoiceTable
-import org.example.project.features.partner.database.tables.BusinessPartnerTable
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.features.supplier.database.tables.SupplierTable
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.dao.id.EntityID
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.documents.creditorRow
+import org.example.project.testutils.seed.documents.invoiceRow
+import org.example.project.testutils.seed.documents.partnerRow
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import java.math.BigDecimal
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -30,13 +23,12 @@ import kotlin.test.assertTrue
  * scalar subquery cannot do that — it returns one value per root row whatever the related data looks
  * like — so the assertions here are on how many rows came out and on the exact cells, never on SQL.
  *
- * `LIST` is absent on purpose: it is `string_agg`, which H2 does not have, so it is proved on the
- * `@Tag("postgres")` leg instead. A test of it here would fail, correctly.
+ * `LIST` is proved on the `@Tag("postgres")` leg (`ListAggregatePostgresTest`), where an ordering
+ * assertion cannot pass by an accident of the scan order.
  */
+@Tag("testdb")
 @DisplayName("Custom export aggregate run")
 class AggregateRunTest {
-    private val service = CustomExportServiceImpl()
-
     /** Everything the `partner` subject's fields and its invoice aggregates require. */
     private val held = setOf(Capability.CREDITOR_READ)
 
@@ -58,38 +50,36 @@ class AggregateRunTest {
      */
     @Test
     fun `an aggregate does not multiply rows`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                val shop = firstShop()
-                val alpha = partner(shop, name = "Alpha GmbH")
-                partner(shop, name = "Beta AG")
-                partner(shop, name = "Gamma KG")
-                val supplier = supplier(alpha)
-                invoice(supplier, issuedOn = "2026-03-05T09:00", gross = "100.00")
-                invoice(supplier, issuedOn = "2026-04-05T09:00", gross = "20.50")
-                invoice(supplier, issuedOn = "2026-05-05T09:00", gross = "9.50")
+        exportTest { shop ->
+            val service = customExportService()
+            val alpha = partner(shop, name = "Alpha GmbH")
+            partner(shop, name = "Beta AG")
+            partner(shop, name = "Gamma KG")
+            val supplier = supplier(alpha)
+            invoice(supplier, issuedOn = "2026-03-05T09:00", gross = "100.00")
+            invoice(supplier, issuedOn = "2026-04-05T09:00", gross = "20.50")
+            invoice(supplier, issuedOn = "2026-05-05T09:00", gross = "9.50")
 
-                val saved = service.save(countRequest(), held, "admin")
-                val result = service.run(saved.id, held)
-                val lines = result.bytes.asCsvLines()
+            val saved = service.save(countRequest(), held, "admin")
+            val result = service.run(saved.id, held)
+            val lines = result.bytes.asCsvLines()
 
-                assertEquals(
-                    3,
-                    result.rowCount,
-                    "one row per partner: three invoices on one of them must not become three rows",
-                )
-                assertEquals(
-                    4,
-                    lines.size,
-                    "heading plus three data rows, counted in the produced file rather than the DTO",
-                )
-                assertEquals(
-                    setOf("Alpha GmbH;3", "Beta AG;0", "Gamma KG;0"),
-                    lines.drop(1).toSet(),
-                    "and the aggregate answers per partner, so the row that was not multiplied still " +
-                        "carries the number the join would have produced rows for",
-                )
-            }
+            assertEquals(
+                3,
+                result.rowCount,
+                "one row per partner: three invoices on one of them must not become three rows",
+            )
+            assertEquals(
+                4,
+                lines.size,
+                "heading plus three data rows, counted in the produced file rather than the DTO",
+            )
+            assertEquals(
+                setOf("Alpha GmbH;3", "Beta AG;0", "Gamma KG;0"),
+                lines.drop(1).toSet(),
+                "and the aggregate answers per partner, so the row that was not multiplied still " +
+                    "carries the number the join would have produced rows for",
+            )
         }
     }
 
@@ -102,32 +92,30 @@ class AggregateRunTest {
      */
     @Test
     fun `a multi-hop aggregate correlates through the middle table`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                val shop = firstShop()
-                val alpha = partner(shop, name = "Alpha GmbH")
-                val beta = partner(shop, name = "Beta AG")
-                partner(shop, name = "Gamma KG")
-                val alphaSupplier = supplier(alpha)
-                supplier(beta)
-                invoice(alphaSupplier, issuedOn = "2026-03-05T09:00", gross = "100.00")
-                invoice(alphaSupplier, issuedOn = "2026-04-05T09:00", gross = "20.50")
+        exportTest { shop ->
+            val service = customExportService()
+            val alpha = partner(shop, name = "Alpha GmbH")
+            val beta = partner(shop, name = "Beta AG")
+            partner(shop, name = "Gamma KG")
+            val alphaSupplier = supplier(alpha)
+            supplier(beta)
+            invoice(alphaSupplier, issuedOn = "2026-03-05T09:00", gross = "100.00")
+            invoice(alphaSupplier, issuedOn = "2026-04-05T09:00", gross = "20.50")
 
-                val saved = service.save(countRequest(), held, "admin")
-                val rows =
-                    service
-                        .run(saved.id, held)
-                        .bytes
-                        .asCsvLines()
-                        .drop(1)
+            val saved = service.save(countRequest(), held, "admin")
+            val rows =
+                service
+                    .run(saved.id, held)
+                    .bytes
+                    .asCsvLines()
+                    .drop(1)
 
-                assertEquals(
-                    setOf("Alpha GmbH;2", "Beta AG;0", "Gamma KG;0"),
-                    rows.toSet(),
-                    "each partner counts its own invoices, reached through its own creditor role — and " +
-                        "a creditor with no invoices reads 0, not a blank",
-                )
-            }
+            assertEquals(
+                setOf("Alpha GmbH;2", "Beta AG;0", "Gamma KG;0"),
+                rows.toSet(),
+                "each partner counts its own invoices, reached through its own creditor role — and " +
+                    "a creditor with no invoices reads 0, not a blank",
+            )
         }
     }
 
@@ -142,36 +130,34 @@ class AggregateRunTest {
      */
     @Test
     fun `an aggregate over no rows counts zero and sums to a blank cell`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                val shop = firstShop()
-                val alpha = partner(shop, name = "Alpha GmbH")
-                partner(shop, name = "Beta AG")
-                val supplier = supplier(alpha)
-                invoice(supplier, issuedOn = "2026-03-05T09:00", gross = "100.00")
-                invoice(supplier, issuedOn = "2026-05-05T09:00", gross = "20.50")
+        exportTest { shop ->
+            val service = customExportService()
+            val alpha = partner(shop, name = "Alpha GmbH")
+            partner(shop, name = "Beta AG")
+            val supplier = supplier(alpha)
+            invoice(supplier, issuedOn = "2026-03-05T09:00", gross = "100.00")
+            invoice(supplier, issuedOn = "2026-05-05T09:00", gross = "20.50")
 
-                val saved = service.save(everyAggregateRequest(), held, "admin")
-                val rows =
-                    service
-                        .run(saved.id, held)
-                        .bytes
-                        .asCsvLines()
-                        .drop(1)
+            val saved = service.save(everyAggregateRequest(), held, "admin")
+            val rows =
+                service
+                    .run(saved.id, held)
+                    .bytes
+                    .asCsvLines()
+                    .drop(1)
 
-                assertEquals(
-                    "Alpha GmbH;2;120,50;2026-03-05;2026-05-05",
-                    rows.first { it.startsWith("Alpha GmbH") },
-                    "the partner with invoices: a count, a decimal-comma total, and the first and last " +
-                        "invoice dates as dates rather than as the driver's timestamp",
-                )
-                assertEquals(
-                    "Beta AG;0;;;",
-                    rows.first { it.startsWith("Beta AG") },
-                    "the partner without: zero invoices, and three empty cells — a summed nothing is " +
-                        "not a total of 0,00",
-                )
-            }
+            assertEquals(
+                "Alpha GmbH;2;120,50;2026-03-05;2026-05-05",
+                rows.first { it.startsWith("Alpha GmbH") },
+                "the partner with invoices: a count, a decimal-comma total, and the first and last " +
+                    "invoice dates as dates rather than as the driver's timestamp",
+            )
+            assertEquals(
+                "Beta AG;0;;;",
+                rows.first { it.startsWith("Beta AG") },
+                "the partner without: zero invoices, and three empty cells — a summed nothing is " +
+                    "not a total of 0,00",
+            )
         }
     }
 
@@ -185,22 +171,21 @@ class AggregateRunTest {
      */
     @Test
     fun `a saved definition naming an aggregate is not reported broken`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                partner(firstShop(), name = "Alpha GmbH")
+        exportTest { shop ->
+            val service = customExportService()
+            partner(shop, name = "Alpha GmbH")
 
-                val saved = service.save(everyAggregateRequest(), held, "admin")
-                val listed = service.list().single { it.id == saved.id }
+            val saved = service.save(everyAggregateRequest(), held, "admin")
+            val listed = service.list().single { it.id == saved.id }
 
-                assertFalse(saved.isBroken, "the definition just saved names only keys the catalogue offers")
-                assertTrue(saved.unknownKeys.isEmpty(), "and so has no unknown keys: ${saved.unknownKeys}")
-                assertFalse(listed.isBroken, "and it reads back the same way in the operator's list")
-                assertEquals(
-                    listOf("partner.name", countKey, sumKey, firstKey, lastKey),
-                    listed.fields.map { it.fieldKey },
-                    "with every aggregate key stored verbatim, in position order",
-                )
-            }
+            assertFalse(saved.isBroken, "the definition just saved names only keys the catalogue offers")
+            assertTrue(saved.unknownKeys.isEmpty(), "and so has no unknown keys: ${saved.unknownKeys}")
+            assertFalse(listed.isBroken, "and it reads back the same way in the operator's list")
+            assertEquals(
+                listOf("partner.name", countKey, sumKey, firstKey, lastKey),
+                listed.fields.map { it.fieldKey },
+                "with every aggregate key stored verbatim, in position order",
+            )
         }
     }
 
@@ -216,7 +201,7 @@ class AggregateRunTest {
                 ),
         )
 
-    /** Every aggregate H2 can run, so COUNT's zero and the others' blanks appear in one file. */
+    /** Every aggregate the default suite can run, so COUNT's zero and the others' blanks appear in one file. */
     private fun everyAggregateRequest() =
         CustomExportDto.SaveDefinitionRequestDto(
             name = "Rechnungsuebersicht",
@@ -231,47 +216,21 @@ class AggregateRunTest {
                 ),
         )
 
-    /** The shop `CustomExportServiceImpl` files definitions under — the first one created. */
-    private fun firstShop(): ShopInfo = transaction { ShopInfo.all().first() }
-
-    /** Inserted through the table, not a DAO, so `createdAt` is ours rather than the clientDefault's. */
-    private fun partner(
-        shop: ShopInfo,
+    /** Inserted as a row, not through the repository, so `createdAt` is ours rather than the clock's. */
+    private fun TestDbScope.partner(
+        shop: Long,
         name: String,
-    ): EntityID<Long> =
-        transaction {
-            BusinessPartnerTable
-                .insert {
-                    it[BusinessPartnerTable.shopId] = shop.id
-                    it[BusinessPartnerTable.name] = name
-                    it[BusinessPartnerTable.isActive] = true
-                    it[BusinessPartnerTable.createdAt] = LocalDateTime.parse("2026-03-01T10:00")
-                }[BusinessPartnerTable.id]
-        }
+    ): Long = seed.partnerRow(shop, name, createdAt = LocalDateTime.parse("2026-03-01T10:00"))
 
     /** The creditor role, which is the middle table every invoice aggregate correlates through. */
-    private fun supplier(partner: EntityID<Long>): EntityID<Long> =
-        transaction {
-            SupplierTable
-                .insert {
-                    it[SupplierTable.partnerId] = partner
-                    it[SupplierTable.creditorNo] = "70${partner.value}"
-                }[SupplierTable.id]
-        }
+    private fun TestDbScope.supplier(partner: Long): Long = seed.creditorRow(partner)
 
     /** A booked incoming invoice: the far end of the to-many hop, and the rows being aggregated. */
-    private fun invoice(
-        supplier: EntityID<Long>,
+    private fun TestDbScope.invoice(
+        supplier: Long,
         issuedOn: String,
         gross: String,
     ) {
-        transaction {
-            InvoiceTable.insert {
-                it[InvoiceTable.supplierId] = supplier
-                it[InvoiceTable.issueDate] = LocalDateTime.parse(issuedOn)
-                it[InvoiceTable.taxInclusiveTotal] = BigDecimal(gross)
-                it[InvoiceTable.createdAt] = LocalDateTime.parse("2026-03-01T10:00")
-            }
-        }
+        seed.invoiceRow(supplier, LocalDateTime.parse(issuedOn), gross, createdAt = LocalDateTime.parse("2026-03-01T10:00"))
     }
 }

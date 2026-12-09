@@ -10,22 +10,21 @@ import io.ktor.http.ContentType
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.contentType
 import org.example.project.core.error.ProblemDetail
-import org.example.project.features.terminal.database.tables.TerminalTable
-import org.example.project.features.terminal.domain.models.Terminal
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.fiscalTerminal
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.testutils.testJson
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 /**
  * E2E-2026-09-18 #15: the terminal-capability ceiling answered `{"error": …}` while every other
- * refusal is application/problem+json with a typed code and a traceId. Statuses are unchanged.
+ * refusal is application/problem+json with a typed code and a traceId. Statuses are unchanged. On TestDb.
  */
+@Tag("testdb")
 class TerminalCeilingProblemJsonTest {
     private val deviceId = "ceiling-problem-device"
 
@@ -52,36 +51,44 @@ class TerminalCeilingProblemJsonTest {
         assertTrue(!problem.traceId.isNullOrBlank(), "a ceiling refusal carries a traceId like every other error")
     }
 
-    private fun setupAdmin() {
-        TestData.createShopInfo()
-        TestData.createAdmin()
+    private fun setupAdmin(db: TestDbScope) {
+        db.seed.shop()
+        db.seed.admin()
+    }
+
+    /** The fiscal till on [deviceId], then [column] set to false on it (the old entity assignment). */
+    private fun fiscalTerminalWith(
+        db: TestDbScope,
+        clientId: String,
+        column: String,
+    ) {
+        db.seed.fiscalTerminal(deviceId = deviceId, clientId = clientId)
+        check(db.seed.rows.update("terminals", mapOf(column to false), mapOf("device_id" to deviceId)) == 1L)
     }
 
     @Test
     fun `no paired terminal is DEVICE_NOT_PAIRED`() =
-        testApp(setupData = { setupAdmin() }) { client ->
+        testDbApp(setupData = { setupAdmin(it) }) { client, _ ->
             val token = TestAuthHelper.loginAs(client, "admin") // no device
             assertProblem(postOrder(client, token), HttpStatusCode.Conflict, "DEVICE_NOT_PAIRED")
         }
 
     @Test
     fun `a deactivated terminal is TERMINAL_DEACTIVATED`() =
-        testApp(setupData = {
-            setupAdmin()
-            TestData.createFiscalRegisteredTerminal(deviceId = deviceId, clientId = "TCP-1")
-            transaction { Terminal.find { TerminalTable.deviceId eq deviceId }.single().isActive = false }
-        }) { client ->
+        testDbApp(setupData = {
+            setupAdmin(it)
+            fiscalTerminalWith(it, clientId = "TCP-1", column = "is_active")
+        }) { client, _ ->
             val token = TestAuthHelper.loginAs(client, "admin", deviceId = deviceId)
             assertProblem(postOrder(client, token), HttpStatusCode.Forbidden, "TERMINAL_DEACTIVATED")
         }
 
     @Test
     fun `a non-fiscal terminal is TERMINAL_NOT_FISCAL`() =
-        testApp(setupData = {
-            setupAdmin()
-            TestData.createFiscalRegisteredTerminal(deviceId = deviceId, clientId = "TCP-2")
-            transaction { Terminal.find { TerminalTable.deviceId eq deviceId }.single().fiscal = false }
-        }) { client ->
+        testDbApp(setupData = {
+            setupAdmin(it)
+            fiscalTerminalWith(it, clientId = "TCP-2", column = "fiscal")
+        }) { client, _ ->
             val token = TestAuthHelper.loginAs(client, "admin", deviceId = deviceId)
             assertProblem(postOrder(client, token), HttpStatusCode.Forbidden, "TERMINAL_NOT_FISCAL")
         }

@@ -21,7 +21,7 @@ import org.example.project.core.domain.enums.employee.EmployeeRole
  * "`EmployeeRole` reduced to a seed alias", arriving a stage early because Stage 3 needed it.
  *
  * **Stage 2a moved the authority to the `permission_group` table.** What survives here is:
- *  - the source the V110 seed and `SchemaManager`'s H2 seeding are both generated from,
+ *  - the source the V110 seed and `BootSeeds`'s seeding are both generated from,
  *  - the shadow comparator the route plugin logs against for one release after cutover,
  *  - the backing for the client's `RoleBackedAccessPolicy` until track C2 lands.
  *
@@ -32,7 +32,7 @@ object CapabilityBundles {
     /**
      * One seeded group: its identity, the row's display metadata, and what it confers.
      *
-     * The metadata lives here rather than only in the migration because `SchemaManager` seeds H2
+     * The metadata lives here rather than only in the migration because `BootSeeds` seeds the groups
      * from this same object, and two hand-kept copies of a group's name is exactly the drift
      * `SeededGroupsMatchBundlesTest` exists to prevent.
      */

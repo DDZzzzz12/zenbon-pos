@@ -1,0 +1,51 @@
+-- Shared queries: valid on SQLite, PostgreSQL and H2 (PostgreSQL mode). No RETURNING, no FOR UPDATE,
+-- no ON CONFLICT, no SELECT *. No vat column is an H2 keyword, so none is quoted.
+--
+-- vat_rate is a fraction (0.19) at scale 4: the adapter writes it padded/rounded HALF_UP to four
+-- digits and reads it back at four, on every engine. No query here orders or compares by it.
+
+selectAll:
+SELECT id, vat_class, vat_rate FROM vat ORDER BY vat_class;
+
+selectById:
+SELECT id, vat_class, vat_rate FROM vat WHERE id = ?;
+
+selectByVatClass:
+SELECT id, vat_class, vat_rate FROM vat WHERE vat_class = ?;
+
+countById:
+SELECT COUNT(*) FROM vat WHERE id = ?;
+
+countByVatClass:
+SELECT COUNT(*) FROM vat WHERE vat_class = ?;
+
+countAll:
+SELECT COUNT(*) FROM vat;
+
+-- The deletion (and KABS-3 rate-freeze) predicate: every row referencing this rate, the order lines
+-- booked at it, the bills' VAT rows and the closings' VAT totals (tax_group, fiscal; a stub here).
+countReferencesToVat:
+SELECT COUNT(*) FROM (
+    SELECT t_order_item.vat_id FROM t_order_item WHERE t_order_item.vat_id = :vatId
+    UNION ALL
+    SELECT bill_vat_detail.vat_id FROM bill_vat_detail WHERE bill_vat_detail.vat_id = :vatId
+    UNION ALL
+    SELECT tax_group.vat_id FROM tax_group WHERE tax_group.vat_id = :vatId
+) AS refs;
+
+-- The id is explicit (A, B, C, ...): vat.id has no sequence.
+insert:
+INSERT INTO vat(id, vat_class, vat_rate) VALUES (?, ?, ?);
+
+-- A null parameter keeps the column: an update cannot clear either value. :vatRate is typed TEXT (the
+-- storage type), so the caller passes the adapter-encoded rate.
+update:
+UPDATE vat
+SET vat_class = COALESCE(:vatClass, vat.vat_class), vat_rate = COALESCE(:vatRate, vat.vat_rate)
+WHERE id = :id;
+
+deleteById:
+DELETE FROM vat WHERE id = ?;
+
+deleteAll:
+DELETE FROM vat;

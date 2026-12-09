@@ -14,37 +14,28 @@ import org.example.project.core.domain.dto.datevexportlog.DatevExportLogDto
 import org.example.project.core.domain.dto.datevxml.DatevApExportDto
 import org.example.project.core.domain.dto.monthlyclose.MonthlyCloseDto
 import org.example.project.core.domain.dto.statistics.StatisticsDto
-import org.example.project.core.domain.enums.bill.PaymentStatus
 import org.example.project.core.domain.enums.setting.DatevAutoCadence
 import org.example.project.core.domain.enums.setting.DatevExportSource
-import org.example.project.features.bill.database.tables.BillVatDetailTable
-import org.example.project.features.bill.domain.models.Bill
 import org.example.project.features.datevexportlog.data.service.DatevExportLogServiceImpl
-import org.example.project.features.datevexportlog.database.tables.DatevExportLogTable
 import org.example.project.features.datevexportlog.domain.models.DatevExportType
 import org.example.project.features.datevexportlog.domain.service.DatevExportLogService
-import org.example.project.features.employee.domain.models.Employee
 import org.example.project.features.kassenbuch.data.service.DatevApExportServiceImpl
 import org.example.project.features.kassenbuch.domain.service.DatevApExportService
-import org.example.project.features.payment.database.tables.PaymentTable
-import org.example.project.features.payment.domain.models.PaymentType
-import org.example.project.features.payment.domain.models.Vat
-import org.example.project.features.setup.domain.models.ShopInfo
 import org.example.project.features.statistics.data.service.StatisticsServiceImpl
 import org.example.project.features.statistics.domain.service.StatisticsService
-import org.example.project.features.table.domain.models.TableSession
-import org.example.project.features.zBon.domain.models.ZBon
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
+import org.example.project.testutils.seed.TestSeed
+import org.example.project.testutils.seed.fiscal.billRow
+import org.example.project.testutils.seed.fiscal.paymentRow
+import org.example.project.testutils.seed.fiscal.sessionOwner
+import org.example.project.testutils.seed.fiscal.zBonRow
+import org.example.project.testutils.seed.testDbApp
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.module.Module
 import org.koin.dsl.module
-import java.math.BigDecimal
 import java.util.Collections
 import java.util.UUID
 import kotlin.test.assertEquals
@@ -60,8 +51,11 @@ import kotlin.time.ExperimentalTime
  * recorders around the real implementations (Koin-resolved), so the test does not depend on how the
  * month close receives them. Only the AP export's invoice count can be forced, because seeding a
  * creditor invoice is not what this test is about; the month close only reads `totalInvoices`.
+ *
+ * On TestDb: the bills, their payment and VAT rows, the closing and the export-log rows are fixture rows (row builder).
  */
 @OptIn(ExperimentalTime::class)
+@Tag("testdb")
 @DisplayName("Month close statistics and DATEV call sites (characterisation)")
 class MonthlyCloseCharacterisationTest {
     private val pretty = Json { prettyPrint = true }
@@ -155,7 +149,9 @@ class MonthlyCloseCharacterisationTest {
         check: suspend (Rig, HttpClient, String) -> Unit,
     ) {
         var managerId = ""
-        testApp(setupData = { managerId = seed().toString() }, overrides = listOf(recorders(rig))) { client -> check(rig, client, managerId) }
+        testDbApp(setupData = { db -> managerId = seed(db.seed).toString() }, overrides = listOf(recorders(rig))) { client, _ ->
+            check(rig, client, managerId)
+        }
     }
 
     private fun recorders(rig: Rig): Module {
@@ -166,13 +162,13 @@ class MonthlyCloseCharacterisationTest {
         return module {
             single<IShopConfigurationManager> { config }
             single<StatisticsService> {
-                RecordingStatistics(StatisticsServiceImpl(get(), get()), rig)
+                RecordingStatistics(StatisticsServiceImpl(get(), get(), get(), get()), rig)
             }
             single<DatevExportLogService> {
-                RecordingExportLog(DatevExportLogServiceImpl(get()), rig)
+                RecordingExportLog(DatevExportLogServiceImpl(get(), get()), rig)
             }
             single<DatevApExportService> {
-                RecordingAp(DatevApExportServiceImpl(get(), get(), get(), get(), get()), rig)
+                RecordingAp(DatevApExportServiceImpl(get(), get(), get(), get()), rig)
             }
         }
     }
@@ -234,110 +230,75 @@ class MonthlyCloseCharacterisationTest {
      * June, AP_LEDGER MANUAL for June, KASSENBUCH AUTO for May (touches the period start only).
      * Returns the manager's id.
      */
-    private fun seed(): UUID {
-        val shop = TestData.createShopInfo()
-        val manager = TestData.createManager()
-        val vats = TestData.createDefaultVatRates()
-        val full = vats.first { it.vatRate == BigDecimal("0.1900") }
-        val reduced = vats.first { it.vatRate == BigDecimal("0.0700") }
-        val bar = TestData.createPaymentType(name = "BAR", isCash = true)
-        val karte = TestData.createPaymentType(name = "KARTE", isCash = false)
-        val session = TestData.createTableWithSession("MCC").session
-        transaction {
-            sale(session, "MCC-1", LocalDateTime(2026, 6, 10, 12, 0, 0), bar, full, "11.9000", "10.0000", "1.9000")
-            sale(session, "MCC-2", LocalDateTime(2026, 6, 12, 18, 30, 0), karte, reduced, "21.4000", "20.0000", "1.4000")
-            sale(session, "MCC-0", LocalDateTime(2026, 5, 20, 9, 15, 0), bar, full, "23.8000", "20.0000", "3.8000")
-        }
-        zBon(shop, manager, LocalDateTime(2026, 6, 1, 0, 0, 0), LocalDateTime(2026, 6, 30, 23, 0, 0))
-        exportLog(DatevExportType.KASSENBUCH, LocalDateTime(2026, 6, 1, 0, 0, 0), LocalDateTime(2026, 7, 1, 0, 0, 0), "AUTO", 1)
-        exportLog(DatevExportType.AP_LEDGER, LocalDateTime(2026, 6, 1, 0, 0, 0), LocalDateTime(2026, 7, 1, 0, 0, 0), "MANUAL", 2)
-        exportLog(DatevExportType.KASSENBUCH, LocalDateTime(2026, 5, 1, 0, 0, 0), LocalDateTime(2026, 6, 1, 0, 0, 0), "AUTO", 3)
-        return manager.id.value
+    private fun seed(seed: TestSeed): UUID {
+        val shop = seed.shop()
+        val manager = seed.manager()
+        val (full, reduced) = seed.defaultVatRates() // A 19 %, B 7 %
+        val bar = seed.paymentType(name = "BAR", isCash = true).id
+        val karte = seed.paymentType(name = "KARTE", isCash = false).id
+        val session = seed.tableWithSession("MCC").sessionId
+        val owner = seed.sessionOwner(session)
+        val sale = Sale(seed, owner, session)
+        sale("MCC-1", LocalDateTime(2026, 6, 10, 12, 0, 0), bar, full, "11.9000", "10.0000", "1.9000")
+        sale("MCC-2", LocalDateTime(2026, 6, 12, 18, 30, 0), karte, reduced, "21.4000", "20.0000", "1.4000")
+        sale("MCC-0", LocalDateTime(2026, 5, 20, 9, 15, 0), bar, full, "23.8000", "20.0000", "3.8000")
+        seed.zBonRow(
+            shop.shopId,
+            manager.id,
+            LocalDateTime(2026, 6, 1, 0, 0, 0),
+            LocalDateTime(2026, 6, 30, 23, 0, 0),
+            nummer = 1L,
+            createdAt = currentTimeStamp(),
+        )
+        exportLog(seed, DatevExportType.KASSENBUCH, LocalDateTime(2026, 6, 1, 0, 0, 0), LocalDateTime(2026, 7, 1, 0, 0, 0), "AUTO", 1)
+        exportLog(seed, DatevExportType.AP_LEDGER, LocalDateTime(2026, 6, 1, 0, 0, 0), LocalDateTime(2026, 7, 1, 0, 0, 0), "MANUAL", 2)
+        exportLog(seed, DatevExportType.KASSENBUCH, LocalDateTime(2026, 5, 1, 0, 0, 0), LocalDateTime(2026, 6, 1, 0, 0, 0), "AUTO", 3)
+        return manager.id
     }
 
-    private fun sale(
-        session: TableSession,
-        number: String,
-        at: LocalDateTime,
-        paymentType: PaymentType,
-        vat: Vat,
-        gross: String,
-        net: String,
-        tax: String,
+    /** One paid sale in [session] by its owner: the bill, a COMPLETED payment of the gross and one VAT row. */
+    private class Sale(
+        private val seed: TestSeed,
+        private val owner: UUID,
+        private val session: Long,
     ) {
-        val bill =
-            Bill.new {
-                this.employeeId = session.employeeId
-                this.tableSession = session
-                this.billNumber = number
-                this.billAmount = BigDecimal(gross)
-                this.paidAmount = BigDecimal(gross)
-                this.startTime = at
-                this.endTime = at
-                this.isTraining = false
-            }
-        PaymentTable.insert {
-            it[billId] = bill.id
-            it[paymentTypeId] = paymentType.id
-            it[amount] = BigDecimal(gross)
-            it[paymentStatus] = PaymentStatus.COMPLETED
-            it[paymentTime] = at
-            it[currency] = "EUR"
-        }
-        BillVatDetailTable.insert {
-            it[billId] = bill.id
-            it[vatId] = vat.id
-            it[netAmount] = BigDecimal(net)
-            it[vatAmount] = BigDecimal(tax)
-            it[totalAmount] = BigDecimal(gross)
+        @Suppress("LongParameterList") // the sale's figures, as the H2 helper took them
+        operator fun invoke(
+            number: String,
+            at: LocalDateTime,
+            paymentTypeId: Long,
+            vatId: String,
+            gross: String,
+            net: String,
+            tax: String,
+        ) {
+            val bill = seed.billRow(employeeId = owner, sessionId = session, billNumber = number, billAmount = gross, startTime = at)
+            seed.paymentRow(bill, paymentTypeId, gross, at)
+            seed.rows.insert("bill_vat_detail", "bill_id" to bill, "vat_id" to vatId, "net_amount" to net, "vat_amount" to tax, "total_amount" to gross)
         }
     }
 
-    private fun zBon(
-        shop: ShopInfo,
-        employee: Employee,
-        startTime: LocalDateTime,
-        endTime: LocalDateTime,
-    ) = transaction {
-        ZBon.new {
-            this.shopInfo = shop
-            this.employee = employee
-            this.startTime = startTime
-            this.endTime = endTime
-            this.cancelledAmount = BigDecimal.ZERO
-            this.totalPosRevenue = BigDecimal.ZERO
-            this.adminTip = BigDecimal.ZERO
-            this.openingBalance = BigDecimal.ZERO
-            this.expenses = BigDecimal.ZERO
-            this.cashRevenue = BigDecimal.ZERO
-            this.closingBalance = BigDecimal.ZERO
-            this.createdAt = currentTimeStamp()
-            this.zbonNummer = 1L
-        }
-    }
-
-    @OptIn(kotlin.uuid.ExperimentalUuidApi::class)
     private fun exportLog(
+        seed: TestSeed,
         type: DatevExportType,
         start: LocalDateTime,
         end: LocalDateTime,
         source: String,
         day: Int,
-    ) = transaction {
-        DatevExportLogTable.insert {
-            it[exportType] = type.name
-            it[periodStart] = start
-            it[periodEnd] = end
-            it[exportedAt] = LocalDateTime(2026, 7, day, 4, 0, 0)
-            it[exportedByUserId] = kotlin.uuid.Uuid.parse(exporter.toString())
-            it[fileHash] = "hash-${type.name}-$day"
-            it[fileName] = "${type.name.lowercase()}-$day.xml"
-            it[rowCount] = 10 * day
-            it[entryCount] = day
-            it[periodFolder] = "2026-0${start.month.ordinal + 1}"
-            it[exportSource] = source
-        }
-    }
+    ) = seed.rows.insert(
+        "datev_export_log",
+        "export_type" to type.name,
+        "period_start" to start,
+        "period_end" to end,
+        "exported_at" to LocalDateTime(2026, 7, day, 4, 0, 0),
+        "exported_by_user_id" to exporter,
+        "file_hash" to "hash-${type.name}-$day",
+        "file_name" to "${type.name.lowercase()}-$day.xml",
+        "row_count" to 10 * day,
+        "entry_count" to day,
+        "period_folder" to "2026-0${start.month.ordinal + 1}",
+        "source" to source,
+    )
 
     private companion object {
         const val EXPECTED_FULL = """

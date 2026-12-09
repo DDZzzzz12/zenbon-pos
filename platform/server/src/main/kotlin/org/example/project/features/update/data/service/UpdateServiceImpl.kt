@@ -15,8 +15,8 @@ import org.example.project.features.update.domain.models.ReleaseLookup
 import org.example.project.features.update.domain.models.UpdateChannel
 import org.example.project.features.update.domain.models.UpdateCheckOutcome
 import org.example.project.features.update.domain.models.UpdateSettings
-import org.example.project.features.update.domain.repository.UpdateSettingsRepository
 import org.example.project.features.update.domain.service.UpdateService
+import org.example.project.features.update.domain.service.UpdateSettingsService
 import org.example.project.infrastructure.errors.PosException
 import org.slf4j.LoggerFactory
 import java.io.File
@@ -49,7 +49,7 @@ import java.util.zip.GZIPInputStream
  *
  * ### Recording happens exactly once per run
  *
- * [UpdateSettingsRepository.recordCheck] writes the outcome and the release fields together, so
+ * [UpdateSettingsService.recordCheck] writes the outcome and the release fields together, so
  * two records in one run could leave a version behind that a later arm did not mean. Every path
  * ends in exactly one [record] call, and on the apply path it happens *before* the applier, which
  * does not return.
@@ -58,7 +58,7 @@ import java.util.zip.GZIPInputStream
  * one step of a pipeline, and grouping them into a parameter object would only rename them.
  */
 class UpdateServiceImpl(
-    private val settings: UpdateSettingsRepository,
+    private val settings: UpdateSettingsService,
     private val releases: GithubReleaseClient,
     private val stager: UpdateStager,
     private val clientStager: AndroidClientStager,

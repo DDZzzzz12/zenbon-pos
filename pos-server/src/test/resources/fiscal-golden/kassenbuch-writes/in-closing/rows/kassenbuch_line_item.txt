@@ -1,0 +1,12 @@
+id|header_id|line_number|vorz_betrag|ust_satz|belegtext|kostmenge|skonto|sub_balance|kind|payment_type_id
+1|1|0|2.00|∅|∅|∅|∅|2.0000|STANDARD|∅
+2|2|0|10.00|∅|∅|∅|∅|10.0000|STANDARD|∅
+3|3|0|40.00|19|TE19%|∅|∅|42.0000|STANDARD|∅
+4|3|1|7.00|0|TE:Trinkgeld (AN)|∅|∅|49.0000|EMPLOYEE_TIP|∅
+5|3|2|-25.00|∅|TE:Unbare Zahlung: Card_INC|∅|∅|24.0000|NON_CASH_PAYMENT|2
+6|4|0|-3.00|∅|∅|∅|∅|7.0000|STANDARD|∅
+7|5|0|3.00|∅|∅|∅|∅|27.0000|STANDARD|∅
+8|6|0|-5.00|∅|∅|∅|∅|22.0000|EMPLOYEE_TIP|∅
+9|7|0|1.90|0|∅|∅|∅|23.9000|STANDARD|∅
+10|8|0|-23.90|∅|∅|∅|∅|0.0000|STANDARD|∅
+11|9|0|23.90|∅|∅|∅|∅|30.9000|STANDARD|∅

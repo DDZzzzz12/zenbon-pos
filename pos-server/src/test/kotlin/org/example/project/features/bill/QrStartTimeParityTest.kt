@@ -1,15 +1,18 @@
 package org.example.project.features.bill
 
 import org.example.project.core.domain.enums.setup.TseMode
-import org.example.project.features.tse.domain.models.TseTransaction
-import org.example.project.testutils.TestDatabase
+import org.example.project.features.tse.domain.models.TseTransactionRecord
+import org.example.project.features.tse.domain.repository.TseTransactionReader
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.sales.TseTransactionRow
+import org.example.project.testutils.seed.sales.tseTransactionRow
 import org.example.project.utils.builder.tse.resolvedStartLogTimeSeconds
 import org.example.project.utils.builder.tse.toQrCodeDataDto
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import kotlin.test.assertEquals
 
@@ -37,37 +40,48 @@ import kotlin.test.assertEquals
  * milliseconds apart. So the finish log time is a tight approximation of the start log time, while
  * the server clock can be skewed from the device arbitrarily. Dropping the rung instead would have
  * made both sides *consistently worse*.
+ *
+ * On TestDb (step 5 S4e): the transaction is a row of the row builder, read back through `TseTransactionReader`
+ * (the H2 version converted the entity with `toRecord`).
  */
+@Tag("testdb")
 @DisplayName("QR <start-zeit> and TSE_TA_START agree (M6)")
 class QrStartTimeParityTest {
+    private lateinit var db: TestDbScope
+
     @BeforeEach
-    fun setup() = TestDatabase.setup()
+    fun setup() {
+        db = TestDbScope.open()
+    }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
     private fun tx(
         startTs: Long?,
         finishTs: Long?,
-    ): TseTransaction =
-        transaction {
-            TseTransaction.new {
-                this.tseSerialNumber = "SN-QRP"
-                this.transactionNumber = 501L
-                this.processType = "Kassenbeleg-V1"
-                this.processDataHash = "Beleg^10.00_0.00_0.00_0.00_0.00^10.00:Bar"
-                this.signature = "c2ln"
-                this.signatureCounter = 9L
-                this.signatureAlgorithm = "ecdsa-plain-SHA384"
-                this.publicKey = "cHVi"
-                this.clientId = "TERM-QRP"
-                this.startTime = currentTimeStamp()
-                this.endTime = currentTimeStamp()
-                this.tseStartTimestamp = startTs
-                this.tseTimestamp = finishTs
-                this.tseMode = TseMode.NORMAL
-            }
-        }
+    ): TseTransactionRecord {
+        val id =
+            db.seed.tseTransactionRow(
+                TseTransactionRow(
+                    serial = "SN-QRP",
+                    number = 501L,
+                    processType = "Kassenbeleg-V1",
+                    mode = TseMode.NORMAL,
+                    processDataHash = "Beleg^10.00_0.00_0.00_0.00_0.00^10.00:Bar",
+                    signature = "c2ln",
+                    signatureCounter = 9L,
+                    signatureAlgorithm = "ecdsa-plain-SHA384",
+                    publicKey = "cHVi",
+                    clientId = "TERM-QRP",
+                    startTime = currentTimeStamp(),
+                    endTime = currentTimeStamp(),
+                    tseStartTimestamp = startTs,
+                    tseTimestamp = finishTs,
+                ),
+            )
+        return db.seed.read { db.seed.repository<TseTransactionReader>().findById(id) }!!
+    }
 
     /**
      * The divergent state. Before the fix the QR reported the FINISH log time here while the export
@@ -78,15 +92,13 @@ class QrStartTimeParityTest {
         val finish = 1_574_422_189L
         val t = tx(startTs = null, finishTs = finish)
 
-        transaction {
-            assertEquals(
-                finish,
-                t.resolvedStartLogTimeSeconds(),
-                "the shared resolver must prefer the TSE's own finish log time over the server " +
-                    "clock: Anhang E requires a TSE log time, and after the quick-sale removal " +
-                    "start and finish are one atomic quickSign sequence",
-            )
-        }
+        assertEquals(
+            finish,
+            t.resolvedStartLogTimeSeconds(),
+            "the shared resolver must prefer the TSE's own finish log time over the server " +
+                "clock: Anhang E requires a TSE log time, and after the quick-sale removal " +
+                "start and finish are one atomic quickSign sequence",
+        )
     }
 
     @Test
@@ -94,13 +106,11 @@ class QrStartTimeParityTest {
         val start = 1_574_422_188L
         val t = tx(startTs = start, finishTs = 1_574_422_189L)
 
-        transaction {
-            assertEquals(
-                start,
-                t.resolvedStartLogTimeSeconds(),
-                "a genuine StartTransaction log time must never be displaced by the finish time",
-            )
-        }
+        assertEquals(
+            start,
+            t.resolvedStartLogTimeSeconds(),
+            "a genuine StartTransaction log time must never be displaced by the finish time",
+        )
     }
 
     /**
@@ -110,13 +120,11 @@ class QrStartTimeParityTest {
     @Test
     fun `both surfaces read the same resolver`() {
         val t = tx(startTs = null, finishTs = 1_574_422_189L)
-        transaction {
-            val viaQr = t.toQrCodeDataDto()!!.startTimeSeconds
-            assertEquals(
-                t.resolvedStartLogTimeSeconds(),
-                viaQr,
-                "the QR must not carry its own private fallback chain",
-            )
-        }
+        val viaQr = t.toQrCodeDataDto()!!.startTimeSeconds
+        assertEquals(
+            t.resolvedStartLogTimeSeconds(),
+            viaQr,
+            "the QR must not carry its own private fallback chain",
+        )
     }
 }

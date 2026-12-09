@@ -12,16 +12,14 @@ import io.ktor.http.HttpStatusCode
 import io.ktor.http.content.TextContent
 import org.example.project.core.domain.enums.auth.Capability
 import org.example.project.features.auth.data.TemporarySessionStore
-import org.example.project.features.employee.database.tables.EmployeeTable
-import org.example.project.features.employee.domain.models.Employee
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
 import org.example.project.testutils.assertStatus
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.eq
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.platform.setPin
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.TestInfo
 import kotlin.test.assertEquals
@@ -47,6 +45,7 @@ import kotlin.time.ExperimentalTime
  */
 @OptIn(ExperimentalTime::class)
 @DisplayName("Step-up elevation")
+@Tag("testdb")
 class StepUpElevationTest {
     /**
      * A device id per test.
@@ -64,21 +63,17 @@ class StepUpElevationTest {
         TemporarySessionStore.getSessionByDevice(device)?.let { TemporarySessionStore.removeSession(it.sessionId) }
     }
 
-    private fun idOf(username: String) =
-        transaction {
-            Employee
-                .find { EmployeeTable.username eq username }
-                .first()
-                .id.value
-        }
+    private fun idOf(
+        db: TestDbScope,
+        username: String,
+    ) = db.seed.employeeByUsername(username).id
 
     /** The fixtures create no PIN, and a step-up is authorised by PIN. */
     private fun setPin(
+        db: TestDbScope,
         username: String,
         pin: String,
-    ) = transaction {
-        Employee.find { EmployeeTable.username eq username }.first().pin = pin
-    }
+    ) = db.seed.setPin(db.seed.employeeByUsername(username).id, pin)
 
     private fun body(
         manager: String,
@@ -96,13 +91,13 @@ class StepUpElevationTest {
 
     @Test
     fun `a step-up lends exactly the capability that was asked for`() =
-        testApp(
-            setupData = {
-                TestData.createManager()
-                TestData.createCashier()
+        testDbApp(
+            setupData = { db ->
+                db.seed.manager()
+                db.seed.cashier()
             },
-        ) { client ->
-            setPin("manager", "4321")
+        ) { client, db ->
+            setPin(db, "manager", "4321")
             val staff = TestAuthHelper.loginAs(client, "cashier", deviceId = device)
 
             val created =
@@ -120,7 +115,7 @@ class StepUpElevationTest {
                 "a PIN entered to void one bill must not hand over the manager's whole reach",
             )
             assertEquals(
-                idOf("cashier").toString(),
+                idOf(db, "cashier").toString(),
                 session.requestingEmployeeId,
                 "the session belongs to the cashier who asked for it, not to the approver",
             )
@@ -128,13 +123,13 @@ class StepUpElevationTest {
 
     @Test
     fun `an unscoped step-up lends the till overrides and nothing else`() =
-        testApp(
-            setupData = {
-                TestData.createManager()
-                TestData.createCashier()
+        testDbApp(
+            setupData = { db ->
+                db.seed.manager()
+                db.seed.cashier()
             },
-        ) { client ->
-            setPin("manager", "4321")
+        ) { client, db ->
+            setPin(db, "manager", "4321")
             val staff = TestAuthHelper.loginAs(client, "cashier", deviceId = device)
 
             // The generic "manager override" dialog is opened from the drawer and does not know what
@@ -155,13 +150,13 @@ class StepUpElevationTest {
 
     @Test
     fun `a capability nobody may lend is refused outright`() =
-        testApp(
-            setupData = {
-                TestData.createAdmin()
-                TestData.createCashier()
+        testDbApp(
+            setupData = { db ->
+                db.seed.admin()
+                db.seed.cashier()
             },
-        ) { client ->
-            setPin("admin", "9999")
+        ) { client, db ->
+            setPin(db, "admin", "9999")
             val staff = TestAuthHelper.loginAs(client, "cashier", deviceId = device)
 
             // An ADMIN holds BACKUP_RESTORE. That is not a reason to be able to hand it across a
@@ -178,13 +173,13 @@ class StepUpElevationTest {
 
     @Test
     fun `an approver who cannot authorise a step-up is refused`() =
-        testApp(
-            setupData = {
-                TestData.createCashier()
-                TestData.createCashier(employeeNumber = "CSH002", username = "colleague")
+        testDbApp(
+            setupData = { db ->
+                db.seed.cashier()
+                db.seed.cashier(employeeNumber = "CSH002", username = "colleague")
             },
-        ) { client ->
-            setPin("colleague", "1111")
+        ) { client, db ->
+            setPin(db, "colleague", "1111")
             val staff = TestAuthHelper.loginAs(client, "cashier", deviceId = device)
 
             // Correct PIN, active account, and still refused: a cashier does not hold
@@ -201,13 +196,13 @@ class StepUpElevationTest {
 
     @Test
     fun `an unknown capability is a 400 rather than a session that lends nothing`() =
-        testApp(
-            setupData = {
-                TestData.createManager()
-                TestData.createCashier()
+        testDbApp(
+            setupData = { db ->
+                db.seed.manager()
+                db.seed.cashier()
             },
-        ) { client ->
-            setPin("manager", "4321")
+        ) { client, db ->
+            setPin(db, "manager", "4321")
             val staff = TestAuthHelper.loginAs(client, "cashier", deviceId = device)
 
             assertStatus(HttpStatusCode.BadRequest) {
@@ -221,12 +216,12 @@ class StepUpElevationTest {
 
     @Test
     fun `the lent capability reaches the gate on the cashier's own token`() =
-        testApp(
-            setupData = {
-                TestData.createManager()
-                TestData.createCashier()
+        testDbApp(
+            setupData = { db ->
+                db.seed.manager()
+                db.seed.cashier()
             },
-        ) { client ->
+        ) { client, db ->
             val staff = TestAuthHelper.loginAs(client, "cashier", deviceId = device)
 
             // A cashier holds no TABLE_SESSION_OVERRIDE, so force-closing a live session is refused.
@@ -241,7 +236,7 @@ class StepUpElevationTest {
                 }
             }
 
-            setPin("manager", "4321")
+            setPin(db, "manager", "4321")
             client.post("/api/auth/temporary-session") {
                 bearerAuth(staff)
                 header("X-Device-ID", device)
@@ -264,13 +259,13 @@ class StepUpElevationTest {
     /** T9-9: the till's "extend" had no server route (403) — it must move the expiry. */
     @Test
     fun `extending a step-up moves its expiry`() =
-        testApp(
-            setupData = {
-                TestData.createManager()
-                TestData.createCashier()
+        testDbApp(
+            setupData = { db ->
+                db.seed.manager()
+                db.seed.cashier()
             },
-        ) { client ->
-            setPin("manager", "4321")
+        ) { client, db ->
+            setPin(db, "manager", "4321")
             val staff = TestAuthHelper.loginAs(client, "cashier", deviceId = device)
             client.post("/api/auth/temporary-session") {
                 bearerAuth(staff)
@@ -302,13 +297,13 @@ class StepUpElevationTest {
      */
     @Test
     fun `an extension never moves the expiry past the 15-minute hard cap`() =
-        testApp(
-            setupData = {
-                TestData.createManager()
-                TestData.createCashier()
+        testDbApp(
+            setupData = { db ->
+                db.seed.manager()
+                db.seed.cashier()
             },
-        ) { client ->
-            setPin("manager", "4321")
+        ) { client, db ->
+            setPin(db, "manager", "4321")
             val staff = TestAuthHelper.loginAs(client, "cashier", deviceId = device)
             client.post("/api/auth/temporary-session") {
                 bearerAuth(staff)
@@ -348,13 +343,13 @@ class StepUpElevationTest {
     /** Past the cap the approval is over: extend is refused by name, and the lend stops working. */
     @Test
     fun `an extension after the hard cap is refused and the lent capability is gone`() =
-        testApp(
-            setupData = {
-                TestData.createManager()
-                TestData.createCashier()
+        testDbApp(
+            setupData = { db ->
+                db.seed.manager()
+                db.seed.cashier()
             },
-        ) { client ->
-            setPin("manager", "4321")
+        ) { client, db ->
+            setPin(db, "manager", "4321")
             val staff = TestAuthHelper.loginAs(client, "cashier", deviceId = device)
             client.post("/api/auth/temporary-session") {
                 bearerAuth(staff)
@@ -390,13 +385,13 @@ class StepUpElevationTest {
      */
     @Test
     fun `ending a step-up withdraws the lent capability at once`() =
-        testApp(
-            setupData = {
-                TestData.createManager()
-                TestData.createCashier()
+        testDbApp(
+            setupData = { db ->
+                db.seed.manager()
+                db.seed.cashier()
             },
-        ) { client ->
-            setPin("manager", "4321")
+        ) { client, db ->
+            setPin(db, "manager", "4321")
             val staff = TestAuthHelper.loginAs(client, "cashier", deviceId = device)
             client.post("/api/auth/temporary-session") {
                 bearerAuth(staff)
@@ -429,14 +424,14 @@ class StepUpElevationTest {
 
     @Test
     fun `a colleague cannot end or extend someone else's step-up`() =
-        testApp(
-            setupData = {
-                TestData.createManager()
-                TestData.createCashier()
-                TestData.createCashier(employeeNumber = "CSH003", username = "colleague")
+        testDbApp(
+            setupData = { db ->
+                db.seed.manager()
+                db.seed.cashier()
+                db.seed.cashier(employeeNumber = "CSH003", username = "colleague")
             },
-        ) { client ->
-            setPin("manager", "4321")
+        ) { client, db ->
+            setPin(db, "manager", "4321")
             val staff = TestAuthHelper.loginAs(client, "cashier", deviceId = device)
             client.post("/api/auth/temporary-session") {
                 bearerAuth(staff)
@@ -463,14 +458,14 @@ class StepUpElevationTest {
 
     @Test
     fun `a step-up granted to one employee does not elevate another at the same till`() =
-        testApp(
-            setupData = {
-                TestData.createManager()
-                TestData.createCashier()
-                TestData.createCashier(employeeNumber = "CSH003", username = "colleague")
+        testDbApp(
+            setupData = { db ->
+                db.seed.manager()
+                db.seed.cashier()
+                db.seed.cashier(employeeNumber = "CSH003", username = "colleague")
             },
-        ) { client ->
-            setPin("manager", "4321")
+        ) { client, db ->
+            setPin(db, "manager", "4321")
             val staff = TestAuthHelper.loginAs(client, "cashier", deviceId = device)
             client.post("/api/auth/temporary-session") {
                 bearerAuth(staff)

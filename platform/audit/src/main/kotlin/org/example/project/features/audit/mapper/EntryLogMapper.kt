@@ -1,16 +1,17 @@
 package org.example.project.features.audit.mapper
 
 import org.example.project.core.domain.dto.setup.EntryLogDto
-import org.example.project.features.audit.domain.models.EntryLog
+import org.example.project.features.audit.domain.models.EntryLogRecord
 
-fun EntryLog.toResponseDto(): EntryLogDto.EntryLogResponseDto =
+/** [employeeNumber] is the number of the record's employee; an unknown or system actor is "UNKOWN" (kept as is). */
+fun EntryLogRecord.toResponseDto(employeeNumber: String?): EntryLogDto.EntryLogResponseDto =
     EntryLogDto.EntryLogResponseDto(
-        id = this.id.value,
+        id = this.id,
         type = this.type.name,
         operation = this.operation.name,
         entityId = this.entityId,
         entityName = this.entityName,
         message = this.message,
-        userId = this.userId?.employeeNumber ?: "UNKOWN",
+        userId = employeeNumber ?: "UNKOWN",
         createdAt = this.createdAt.toString(),
     )

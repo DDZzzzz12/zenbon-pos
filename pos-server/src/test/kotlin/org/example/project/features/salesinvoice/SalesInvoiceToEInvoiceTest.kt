@@ -4,14 +4,16 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.salesinvoice.SalesInvoiceDto
 import org.example.project.einvoice.check.EInvoiceInvariants
 import org.example.project.einvoice.check.En16931RequiredFields
-import org.example.project.features.salesinvoice.domain.models.SalesInvoice
+import org.example.project.features.salesinvoice.domain.models.SalesInvoiceAggregate
+import org.example.project.features.salesinvoice.domain.repository.SalesInvoiceRecordRepository
 import org.example.project.features.salesinvoice.domain.service.SalesInvoiceService
 import org.example.project.features.salesinvoice.einvoice.SalesInvoiceToEInvoice
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.firstShop
+import org.example.project.testutils.seed.invoicing.invoicingTestApp
+import org.example.project.testutils.seed.invoicing.salesInvoices
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import org.koin.core.context.GlobalContext
 import kotlin.test.assertEquals
@@ -20,17 +22,23 @@ import kotlin.test.assertNull
 /**
  * Task 5 of slice 4e: the pure `sales_invoice` -> [org.example.project.einvoice.model.EInvoice]
  * mapper that [org.example.project.einvoice.syntax.CiiInvoiceWriter] (task 3) will serialize.
+ * On TestDb since step 5 S4j (plain-SQL reads, the archive in a temp storage directory).
  */
+@Tag("testdb")
 @DisplayName("SalesInvoiceToEInvoice")
 class SalesInvoiceToEInvoiceTest {
     private fun invoices(): SalesInvoiceService = GlobalContext.get().get()
 
+    /** The invoice as the e-invoice mapper takes it, read in one transaction of the test's engine. */
+    private fun TestDbScope.aggregateOf(invoiceId: Long): SalesInvoiceAggregate =
+        seed.read { GlobalContext.get().get<SalesInvoiceRecordRepository>().loadAggregate(invoiceId)!! }
+
     @Test
     fun `maps an issued STANDALONE invoice into a valid EN 16931 EInvoice`() =
-        testApp(setupData = {
-            TestData.createShopInfo()
-        }) { _ ->
-            val admin = TestData.createAdmin()
+        invoicingTestApp(setupData = {
+            it.seed.shop()
+        }) { _, db ->
+            val admin = db.seed.admin()
 
             val created =
                 runBlocking {
@@ -64,15 +72,15 @@ class SalesInvoiceToEInvoiceTest {
                     )
                 }
 
-            runBlocking { invoices().issue(created.id, issuedBy = admin.id.value) }
+            runBlocking { invoices().issue(created.id, issuedBy = admin.id) }
 
-            transaction {
-                val invoice = SalesInvoice.findById(created.id)!!
-                val lines = invoice.lines.toList()
-                val vatBreakdown = invoice.vatBreakdown.toList()
-                val shop = ShopInfo.all().first()
+            run {
+                val invoice = db.salesInvoices.findById(created.id)!!
+                val lines = db.salesInvoices.lines(created.id)
+                val vatBreakdown = db.salesInvoices.vatBreakdown(created.id)
+                val shop = db.seed.firstShop()
 
-                val result = SalesInvoiceToEInvoice.map(invoice, lines, vatBreakdown)
+                val result = SalesInvoiceToEInvoice.map(db.aggregateOf(created.id))
 
                 // seller — the invoice's own snapshot, written from ShopInfo at creation time.
                 assertEquals(shop.companyName, result.seller.name)

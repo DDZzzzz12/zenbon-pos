@@ -1,27 +1,17 @@
 package org.example.project.features.customexport
 
-import kotlinx.coroutines.runBlocking
-import kotlinx.datetime.LocalDateTime
 import org.example.project.core.domain.dto.customexport.CustomExportDto
 import org.example.project.core.domain.enums.auth.Capability
-import org.example.project.core.domain.enums.salesinvoice.RevenueOrigin
-import org.example.project.core.domain.enums.salesinvoice.SalesInvoiceStatus
-import org.example.project.features.customexport.data.service.CustomExportServiceImpl
 import org.example.project.features.customexport.domain.catalogue.Cardinality
 import org.example.project.features.customexport.domain.catalogue.ExportCatalogue
 import org.example.project.features.customexport.domain.catalogue.ExportField
-import org.example.project.features.debtor.database.tables.DebtorTable
-import org.example.project.features.partner.database.tables.BusinessPartnerTable
-import org.example.project.features.salesinvoice.database.tables.SalesInvoiceTable
-import org.example.project.features.setup.domain.models.ShopInfo
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.core.dao.id.EntityID
-import org.jetbrains.exposed.v1.jdbc.insert
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.TestDbScope
+import org.example.project.testutils.seed.documents.debtorRow
+import org.example.project.testutils.seed.documents.partnerRow
+import org.example.project.testutils.seed.documents.salesInvoiceRow
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import java.math.BigDecimal
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -39,10 +29,9 @@ import kotlin.test.assertTrue
  * The keys are **literals**, because they are what an `export_definition_field` row stores. Rebuilt
  * from the path key they would agree with whatever the walk emitted, a changed key included.
  */
+@Tag("testdb")
 @DisplayName("Partner exports gain outgoing-invoice summaries for free")
 class PartnerOutgoingInvoiceAggregateTest {
-    private val service = CustomExportServiceImpl()
-
     /** `business_partner` → `debtor` → `sales_invoice` crosses three tables and costs all three. */
     private val held = setOf(Capability.CREDITOR_READ, Capability.DEBTOR_READ, Capability.INVOICE_READ)
 
@@ -106,35 +95,33 @@ class PartnerOutgoingInvoiceAggregateTest {
      */
     @Test
     fun `an outgoing-invoice aggregate does not multiply the partner rows`() {
-        testApp(setupData = { TestData.createShopInfo() }) {
-            runBlocking {
-                val shop = firstShop()
-                val alpha = partner(shop, name = "Alpha GmbH")
-                val beta = partner(shop, name = "Beta AG")
-                partner(shop, name = "Gamma KG")
-                val alphaDebtor = debtor(shop, alpha)
-                debtor(shop, beta)
-                salesInvoice(shop, alphaDebtor, number = "AR-1", gross = "100.00")
-                salesInvoice(shop, alphaDebtor, number = "AR-2", gross = "20.50")
-                salesInvoice(shop, alphaDebtor, number = "AR-3", gross = "9.50")
+        exportTest { shop ->
+            val service = customExportService()
+            val alpha = partner(shop, name = "Alpha GmbH")
+            val beta = partner(shop, name = "Beta AG")
+            partner(shop, name = "Gamma KG")
+            val alphaDebtor = debtor(shop, alpha)
+            debtor(shop, beta)
+            salesInvoice(shop, alphaDebtor, number = "AR-1", gross = "100.00")
+            salesInvoice(shop, alphaDebtor, number = "AR-2", gross = "20.50")
+            salesInvoice(shop, alphaDebtor, number = "AR-3", gross = "9.50")
 
-                val saved = service.save(countAndSumRequest(), held, "admin")
-                val result = service.run(saved.id, held)
-                val lines = result.bytes.asCsvLines()
+            val saved = service.save(countAndSumRequest(), held, "admin")
+            val result = service.run(saved.id, held)
+            val lines = result.bytes.asCsvLines()
 
-                assertEquals(
-                    3,
-                    result.rowCount,
-                    "one row per partner: three outgoing invoices on one of them must not become three rows",
-                )
-                assertEquals(4, lines.size, "heading plus three data rows, counted in the produced file")
-                assertEquals(
-                    setOf("Alpha GmbH;3;130,00", "Beta AG;0;", "Gamma KG;0;"),
-                    lines.drop(1).toSet(),
-                    "each partner counts its own invoices through its own debtor role — and a partner " +
-                        "with none reads 0 with a blank sum, because a summed nothing is not a total of 0,00",
-                )
-            }
+            assertEquals(
+                3,
+                result.rowCount,
+                "one row per partner: three outgoing invoices on one of them must not become three rows",
+            )
+            assertEquals(4, lines.size, "heading plus three data rows, counted in the produced file")
+            assertEquals(
+                setOf("Alpha GmbH;3;130,00", "Beta AG;0;", "Gamma KG;0;"),
+                lines.drop(1).toSet(),
+                "each partner counts its own invoices through its own debtor role — and a partner " +
+                    "with none reads 0 with a blank sum, because a summed nothing is not a total of 0,00",
+            )
         }
     }
 
@@ -151,55 +138,23 @@ class PartnerOutgoingInvoiceAggregateTest {
                 ),
         )
 
-    private fun firstShop(): ShopInfo = transaction { ShopInfo.all().first() }
-
-    private fun partner(
-        shop: ShopInfo,
+    private fun TestDbScope.partner(
+        shop: Long,
         name: String,
-    ): EntityID<Long> =
-        transaction {
-            BusinessPartnerTable
-                .insert {
-                    it[BusinessPartnerTable.shopId] = shop.id
-                    it[BusinessPartnerTable.name] = name
-                    it[BusinessPartnerTable.isActive] = true
-                    it[BusinessPartnerTable.createdAt] = LocalDateTime.parse("2026-03-01T10:00")
-                }[BusinessPartnerTable.id]
-        }
+    ): Long = seed.partnerRow(shop, name)
 
     /** The customer role, which is the middle table every outgoing-invoice aggregate correlates through. */
-    private fun debtor(
-        shop: ShopInfo,
-        partner: EntityID<Long>,
-    ): EntityID<Long> =
-        transaction {
-            DebtorTable
-                .insert {
-                    it[DebtorTable.shopId] = shop.id
-                    it[DebtorTable.partnerId] = partner
-                }[DebtorTable.id]
-        }
+    private fun TestDbScope.debtor(
+        shop: Long,
+        partner: Long,
+    ): Long = seed.debtorRow(shop, partner)
 
-    private fun salesInvoice(
-        shop: ShopInfo,
-        debtor: EntityID<Long>,
+    private fun TestDbScope.salesInvoice(
+        shop: Long,
+        debtor: Long,
         number: String,
         gross: String,
     ) {
-        val stamp = LocalDateTime.parse("2026-03-01T10:00")
-        transaction {
-            SalesInvoiceTable.insert {
-                it[SalesInvoiceTable.shopId] = shop.id
-                it[SalesInvoiceTable.invoiceNumber] = number
-                it[SalesInvoiceTable.status] = SalesInvoiceStatus.ISSUED
-                it[SalesInvoiceTable.revenueOrigin] = RevenueOrigin.STANDALONE
-                it[SalesInvoiceTable.debtorId] = debtor
-                it[SalesInvoiceTable.buyerName] = "Kunde $number"
-                it[SalesInvoiceTable.issueDate] = stamp
-                it[SalesInvoiceTable.serviceDate] = stamp
-                it[SalesInvoiceTable.taxInclusiveTotal] = BigDecimal(gross)
-                it[SalesInvoiceTable.createdAt] = stamp
-            }
-        }
+        seed.salesInvoiceRow(shop, number, status = "ISSUED", debtorId = debtor, buyerName = "Kunde $number", gross = gross)
     }
 }

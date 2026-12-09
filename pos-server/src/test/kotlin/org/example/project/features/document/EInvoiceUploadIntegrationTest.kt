@@ -19,17 +19,20 @@ import kotlinx.serialization.json.put
 import org.example.project.core.config.ShopConfigurationManager
 import org.example.project.core.domain.dto.document.DocumentDto
 import org.example.project.core.domain.enums.document.ProcessingStatus
-import org.example.project.features.document.data.repository.DocumentRepositoryImpl
-import org.example.project.features.document.domain.models.Document
 import org.example.project.testutils.TestAuthHelper
-import org.example.project.testutils.TestData
-import org.example.project.testutils.testApp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
+import org.example.project.testutils.seed.documents.documentRecord
+import org.example.project.testutils.seed.documents.hasLegacyInvoiceMetadata
+import org.example.project.testutils.seed.documents.invoiceOf
+import org.example.project.testutils.seed.documents.processingStatus
+import org.example.project.testutils.seed.documents.vatBreakdownCount
+import org.example.project.testutils.seed.testDbApp
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
 import java.io.File
 import java.math.BigDecimal
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -48,10 +51,9 @@ import kotlin.test.assertTrue
  * value instead of sniffing the bytes, a real ZUGFeRD invoice would be filed as a plain scan with no
  * error anywhere, and these tests would go red rather than silently losing the invoice.
  */
+@Tag("testdb")
 @DisplayName("Document upload — structured e-invoice payloads are parsed inline")
 class EInvoiceUploadIntegrationTest {
-    private val repository = DocumentRepositoryImpl()
-
     private fun fixture(name: String): ByteArray =
         checkNotNull(javaClass.getResourceAsStream("/corpus/$name")) {
             "missing test fixture /corpus/$name"
@@ -134,29 +136,27 @@ class EInvoiceUploadIntegrationTest {
     fun `uploading an XRechnung UBL XML writes the invoice with EINVOICE_XML provenance`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 val documentId = uploadAndGetDocumentId(client, "xrechnung-ubl.xml")
 
-                transaction {
-                    val invoice =
-                        assertNotNull(
-                            repository.getInvoiceBySourceDocument(documentId),
-                            "the uploaded XRechnung must have produced an invoice",
-                        )
-                    assertEquals("EINVOICE_XML", invoice.extractionSource)
-                    assertEquals("ubl", invoice.eInvoiceFormat)
-                    // BT-3 survives the whole upload path: the KoSIT fixture states 380.
-                    assertEquals("380", invoice.invoiceTypeCode)
-                    assertTrue(
-                        invoice.vatBreakdown.count() > 0,
-                        "the VAT breakdown must not be empty",
+                val invoice =
+                    assertNotNull(
+                        db.invoiceOf(documentId),
+                        "the uploaded XRechnung must have produced an invoice",
                     )
-                }
+                assertEquals("EINVOICE_XML", invoice.header.extractionSource)
+                assertEquals("ubl", invoice.header.eInvoiceFormat)
+                // BT-3 survives the whole upload path: the KoSIT fixture states 380.
+                assertEquals("380", invoice.header.invoiceTypeCode)
+                assertTrue(
+                    db.vatBreakdownCount(invoice.id) > 0,
+                    "the VAT breakdown must not be empty",
+                )
             }
         } finally {
             root.deleteRecursively()
@@ -167,26 +167,24 @@ class EInvoiceUploadIntegrationTest {
     fun `uploading a ZUGFeRD PDF parses the invoice out of its embedded attachment`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 val documentId = uploadAndGetDocumentId(client, "zugferd-sample.pdf")
 
-                transaction {
-                    val invoice =
-                        assertNotNull(
-                            repository.getInvoiceBySourceDocument(documentId),
-                            "the PDF attachment path must reach the parser",
-                        )
-                    assertEquals("EINVOICE_XML", invoice.extractionSource)
-                    assertTrue(
-                        invoice.vatBreakdown.count() > 0,
-                        "the VAT breakdown must not be empty",
+                val invoice =
+                    assertNotNull(
+                        db.invoiceOf(documentId),
+                        "the PDF attachment path must reach the parser",
                     )
-                }
+                assertEquals("EINVOICE_XML", invoice.header.extractionSource)
+                assertTrue(
+                    db.vatBreakdownCount(invoice.id) > 0,
+                    "the VAT breakdown must not be empty",
+                )
             }
         } finally {
             root.deleteRecursively()
@@ -211,11 +209,11 @@ class EInvoiceUploadIntegrationTest {
     fun `typed invoice fields on an upload are ignored and the XML alone reaches the invoice`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 val documentId =
                     uploadAndGetDocumentId(
@@ -229,32 +227,30 @@ class EInvoiceUploadIntegrationTest {
                             ),
                     )
 
-                transaction {
-                    val invoice =
-                        assertNotNull(
-                            repository.getInvoiceBySourceDocument(documentId),
-                            "the parser must still create the invoice when typed fields are present",
-                        )
-
-                    assertEquals(
-                        "EINVOICE_XML",
-                        invoice.extractionSource,
-                        "nothing stamps MANUAL any more: the parser is the only writer on this path",
-                    )
-                    assertEquals("RE-2026-0001", invoice.invoiceNumber, "the XML number, not the typed one")
-                    assertEquals("Musterlieferant GmbH", invoice.sellerName, "the XML vendor, not the typed one")
-                    assertEquals("DE123456789", invoice.sellerVatId)
-                    assertEquals(
-                        0,
-                        BigDecimal("119.00").compareTo(assertNotNull(invoice.taxInclusiveTotal)),
-                        "the XML total, not the typed 1.00",
+                val invoice =
+                    assertNotNull(
+                        db.invoiceOf(documentId),
+                        "the parser must still create the invoice when typed fields are present",
                     )
 
-                    assertNull(
-                        repository.getInvoiceMetadata(documentId),
-                        "upload must create no legacy invoice metadata row at all",
-                    )
-                }
+                assertEquals(
+                    "EINVOICE_XML",
+                    invoice.header.extractionSource,
+                    "nothing stamps MANUAL any more: the parser is the only writer on this path",
+                )
+                assertEquals("RE-2026-0001", invoice.header.invoiceNumber, "the XML number, not the typed one")
+                assertEquals("Musterlieferant GmbH", invoice.header.sellerName, "the XML vendor, not the typed one")
+                assertEquals("DE123456789", invoice.header.sellerVatId)
+                assertEquals(
+                    0,
+                    BigDecimal("119.00").compareTo(assertNotNull(invoice.header.taxInclusiveTotal)),
+                    "the XML total, not the typed 1.00",
+                )
+
+                assertFalse(
+                    db.hasLegacyInvoiceMetadata(documentId),
+                    "upload must create no legacy invoice metadata row at all",
+                )
             }
         } finally {
             root.deleteRecursively()
@@ -265,21 +261,19 @@ class EInvoiceUploadIntegrationTest {
     fun `uploading a plain scanned PDF stores the document and creates no invoice`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 val documentId = uploadAndGetDocumentId(client, "plain-scan.pdf")
 
-                transaction {
-                    assertNotNull(repository.findById(documentId), "the document must still be stored")
-                    assertNull(
-                        repository.getInvoiceBySourceDocument(documentId),
-                        "a scan carries no structured payload, so no invoice may be invented for it",
-                    )
-                }
+                assertNotNull(db.documentRecord(documentId), "the document must still be stored")
+                assertNull(
+                    db.invoiceOf(documentId),
+                    "a scan carries no structured payload, so no invoice may be invented for it",
+                )
             }
         } finally {
             root.deleteRecursively()
@@ -290,25 +284,23 @@ class EInvoiceUploadIntegrationTest {
     fun `a payload that cannot be parsed does not fail the upload`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 // Broken XML: the parser returns Failure, which must be logged and swallowed.
                 val documentId = uploadAndGetDocumentId(client, "malformed.xml")
 
-                transaction {
-                    assertNotNull(
-                        repository.findById(documentId),
-                        "the document must be stored even though its payload could not be parsed",
-                    )
-                    assertNull(
-                        repository.getInvoiceBySourceDocument(documentId),
-                        "a failed parse must not leave a half-written invoice behind",
-                    )
-                }
+                assertNotNull(
+                    db.documentRecord(documentId),
+                    "the document must be stored even though its payload could not be parsed",
+                )
+                assertNull(
+                    db.invoiceOf(documentId),
+                    "a failed parse must not leave a half-written invoice behind",
+                )
             }
         } finally {
             root.deleteRecursively()
@@ -330,11 +322,11 @@ class EInvoiceUploadIntegrationTest {
     fun `the upload response reports the parsed invoice, not the pre-parse snapshot`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 val token = TestAuthHelper.loginAsManager(client)
 
@@ -356,11 +348,11 @@ class EInvoiceUploadIntegrationTest {
     fun `the upload response reports NONE for a plain scan`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 val token = TestAuthHelper.loginAsManager(client)
 
@@ -379,11 +371,11 @@ class EInvoiceUploadIntegrationTest {
     fun `the upload response reports FAILED for an unparseable payload`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 val token = TestAuthHelper.loginAsManager(client)
 
@@ -400,23 +392,19 @@ class EInvoiceUploadIntegrationTest {
     fun `a parsed e-invoice marks the document COMPLETED`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 val documentId = uploadAndGetDocumentId(client, "xrechnung-ubl.xml")
 
-                // Separate transaction from the upload: reading back inside the writing one
-                // would hit Exposed's identity map rather than the stored row.
-                transaction {
-                    assertEquals(
-                        "COMPLETED",
-                        Document.findById(documentId)!!.processingStatus,
-                        "a document read from a structured e-invoice must report COMPLETED",
-                    )
-                }
+                assertEquals(
+                    "COMPLETED",
+                    db.processingStatus(documentId),
+                    "a document read from a structured e-invoice must report COMPLETED",
+                )
             }
         } finally {
             root.deleteRecursively()
@@ -427,23 +415,21 @@ class EInvoiceUploadIntegrationTest {
     fun `a plain scan keeps the NONE default`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 val documentId = uploadAndGetDocumentId(client, "plain-scan.pdf")
 
                 // NoEInvoiceFound deliberately writes nothing — NONE is the column default and
                 // the normal scanned-invoice case. This is a regression guard for that branch.
-                transaction {
-                    assertEquals(
-                        "NONE",
-                        Document.findById(documentId)!!.processingStatus,
-                        "a plain scan must be left at the NONE default",
-                    )
-                }
+                assertEquals(
+                    "NONE",
+                    db.processingStatus(documentId),
+                    "a plain scan must be left at the NONE default",
+                )
             }
         } finally {
             root.deleteRecursively()
@@ -454,23 +440,21 @@ class EInvoiceUploadIntegrationTest {
     fun `a payload that cannot be parsed marks the document FAILED`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 // uploadAndGetDocumentId asserts 201, so this also re-pins that a broken
                 // payload still stores the document.
                 val documentId = uploadAndGetDocumentId(client, "malformed.xml")
 
-                transaction {
-                    assertEquals(
-                        "FAILED",
-                        Document.findById(documentId)!!.processingStatus,
-                        "a broken structured payload must report FAILED, not NONE",
-                    )
-                }
+                assertEquals(
+                    "FAILED",
+                    db.processingStatus(documentId),
+                    "a broken structured payload must report FAILED, not NONE",
+                )
             }
         } finally {
             root.deleteRecursively()
@@ -490,29 +474,27 @@ class EInvoiceUploadIntegrationTest {
     fun `an upload carrying no invoice fields still stores the document and still parses`() {
         val root = temporaryStorageRoot()
         try {
-            testApp(setupData = {
-                TestData.createShopInfo()
-                TestData.createAdmin()
-                TestData.createManager()
-            }) { client ->
+            testDbApp(setupData = { db ->
+                db.seed.shop()
+                db.seed.admin()
+                db.seed.manager()
+            }) { client, db ->
                 useTemporaryStorage(client, root)
                 val documentId = uploadAndGetDocumentId(client, "zugferd-sample.pdf")
 
-                transaction {
-                    assertNotNull(repository.findById(documentId), "the document row must still be written")
-                    assertNull(
-                        repository.getInvoiceMetadata(documentId),
-                        "no legacy metadata is created when the client sends no invoice fields",
-                    )
+                assertNotNull(db.documentRecord(documentId), "the document row must still be written")
+                assertFalse(
+                    db.hasLegacyInvoiceMetadata(documentId),
+                    "no legacy metadata is created when the client sends no invoice fields",
+                )
 
-                    val invoice =
-                        assertNotNull(
-                            repository.getInvoiceBySourceDocument(documentId),
-                            "the parser must still reach the embedded payload",
-                        )
-                    assertEquals("EINVOICE_XML", invoice.extractionSource)
-                    assertTrue(invoice.vatBreakdown.count() > 0, "the VAT breakdown must not be empty")
-                }
+                val invoice =
+                    assertNotNull(
+                        db.invoiceOf(documentId),
+                        "the parser must still reach the embedded payload",
+                    )
+                assertEquals("EINVOICE_XML", invoice.header.extractionSource)
+                assertTrue(db.vatBreakdownCount(invoice.id) > 0, "the VAT breakdown must not be empty")
             }
         } finally {
             root.deleteRecursively()

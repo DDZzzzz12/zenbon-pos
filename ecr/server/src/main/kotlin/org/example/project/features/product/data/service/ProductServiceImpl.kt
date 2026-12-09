@@ -2,12 +2,18 @@
  * Implementation of ProductService.
  *
  * Throws [PosException] on errors; the global StatusPages handler converts to
- * application/problem+json. Migrated from Result<T, Error> in Stage B Batch 10.
+ * application/problem+json. Reads run in one [Transactor] transaction; each write runs in
+ * [OperationAuditor.mutate], which owns its transaction and writes the entry-log row, with the
+ * validation, the guards and the duplicate-number pre-check inside it (a refused write still leaves its
+ * failure `ERROR` row). The data-change hint and the deletion of a replaced or deleted image file leave
+ * only after `mutate` returns, i.e. after the commit: a write that rolls back deletes no file and
+ * announces nothing.
  */
 package org.example.project.features.product.data.service
 
 import io.ktor.http.HttpStatusCode
 import kotlinx.datetime.LocalDateTime
+import org.example.project.catalog.ProductCategoryRepository
 import org.example.project.core.config.IShopConfigurationManager
 import org.example.project.core.domain.dto.product.ProductDto
 import org.example.project.core.domain.dto.setup.InitialSetupDto
@@ -18,28 +24,36 @@ import org.example.project.core.domain.enums.websocket.DataChangeOperation
 import org.example.project.core.error.PosErrorCode
 import org.example.project.core.utils.SystemRecords
 import org.example.project.core.websocket.NotificationService
-import org.example.project.features.pfand.domain.models.PfandType
-import org.example.project.features.product.domain.models.Product
+import org.example.project.db.Transactor
+import org.example.project.features.pfand.domain.repository.PfandTypeRepository
+import org.example.project.features.product.domain.models.ProductChange
+import org.example.project.features.product.domain.models.ProductRecord
 import org.example.project.features.product.domain.repository.ProductRepository
 import org.example.project.features.product.domain.service.ProductService
 import org.example.project.features.product.mapper.toResponse
 import org.example.project.infrastructure.errors.PosException
 import org.example.project.utils.SystemRecordGuard
 import org.example.project.utils.builder.CsvReader
-import org.example.project.utils.dbQuery
-import org.example.project.utils.errorHandling.ExceptionConverter
+import org.example.project.utils.errorHandling.AuditSpec
+import org.example.project.utils.errorHandling.OperationAuditor
 import org.example.project.utils.log.EntryLogConfig
 import org.example.project.utils.log.EntryLogData
-import org.jetbrains.exposed.v1.jdbc.transactions.TransactionManager
+import org.example.project.utils.toDecimal
 import org.slf4j.LoggerFactory
 import java.io.File
+import java.math.BigDecimal
 
 class ProductServiceImpl(
     private val repository: ProductRepository,
+    private val categories: ProductCategoryRepository,
+    private val pfandTypes: PfandTypeRepository,
     private val configManager: IShopConfigurationManager,
+    private val tx: Transactor,
+    private val auditor: OperationAuditor,
 ) : ProductService {
     private val logger = LoggerFactory.getLogger(ProductServiceImpl::class.java)
 
+    /** Best-effort removal of an uploaded image file. Never called inside a transaction; a failure is logged. */
     private suspend fun deleteImageFile(imageUrl: String?) {
         if (imageUrl == null) return
         if (!imageUrl.startsWith("api/products/images/")) return
@@ -62,35 +76,24 @@ class ProductServiceImpl(
         active: Boolean?,
     ): List<ProductDto.ProductResponseDto> {
         val currency = configManager.getDefaultCurrency()
-        return dbQuery {
-            // Ordering comes from SQL (ProductRepositoryImpl: ORDER BY category_id, id). Do NOT
-            // re-add a .sortedBy here — sorting after the repository applied LIMIT/OFFSET only sorts
-            // the current page and hides an unstable page boundary.
-            repository.getAllProducts(limit, offset, active).map { it.toResponse(currency) }
-        }
-    }
-
-    override suspend fun getProductsByCategoryVisibility(visibilityScopes: List<String>): List<ProductDto.ProductResponseDto> {
-        logger.info("getProductsByCategoryVisibility: scopes=$visibilityScopes")
-        val currency = configManager.getDefaultCurrency()
-        return dbQuery {
-            repository.getProductsByCategoryVisibility(visibilityScopes).map { it.toResponse(currency) }
-        }
+        // Ordering comes from SQL (ORDER BY category_id, id). Do NOT re-add a .sortedBy here: sorting
+        // after the repository applied LIMIT/OFFSET only sorts the current page.
+        return tx.run { repository.list(limit, offset, active).map { it.toResponse(currency) } }
     }
 
     override suspend fun getProductById(id: Long): ProductDto.ProductResponseDto {
         val currency = configManager.getDefaultCurrency()
-        return dbQuery {
-            val product = repository.getProductById(id) ?: throw productNotFound(id)
+        return tx.run {
+            val product = repository.findById(id) ?: throw productNotFound(id)
             product.toResponse(currency)
         }
     }
 
     override suspend fun getProductByNumber(productNumber: String): ProductDto.ProductResponseDto {
         val currency = configManager.getDefaultCurrency()
-        return dbQuery {
+        return tx.run {
             val product =
-                repository.getProductByNumber(productNumber)
+                repository.findByNumber(productNumber)
                     ?: throw PosException(
                         PosErrorCode.PRODUCT_NOT_FOUND,
                         HttpStatusCode.NotFound,
@@ -106,19 +109,9 @@ class ProductServiceImpl(
         offset: Int,
     ): List<ProductDto.ProductResponseDto> {
         val currency = configManager.getDefaultCurrency()
-        return dbQuery {
-            repository.getProductsByCategory(categoryId, limit, offset).map { it.toResponse(currency) }
-        }
-    }
-
-    override suspend fun getProductsByType(
-        productType: ProductType,
-        limit: Int?,
-        offset: Int,
-    ): List<ProductDto.ProductResponseDto> {
-        val currency = configManager.getDefaultCurrency()
-        return dbQuery {
-            repository.getProductsByType(productType, limit, offset).map { it.toResponse(currency) }
+        return tx.run {
+            categories.byId(categoryId) ?: throw NoSuchElementException("ProductCategory not found: $categoryId")
+            repository.listByCategory(categoryId, limit, offset).map { it.toResponse(currency) }
         }
     }
 
@@ -130,50 +123,26 @@ class ProductServiceImpl(
     ): List<ProductDto.ProductResponseDto> {
         if (searchTerm.isBlank()) throw validationFailed("searchTerm is required")
         val currency = configManager.getDefaultCurrency()
-        return dbQuery {
-            repository.searchProductsByName(searchTerm, limit, offset, includeInactive).map { it.toResponse(currency) }
-        }
-    }
-
-    override suspend fun getActiveProducts(
-        limit: Int?,
-        offset: Int,
-    ): List<ProductDto.ProductResponseDto> {
-        val currency = configManager.getDefaultCurrency()
-        return dbQuery {
-            repository.getActiveProducts(limit, offset).map { it.toResponse(currency) }
-        }
-    }
-
-    override suspend fun getActiveProductsByCategory(
-        categoryId: Int,
-        limit: Int?,
-        offset: Int,
-    ): List<ProductDto.ProductResponseDto> {
-        val currency = configManager.getDefaultCurrency()
-        return dbQuery {
-            repository.getActiveProductsByCategory(categoryId, limit, offset).map { it.toResponse(currency) }
-        }
+        return tx.run { repository.search(searchTerm, limit, offset, includeInactive).map { it.toResponse(currency) } }
     }
 
     override suspend fun createProduct(
         employeeId: String,
         request: ProductDto.CreateProductRequestDto,
-    ): ProductDto.ProductResponseDto =
-        ExceptionConverter.catchingThrows(
-            context = "createProduct(employeeId=$employeeId)",
-            employeeId = employeeId,
-            entryLogConfig =
-                EntryLogConfig(
-                    logType = ChangeEntityType.PRODUCT,
-                    logOperation = LogOperation.CREATE,
-                    extractLogData = { dto ->
-                        EntryLogData(dto.id.toString(), dto.name, "Created product '${dto.name}'")
-                    },
-                ),
-        ) {
-            val currency = configManager.getDefaultCurrency()
-            dbQuery {
+    ): ProductDto.ProductResponseDto {
+        val currency = configManager.getDefaultCurrency()
+        val response =
+            auditor.mutate(
+                spec = AuditSpec(context = "createProduct(employeeId=$employeeId)", employeeId = employeeId),
+                entryLog =
+                    EntryLogConfig(
+                        logType = ChangeEntityType.PRODUCT,
+                        logOperation = LogOperation.CREATE,
+                        extractLogData = { dto ->
+                            EntryLogData(dto.id.toString(), dto.name, "Created product '${dto.name}'")
+                        },
+                    ),
+            ) {
                 val price = requireValidPrice(request.price)
                 try {
                     request.validate()
@@ -182,14 +151,14 @@ class ProductServiceImpl(
                 }
                 requireActivePfandType(request.pfandTypeId)
 
-                val product =
-                    repository.createProduct(
+                val change =
+                    ProductChange(
                         productNumber = request.productNumber.trim().uppercase(),
                         name = request.name.trim(),
                         enName = request.en,
                         chName = request.ch,
                         description = request.description?.trim(),
-                        price = price,
+                        price = price.toDecimal(),
                         categoryId = request.categoryId,
                         productType = ProductType.valueOf(request.productType),
                         isActive = request.isActive,
@@ -197,119 +166,96 @@ class ProductServiceImpl(
                         imageUrl = request.imageUrl,
                         pfandTypeId = request.pfandTypeId,
                     )
-
-                val response = product.toResponse(currency)
-                NotificationService.notifyDataChange(
-                    ChangeEntityType.PRODUCT,
-                    DataChangeOperation.CREATED,
-                    product.id.value,
-                    excludeEmployeeId = employeeId,
-                )
-                response
+                requireWritable(change, excludeId = null)
+                repository.create(change).toResponse(currency)
             }
-        }
+        notifyProductChanged(DataChangeOperation.CREATED, response.id, employeeId)
+        return response
+    }
 
     override suspend fun updateProduct(
         employeeId: String,
         id: Long,
         request: ProductDto.UpdateProductRequestDto,
-    ): ProductDto.ProductResponseDto =
-        ExceptionConverter.catchingThrows(
-            context = "updateProduct(id=$id, employeeId=$employeeId)",
-            employeeId = employeeId,
-            entryLogConfig =
-                EntryLogConfig(
-                    logType = ChangeEntityType.PRODUCT,
-                    logOperation = LogOperation.UPDATE,
-                    extractLogData = { dto ->
-                        EntryLogData(dto.id.toString(), dto.name, "Updated product '${dto.name}'")
-                    },
-                ),
-        ) {
-            val currency = configManager.getDefaultCurrency()
-            dbQuery {
+    ): ProductDto.ProductResponseDto {
+        val currency = configManager.getDefaultCurrency()
+        val write =
+            auditor.mutate(
+                spec = AuditSpec(context = "updateProduct(id=$id, employeeId=$employeeId)", employeeId = employeeId),
+                entryLog =
+                    EntryLogConfig(
+                        logType = ChangeEntityType.PRODUCT,
+                        logOperation = LogOperation.UPDATE,
+                        extractLogData = { write ->
+                            EntryLogData(write.response.id.toString(), write.response.name, "Updated product '${write.response.name}'")
+                        },
+                    ),
+            ) {
                 val price = requireValidPrice(request.price)
                 try {
                     request.validate()
                 } catch (e: IllegalArgumentException) {
                     throw validationFailed(e.message ?: "Invalid request")
                 }
-                val existingProduct = repository.getProductById(id) ?: throw productNotFound(id)
-                requireNotSystemProduct(existingProduct, "changed")
-                requirePfandLinkChangeAllowed(existingProduct, request.pfandTypeId)
-                val oldImageUrl = existingProduct.imageUrl
+                val existing = repository.findById(id) ?: throw productNotFound(id)
+                requireNotSystemProduct(existing, "changed")
+                requirePfandLinkChangeAllowed(existing, request.pfandTypeId)
 
-                val product =
-                    repository.updateProduct(
-                        id = id,
+                val change =
+                    ProductChange(
                         productNumber = request.productNumber.trim().uppercase(),
                         name = request.name.trim(),
                         enName = request.en,
                         chName = request.ch,
                         description = request.description?.trim(),
-                        price = price,
+                        price = price.toDecimal(),
                         categoryId = request.categoryId,
                         productType = ProductType.valueOf(request.productType),
                         isActive = request.isActive,
                         allowCustomPrice = request.allowCustomPrice,
                         imageUrl = request.imageUrl,
                         pfandTypeId = request.pfandTypeId,
-                    ) ?: throw productNotFound(id)
-
-                if (oldImageUrl != null && oldImageUrl != request.imageUrl) {
-                    deleteImageFile(oldImageUrl)
-                }
-
-                val response = product.toResponse(currency)
-                NotificationService.notifyDataChange(
-                    ChangeEntityType.PRODUCT,
-                    DataChangeOperation.UPDATED,
-                    id,
-                    excludeEmployeeId = employeeId,
-                )
-                response
+                    )
+                requireWritable(change, excludeId = id)
+                val updated = repository.update(id, change) ?: throw productNotFound(id)
+                ProductWrite(updated.toResponse(currency), staleImageUrl = existing.imageUrl?.takeIf { it != request.imageUrl })
             }
-        }
+        deleteImageFile(write.staleImageUrl)
+        notifyProductChanged(DataChangeOperation.UPDATED, id, employeeId)
+        return write.response
+    }
 
     override suspend fun deleteProduct(
         employeeId: String,
         id: Long,
     ): String {
-        // The repository answers the OUTCOME ("DELETED" / "INACTIVE"), which the route returns; the
-        // audit row must name the product, so the name is captured before the row disappears
-        // (admin21 NOTE-b21: a hard delete was audited as "Deleted product 'DELETED'").
-        var productName = "#$id"
-        return ExceptionConverter.catchingThrows(
-            context = "deleteProduct(id=$id, employeeId=$employeeId)",
-            employeeId = employeeId,
-            entryLogConfig =
-                EntryLogConfig(
-                    logType = ChangeEntityType.PRODUCT,
-                    logOperation = LogOperation.DELETE,
-                    extractLogData = { outcome -> deleteLogData(id, productName, outcome) },
-                ),
-        ) {
-            dbQuery {
-                val existingProduct = repository.getProductById(id) ?: throw productNotFound(id)
-                productName = existingProduct.name
-                requireNotSystemProduct(existingProduct, "deleted")
-                val oldImageUrl = existingProduct.imageUrl
-
-                val name = repository.deleteProduct(id)
-
-                if (name == "DELETED" && oldImageUrl != null) {
-                    deleteImageFile(oldImageUrl)
+        // The outcome ("DELETED" / "INACTIVE") is what the route returns; the audit row names the product,
+        // read before the row disappears (admin21 NOTE-b21: a hard delete was audited as "Deleted product 'DELETED'").
+        val deletion =
+            auditor.mutate(
+                spec = AuditSpec(context = "deleteProduct(id=$id, employeeId=$employeeId)", employeeId = employeeId),
+                entryLog =
+                    EntryLogConfig(
+                        logType = ChangeEntityType.PRODUCT,
+                        logOperation = LogOperation.DELETE,
+                        extractLogData = { deleted -> deleteLogData(id, deleted.name, deleted.outcome) },
+                    ),
+            ) {
+                val existing = repository.findById(id) ?: throw productNotFound(id)
+                requireNotSystemProduct(existing, "deleted")
+                if (repository.isReferencedByHistory(id)) {
+                    // History must keep resolving the row: deactivate only, configuration and image kept
+                    // (QA admin19 FAIL-B), so reactivating restores the product as it was.
+                    repository.deactivate(id)
+                    ProductDeletion(existing.name, OUTCOME_INACTIVE, staleImageUrl = null)
+                } else {
+                    repository.deleteWithConfiguration(id)
+                    ProductDeletion(existing.name, OUTCOME_DELETED, staleImageUrl = existing.imageUrl)
                 }
-
-                NotificationService.notifyDataChange(
-                    ChangeEntityType.PRODUCT,
-                    DataChangeOperation.DELETED,
-                    id,
-                    excludeEmployeeId = employeeId,
-                )
-                name
             }
-        }
+        deleteImageFile(deletion.staleImageUrl)
+        notifyProductChanged(DataChangeOperation.DELETED, id, employeeId)
+        return deletion.outcome
     }
 
     override suspend fun getProductsUpdatedAfter(lastSyncTime: String): List<ProductDto.ProductResponseDto> {
@@ -320,15 +266,12 @@ class ProductServiceImpl(
                 throw validationFailed("lastSyncTime must be ISO datetime (e.g., 2024-12-01T10:30:00)")
             }
         val currency = configManager.getDefaultCurrency()
-        return dbQuery {
-            repository
-                .getProductsUpdatedAfter(parsedDateTime)
-                .filter { it.productType != ProductType.VOUCHER }
-                .map { it.toResponse(currency) }
-        }
+        // The repository leaves vouchers out (product_type <> 'VOUCHER').
+        return tx.run { repository.updatedAfter(parsedDateTime).map { it.toResponse(currency) } }
     }
 
     override suspend fun importProductsCsv(
+        employeeId: String,
         csvContent: ByteArray,
         overwrite: Boolean,
     ): InitialSetupDto.CsvImportResultDto {
@@ -357,28 +300,22 @@ class ProductServiceImpl(
             }
         }
 
-        try {
-            dbQuery {
-                TransactionManager.current().exec(
-                    "SELECT setval('product_id_seq', COALESCE((SELECT MAX(id) FROM product), 1), true)",
-                )
-            }
-            logger.info("importProductsCsv: reset sequence for PRODUCT after CSV import")
-        } catch (e: Exception) {
-            logger.warn("importProductsCsv: failed to reset sequence for PRODUCT: ${e.message}")
-        }
-
         val skippedCount = csvData.size - successCount - errorCount
-        return InitialSetupDto.CsvImportResultDto(
-            totalRows = csvData.size,
-            successCount = successCount,
-            errorCount = errorCount,
-            skippedCount = skippedCount,
-            errors = errors,
-            dataType = "PRODUCT",
-            success = errorCount == 0,
-            message = buildImportMessage(successCount, errorCount, skippedCount),
-        )
+        val result =
+            InitialSetupDto.CsvImportResultDto(
+                totalRows = csvData.size,
+                successCount = successCount,
+                errorCount = errorCount,
+                skippedCount = skippedCount,
+                errors = errors,
+                dataType = "PRODUCT",
+                success = errorCount == 0,
+                message = buildImportMessage(successCount, errorCount, skippedCount),
+            )
+        return auditor.mutate(
+            spec = AuditSpec(context = "importProductsCsv(employeeId=$employeeId)", employeeId = employeeId),
+            entryLog = CatalogImportLog.config(ChangeEntityType.PRODUCT, "products", "products"),
+        ) { result }
     }
 
     /** [onSystemSkip] is called when an overwrite row targets a system product, which is left untouched and counts as skipped. */
@@ -406,42 +343,38 @@ class ProductServiceImpl(
                 ProductType.entries.firstOrNull { it.name.equals(rawType, ignoreCase = true) }
                     ?: return "Invalid 'product_type' value '$rawType' (one of ${productTypeNames()})"
             val isActive = rowMap["is_active"]?.toBoolean() ?: true
+            val change =
+                ProductChange(
+                    productNumber = productNumber,
+                    name = name,
+                    enName = enName,
+                    chName = chName,
+                    description = description,
+                    price = price.toDecimal(),
+                    categoryId = categoryId,
+                    productType = productType,
+                    isActive = isActive,
+                    // A CSV row carries none of these: an overwrite clears them, as it always did.
+                    allowCustomPrice = false,
+                    imageUrl = null,
+                    pfandTypeId = null,
+                )
 
-            dbQuery {
+            tx.run(write = true) {
                 if (overwrite) {
                     val targetId = id ?: throw IllegalArgumentException("Missing 'id' column")
-                    val existing = repository.getProductById(targetId)
+                    val existing = repository.findById(targetId)
                     if (existing != null && SystemRecords.isSystemProduct(existing.productType.name)) {
                         logger.info("importProductRow: skipping system product id=$targetId")
                         onSystemSkip()
-                        return@dbQuery
+                    } else {
+                        requireWritable(change, excludeId = targetId)
+                        repository.update(targetId, change)
                     }
-                    repository.updateProduct(
-                        id = targetId,
-                        productNumber = productNumber,
-                        name = name,
-                        enName = enName,
-                        chName = chName,
-                        description = description,
-                        price = price,
-                        categoryId = categoryId,
-                        productType = productType,
-                        isActive = isActive,
-                    )
                 } else {
-                    repository.createProduct(
-                        productNumber = productNumber,
-                        name = name,
-                        enName = enName,
-                        chName = chName,
-                        description = description,
-                        price = price,
-                        categoryId = categoryId,
-                        productType = productType,
-                        isActive = isActive,
-                    )
+                    requireWritable(change, excludeId = null)
+                    repository.create(change)
                 }
-                Unit
             }
             null
         } catch (e: IllegalStateException) {
@@ -476,14 +409,14 @@ class ProductServiceImpl(
         productName: String,
         outcome: String,
     ): EntryLogData =
-        if (outcome == "INACTIVE") {
+        if (outcome == OUTCOME_INACTIVE) {
             EntryLogData(id.toString(), productName, "Deactivated product '$productName' (still referenced by orders or promotions)")
         } else {
             EntryLogData(id.toString(), productName, "Deleted product '$productName'")
         }
 
     /** Parses a wire price, refusing anything that is not a non-negative decimal with [PosErrorCode.PRICE_INVALID]. */
-    private fun requireValidPrice(raw: String): java.math.BigDecimal {
+    private fun requireValidPrice(raw: String): BigDecimal {
         val price = raw.trim().toBigDecimalOrNull()
         if (price == null || price.signum() < 0) {
             throw PosException(PosErrorCode.PRICE_INVALID, HttpStatusCode.BadRequest, "Price must be a non-negative decimal number")
@@ -493,11 +426,29 @@ class ProductServiceImpl(
 
     /** Refuses to change or delete the voucher article ([SystemRecords]); the voucher bootstrap provisions it directly. */
     private fun requireNotSystemProduct(
-        product: Product,
+        product: ProductRecord,
         action: String,
     ) {
         if (SystemRecords.isSystemProduct(product.productType.name)) {
             throw SystemRecordGuard.protectedRecord("Product", product.name, action)
+        }
+    }
+
+    /**
+     * The shared write rules, in today's order and with today's exceptions (the CSV import recognises
+     * "Duplicate"): blank number or name, negative price, unknown category, duplicate number. Must run
+     * inside the write transaction, next to the insert or update.
+     */
+    private fun requireWritable(
+        change: ProductChange,
+        excludeId: Long?,
+    ) {
+        if (change.productNumber.isBlank()) throw IllegalArgumentException("productNumber is required")
+        if (change.name.isBlank()) throw IllegalArgumentException("name is required")
+        if (change.price.isNegative) throw IllegalArgumentException("price must be non-negative")
+        categories.byId(change.categoryId) ?: throw NoSuchElementException("ProductCategory not found: ${change.categoryId}")
+        if (repository.numberTaken(change.productNumber, excludeId)) {
+            throw IllegalStateException("Duplicate product number: ${change.productNumber}")
         }
     }
 
@@ -516,7 +467,7 @@ class ProductServiceImpl(
         )
 
     /**
-     * Must run inside a dbQuery transaction. The update-side Pfand-link guard.
+     * Must run inside the write transaction. The update-side Pfand-link guard.
      *
      * - A **backing** product (the deposit charge or the return a Pfand type seeded) belongs to its
      *   type for good: `PfandTypeServiceImpl` finds it again by `pfandTypeId` + flag to reprice or
@@ -528,10 +479,10 @@ class ProductServiceImpl(
      * - Any **new** link must name an active type, exactly as on create.
      */
     private fun requirePfandLinkChangeAllowed(
-        existing: Product,
+        existing: ProductRecord,
         requestedPfandTypeId: Long?,
     ) {
-        val currentPfandTypeId = existing.pfandType?.id?.value
+        val currentPfandTypeId = existing.pfandTypeId
         if (existing.isDeposit || existing.isDepositReturn) {
             if (requestedPfandTypeId != currentPfandTypeId) {
                 throw validationFailed("A Pfand type's own deposit/return product cannot be moved to another Pfand type")
@@ -542,12 +493,39 @@ class ProductServiceImpl(
         requireActivePfandType(requestedPfandTypeId)
     }
 
-    /** Must run inside a dbQuery transaction. Rejects an unknown or inactive Pfand-type link. */
+    /** Must run inside the transaction. Rejects an unknown or inactive Pfand-type link. */
     private fun requireActivePfandType(pfandTypeId: Long?) {
         if (pfandTypeId == null) return
-        val type = PfandType.findById(pfandTypeId)
+        val type = pfandTypes.findById(pfandTypeId)
         if (type == null || !type.isActive) {
             throw validationFailed("pfandTypeId points to an unknown or inactive Pfand type")
         }
+    }
+
+    /** The data-change hint; called only after the write's transaction has committed. */
+    private suspend fun notifyProductChanged(
+        operation: DataChangeOperation,
+        id: Long,
+        employeeId: String,
+    ) {
+        NotificationService.notifyDataChange(ChangeEntityType.PRODUCT, operation, id, excludeEmployeeId = employeeId)
+    }
+
+    /** A committed create/update: the response plus the image file it replaced, deleted after the commit. */
+    private data class ProductWrite(
+        val response: ProductDto.ProductResponseDto,
+        val staleImageUrl: String?,
+    )
+
+    /** A committed delete: the product's name, the outcome, and the image file to delete after the commit. */
+    private data class ProductDeletion(
+        val name: String,
+        val outcome: String,
+        val staleImageUrl: String?,
+    )
+
+    private companion object {
+        const val OUTCOME_DELETED = "DELETED"
+        const val OUTCOME_INACTIVE = "INACTIVE"
     }
 }

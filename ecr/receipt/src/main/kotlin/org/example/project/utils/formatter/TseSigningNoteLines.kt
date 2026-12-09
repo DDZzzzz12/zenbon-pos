@@ -17,6 +17,7 @@ fun tseSigningNoteLines(note: TseSigningNoteDto): List<String> {
         when {
             note.signedAt != null -> listOf("Nachsigniert am ${formatReceiptDateTime(note.signedAt!!)}")
             note.abandoned -> listOf("Nachsignierung abgebrochen")
+            note.failed -> listOf("Nachsignierung fehlgeschlagen")
             else -> listOf("TSE nicht erreichbar –", "Beleg wird nachsigniert")
         }
     return status + "Grund: ${lateSigningReasonLabelDe(note.reasonCode)}"

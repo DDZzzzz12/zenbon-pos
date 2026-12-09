@@ -9,15 +9,20 @@ package org.example.project.features.printer.data.service
 
 import io.ktor.http.HttpStatusCode
 import org.example.project.core.domain.dto.printer.PrinterDto
+import org.example.project.core.domain.enums.setup.IppDocumentFormat
 import org.example.project.core.domain.enums.setup.LogOperation
+import org.example.project.core.domain.enums.setup.PrinterType
 import org.example.project.core.domain.enums.websocket.ChangeEntityType
 import org.example.project.core.error.PosErrorCode
-import org.example.project.features.printer.domain.models.PrinterLocation
+import org.example.project.db.Transactor
+import org.example.project.features.printer.domain.models.PrinterLocationChange
+import org.example.project.features.printer.domain.models.PrinterLocationRecord
+import org.example.project.features.printer.domain.models.PrinterSetupChange
 import org.example.project.features.printer.domain.repository.PrinterLocationRepository
 import org.example.project.features.printer.domain.service.PrinterLocationService
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.utils.dbQuery
-import org.example.project.utils.errorHandling.ExceptionConverter
+import org.example.project.utils.errorHandling.AuditSpec
+import org.example.project.utils.errorHandling.OperationAuditor
 import org.example.project.utils.log.EntryLogConfig
 import org.example.project.utils.log.EntryLogData
 import org.slf4j.LoggerFactory
@@ -25,11 +30,13 @@ import org.slf4j.LoggerFactory
 /**
  * Implementation of PrinterLocationService for printer location business logic.
  *
- * Handles all business operations for printer location management including
- * validation, transaction management, and DTO/Entity conversions.
+ * Reads run in one [Transactor] transaction; create, update and deactivate run in [OperationAuditor.mutate],
+ * which owns the transaction and writes the entry-log row (the `ERROR` row on failure).
  */
 class PrinterLocationServiceImpl(
     private val printerLocationRepository: PrinterLocationRepository,
+    private val tx: Transactor,
+    private val auditor: OperationAuditor,
 ) : PrinterLocationService {
     private val logger = LoggerFactory.getLogger(PrinterLocationServiceImpl::class.java)
 
@@ -42,10 +49,9 @@ class PrinterLocationServiceImpl(
             request.printerLocation,
             employeeId,
         )
-        return ExceptionConverter.catchingThrows(
-            context = "createPrinterLocation(employeeId=$employeeId)",
-            employeeId = employeeId,
-            entryLogConfig =
+        return auditor.mutate(
+            spec = AuditSpec(context = "createPrinterLocation(employeeId=$employeeId)", employeeId = employeeId),
+            entryLog =
                 EntryLogConfig(
                     logType = ChangeEntityType.PRINTER_LOCATION,
                     logOperation = LogOperation.CREATE,
@@ -54,50 +60,53 @@ class PrinterLocationServiceImpl(
                     },
                 ),
         ) {
-            dbQuery {
-                try {
-                    request.validate()
-                } catch (e: IllegalArgumentException) {
-                    throw validationFailed(e.message ?: "Invalid request")
-                }
+            try {
+                request.validate()
+            } catch (e: IllegalArgumentException) {
+                throw validationFailed(e.message ?: "Invalid request")
+            }
 
-                if (printerLocationRepository.printerLocationNameExists(request.printerLocation)) {
-                    throw printerLocationNameTaken(request.printerLocation)
-                }
+            if (printerLocationRepository.nameExists(request.printerLocation)) {
+                throw printerLocationNameTaken(request.printerLocation)
+            }
 
-                val location =
-                    printerLocationRepository.createPrinterLocation(
+            val location =
+                printerLocationRepository.create(
+                    PrinterLocationChange(
                         printerLocation = request.printerLocation,
                         printBill = request.printBill,
                         language = request.language,
                         beepMode = request.beepMode,
-                        printerSetup = request.printerSetup,
+                        setup =
+                            setupChange(
+                                request.printerSetup.printerType,
+                                request.printerSetup.printerName,
+                                request.printerSetup.printerIp,
+                                request.printerSetup.printerPort,
+                                request.printerSetup.defaultPrinter,
+                                request.printerSetup.ippDocumentFormat,
+                            ),
                         categoryIds = request.categoryIds,
-                    )
+                    ),
+                )
 
-                location.toResponseDto()
-            }
+            location.toResponseDto()
         }
     }
 
     override suspend fun getPrinterLocationById(id: Long): PrinterDto.PrinterLocationResponseDto =
-        dbQuery {
+        tx.run {
             logger.debug("getPrinterLocationById: fetching location id={}", id)
             val location =
-                printerLocationRepository.getPrinterLocationById(id)
+                printerLocationRepository.findById(id)
                     ?: throw printerLocationNotFound(id)
             location.toResponseDto()
         }
 
     override suspend fun getAllPrinterLocations(includeInactive: Boolean): List<PrinterDto.PrinterLocationResponseDto> =
-        dbQuery {
+        tx.run {
             logger.debug("getAllPrinterLocations: includeInactive={}", includeInactive)
-            printerLocationRepository.getAllPrinterLocations(includeInactive).map { it.toResponseDto() }
-        }
-
-    override suspend fun getActivePrinterLocations(): List<PrinterDto.PrinterLocationResponseDto> =
-        dbQuery {
-            printerLocationRepository.getActivePrinterLocations().map { it.toResponseDto() }
+            printerLocationRepository.list(includeInactive).map { it.toResponseDto() }
         }
 
     override suspend fun updatePrinterLocation(
@@ -106,10 +115,9 @@ class PrinterLocationServiceImpl(
         request: PrinterDto.UpdatePrinterLocationRequestDto,
     ): PrinterDto.PrinterLocationResponseDto {
         logger.info("updatePrinterLocation: updating location id={} by employeeId={}", id, employeeId)
-        return ExceptionConverter.catchingThrows(
-            context = "updatePrinterLocation(id=$id, employeeId=$employeeId)",
-            employeeId = employeeId,
-            entryLogConfig =
+        return auditor.mutate(
+            spec = AuditSpec(context = "updatePrinterLocation(id=$id, employeeId=$employeeId)", employeeId = employeeId),
+            entryLog =
                 EntryLogConfig(
                     logType = ChangeEntityType.PRINTER_LOCATION,
                     logOperation = LogOperation.UPDATE,
@@ -118,34 +126,38 @@ class PrinterLocationServiceImpl(
                     },
                 ),
         ) {
-            dbQuery {
-                try {
-                    request.validate()
-                } catch (e: IllegalArgumentException) {
-                    throw validationFailed(e.message ?: "Invalid request")
-                }
+            try {
+                request.validate()
+            } catch (e: IllegalArgumentException) {
+                throw validationFailed(e.message ?: "Invalid request")
+            }
 
-                if (printerLocationRepository.printerLocationNameExists(
-                        locationName = request.printerLocation,
-                        excludeId = id,
-                    )
-                ) {
-                    throw printerLocationNameTaken(request.printerLocation)
-                }
+            if (printerLocationRepository.nameExists(name = request.printerLocation, excludeId = id)) {
+                throw printerLocationNameTaken(request.printerLocation)
+            }
 
-                val location =
-                    printerLocationRepository.updatePrinterLocation(
-                        id = id,
+            val location =
+                printerLocationRepository.update(
+                    id,
+                    PrinterLocationChange(
                         printerLocation = request.printerLocation,
                         printBill = request.printBill,
                         language = request.language,
                         beepMode = request.beepMode,
-                        printerSetup = request.printerSetup,
+                        setup =
+                            setupChange(
+                                request.printerSetup.printerType,
+                                request.printerSetup.printerName,
+                                request.printerSetup.printerIp,
+                                request.printerSetup.printerPort,
+                                request.printerSetup.defaultPrinter,
+                                request.printerSetup.ippDocumentFormat,
+                            ),
                         categoryIds = request.categoryIds,
-                    ) ?: throw printerLocationNotFound(id)
+                    ),
+                ) ?: throw printerLocationNotFound(id)
 
-                location.toResponseDto()
-            }
+            location.toResponseDto()
         }
     }
 
@@ -154,10 +166,9 @@ class PrinterLocationServiceImpl(
         id: Long,
     ) {
         logger.info("deactivatePrinterLocation: deactivating location id={} by employeeId={}", id, employeeId)
-        ExceptionConverter.catchingThrows(
-            context = "deactivatePrinterLocation(id=$id, employeeId=$employeeId)",
-            employeeId = employeeId,
-            entryLogConfig =
+        auditor.mutate(
+            spec = AuditSpec(context = "deactivatePrinterLocation(id=$id, employeeId=$employeeId)", employeeId = employeeId),
+            entryLog =
                 EntryLogConfig<Unit>(
                     logType = ChangeEntityType.PRINTER_LOCATION,
                     logOperation = LogOperation.DELETE,
@@ -166,55 +177,53 @@ class PrinterLocationServiceImpl(
                     },
                 ),
         ) {
-            dbQuery {
-                printerLocationRepository.getPrinterLocationById(id) ?: throw printerLocationNotFound(id)
-                printerLocationRepository.deactivatePrinterLocation(id)
-            }
+            if (!printerLocationRepository.setActive(id, active = false)) throw printerLocationNotFound(id)
         }
     }
 
     override suspend fun activatePrinterLocation(id: Long) {
         logger.info("activatePrinterLocation: activating location id={}", id)
-        dbQuery {
-            printerLocationRepository.getPrinterLocationById(id) ?: throw printerLocationNotFound(id)
-            printerLocationRepository.activatePrinterLocation(id)
+        tx.run(write = true) {
+            if (!printerLocationRepository.setActive(id, active = true)) throw printerLocationNotFound(id)
         }
     }
 
-    override suspend fun assignCategoriesToLocation(
-        id: Long,
-        request: PrinterDto.AssignCategoriesToLocationRequestDto,
-    ) {
-        dbQuery {
-            printerLocationRepository.assignCategoriesToLocation(
-                id = id,
-                categoryIds = request.categoryIds,
-            )
-        }
-    }
+    /** Maps the request's enum strings with `valueOf` (an unknown name is an [IllegalArgumentException], as it always was). */
+    private fun setupChange(
+        printerType: String,
+        printerName: String,
+        printerIp: String?,
+        printerPort: Int?,
+        defaultPrinter: Boolean,
+        ippDocumentFormat: String?,
+    ) = PrinterSetupChange(
+        printerType = PrinterType.valueOf(printerType),
+        printerName = printerName,
+        printerIp = printerIp,
+        printerPort = printerPort,
+        defaultPrinter = defaultPrinter,
+        ippDocumentFormat = ippDocumentFormat?.let { IppDocumentFormat.valueOf(it) },
+    )
 
-    /**
-     * Extension function to convert PrinterLocation entity to response DTO.
-     */
-    private fun PrinterLocation.toResponseDto(): PrinterDto.PrinterLocationResponseDto =
+    private fun PrinterLocationRecord.toResponseDto(): PrinterDto.PrinterLocationResponseDto =
         PrinterDto.PrinterLocationResponseDto(
-            id = this.id.value,
-            printerLocation = this.printerLocation,
-            printBill = this.printBill,
-            isActive = this.isActive,
-            language = this.language,
-            beepMode = this.beepMode,
+            id = id,
+            printerLocation = printerLocation,
+            printBill = printBill,
+            isActive = isActive,
+            language = language,
+            beepMode = beepMode,
             printerSetup =
                 PrinterDto.PrinterSetupResponseDto(
-                    id = this.printerSetup.id.value,
-                    printerType = this.printerSetup.printerType.name,
-                    printerName = this.printerSetup.printerName,
-                    printerIp = this.printerSetup.printerIp,
-                    printerPort = this.printerSetup.printerPort,
-                    defaultPrinter = this.printerSetup.defaultPrinter ?: false,
-                    ippDocumentFormat = this.printerSetup.ippDocumentFormat?.name,
+                    id = setup.id,
+                    printerType = setup.printerType.name,
+                    printerName = setup.printerName,
+                    printerIp = setup.printerIp,
+                    printerPort = setup.printerPort,
+                    defaultPrinter = setup.defaultPrinter ?: false,
+                    ippDocumentFormat = setup.ippDocumentFormat?.name,
                 ),
-            categoryIds = this.productCategories.map { it.id.value.toLong() },
+            categoryIds = categoryIds,
         )
 
     // --- PosException helpers ---

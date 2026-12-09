@@ -5,18 +5,18 @@ import kotlinx.coroutines.runBlocking
 import org.example.project.core.domain.dto.promotion.PromotionDto
 import org.example.project.core.domain.enums.promotion.DiscountType
 import org.example.project.core.domain.enums.promotion.PromotionScope
+import org.example.project.features.employee.domain.repository.EmployeeRepository
+import org.example.project.features.product.domain.repository.ProductRepository
 import org.example.project.features.promotion.data.repository.PromotionRepositoryImpl
 import org.example.project.features.promotion.data.service.PromotionServiceImpl
 import org.example.project.infrastructure.errors.PosException
-import org.example.project.testutils.TestData
-import org.example.project.testutils.TestDatabase
+import org.example.project.testutils.seed.TestDbScope
 import org.example.project.utils.formatter.currentTimeStamp
-import org.jetbrains.exposed.v1.jdbc.transactions.transaction
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
+import org.junit.jupiter.api.Tag
 import org.junit.jupiter.api.Test
-import java.math.BigDecimal
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
@@ -32,36 +32,40 @@ import kotlin.test.assertTrue
  * lowered after the promotion is created, and `allowCustomPrice` items sell below catalog anyway,
  * so the clamp is what actually stops a negative line item from corrupting the VAT bucket, the
  * Z-Bon and the DSFinV-K export. See [PromotionClampRegressionTest].
+ *
+ * On TestDb (step 5 S4e): the service is built over the TestDb engine's repositories, wired as production wires them.
  */
+@Tag("testdb")
 @DisplayName("Promotion validation at creation, not at the till")
 class PromotionCreationValidationTest {
-    private val service = PromotionServiceImpl(PromotionRepositoryImpl())
+    private lateinit var db: TestDbScope
+    private lateinit var service: PromotionServiceImpl
 
     @BeforeEach
-    fun setup() = TestDatabase.setup()
+    fun setup() {
+        db = TestDbScope.open()
+        service =
+            PromotionServiceImpl(
+                PromotionRepositoryImpl(db.engine),
+                db.seed.repository<ProductRepository>(),
+                db.seed.repository<EmployeeRepository>(),
+                db.engine.transactor,
+            )
+    }
 
     @AfterEach
-    fun teardown() = TestDatabase.teardown()
+    fun teardown() = db.close()
 
     private fun adminId(): String =
-        transaction {
-            TestData
-                .createAdmin()
-                .id.value
-                .toString()
-        }
+        db.seed
+            .admin()
+            .id
+            .toString()
 
-    private fun productPriced(price: String): Long =
-        transaction {
-            val category = TestData.createCategory("Val Cat")
-            TestData
-                .createProduct(
-                    categoryId = category.id.value,
-                    productName = "Val Prod",
-                    productNumber = "VAL_P1",
-                    price = BigDecimal(price),
-                ).id.value
-        }
+    private fun productPriced(price: String): Long {
+        val category = db.seed.category("Val Cat")
+        return db.seed.product(category.id, "Val Prod", "VAL_P1", price).id
+    }
 
     @Test
     fun `BILL_WIDE FREE_ITEM is rejected at creation, not at the till`() =
